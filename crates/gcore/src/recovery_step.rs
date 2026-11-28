@@ -75,6 +75,12 @@ impl RecoverySlot {
     pub const fn pre_spawn(self) -> bool {
         matches!(self, Self::PendingInteractionExpire)
     }
+
+    /// Whether the slot's step installs a hold scoped to the barrier's queued sessions
+    /// and therefore must run on every worker start.
+    pub const fn installs_hold(self) -> bool {
+        false
+    }
 }
 
 /// When a registration runs: on every worker start, or once per supervisor process.
@@ -253,6 +259,10 @@ pub enum RecoveryRefused {
     /// `HookInboxDrain` and `HookBarrierClassification` feed the barrier, whose output every
     /// spawn needs, so neither may be skipped on a respawn.
     BarrierSlotOncePerProcess {
+        slot: RecoverySlot,
+    },
+    /// A hold-installing step must run on every spawn to hold the barrier's queued sessions.
+    HoldSlotOncePerProcess {
         slot: RecoverySlot,
     },
 }
