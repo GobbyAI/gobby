@@ -75,6 +75,156 @@ EXPECTED_HTTP_NAMES = tuple(name for name, _, _, _ in EXPECTED_HTTP)
 GIT_DELTA_NAMES = tuple(name for name, _, _, delta in EXPECTED_HTTP if delta)
 
 
+MERGE_SERVER = "gobby-merge"
+MERGE_OUTCOMES = {
+    "merge_start": (
+        "missing_worktree",
+        "missing_source",
+        "unknown_worktree",
+        "pathless_worktree",
+        "same_source_and_target",
+        "source_branch_mismatch",
+        "clean_resolution",
+        "conflicting_resolution",
+        "reuse_resolved",
+        "reuse_pending",
+        "refresh_empty_pending",
+        "different_active_pending",
+        "target_checked_out_as_source",
+        "no_ff_creates_merge_commit",
+        "local_target_ref",
+        "explicit_origin_target_ref",
+        "refresh_stale_resolved",
+    ),
+    "merge_status": (
+        "missing_resolution",
+        "unknown_resolution",
+        "invalid_resolution_id",
+        "conflict_summary",
+        "conflict_content",
+        "rehydrate_stale_content",
+        "hydrate_missing_conflict_rows",
+    ),
+    "merge_resolve": (
+        "missing_conflict",
+        "unknown_conflict",
+        "invalid_conflict_id",
+        "ai_resolves_current_hunks",
+        "llm_unavailable",
+        "llm_empty_response",
+        "llm_hunk_count_mismatch",
+        "manual_markers_refused",
+        "manual_content_accepted",
+        "missing_method",
+    ),
+    "merge_apply": (
+        "missing_resolution",
+        "unknown_resolution",
+        "pending_conflicts",
+        "commits_resolved_merge",
+        "markers_refused",
+        "dirty_tree_refused",
+        "dirty_after_commit_warning",
+        "allows_sync_file",
+        "fast_forward_reused_resolution",
+        "restore_detached_head",
+        "lock_released_after_error",
+        "git_commit_failed",
+        "legacy_inverted_resolution",
+    ),
+    "merge_abort": (
+        "missing_resolution",
+        "unknown_resolution",
+        "already_resolved",
+        "restores_checkout",
+    ),
+    "verify_in_worktree": (
+        "empty_command",
+        "parse_error",
+        "git_status",
+        "git_subcommand_refused",
+        "external_diff_refused",
+        "no_index_refused",
+        "unknown_command",
+        "unscoped_test",
+        "filters_environment",
+        "binary_missing",
+    ),
+    "probe_branch_protection": (
+        "missing_path",
+        "no_origin",
+        "bare_origin",
+    ),
+    "analyze_merge_landscape": (
+        "worktree_divergence",
+        "path_missing_on_disk",
+    ),
+    "predict_conflicts": (
+        "conflicting_pair",
+        "empty_worktree_ids",
+        "unknown_worktree",
+        "ambiguous_worktree",
+        "merge_tree_failed",
+    ),
+    "cherry_pick_into_worktree": (
+        "applies_commit",
+        "conflict_leaves_cherry_pick_head",
+        "empty_commits",
+        "unknown_worktree",
+        "pathless_worktree",
+        "ambiguous_worktree",
+        "unknown_commit",
+    ),
+    "merge_subset": (
+        "commits_only_requested_paths",
+        "missing_source",
+        "empty_paths",
+        "unknown_worktree",
+        "pathless_worktree",
+        "ambiguous_worktree",
+        "checkout_failure",
+        "commit_failure",
+    ),
+    "inspect_merge_state": (
+        "orphaned_merge",
+        "unknown_worktree",
+        "pathless_worktree",
+        "ambiguous_worktree",
+        "git_dir_unavailable",
+    ),
+}
+
+
+def merge_case_name(tool: str, outcome: str) -> str:
+    name = f"{FAMILY}_mcp_{tool}_{outcome}"
+    return name + "_case" if len(name) == 43 else name
+
+
+EXPECTED_MERGE = tuple(
+    (merge_case_name(tool, outcome), tool)
+    for tool, outcomes in MERGE_OUTCOMES.items()
+    for outcome in outcomes
+)
+
+
+@pytest.mark.parametrize(("name", "tool"), EXPECTED_MERGE)
+def test_merge_case_is_recorded(name: str, tool: str) -> None:
+    assert name in CASES, f"{name} is not a recorded {FAMILY} case"
+    case = CASES[name]
+    assert case.get("kind") == "mcp"
+    assert case.get("ledger_key") == f"MCP {MERGE_SERVER}:{tool}"
+    pinned = pilot_family.pin(FAMILY, "CATALOG_SRC")
+    assert pinned is not None and f"{name}.json" in pinned
+    tools = pilot_policy.load_family_policies()[FAMILY]["tools"][MERGE_SERVER]
+    assert {"server": MERGE_SERVER, "tool": tool} in tools
+
+
+def test_recorded_merge_cases_are_exactly_the_named_cases() -> None:
+    assert {name for name, case in CASES.items() if case["kind"] == "mcp"} == {
+        name for name, _ in EXPECTED_MERGE
+    }
+
+
 @pytest.fixture(scope="module")
 def groups(tmp_path_factory: pytest.TempPathFactory) -> Iterator[pilot_replay.ReplayGroups]:
     replay = pilot_replay.ReplayGroups(FAMILIES, scratch=tmp_path_factory.mktemp("replay"))
