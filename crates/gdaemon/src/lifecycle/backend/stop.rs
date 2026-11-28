@@ -24,7 +24,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use super::{BackendChild, BackendStatus, BackendSupervisor, Pulse, SupervisorExit};
 use crate::lifecycle::shutdown_intent::{
     Intent, IntentMarker, MarkerIntent, MarkerSlot, Published, close_slot, open_slot,
-    publish_intent,
+    publish_intent, try_close_slot,
 };
 use crate::lifecycle::stop::budget::{MARKER_IO, StopBudget};
 use crate::lifecycle::stop::control::{
@@ -369,6 +369,10 @@ impl BackendSupervisor {
     /// the close missed its bound, with the writer still inside its renames.
     async fn close_marker_slot(&self, stop_id: u64, pulse: &mut Pulse<'_>) -> bool {
         let slot = Arc::clone(self.stop.marker_slot());
+        // A free lock closes here, so the close never waits on the blocking pool to run it.
+        if try_close_slot(&slot, stop_id) {
+            return false;
+        }
         #[cfg(test)]
         let delay = self.slot_close_delay;
         let close = tokio::task::spawn_blocking(move || {

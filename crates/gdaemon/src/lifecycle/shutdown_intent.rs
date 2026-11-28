@@ -255,6 +255,20 @@ pub fn close_slot(slot: &MarkerSlot, stop_id: u64) {
     }
 }
 
+/// `close_slot` without blocking: false when a writer holds the lock inside its renames, and
+/// nothing changed.
+pub fn try_close_slot(slot: &MarkerSlot, stop_id: u64) -> bool {
+    let mut state = match slot.publish_lock.try_lock() {
+        Ok(state) => state,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    if *state == SlotState::Open(stop_id) {
+        *state = SlotState::Closed;
+    }
+    true
+}
+
 const ACTIVE_MARKER: &str = "shutdown_intent_active.json";
 const SOURCE_MARKER: &str = "shutdown_source.json";
 
