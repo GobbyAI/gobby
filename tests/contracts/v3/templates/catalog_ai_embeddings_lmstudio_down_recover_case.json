@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_lmstudio_down_recover_case",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "lms_recover",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {"input": "synthetic embedding after recovery"}
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/embeddings",
+        "credential": "grant",
+        "body": {"input": "synthetic embedding readiness check"}
+      }
+    }
+  ],
+  "side_effects": [
+    {"channel": "provider_loopback", "match": {"fakes": ["embedding"]}}
+  ],
+  "mask": []
+}

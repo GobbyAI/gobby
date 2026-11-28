@@ -33,6 +33,7 @@ def test_record_catalog_ai() -> None:
     assert {path.name for path in written} == {
         "capacity.json",
         "collectors.json",
+        "embedding_reload.json",
         "quota.json",
         "refresh.json",
         "startup.json",

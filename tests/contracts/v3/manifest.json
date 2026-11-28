@@ -1188,6 +1188,8 @@
     "catalog_ai_embeddings_provider_auth_failed.json",
     "catalog_ai_embeddings_rate_limit_once.json",
     "catalog_ai_embeddings_lmstudio_no_models_reload.json",
+    "catalog_ai_embeddings_lmstudio_down_recover_case.json",
+    "catalog_ai_embeddings_lmstudio_down_cooldown.json",
     "catalog_ai_embeddings_grant_insufficient_capability.json",
     "catalog_ai_embeddings_status_configured.json",
     "catalog_ai_embeddings_status_unconfigured.json",
@@ -2461,6 +2463,99 @@
                 "stderr": "",
                 "exit_code": 0
               }
+            ]
+          }
+        ]
+      },
+      "lms_recover": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:embedding@/v1",
+          "ai.embeddings.model": "synthetic-embed",
+          "ai.embeddings.dim": 2
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": []},
+          "embedding": {
+            "port": 1234,
+            "down_until_stub": {"name": "lms", "argv": ["server", "start"]},
+            "replies": [
+              {"method": "GET", "path": "/v1/models", "body": {"data": []}},
+              {
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "body": {"data": [{"index": 0, "embedding": [0.25, 0.5]}]}
+              },
+              {
+                "method": "POST",
+                "path": "/v1/embeddings",
+                "body": {"data": [{"index": 0, "embedding": [0.75, 1.0]}]}
+              }
+            ]
+          }
+        },
+        "stubs": [
+          {
+            "name": "lms",
+            "replies": [
+              {"argv": ["server", "status"], "stdout": "stopped", "exit_code": 0},
+              {"argv": ["server", "start"], "exit_code": 0}
+            ]
+          }
+        ]
+      },
+      "lms_cooldown": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:embedding@/v1",
+          "ai.embeddings.model": "synthetic-embed",
+          "ai.embeddings.dim": 2
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method": "GET", "path": "/", "body": {"title": "qdrant", "version": "1.19.0"}},
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {"result": {"exists": false}, "status": "ok", "time": 0.0}
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {"result": true, "status": "ok", "time": 0.0}
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {"result": {"exists": false}, "status": "ok", "time": 0.0}
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {"result": true, "status": "ok", "time": 0.0}
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {"result": {"count": 0}, "status": "ok", "time": 0.0}
+              }
+            ]
+          },
+          "embedding": {
+            "port": 1234,
+            "down_until_stub": {"name": "lms", "argv": ["load", "synthetic-embed", "-y"]},
+            "replies": []
+          }
+        },
+        "stubs": [
+          {
+            "name": "lms",
+            "replies": [
+              {"argv": ["server", "status"], "stdout": "stopped", "exit_code": 0},
+              {"argv": ["server", "start"], "stderr": "synthetic start failure", "exit_code": 1}
             ]
           }
         ]

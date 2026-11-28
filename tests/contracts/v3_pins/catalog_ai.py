@@ -91,6 +91,8 @@ CATALOG_AI: tuple[str, ...] = (
     "catalog_ai_embeddings_provider_auth_failed.json",
     "catalog_ai_embeddings_rate_limit_once.json",
     "catalog_ai_embeddings_lmstudio_no_models_reload.json",
+    "catalog_ai_embeddings_lmstudio_down_recover_case.json",
+    "catalog_ai_embeddings_lmstudio_down_cooldown.json",
     "catalog_ai_embeddings_grant_insufficient_capability.json",
     "catalog_ai_embeddings_status_configured.json",
     "catalog_ai_embeddings_status_unconfigured.json",

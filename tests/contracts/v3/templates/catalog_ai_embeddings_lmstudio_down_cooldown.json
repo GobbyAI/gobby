@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_lmstudio_down_cooldown",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "lms_cooldown",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {"input": "synthetic embedding during cooldown"}
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-memory/tools/search_memories",
+        "credential": "operator",
+        "body": {"query": "synthetic query before cooldown"},
+        "expect": "tool_failure"
+      }
+    }
+  ],
+  "side_effects": [
+    {"channel": "provider_loopback", "match": {"fakes": ["embedding"]}}
+  ],
+  "mask": []
+}

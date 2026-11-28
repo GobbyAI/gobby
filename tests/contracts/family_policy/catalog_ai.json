@@ -5,6 +5,11 @@
       "item": "Daemon case: catalog_ai_providers_usage_single_flight, two concurrent GET /api/providers/agy/usage requests sharing one in-flight refresh",
       "reason": "one request per case (recorder_v3.py:607-620); two concurrent GETs sharing one refresh are not expressible; the in-process case capacity_single_flight (catalog/catalog_ai) is the evidence",
       "owner": "Rust AI chunk (AI-1C, #25983 successors): prove single flight over the route with its own concurrency test"
+    },
+    {
+      "item": "Daemon case: catalog_ai_embeddings_ollama_not_found_reload, an Ollama-recognised endpoint answering model not found and the daemon reloading",
+      "reason": "Python recognises Ollama only by loopback port 11434 (cli/services.py:307-310, ai/embeddings.py:334), and a fake on that port can capture the host's own Ollama traffic; the in-process case embeddings_ollama_not_found_reload (catalog/catalog_ai) is the evidence",
+      "owner": "Rust AI chunk: keep the not-found reload covered by a unit test at the provider seam"
     }
   ],
   "admits": ["POST /api/embeddings"],
@@ -12,6 +17,11 @@
     "providers": [
       {"method": "GET", "route": "/api/providers"},
       {"method": "GET", "route": "/api/providers/{provider}/usage"}
+    ]
+  },
+  "tools": {
+    "embedding_seed": [
+      {"server": "gobby-memory", "tool": "search_memories"}
     ]
   }
 }

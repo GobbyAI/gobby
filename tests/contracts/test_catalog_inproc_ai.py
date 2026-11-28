@@ -40,6 +40,7 @@ EXPECTED: tuple[str, ...] = (
     "quota_alerts_after_commit",
     "quota_alerts_sink_failure",
     "embeddings_lmstudio_cli_missing_reason",
+    "embeddings_ollama_not_found_reload",
 )
 
 

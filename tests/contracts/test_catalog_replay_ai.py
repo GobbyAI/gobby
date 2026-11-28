@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 
 from tests.contracts import pilot_family, pilot_policy, pilot_replay
+from tests.contracts.catalog.fakes.stubs import read_stub_calls
+from tests.contracts.recorder_v3_isolation import stub_call_log
 
 FAMILY = "catalog_ai"
 FAMILIES = (FAMILY,)
@@ -145,20 +147,6 @@ STALE_EPOCH_REASON = (
 # Named cases that cannot be recorded until their harness pair lands, each with its reason. A
 # case leaves this mapping in the commit that records it.
 DEFERRED: dict[str, str] = {
-    f"{FAMILY}_embeddings_ollama_not_found_reload": (
-        "a later AI pair records it against a fake on [::1]:11434: Python recognises Ollama by"
-        " port 11434 on a loopback host (services.py:285-312), and the host's own Ollama holds"
-        " 127.0.0.1:11434"
-    ),
-    f"{FAMILY}_embeddings_lmstudio_down_recover": (
-        "harness pair 6u/6v: a loopback fake that refuses connections until a named stub call"
-        " brings it up; records in the commit after 6v"
-    ),
-    f"{FAMILY}_embeddings_lmstudio_down_cooldown": (
-        "pair 6u/6v: two connection failures in one case need a 200-answering seed and a"
-        " down-until-stub fake to make a skipped recovery observable; records in the commit"
-        " after 6v"
-    ),
     f"{FAMILY}_embeddings_grant_stale_epoch": STALE_EPOCH_REASON,
     f"{FAMILY}_embeddings_status_grant_stale_epoch": STALE_EPOCH_REASON,
     f"{FAMILY}_embeddings_doctor_grant_stale_epoch": STALE_EPOCH_REASON,
@@ -167,6 +155,7 @@ DEFERRED: dict[str, str] = {
 # tests/contracts/family_policy/catalog_ai.json, and its in-process twin is the evidence.
 CANNOT_RECORD: dict[str, str] = {
     f"{FAMILY}_providers_usage_single_flight": "capacity_single_flight",
+    f"{FAMILY}_embeddings_ollama_not_found_reload": "embeddings_ollama_not_found_reload",
 }
 # A case name of exactly 43 characters is refused by the pilot corpus rules, so it is recorded
 # with the suffix ``_case`` and nothing else changes.
@@ -188,6 +177,15 @@ RECORDED: dict[str, str] = {
 @pytest.fixture(scope="module")
 def groups(tmp_path_factory: pytest.TempPathFactory) -> Iterator[pilot_replay.ReplayGroups]:
     replay = pilot_replay.ReplayGroups(FAMILIES, scratch=tmp_path_factory.mktemp("replay"))
+    try:
+        yield replay
+    finally:
+        replay.close()
+
+
+@pytest.fixture
+def fixed_port_groups(tmp_path: Path) -> Iterator[pilot_replay.ReplayGroups]:
+    replay = pilot_replay.ReplayGroups(FAMILIES, scratch=tmp_path / "fixed-port")
     try:
         yield replay
     finally:
@@ -267,10 +265,25 @@ def test_replay_case(name: str, request: pytest.FixtureRequest) -> None:
     case = CASES[name]
     heads = [tag for tag in case.get("tags", []) if str(tag).startswith("head:")]
     assert len(heads) == 1, f"{name} carries no single recording head to replay against"
-    groups: pilot_replay.ReplayGroups = request.getfixturevalue("groups")
+    group = case.get("group")
+    # Fixed-port fakes share a port, so each of these cases owns a short-lived daemon.
+    fixture = (
+        "fixed_port_groups" if group in ("lms_reload", "lms_recover", "lms_cooldown") else "groups"
+    )
+    groups: pilot_replay.ReplayGroups = request.getfixturevalue(fixture)
+    daemon = groups.daemon_for(case)
+    stub_log = stub_call_log(daemon.run_home.parent)
+    # Snapshot the startup probes before counting recovery attempts from the case and its seed.
+    first_case_call = len(read_stub_calls(stub_log)) if group == "lms_cooldown" else 0
     pilot_replay.replay_case(
         case,
-        daemon=groups.daemon_for(case),
+        daemon=daemon,
         after_pass_observation=POLICY["after_pass_observation"],
         response_secret_fields=POLICY["RESPONSE_SECRET_FIELDS"],
     )
+    if group in ("lms_recover", "lms_cooldown"):
+        # In cooldown the seed attempts recovery and the captured request skips it.
+        assert read_stub_calls(stub_log)[first_case_call:] == [
+            {"name": "lms", "argv": ["server", "status"]},
+            {"name": "lms", "argv": ["server", "start"]},
+        ]
