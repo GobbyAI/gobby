@@ -121,12 +121,12 @@
         ]
       },
       "normalizers": {
-        "/payload": "monotonic"
+        "/payload": "seq_rank"
       },
       "recorded": [
         {
           "channel": "gobby_config_changed",
-          "payload": "@seq@"
+          "payload": "@seq:1@"
         }
       ]
     }

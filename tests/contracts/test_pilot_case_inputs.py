@@ -75,6 +75,7 @@ from tests.contracts import (
     pilot_writer,
     recorder_daemon_v3,
     recorder_v3,
+    recorder_v3_captures,
     recorder_v3_credentials,
     recorder_v3_isolation,
     recorder_v3_seeds,
@@ -671,8 +672,12 @@ def _leaves() -> list[str]:
     return [str(leaf) for leaf in pilot_policy.load_policy()["GRANT_FILE_SECRET_LEAVES"]]
 
 
+def _grant_file(execution_id: str = EXECUTION_ID) -> Path:
+    return Path("runtime") / "managed-executions" / execution_id / "grant.json"
+
+
 def _grant_writer(
-    home: Path, written: list[dict[str, str]]
+    home: Path, written: list[dict[str, str]], *, grant_file: Path = GRANT_FILE
 ) -> Callable[[httpx.Request], httpx.Response]:
     """A daemon that writes a fresh grant file on each request and echoes three of its secrets."""
 
@@ -694,7 +699,7 @@ def _grant_writer(
                 }
             },
         }
-        path = home / GRANT_FILE
+        path = home / grant_file
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(grant))
         written.append(values)
@@ -724,10 +729,11 @@ def test_grant_file_leaves_do_not_appear_in_a_written_case(
     assert placed, f"the echoed grant token is not the {token_kind} placeholder"
 
 
-RUNTIME_CAPTURE = {
-    "channel": "files_home_write",
-    "match": {"root": "runtime", "glob": "**/grant.json"},
-}
+RUNTIME_MATCH: dict[str, Any] = {"root": "runtime", "glob": "**/grant.json"}
+RUNTIME_CAPTURE: dict[str, Any] = {"channel": "files_home_write", "match": RUNTIME_MATCH}
+
+
+CANONICAL_GRANT_PATH = "managed-executions/@uuid:1@/grant.json"
 
 
 @pytest.mark.parametrize("rotated", [False, True], ids=["issued", "rotated"])
@@ -735,11 +741,12 @@ def test_a_grant_file_a_case_writes_is_recorded_as_path_and_presence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rotated: bool
 ) -> None:
     home, operator = _run_home(tmp_path)
+    grant_file = _grant_file(str(uuid.uuid4()))
     if rotated:
-        (home / GRANT_FILE).parent.mkdir(parents=True)
-        (home / GRANT_FILE).write_text(json.dumps({"signature": secrets.token_hex(32)}))
+        (home / grant_file).parent.mkdir(parents=True)
+        (home / grant_file).write_text(json.dumps({"signature": secrets.token_hex(32)}))
     written: list[dict[str, str]] = []
-    _scripted_pool(monkeypatch, _grant_writer(home, written))
+    _scripted_pool(monkeypatch, _grant_writer(home, written, grant_file=grant_file))
     registry = SecretRegistry()
     method, path = GRANT_ROUTE
     template = {
@@ -754,14 +761,27 @@ def test_a_grant_file_a_case_writes_is_recorded_as_path_and_presence(
         refusal = str(error)
     assert refusal is None, f"the recorder refuses the runtime capture root: {refusal}"
     recorded = case["side_effects"][0]["recorded"]
-    relative = GRANT_FILE.relative_to("runtime").as_posix()
-    expected = [{"path": relative, "present": True}]
+    expected = [{"path": CANONICAL_GRANT_PATH, "present": True}]
     assert recorded == expected, f"the grant file is recorded as {recorded}"
     text = _written(case, registry, tmp_path / "out")
     values = written[0] if len(written) == 1 else {}
     leaked = sorted(label for label, value in values.items() if value in text)
     clean = bool(values) and not leaked
     assert clean, f"grant file leaves appear in the written case: {leaked}"
+
+
+def test_runtime_captures_of_two_executions_do_not_depend_on_their_minted_ids() -> None:
+    recordings = []
+    for _ in range(8):
+        kept, gone = (_grant_file(str(uuid.uuid4())).relative_to("runtime") for _ in range(2))
+        delta = {"created": [kept.as_posix()], "modified": [], "removed": [gone.as_posix()]}
+        recordings.append(recorder_v3_captures.home_captures(delta, RUNTIME_MATCH))
+    expected = [
+        {"path": CANONICAL_GRANT_PATH, "present": False},
+        {"path": "managed-executions/@uuid:2@/grant.json", "present": True},
+    ]
+    differing = sum(1 for recorded in recordings if recorded != expected)
+    assert not differing, f"{differing} of 8 recordings differ from the canonical captures"
 
 
 def _fake_run(monkeypatch: pytest.MonkeyPatch, daemon: Any, edges: list[Any]) -> None:
@@ -1074,6 +1094,37 @@ def test_a_path_bin_holding_a_foreign_entry_is_refused(tmp_path: Path) -> None:
     assert refused, "a path-bin holding an entry the run did not link is accepted"
     named = refusal is not None and "synthetic-stub" in refusal
     assert named, "the path-bin refusal does not name the foreign entry"
+
+
+def test_a_path_bin_keeps_this_starts_declared_stub(tmp_path: Path) -> None:
+    home = tmp_path / recorder_v3_isolation.HOME_NAME
+    path_bin = tmp_path / recorder_v3_isolation.PATH_BIN_NAME
+    path_bin.mkdir()
+    stub = path_bin / "synthetic-stub"
+    script = "#!/bin/sh\nexit 0\n"
+    stub.write_text(script)
+    stub.chmod(0o755)
+
+    env = recorder_v3_isolation.isolated_daemon_env(
+        home, path_bin_entries=(stub.name, "not-created")
+    )
+
+    assert env["PATH"].split(os.pathsep)[0] == str(path_bin)
+    assert stub.read_text() == script
+    assert os.access(stub, os.X_OK)
+
+
+def test_a_declared_path_bin_entry_cannot_shadow_a_linked_tool(tmp_path: Path) -> None:
+    path_bin = tmp_path / recorder_v3_isolation.PATH_BIN_NAME
+    path_bin.mkdir()
+    shadow = path_bin / "python3"
+    shadow.write_text("#!/bin/sh\nexit 0\n")
+    shadow.chmod(0o755)
+
+    with pytest.raises(recorder_v3_isolation.PathBinReusedError, match="already holds python3"):
+        recorder_v3_isolation.isolated_daemon_env(
+            tmp_path / recorder_v3_isolation.HOME_NAME, path_bin_entries=(shadow.name,)
+        )
 
 
 # The websocket readiness wait after HTTP health is one named bound that outlasts host load.
@@ -1506,6 +1557,34 @@ def _synthetic_run(**_: Any) -> Iterator[Any]:
     )
 
 
+def test_isolated_daemon_forwards_path_bin_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _launch_below_the_pick(monkeypatch, tmp_path)
+    monkeypatch.setattr(recorder_daemon_v3, "_free_port_pair", lambda: (18080, 18081))
+    entries = ("synthetic-first", "synthetic-second")
+    received: list[object] = []
+
+    def capture_env(home: Path, **options: Any) -> dict[str, str]:
+        received.append(options.get("path_bin_entries"))
+        raise RuntimeError("synthetic environment probe finished")
+
+    monkeypatch.setattr(recorder_daemon_v3, "isolated_daemon_env", capture_env)
+    edge: Any = _Edge(tmp_path / "edge")
+    with pytest.raises(RuntimeError, match="synthetic environment probe finished"):
+        with recorder_daemon_v3.isolated_daemon(
+            "postgresql://synthetic/run",
+            "postgresql://synthetic",
+            None,
+            edge,
+            run_root=tmp_path / "run",
+            path_bin_entries=entries,
+        ):
+            pytest.fail("the environment probe should stop before launch")
+    assert len(received) == 1
+    assert received[0] is entries
+
+
 def test_an_own_run_start_that_loses_its_port_starts_again_on_a_freshly_picked_pair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1842,3 +1921,74 @@ def test_isolated_daemon_schema_step_runs_the_stable_gdaemon_copy(
     stable = len(programs) == 1 and programs[0].is_relative_to(stable_dir)
     assert stable, "the schema step did not run the stable gdaemon copy"
     assert ran[0][1:] == ["schema", "apply"], "the schema step did not run schema apply"
+
+
+def test_replay_groups_close_daemons_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from threading import Barrier
+
+    overlap = Barrier(2, timeout=5)
+    arrivals: list[int] = []
+
+    def close() -> None:
+        arrivals.append(overlap.wait())
+
+    first = SimpleNamespace(close=close)
+    second = SimpleNamespace(close=close)
+    groups = pilot_replay.ReplayGroups((), scratch=tmp_path)
+    monkeypatch.setattr(groups, "_daemons", {"first": first, "second": second})
+
+    groups.close()
+
+    assert sorted(arrivals) == [0, 1]
+
+
+def test_replay_groups_close_every_daemon_and_reraise_the_first_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed: list[str] = []
+    failure = RuntimeError("synthetic first close failure")
+
+    def close_first() -> None:
+        closed.append("first")
+        raise failure
+
+    def close_second() -> None:
+        closed.append("second")
+        raise RuntimeError("synthetic second close failure")
+
+    groups = pilot_replay.ReplayGroups((), scratch=tmp_path)
+    monkeypatch.setattr(
+        groups,
+        "_daemons",
+        {
+            "first": SimpleNamespace(close=close_first),
+            "second": SimpleNamespace(close=close_second),
+        },
+    )
+    monkeypatch.setattr(groups, "_edge", SimpleNamespace(stop=lambda: closed.append("edge")))
+
+    with pytest.raises(RuntimeError) as error:
+        groups.close()
+
+    assert error.value is failure
+    assert sorted(closed[:-1]) == ["first", "second"]
+    assert closed[-1] == "edge"
+
+
+def test_own_daemon_startup_applies_case_sql_only_to_its_daemon() -> None:
+    family_startup = {"sql": ["family.sql"]}
+    manifest = {
+        "shared_families": [FAMILY],
+        "startup": {FAMILY: family_startup},
+        "groups": {FAMILY: {"isolated_probe": {"sql": ["case.sql"]}}},
+    }
+    case = {"family": FAMILY, "name": "isolated_probe", "daemon": "own"}
+    group = pilot_replay.group_key(case, manifest)
+
+    assert pilot_replay.group_startup(group, FAMILY, manifest) == {
+        "sql": ["family.sql", "case.sql"]
+    }
+    assert pilot_replay.group_startup("own:other_probe", FAMILY, manifest) == family_startup
+    assert pilot_replay.group_startup(FAMILY, FAMILY, manifest) == family_startup

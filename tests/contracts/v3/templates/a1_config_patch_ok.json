@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_patch_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/config/values",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/config/values",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "values": {
+        "code_index.enabled": false
+      },
+      "unset": []
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": [],
+  "daemon": "own"
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_schema_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/config/schema",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/schema",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": [
+    "/response/body/properties/mcp_allowed_hosts/description"
+  ]
+}

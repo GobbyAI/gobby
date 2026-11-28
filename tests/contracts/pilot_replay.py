@@ -28,6 +28,7 @@ from tests.contracts.recorder_v3_redact import (
     SecretRegistry,
     capture_grant_files,
     capture_response_secrets,
+    registry_places,
 )
 
 if TYPE_CHECKING:
@@ -167,20 +168,33 @@ def select_plan(
 def group_startup(group: str, family: str, manifest: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """The startup a group's daemon applies: the family startup plus the group's additions.
 
-    A group's definitions are added to the family's, kind by kind; any other key it names
-    replaces the family's value.
+    A group's definitions are added to the family's, kind by kind. An own daemon looks up
+    its case name in the family's groups and appends any case SQL after the family SQL.
+    Other keys named by the group replace the family's values.
     """
     startup: Mapping[str, Any] | None = manifest.get("startup", {}).get(family)
-    if "/" in group and not group.startswith(OWN_PREFIX):
-        named = manifest.get("groups", {}).get(family, {}).get(group.split("/", 1)[1], {})
-        merged: dict[str, Any] = {**(startup or {}), **dict(named)}
-        if "definitions" in named:
-            base = dict((startup or {}).get("definitions") or {})
-            for kind, items in (named.get("definitions") or {}).items():
-                base[kind] = [*(base.get(kind) or []), *items]
-            merged["definitions"] = base
-        return merged or None
-    return startup
+    own = group.startswith(OWN_PREFIX)
+    name = group.removeprefix(OWN_PREFIX) if own else group.partition("/")[2]
+    if not name:
+        return startup
+    named = manifest.get("groups", {}).get(family, {}).get(name, {})
+    if own and not named:
+        return startup
+    merged: dict[str, Any] = {**(startup or {}), **dict(named)}
+    if own and "sql" in named:
+        from tests.contracts.recorder_v3_startup import StartupError
+
+        family_sql = (startup or {}).get("sql") or []
+        case_sql = named["sql"] or []
+        if not isinstance(family_sql, list) or not isinstance(case_sql, list):
+            raise StartupError("the sql startup key lists .sql file names")
+        merged["sql"] = [*family_sql, *case_sql]
+    if "definitions" in named:
+        base = dict((startup or {}).get("definitions") or {})
+        for kind, items in (named.get("definitions") or {}).items():
+            base[kind] = [*(base.get(kind) or []), *items]
+        merged["definitions"] = base
+    return merged or None
 
 
 def after_tool_raise_marker(
@@ -233,6 +247,11 @@ def _route(case: Mapping[str, Any]) -> str:
 
 def _grant_file_leaves() -> list[str]:
     return [str(leaf) for leaf in pilot_policy.load_policy()["GRANT_FILE_SECRET_LEAVES"]]
+
+
+def _confined_fields() -> list[Mapping[str, Any]]:
+    fields: list[Mapping[str, Any]] = pilot_policy.load_policy()["CONFINED_FIELDS"]
+    return fields
 
 
 def collect_redact_normalize(
@@ -289,11 +308,15 @@ def collect_redact_normalize(
     capture_grant_files(daemon.registry, daemon.run_home, leaves=_grant_file_leaves())
     # The sender expanded the case's large-body placeholders; every exact echo becomes one again.
     raw = pilot_large_body.contract(raw, pilot_large_body.sizes(case))
-    capture_response_secrets(
-        daemon.registry, raw, route=_route(case), fields=response_secret_fields or ()
-    )
-    redacted = daemon.registry.redact(raw)
-    return Collected(response=_normalize_response(case, redacted, window), tags=tags, window=window)
+    # The raw answer is not yet name redacted: declared fields are captured from their values, a
+    # listed confined place is written as its placeholder, and name redaction then leaves every
+    # place the registry wrote.
+    route, fields, confined = _route(case), response_secret_fields or (), _confined_fields()
+    capture_response_secrets(daemon.registry, raw, route=route, fields=fields)
+    redacted = daemon.registry.redact(daemon.registry.redact_confined(raw, confined))
+    keep = registry_places(redacted, route=route, fields=fields, confined=confined)
+    response = _normalize_response(case, redacted, window, keep)
+    return Collected(response=response, tags=tags, window=window)
 
 
 def _differing_pointers(left: Any, right: Any, prefix: str = "") -> list[str]:
@@ -728,11 +751,24 @@ class ReplayGroups:
 
     def close(self) -> None:
         """Stop every group daemon this cache started, then the provider edge."""
+        from concurrent.futures import ThreadPoolExecutor
+
         daemons, self._daemons = list(self._daemons.values()), {}
         edge, self._edge = self._edge, None
+        first_error: BaseException | None = None
         try:
-            for daemon in daemons:
-                daemon.close()
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                closes = [pool.submit(daemon.close) for daemon in daemons]
+                for close in closes:
+                    error = close.exception()
+                    if first_error is None:
+                        first_error = error
         finally:
             if edge is not None:
-                edge.stop()
+                try:
+                    edge.stop()
+                except BaseException:
+                    if first_error is None:
+                        raise
+        if first_error is not None:
+            raise first_error

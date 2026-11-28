@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_effective_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/config/effective",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/effective",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}
