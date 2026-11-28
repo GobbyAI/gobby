@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 tags: [send-keys, tool-hygiene, enforcement, gobby, default]
 
 # The send_keys handler checks only the target's integrity: a live terminal, an
@@ -24,9 +24,10 @@ rules:
         or (tool_input.get('keys') or '').lower() in ['enter', 'kpenter'])
       and not session_has_capability(
         event.metadata.get('_platform_session_id'), 'send_keys_over_composer')
-      and session_composer_state(
-        event.metadata.get('_platform_session_id'), tool_input.get('session_id'))
-        in ['draft', 'held', 'unknown']
+      and (
+        session_composer_state(
+          event.metadata.get('_platform_session_id'), tool_input.get('session_id'))
+        in ['draft', 'held', 'unknown'])
     effects:
       - type: block
         mcp_tools: ["gobby-sessions:send_keys"]
