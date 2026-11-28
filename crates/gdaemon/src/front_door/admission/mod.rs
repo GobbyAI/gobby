@@ -22,7 +22,7 @@ pub mod cookie;
 pub mod grant_route;
 pub mod local;
 pub mod matrix;
-mod session_ref;
+pub mod session_ref;
 
 use axum::http::{Extensions, HeaderMap, Method, Request, StatusCode};
 use gobby_core::admission::{Admission, BrowserScope, Caller, ObjectScope, Refusal};

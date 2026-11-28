@@ -182,12 +182,12 @@ pub(super) fn latin1(value: &HeaderValue) -> String {
 }
 
 /// Python's `str.isspace` over the latin-1 range a decoded header can hold.
-pub(super) fn is_py_space(c: char) -> bool {
+pub(crate) fn is_py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
 /// Python's no-argument `str.strip`.
-pub(super) fn py_strip(text: &str) -> &str {
+pub(crate) fn py_strip(text: &str) -> &str {
     text.trim_matches(is_py_space)
 }
 

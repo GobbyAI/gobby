@@ -271,7 +271,7 @@ impl AgentAuthority for HubAgentAuthority {
         Box::pin(async move {
             let client = self.client().await?;
             let resolved = bounded(async {
-                session_ref::resolve(&client, reference, project_id)
+                session_ref::resolve(&client, reference, Some(project_id))
                     .await
                     .map_err(anyhow::Error::from)
             })
