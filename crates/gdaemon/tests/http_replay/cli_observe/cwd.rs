@@ -36,6 +36,8 @@ use super::archive::archive_bytes;
 
 /// The fixture a case runs in when its invocation names none.
 const DEFAULT_CWD: &str = "scratch";
+/// The cwd fixture seeded from the case's project and file steps.
+const CHECKOUT_CWD: &str = "checkout";
 /// The cwd fixture that holds a synthetic pack archive.
 const ARCHIVE_CWD: &str = "archive";
 /// The cwd fixture that holds a synthetic plan file in its own project directory.
@@ -323,7 +325,7 @@ pub(super) fn case_cwd(case: &Case, home: &Path, scratch: &Path) -> Result<PathB
             "cli case {:?} names the project cwd fixture, but this replay has no family project",
             case.name
         )),
-        "checkout" => checkout_fixture(case, scratch)
+        CHECKOUT_CWD => checkout_fixture(case, scratch)
             .map_err(|error| format!("cli case {:?}: {error}", case.name)),
         "git" => git_fixture(home, &case.name),
         ARCHIVE_CWD => {
@@ -412,10 +414,16 @@ fn checkout_fixture(case: &Case, checkout: &Path) -> Result<PathBuf, String> {
             {
                 marker["task_protection_policy"] = policy.clone();
             }
-            let directory = checkout.join(".gobby");
-            std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
-            std::fs::write(directory.join("project.json"), marker.to_string())
-                .map_err(|error| error.to_string())?;
+            let fixture = fixture_spec(CHECKOUT_CWD)?;
+            stage_checkout_file(
+                checkout,
+                &serde_json::json!({
+                    "path": ".gobby/project.json",
+                    "text": marker.to_string(),
+                    "mtime": fixture["marker_mtime"],
+                }),
+                false,
+            )?;
             open = true;
         } else if step.get("project").is_some() {
             return Err("a case seeds its project once".to_owned());

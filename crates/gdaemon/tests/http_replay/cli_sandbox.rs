@@ -234,6 +234,7 @@ pub(super) struct CliRun {
     pub response: Value,
     pub timed_out: bool,
     pub external_argv: Vec<Value>,
+    pub file_effects: Vec<(usize, Value)>,
 }
 
 /// The case's `timeout_s` (a positive number), or [`CLI_TIMEOUT_SECONDS`] when it gives none.
@@ -433,5 +434,6 @@ pub(super) fn run_with_timeout(
         response: json!({"exit": exit, "stdout": stdout, "stderr": stderr}),
         timed_out,
         external_argv: Vec::new(),
+        file_effects: Vec::new(),
     })
 }

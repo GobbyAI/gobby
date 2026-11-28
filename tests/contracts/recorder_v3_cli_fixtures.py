@@ -25,9 +25,9 @@ string the fixture file lists as a variant, or when the CLI home holds a daemon 
 (``gobby.pid``). ``gobby unpack`` stops the daemon that file names and starts a detached daemon
 process when it finishes, so the archive cwd runs only in a home that has none.
 
-A cli case's ``cli_files_write`` side effect records the files its child created, modified or
-removed under the CLI home or the case's cwd that the effect's glob matches. The snapshots are
-taken after the sandbox and the cwd fixture are open, so only the child's writes are recorded.
+A cli case's ``cli_files_write`` side effect records matching files created, modified or removed
+under the CLI home or the case's cwd. A created or removed directory with no captured file
+appears with a trailing slash. Snapshots exclude symbolic links and start after setup.
 
 A family startup that declares ``synthetic_only: true`` starts its daemon with no bundled
 definition: the harness's copies of bundled definitions in the family project are removed
@@ -56,7 +56,11 @@ import yaml
 
 from tests.contracts.cli_send_policy import ARCHIVE_KEY, PLAN_KEY, TRANSCRIPT_ARCHIVE_KEY
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
-from tests.contracts.recorder_v3_delta import files_captures, files_delta, snapshot_files
+from tests.contracts.recorder_v3_delta import (
+    CliFileSnapshot,
+    cli_files_captures,
+    snapshot_cli_files,
+)
 from tests.contracts.recorder_v3_support import RecorderError
 
 FIXTURES_FILE = Path(__file__).resolve().parent / "cli_cwd_fixtures.json"
@@ -355,17 +359,17 @@ class CliFilesCapture:
     root_name: str
     glob: str
     root: Path | None = None
-    before: dict[str, str] = field(default_factory=dict)
+    before: CliFileSnapshot = field(default_factory=CliFileSnapshot)
 
     def arm(self, sandbox: CliSandbox) -> None:
         self.root = sandbox.home if self.root_name == "home" else sandbox.cwd
-        self.before = snapshot_files(self.root, self.glob)
+        self.before = snapshot_cli_files(self.root, self.glob)
 
     def drain(self) -> list[dict[str, str]]:
         """The created, modified and removed paths since the capture was armed."""
         if self.root is None:
             raise RecorderError("a cli_files_write capture was never armed by a cli run")
-        return files_captures(files_delta(self.before, snapshot_files(self.root, self.glob)))
+        return cli_files_captures(self.before, snapshot_cli_files(self.root, self.glob))
 
 
 def cli_files_capture(match: Mapping[str, Any]) -> CliFilesCapture:

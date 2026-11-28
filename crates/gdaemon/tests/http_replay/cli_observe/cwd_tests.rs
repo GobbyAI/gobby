@@ -347,6 +347,41 @@ fn a_real_cli_reads_the_replay_seed_from_its_checkout() {
     );
 }
 
+#[test]
+fn replay_pins_the_checkout_marker_bytes_and_mtime() {
+    let fixture = fixtures();
+    let spec = &fixture["checkout"];
+    let probe = &spec["marker_probe"];
+    let mut case = case_with_cwd(json!("checkout"));
+    case.name = probe["case_name"].as_str().expect("case name").to_owned();
+    case.cli_seed = vec![json!({"project": {"policy": probe["policy"]}})];
+    let home = tempfile::tempdir().expect("home");
+    let checkout = tempfile::tempdir().expect("checkout");
+    let cwd = case_cwd(&case, home.path(), checkout.path()).expect("seeded cwd");
+    let marker = cwd.join(".gobby/project.json");
+    assert_eq!(
+        std::fs::read(&marker).expect("marker bytes"),
+        probe["text"].as_str().expect("expected bytes").as_bytes()
+    );
+    let actual = marker
+        .metadata()
+        .expect("marker metadata")
+        .modified()
+        .expect("marker mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("marker mtime follows the epoch");
+    let expected = time::OffsetDateTime::parse(
+        spec["marker_mtime"].as_str().expect("expected mtime"),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("parse expected mtime");
+    assert_eq!(
+        actual,
+        std::time::Duration::try_from(expected - time::OffsetDateTime::UNIX_EPOCH)
+            .expect("expected system duration")
+    );
+}
+
 fn directory_vectors() -> Value {
     serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

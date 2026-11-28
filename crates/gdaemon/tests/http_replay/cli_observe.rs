@@ -52,6 +52,8 @@ mod cwd;
 #[cfg(test)]
 #[path = "cli_observe/cwd_tests.rs"]
 mod cwd_tests;
+#[path = "cli_observe/files.rs"]
+mod files;
 
 use super::cli_sandbox::{
     CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
@@ -80,14 +82,22 @@ pub(super) fn observe_cli(
     window: &Window,
     transports: &Transports,
 ) -> Result<Observation, DriverError> {
-    let response = match transports.cli_daemon_url.as_deref() {
-        None => expanded(recorded_response(case)?, window),
-        Some(url) => run_sealed(case, &transports.gobby, url)?.response,
+    let (response, file_effects) = match transports.cli_daemon_url.as_deref() {
+        None => (expanded(recorded_response(case)?, window), Vec::new()),
+        Some(url) => {
+            let run = run_sealed(case, &transports.gobby, url)?;
+            (run.response, run.file_effects)
+        }
     };
+    let db_delta = self_db_delta(case, window)?;
+    let mut side_effects = self_side_effects(case, window)?;
+    for (index, observed) in file_effects {
+        side_effects[index] = observed;
+    }
     Ok(Observation {
         response,
-        db_delta: self_db_delta(case, window)?,
-        side_effects: self_side_effects(case, window)?,
+        db_delta,
+        side_effects,
     })
 }
 
@@ -277,6 +287,7 @@ fn sealed(
     let edge_error = |error| shape(format!("{}: {error}", case.name));
     let (edge_case, earlier) = routed.start_case().map_err(edge_error)?;
     command.envs(edge_env(routed));
+    let file_captures = files::arm(case, &home, &cwd)?;
     // A not-found spawn of a present entry point is an absent `#!` interpreter.
     let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -304,5 +315,9 @@ fn sealed(
         response: alias_response(&ran.response, &run),
         timed_out: ran.timed_out,
         external_argv: alias_external_argv(&calls, &run, account_uid),
+        file_effects: file_captures
+            .into_iter()
+            .map(files::Capture::drain)
+            .collect::<Result<_, _>>()?,
     })
 }

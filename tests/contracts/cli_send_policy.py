@@ -65,6 +65,8 @@ CWD_KEY = "cwd"
 CWD_FIXTURES_FILE = Path(__file__).resolve().parent / "cli_cwd_fixtures.json"
 _CWD_DOCUMENT = json.loads(CWD_FIXTURES_FILE.read_text(encoding="utf-8"))
 CWD_FIXTURES = frozenset(_CWD_DOCUMENT["fixtures"])
+CHECKOUT_CWD = "checkout"
+CHECKOUT_MARKER_MTIME: str = _CWD_DOCUMENT[CHECKOUT_CWD]["marker_mtime"]
 # The archive variant an ``archive`` cwd case runs beside, one the shared fixture file lists.
 ARCHIVE_KEY = "archive"
 ARCHIVE_CWD = "archive"
