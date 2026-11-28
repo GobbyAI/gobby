@@ -106,6 +106,55 @@ fn invalid_transcript_archive_variants_are_refused() {
     }
 }
 
+/// The archive directory the shared fixture file names under the sealed home.
+fn transcript_dir(home: &Path) -> PathBuf {
+    let dir = fixtures()["transcript_archive"]["dir"]
+        .as_str()
+        .expect("transcript archive dir")
+        .to_owned();
+    home.join(dir)
+}
+
+fn stage_transcript(home: &Path) -> Result<(), String> {
+    let invocation = json!({"transcript_archive": "cli-fixture-transcript"});
+    super::cwd::stage_transcript_archive(home, &invocation)
+}
+
+#[test]
+fn a_transcript_archive_directory_symlink_is_refused() {
+    let home = tempfile::tempdir().expect("sealed home");
+    let outside = tempfile::tempdir().expect("outside directory");
+    std::os::unix::fs::symlink(outside.path(), transcript_dir(home.path()))
+        .expect("fixture symlink");
+    let result = stage_transcript(home.path());
+    assert!(
+        matches!(&result, Err(detail) if detail.contains("sealed CLI home")),
+        "a symlinked archive directory was staged: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(outside.path()).expect("outside").count(),
+        0
+    );
+}
+
+#[test]
+fn a_transcript_archive_file_symlink_is_refused() {
+    let home = tempfile::tempdir().expect("sealed home");
+    let outside = tempfile::tempdir().expect("outside directory");
+    let target = outside.path().join("target.jsonl.gz");
+    std::fs::write(&target, b"outside").expect("outside file");
+    let dir = transcript_dir(home.path());
+    std::fs::create_dir(&dir).expect("archive dir");
+    std::os::unix::fs::symlink(&target, dir.join("cli-fixture-transcript.jsonl.gz"))
+        .expect("fixture symlink");
+    let result = stage_transcript(home.path());
+    assert!(
+        matches!(&result, Err(detail) if detail.contains("sealed CLI home")),
+        "a symlinked archive file was staged: {result:?}"
+    );
+    assert_eq!(std::fs::read(&target).expect("outside file"), b"outside");
+}
+
 #[test]
 fn a_declared_aged_build_folder_has_the_shared_bytes_and_times() {
     let mut case = case_with_cwd(json!("scratch"));

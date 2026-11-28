@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +13,38 @@ import pytest
 
 from tests.contracts import recorder_v3, recorder_v3_cli
 from tests.contracts.cli_send_policy import CliSendRefusedError, check_cli_send
-from tests.contracts.recorder_daemon_v3 import _apply_schema
-from tests.contracts.recorder_v3_cli_fixtures import FIXTURES_FILE, CliFilesCapture
-from tests.contracts.test_recorder_v3_cli_fixtures import _daemon, _run_database, _script
+from tests.contracts.recorder_daemon_v3 import RecorderDaemon, _apply_schema
+from tests.contracts.recorder_v3_cli_fixtures import (
+    FIXTURES_FILE,
+    CliFilesCapture,
+    stage_transcript_archive,
+)
+from tests.contracts.test_recorder_v3_cli_fixtures import (
+    FAMILY_DAEMON_URL,
+    _credential,
+    _run_database,
+    _sandbox,
+    _script,
+)
+
+
+@dataclass(frozen=True)
+class _FixtureDaemon(RecorderDaemon):
+    """A daemon record that no process backs; its bearer is a fresh synthetic credential."""
+
+    def operator_token(self) -> str:
+        return _credential()
+
+
+def _daemon(tmp_path: Path) -> RecorderDaemon:
+    return _FixtureDaemon(
+        http_url=FAMILY_DAEMON_URL,
+        ws_port=61235,
+        home=tmp_path / "daemon-home",
+        project_dir=tmp_path / "daemon-project",
+        pid=0,
+    )
+
 
 _TRANSCRIPT_KEY = "transcript_archive"
 _EXTERNAL_ID = "cli-fixture-transcript"
@@ -55,6 +85,34 @@ def test_send_policy_refuses_undeclared_transcript_archives(
     with pytest.raises(CliSendRefusedError) as refused:
         check_cli_send(_transcript_case(variant), home=tmp_path, cwd=tmp_path, database_url="")
     assert "variant" in str(refused.value) and _TRANSCRIPT_KEY in str(refused.value)
+
+
+def _transcript_dir(home: Path) -> Path:
+    directory = json.loads(FIXTURES_FILE.read_text())[_TRANSCRIPT_KEY]["dir"]
+    assert isinstance(directory, str), "the transcript archive dir is not a name"
+    return home / directory
+
+
+def test_transcript_archive_directory_symlink_is_refused(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _transcript_dir(sandbox.home).symlink_to(outside)
+    with pytest.raises(recorder_v3_cli.CliSandboxError, match="sealed CLI home"):
+        stage_transcript_archive(sandbox, {_TRANSCRIPT_KEY: _EXTERNAL_ID})
+    assert list(outside.iterdir()) == []
+
+
+def test_transcript_archive_file_symlink_is_refused(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path)
+    target = tmp_path / "outside.jsonl.gz"
+    target.write_bytes(b"outside")
+    directory = _transcript_dir(sandbox.home)
+    directory.mkdir()
+    (directory / f"{_EXTERNAL_ID}.jsonl.gz").symlink_to(target)
+    with pytest.raises(recorder_v3_cli.CliSandboxError, match="sealed CLI home"):
+        stage_transcript_archive(sandbox, {_TRANSCRIPT_KEY: _EXTERNAL_ID})
+    assert target.read_bytes() == b"outside"
 
 
 @pytest.mark.e2e
