@@ -13,7 +13,7 @@
       "@root:cwd@/fixture-skill"
     ],
     "stdin": null,
-    "cwd": "project",
+    "cwd": "checkout",
     "sandbox": "test_hub"
   },
   "seed": [

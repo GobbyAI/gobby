@@ -14,7 +14,7 @@
       "@root:cwd@/synthetic-restore.jsonl"
     ],
     "stdin": null,
-    "cwd": "project",
+    "cwd": "checkout",
     "sandbox": "test_hub"
   },
   "seed": [

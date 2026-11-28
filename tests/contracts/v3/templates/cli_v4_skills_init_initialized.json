@@ -15,5 +15,14 @@
     "cwd": "git",
     "sandbox": "live"
   },
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "cwd",
+        "glob": ".gobby/skills"
+      }
+    }
+  ],
   "mask": []
 }

@@ -13,7 +13,7 @@
       "@root:cwd@/fixture-skill/SKILL.md"
     ],
     "stdin": null,
-    "cwd": "project",
+    "cwd": "checkout",
     "sandbox": "live"
   },
   "seed": [

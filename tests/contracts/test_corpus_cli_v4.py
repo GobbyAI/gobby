@@ -63,7 +63,7 @@ WRITE_TABLES = {
     "skills meta unset": "skills",
     "skills remove": "skills",
 }
-FILE_WRITERS = {"memory backup", "skills new"}
+FILE_WRITERS = {"memory backup", "skills init", "skills new"}
 MEMORY_BASELINES = {
     "cli_v4_memory_dream_unsupported_prompt_syntax",
     "cli_v4_memory_dream_status_unsupported_prompt_syntax",
@@ -164,6 +164,10 @@ def test_v4_writers_pin_recorded_changes(
             case["response"]["exit"] == 0
             and entry["channel"] == "cli_files_write"
             and entry.get("recorded")
+            and (
+                row != "skills init"
+                or {"change": "created", "path": ".gobby/skills/"} in entry["recorded"]
+            )
             for case in cases_by_row.get(f"{PREFIX}{row}", [])
             for entry in case.get("side_effects", [])
         )

@@ -15,7 +15,7 @@
       "synthetic-suppressions.json"
     ],
     "stdin": null,
-    "cwd": "project",
+    "cwd": "checkout",
     "sandbox": "live"
   },
   "seed": [
