@@ -295,6 +295,15 @@ async fn periodic_request_queued_before_begin_writes_no_frame_during_held_w1() {
     );
 }
 
+/// Waits until the supervisor enters a crash backoff, so a stop committed at once lands in its
+/// 1 s delay. A poll for the dead worker can see it only after that delay on a loaded host.
+async fn backoff_entered(status: &mut watch::Receiver<BackendStatus>) -> bool {
+    let backoff = status.wait_for(|status| matches!(status, BackendStatus::Backoff { .. }));
+    tokio::time::timeout(SPAWN_WAIT, backoff)
+        .await
+        .is_ok_and(|seen| seen.is_ok())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_backoff_ends_without_a_second_spawn() {
     let tempdir = tempfile::tempdir().expect("a temporary home");
@@ -305,16 +314,11 @@ async fn stop_during_backoff_ends_without_a_second_spawn() {
     });
     let mut supervisor = stop_supervisor(home, &script);
     let control = supervisor.stop_control();
+    let mut status = supervisor.subscribe();
     let life = Lifetime::new();
     let (exit, (crashed, ended_itself)) = life
         .run(&mut supervisor, async {
-            let crashed = ready_ran(home, 1).await
-                && life
-                    .wait(SPAWN_WAIT, || {
-                        boot_pid(home, 1).is_some_and(|pid| !alive(pid))
-                    })
-                    .await;
-            // Inside the first crash's 1 s backoff.
+            let crashed = ready_ran(home, 1).await && backoff_entered(&mut status).await;
             commit(&control, http_stop());
             life.wait(DRAIN_BOUND, || false).await;
             (crashed, life.exited())
@@ -383,21 +387,26 @@ async fn restart_in_backoff_respawns_when_the_rename_ends_inside_the_close_allow
     let mut supervisor = stop_supervisor(home, &script).with_marker_publish(publish.clone());
     let control = supervisor.stop_control();
     let ops = supervisor.worker_ops();
+    let mut status = supervisor.subscribe();
     let life = Lifetime::new();
-    let (exit, (crashed, respawned)) = life
+    let (exit, (crashed, childless, respawned)) = life
         .run(&mut supervisor, async {
-            let crashed = ready_ran(home, 1).await
-                && life
-                    .wait(SPAWN_WAIT, || {
-                        boot_pid(home, 1).is_some_and(|pid| !alive(pid))
-                    })
-                    .await;
-            // Inside the first crash's 1 s backoff.
+            let crashed = ready_ran(home, 1).await && backoff_entered(&mut status).await;
             commit(&control, http_restart(false));
-            (crashed, respawned(&life, &ops, home).await)
+            let respawned = respawned(&life, &ops, home).await;
+            // The worker path logs its phases; the backoff's childless stop logs none.
+            (crashed, lines.phases().is_empty(), respawned)
         })
         .await;
-    assert!(crashed, "spawn 1 crashed after its order");
+    assert!(
+        crashed,
+        "spawn 1 crashed after its order and the supervisor backed off"
+    );
+    assert!(
+        childless,
+        "the restart was taken in the backoff, with no worker: {:?}",
+        lines.phases()
+    );
     assert!(
         wait_until(ADMIT_WAIT, || publish.finished.load(Ordering::SeqCst)).await,
         "the writer was inside its renames at the close and finished after it"
