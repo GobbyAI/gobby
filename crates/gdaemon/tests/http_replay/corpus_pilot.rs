@@ -52,7 +52,7 @@ pub const AFTER_NORMALIZERS: [&str; 2] = ["timestamp", "ts_rank"];
 pub const BARE_CREDENTIALS: [&str; 4] = ["none", "operator", "grant", "break_glass"];
 
 /// The `<kind>` of a `<kind>:<label>` credential.
-pub const CREDENTIAL_KINDS: [&str; 14] = [
+pub const CREDENTIAL_KINDS: [&str; 15] = [
     "cookie",
     "cookie_revoked",
     "browser",
@@ -62,6 +62,7 @@ pub const CREDENTIAL_KINDS: [&str; 14] = [
     "session_unbound",
     "agent_run",
     "agent_run_unbound",
+    "agent_run_expired",
     "maintenance",
     "tool",
     "managed",
