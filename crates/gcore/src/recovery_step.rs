@@ -87,6 +87,11 @@ impl RecoverySlot {
                 | Self::PipelineRecovery
         )
     }
+
+    /// Whether the slot is filled only by the worker's own op, so no native step may hold it.
+    pub const fn worker_owned(self) -> bool {
+        false
+    }
 }
 
 /// When a registration runs: on every worker start, or once per supervisor process.
@@ -272,6 +277,10 @@ pub enum RecoveryRefused {
     },
     /// A hold-installing step must run on every spawn to hold the barrier's queued sessions.
     HoldSlotOncePerProcess {
+        slot: RecoverySlot,
+    },
+    /// The worker's own op fills this slot, so it cannot take a native step.
+    WorkerOwnedSlot {
         slot: RecoverySlot,
     },
 }
