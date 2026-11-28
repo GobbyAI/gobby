@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "mux_rest_call_stdio_fixed",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/mux-stdio/tools/fixed",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "result": {
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "mux-stdio",
+            "version": "1.0.0"
+          }
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "fixed-reply",
+            "annotations": null,
+            "_meta": null
+          }
+        ],
+        "structuredContent": null,
+        "isError": false,
+        "resultType": "complete"
+      }
+    }
+  },
+  "mask": []
+}

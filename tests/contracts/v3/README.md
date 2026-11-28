@@ -251,3 +251,73 @@ address after the group's config, so the store answers; with it off, no FalkorDB
 and the graph is off, and a group cannot supply the password reference, because its config is
 patched before its secrets are written. Entities, neighbors and graph search would not reach their
 raw error even then, because the reader turns an unreachable store into a 502 or an empty result.
+
+## WS chat family
+
+The `chat_ws` family records the 17 chat message types of the daemon's WS dispatch table, each
+with its success path and, where the handler has one, its inline `error` frame. Its startup entry
+holds two keys that the daemon start applies around the family startup
+(`tests/contracts/recorder_v3_agents.py`):
+
+- `engines` turns the web chat sandbox off (`web_chat_sandbox.enabled` false), so the daemon runs
+  the agent binary it finds on its PATH and not an srt wrapper.
+- `fake_agents` maps `claude`, `codex` and `grok` to a session script under `agents/`. The agent
+  wire family's launcher for each binary (`tests/contracts/agent_wire/`) is written into the run's
+  `path-bin`, which leads the daemon's PATH, with the script beside it. The daemon's own binary
+  lookups find the fakes by name; no real agent CLI runs. A script is walked in order and ends
+  with a read that waits until the daemon closes the agent's stdin.
+
+A daemon that runs fake agents is ready for its first case only after it has sent its back notice
+(the `Daemon notice sent:` line of its log). The notice reaches every live session as a wake
+turn, so a session a case had already started would take a second turn in one recording order
+and not the other.
+
+The three `chat_message` stream cases and `chat_ws_continue_in_chat` start agent sessions and run
+on daemons of their own (`daemon: own`): the welcome frame lists the conversations a daemon holds
+live, so every other case shares one daemon on which no session is live and its welcome lists
+none. A case whose reply is not an inline error carries `until` in its invocation, a set of
+frame field values: the recorder collects replies until one frame holds all of them, then until
+the stream is quiet. An agent session's start, and the git lookup behind `worktree_switched`,
+can take longer than the quiet period, which would otherwise end the capture first. Only the Python recorder reads `until`;
+both loaders accept and ignore it. The streamed reply's message id and the session ref are
+per-run values and are aliased. The `chat_messages` delta of a stream case compares each row's
+conversation, sequence and text; it leaves out the role column, whose reply value is a bundled
+definition name that the name scan refuses in a case file. The `set_mode` refusal's message embeds a Python set, whose order varies
+with the interpreter's hash seed, so that message is aliased too.
+
+`POST /api/sessions/web-chat` is the sessions family's row (REC-SESSIONS-AGENTS, `sessions_http`).
+No case here records it: a `chat_message` registers its own web chat session.
+
+## External MCP pool family
+
+The `mux` family records the external MCP pool over two scripted fixture servers
+(`tests/contracts/fixtures/mcp/`): `mux-stdio` over stdio and `mux-http` over streamable HTTP,
+plus `mux-stdio-refusing`, a stdio server scripted to exit before its handshake. Its startup
+entry's `mcp_fixtures` key (`tests/contracts/recorder_v3_mcp_fixtures.py`) writes a launcher for
+each stdio fixture into the run's `path-bin`, so a server row names the bare command; starts each
+http fixture on a free loopback port under the run root; and registers every fixture as a global
+server row whose id is fixed by its name. A case names an http fixture's URL with the send-time
+token `@mcp_fixture_url:<name>@`, so no case holds a port, and the one listing that echoes the URL
+masks it. The daemon start stops each http fixture in its teardown, after checking that the pid
+still runs that fixture with its ready file, and before the run-process check.
+
+Every case runs on a daemon of its own, so the lazy first connect and the circuit breaker start
+from a fresh pool. `mux_status_pending` shows the fixtures unconnected and
+`mux_status_after_first_connect` connected after one call each. The refusing server's first call
+answers the connect failure; after a refresh has spent its connect attempts, the next call answers
+the open breaker, whose remaining time is normalized inside the message by `seconds_text`.
+
+The stdio `add_mcp_server`, `remove_mcp_server` and `import_mcp_server` tools record Python's
+refusals only, for a session-bound CLI (`route_not_permitted`) and an unbound one
+(`session_credential_unbound`), each tagged `known_bad_candidate`: the port admits them for an
+agent with a session. The network-bound github_url and query imports are `cannot_record` rows in
+`tests/contracts/family_policy/mux.json`.
+
+The `mux_gated_*` cases record output repair on `mux-gated` instances of the openapi template
+whose spec is `tests/contracts/fixtures/mcp/openapi_spec.json`: strict, repair and off, each with
+the drop and empty null policies, plus an error result that repair skips. In
+`mux_gated_repair_loop_falls_open` the tool's schema is a list of itself and the fixture answers
+with lists nested 1842 deep. The trigger is that value depth: repair descends one level per
+nested list, gives up, and the daemon answers the unrepaired text with no deviations. The exact
+depth at which repair gives up is implementation-defined, so a port must fall open on a value this
+deep and need not match the threshold.

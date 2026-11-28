@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "mux_stdio_import_mcp_server",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5",
+    "known_bad_candidate:stdio-mcp-registry-tools-refused"
+  ],
+  "ledger_key": "MCP stdio gobby:import_mcp_server",
+  "invocation": {
+    "transport": "stdio",
+    "server": "gobby",
+    "tool": "import_mcp_server",
+    "arguments": {
+      "from_project": "mux_stdio_import_mcp_server-source"
+    }
+  },
+  "seed": [
+    {
+      "project": {
+        "as": "source"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/servers",
+        "credential": "operator",
+        "body": {
+          "name": "mux-stdio-source",
+          "transport": "stdio",
+          "command": "mux-stdio",
+          "project_id": "faa43cca-27e3-557b-a3ff-e7a808b29ce3"
+        }
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": false,\n  \"error\": \"HTTP 401: {\\\"error\\\":\\\"Request rejected\\\",\\\"code\\\":\\\"route_not_permitted\\\"}\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": false,
+        "error": "HTTP 401: {\"error\":\"Request rejected\",\"code\":\"route_not_permitted\"}"
+      }
+    }
+  },
+  "mask": []
+}

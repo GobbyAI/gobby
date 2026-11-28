@@ -1,0 +1,12 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_chat_message_invalid_provider",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "WS message chat_message",
+  "invocation": {"frames": ["{\"type\": \"chat_message\", \"conversation_id\": \"chat-ws-invalid-provider\", \"request_id\": \"chat-ws-invalid-provider-request\", \"provider\": \"synthetic-provider\", \"content\": \"Say hello.\"}"]},
+  "normalizers": {"/response/0/client_id": "uuid_ordinal"},
+  "mask": []
+}

@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "mux_call_refusing_failed_connect",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server_name": "mux-stdio-refusing",
+      "tool_name": "echo",
+      "arguments": {
+        "text": "hello"
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": false,
+      "error": "Failed to connect to 'mux-stdio-refusing' after 4 attempts: Stdio connection failed: Connection closed",
+      "error_code": "CONNECTION_ERROR",
+      "server_name": "mux-stdio-refusing",
+      "tool_name": "echo",
+      "fallback_suggestions": []
+    }
+  },
+  "mask": []
+}

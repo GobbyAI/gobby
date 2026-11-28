@@ -572,8 +572,14 @@ class GobbyDaemonTools:
         github_url: str | None = None,
         query: str | None = None,
     ) -> dict[str, Any]:
-        """Import server."""
-        return await self.server_mgmt.import_server(from_project, github_url, query, servers)
+        """Import server(s) into the caller's project."""
+        return await self.server_mgmt.import_server(
+            from_project,
+            github_url,
+            query,
+            servers,
+            project_id=self._caller_project_ref(),
+        )
 
     # --- Recommendation ---
 

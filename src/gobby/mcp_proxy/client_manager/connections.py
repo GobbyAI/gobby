@@ -19,6 +19,7 @@ from gobby.mcp_proxy.lazy import CircuitBreakerOpen
 from gobby.mcp_proxy.models import (
     ConnectionState,
     MCPAuthorizationRequired,
+    MCPConnectFailed,
     MCPConnectionHealth,
     MCPError,
     MCPServerConfig,
@@ -135,7 +136,7 @@ async def _connect_with_retries(
             )
             await asyncio.sleep(delay)
 
-    raise MCPError(
+    raise MCPConnectFailed(
         f"Failed to connect to '{label}' after {attempts} attempts: {last_error}"
     ) from last_error
 

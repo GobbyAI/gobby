@@ -1,0 +1,16 @@
+{
+  "server": {"name": "mux-stdio-refusing", "version": "1.0.0"},
+  "refuse_start": true,
+  "tools": [
+    {
+      "name": "echo",
+      "description": "Echo the text argument.",
+      "input_schema": {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"]
+      },
+      "reply": {"echo": "text"}
+    }
+  ]
+}

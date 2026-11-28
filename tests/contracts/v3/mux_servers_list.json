@@ -1,0 +1,435 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_list",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/servers",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/servers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "servers": [
+        {
+          "name": "gobby-decisions",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-tasks",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-tasks-ops",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-plans",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-feedback",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-results",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-sessions",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-memory",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-review-learning",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-workflows",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-metrics",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-agents",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-worktrees",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-workspaces",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-clones",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-merge",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-hub",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-config",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-voice",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-skills",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "gobby-cron",
+          "state": "connected",
+          "transport": "internal",
+          "connected": true,
+          "available": true
+        },
+        {
+          "name": "mux-gated-off-drop",
+          "id": "d715567b-cbf3-5e17-9131-fa6cddef6f4b",
+          "state": "pending",
+          "transport": "stdio",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": "openapi",
+          "template_values": null,
+          "missing_secrets": [],
+          "description": "Fixture MCP server template served by mux-gated",
+          "url": null,
+          "command": "mux-gated",
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        },
+        {
+          "name": "mux-gated-off-empty",
+          "id": "ab1e71bc-65e5-522f-95ae-352d632e1790",
+          "state": "pending",
+          "transport": "stdio",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": "openapi",
+          "template_values": null,
+          "missing_secrets": [],
+          "description": "Fixture MCP server template served by mux-gated",
+          "url": null,
+          "command": "mux-gated",
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        },
+        {
+          "name": "mux-gated-repair-drop",
+          "id": "25f6d8cb-d696-57f7-8b4a-1540be9ad276",
+          "state": "pending",
+          "transport": "stdio",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": "openapi",
+          "template_values": null,
+          "missing_secrets": [],
+          "description": "Fixture MCP server template served by mux-gated",
+          "url": null,
+          "command": "mux-gated",
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        },
+        {
+          "name": "mux-gated-repair-empty",
+          "id": "c9e9a1d3-736c-52ea-929a-27a5ccd86e7e",
+          "state": "pending",
+          "transport": "stdio",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": "openapi",
+          "template_values": null,
+          "missing_secrets": [],
+          "description": "Fixture MCP server template served by mux-gated",
+          "url": null,
+          "command": "mux-gated",
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        },
+        {
+          "name": "mux-gated-strict-drop",
+          "id": "6faf4137-c7c3-520e-b910-51adce3f6107",
+          "state": "pending",
+          "transport": "stdio",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": "openapi",
+          "template_values": null,
+          "missing_secrets": [],
+          "description": "Fixture MCP server template served by mux-gated",
+          "url": null,
+          "command": "mux-gated",
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        },
+        {
+          "name": "mux-gated-strict-empty",
+          "id": "0fc2908b-6d9f-5690-8a27-d29737b2d4da",
+          "state": "pending",
+          "transport": "stdio",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": "openapi",
+          "template_values": null,
+          "missing_secrets": [],
+          "description": "Fixture MCP server template served by mux-gated",
+          "url": null,
+          "command": "mux-gated",
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        },
+        {
+          "name": "mux-http",
+          "id": "8498e26c-31f7-5e2f-ae11-fd6fafd380c5",
+          "state": "pending",
+          "transport": "http",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": null,
+          "template_values": null,
+          "missing_secrets": [],
+          "description": null,
+          "url": "@mask@",
+          "command": null,
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        },
+        {
+          "name": "mux-stdio",
+          "id": "2a6f851a-b1f9-56b7-b3f9-5bc0c533ebb2",
+          "state": "pending",
+          "transport": "stdio",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": null,
+          "template_values": null,
+          "missing_secrets": [],
+          "description": null,
+          "url": null,
+          "command": "mux-stdio",
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        },
+        {
+          "name": "mux-stdio-refusing",
+          "id": "15bfe231-46dd-5a5b-8abb-d20af02ee849",
+          "state": "pending",
+          "transport": "stdio",
+          "connected": false,
+          "available": true,
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "scope": "global",
+          "template": null,
+          "template_values": null,
+          "missing_secrets": [],
+          "description": null,
+          "url": null,
+          "command": "mux-stdio-refusing",
+          "args": null,
+          "env": null,
+          "headers": null,
+          "enabled": true,
+          "requires_oauth": false,
+          "oauth_provider": null,
+          "connect_timeout": 30.0,
+          "discovery_timeout": 60.0
+        }
+      ],
+      "templates": [
+        {
+          "name": "openapi",
+          "description": "Fixture MCP server template served by mux-gated",
+          "owner": "user",
+          "scope": "global",
+          "params": [
+            {
+              "name": "output_validation",
+              "required": false,
+              "secret": false,
+              "env": null,
+              "arg_flag": null,
+              "choices": [],
+              "description": ""
+            },
+            {
+              "name": "repair_null_policy",
+              "required": false,
+              "secret": false,
+              "env": null,
+              "arg_flag": null,
+              "choices": [],
+              "description": ""
+            },
+            {
+              "name": "spec_path",
+              "required": false,
+              "secret": false,
+              "env": null,
+              "arg_flag": null,
+              "choices": [],
+              "description": ""
+            }
+          ]
+        }
+      ],
+      "total": 30,
+      "connected": 21
+    }
+  },
+  "mask": [
+    "/response/body/servers/27/url"
+  ]
+}

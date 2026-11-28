@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_list_mcp_servers",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:list_mcp_servers",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_mcp_servers",
+    "arguments": {}
+  },
+  "mask": []
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_gated_repair_loop_falls_open",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/mux-gated-repair-drop/tools/get_loop",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "mask": []
+}

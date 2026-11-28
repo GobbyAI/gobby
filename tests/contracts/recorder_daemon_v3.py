@@ -4,7 +4,8 @@ The launch route is tests/e2e/conftest.py's: the same gdaemon front door over th
 runner, the same readiness and cleanup helpers, and the same environment. This module only
 replaces the pytest fixtures that wrap them (``postgres_db``, ``e2e_config``) with plain
 context managers, so the recorder runs without pytest. Teardown follows this order:
-the daemon tree stops first, then the caller drops the per-run database.
+the fixture MCP servers stop first, then the daemon tree, then the caller drops the per-run
+database.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,13 +31,19 @@ from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils.local_token import read_managed_signing_key
 from tests.contracts import pilot_teardown
 from tests.contracts.comms.fake_edge import FakeEdge
+from tests.contracts.recorder_v3_agents import (
+    FAKE_AGENTS_KEY,
+    apply_run_startup,
+    await_back_notice,
+)
 from tests.contracts.recorder_v3_isolation import (
     isolated_daemon_env,
     prebuild_native_bin,
     require_provider_edge,
     start_isolated_daemon,
 )
-from tests.contracts.recorder_v3_startup import apply_family_startup, daemon_variables
+from tests.contracts.recorder_v3_mcp_fixtures import stop_mcp_fixtures
+from tests.contracts.recorder_v3_startup import daemon_variables
 from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
@@ -410,6 +417,7 @@ def isolated_daemon(
     *,
     run_root: Path | None = None,
     audit_root: Path | None = None,
+    path_bin_entries: Sequence[str] = (),
 ) -> Iterator[RecorderDaemon]:
     """Start one daemon through the recorder's own launcher, with an explicit child map.
 
@@ -417,6 +425,7 @@ def isolated_daemon(
     directory and the write-audit log. A root the caller does not pass is a fresh temporary
     directory, removed on exit; a passed root is left for the caller. A missing provider edge
     is refused before any directory, project or process is prepared.
+    Startup declares its PATH files alongside the caller's declared entries.
     """
     present_edge = require_provider_edge(edge, "an isolated daemon")
     if not worktree_override_accepted(base_url):
@@ -444,8 +453,9 @@ def isolated_daemon(
         # The persistent capability key exists before the start, so it is registered before the
         # first case and the daemon reads the same key rather than creating one.
         read_managed_signing_key(home / "bootstrap.yaml")
+        written: tuple[str, ...] = ()
         if startup is not None:
-            apply_family_startup(
+            written = apply_run_startup(
                 startup,
                 database=database,
                 home=home,
@@ -461,28 +471,38 @@ def isolated_daemon(
             base_url=base_url,
             edge_variables=provider_edge_variables(present_edge),
             audit_root=audit_root,
+            path_bin_entries=(*path_bin_entries, *written) if written else path_bin_entries,
         )
         env.update(daemon_variables(startup))
         with start_isolated_daemon(
             root, (config_path, http_port, ws_port), env=env, host_socket_dir=socket_dir
         ) as instance:
-            assert instance is not None
-            daemon = RecorderDaemon(
-                http_url=instance.http_url,
-                ws_port=instance.ws_port,
-                home=home,
-                project_dir=root,
-                pid=instance.pid,
-                test_user_password=password,
-                test_user_password_hash=password_hash,
-                git_histories=dict((startup or {}).get("git_histories") or {}),
-            )
-            if startup is not None and startup.get("channels"):
-                _await_live_channel(daemon, present_edge)
-            yield daemon
+            try:
+                assert instance is not None
+                daemon = RecorderDaemon(
+                    http_url=instance.http_url,
+                    ws_port=instance.ws_port,
+                    home=home,
+                    project_dir=root,
+                    pid=instance.pid,
+                    test_user_password=password,
+                    test_user_password_hash=password_hash,
+                    git_histories=dict((startup or {}).get("git_histories") or {}),
+                )
+                if startup is not None and startup.get("channels"):
+                    _await_live_channel(daemon, present_edge)
+                if startup is not None and startup.get(FAKE_AGENTS_KEY):
+                    await_back_notice(home)
+                yield daemon
+            finally:
+                # A fixture MCP server runs under the run root, and the start checks that no
+                # process of the run is left as its scope exits, so the fixtures stop here.
+                stop_mcp_fixtures(root)
     finally:
         if database is not None:
             database.close()
+        # A backstop for fixtures started before a start that never reached its scope.
+        stop_mcp_fixtures(root)
         pilot_teardown.stop_run_hosts(socket_dir, root)
         shutil.rmtree(socket_dir, ignore_errors=True)
         if owned:
