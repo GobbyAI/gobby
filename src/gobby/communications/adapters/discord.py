@@ -571,7 +571,7 @@ class DiscordAdapter(BaseChannelAdapter):
                 }
                 messages.append(
                     CommsMessage(
-                        id=f"discord_rxn_{msg_id}_{time.time()}",
+                        id="",
                         channel_id="",
                         direction="inbound",
                         content=reaction,
@@ -613,7 +613,7 @@ class DiscordAdapter(BaseChannelAdapter):
             }
             messages.append(
                 CommsMessage(
-                    id=msg_id or f"discord_msg_{time.time()}",
+                    id="",
                     channel_id="",
                     direction="inbound",
                     content=content,

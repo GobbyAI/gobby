@@ -336,7 +336,7 @@ class SlackAdapter(BaseChannelAdapter):
                     }
                     messages.append(
                         CommsMessage(
-                            id=ts or f"slack_msg_{time.time()}",
+                            id="",
                             channel_id="",
                             direction="inbound",
                             content=text,
@@ -366,7 +366,7 @@ class SlackAdapter(BaseChannelAdapter):
                         }
                         messages.append(
                             CommsMessage(
-                                id=f"slack_rxn_{ts}_{time.time()}",
+                                id="",
                                 channel_id="",
                                 direction="inbound",
                                 content=reaction,
