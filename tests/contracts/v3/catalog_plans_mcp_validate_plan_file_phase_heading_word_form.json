@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+    "head:37c73976c41c5de86d0877f150364f5256249b26"
   ],
   "ledger_key": "MCP gobby-tasks-ops:validate_plan_file",
   "invocation": {
@@ -44,7 +44,7 @@
     "result": {
       "valid": false,
       "errors": [
-        "Plan has deliverable sections but no phase sections. Phases must use canonical IDs matching ^P\\d+$ (e.g. `## P1: Setup`). Headings like `## Phase 1: Setup` or `## 1: Setup` are silently dropped by the parser and cannot anchor expansion. See gobby:references/plan/coverage.md."
+        "Plan has deliverable sections but no phase sections. Phases must use canonical IDs matching ^P\\d+$ (e.g. `## P1: Setup`). Headings like `## Phase 1: Setup` or `## 1: Setup` are silently dropped by the parser and cannot anchor expansion. See @skill_reference@."
       ],
       "warnings": [],
       "symbol_validation": {
@@ -57,5 +57,8 @@
   },
   "db_delta": [],
   "side_effects": [],
+  "normalizers": {
+    "/response/result/errors/0": "skill_reference_pointer"
+  },
   "mask": []
 }
