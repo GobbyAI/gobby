@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until};
 
 use super::worker_channel::WorkerLink;
 use super::worker_handshake::{
@@ -351,9 +351,6 @@ enum Control {
 /// How long `drain_by` waits for the task past its cut before it aborts it.
 const DRAIN_JOIN_SLACK: Duration = Duration::from_millis(250);
 
-/// How long a join waits for an aborted driver task to unwind before it abandons the task.
-const ABORT_JOIN_BOUND: Duration = Duration::from_millis(250);
-
 /// How the in-flight request ended.
 enum Flight {
     Done(Result<Value, WorkerCallError>),
@@ -650,16 +647,15 @@ impl ExchangeDriver {
         self.join_by(task, cut + DRAIN_JOIN_SLACK).await
     }
 
-    /// Joins the driver task until `by`. Past it, the task is aborted and given
-    /// [`ABORT_JOIN_BOUND`] to unwind; a task that is not polled in that time, because it
-    /// blocks its thread, is left to end at its next poll, and the generation is abandoned.
+    /// Joins the driver task until `by`. At `by` the task is aborted and the generation is
+    /// abandoned in the same poll, with no further await, so neither the deadline nor the
+    /// abandonment can slip. A task that blocks its thread ends at its next poll.
     async fn join_by(&self, mut task: JoinHandle<ExchangeState>, by: Instant) -> ExchangeState {
         match tokio::time::timeout_at(by, &mut task).await {
             Ok(Ok(end)) => end,
             Ok(Err(_)) => self.abandon(),
             Err(_) => {
                 task.abort();
-                let _ = timeout(ABORT_JOIN_BOUND, task).await;
                 self.abandon()
             }
         }
