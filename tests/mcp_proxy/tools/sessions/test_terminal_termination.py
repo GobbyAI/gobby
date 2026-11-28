@@ -137,7 +137,30 @@ def test_terminate_terminal_refuses_unseeded_request_context() -> None:
     assert runtime.killed == []
 
 
-def test_terminate_terminal_refuses_managed_agent_principal() -> None:
+def test_terminate_terminal_admits_an_agent_credential_bound_to_a_session_in_scope() -> None:
+    terminal = make_memory_terminal()
+    terminal.project_id = "project-1"
+    terminal.session_id = "root-session"
+    caller = SimpleNamespace(id="caller", project_id="project-1", agent_run_id=None)
+    sessions = MagicMock()
+    sessions.resolve_session_reference.side_effect = lambda reference, _project_id=None: reference
+    sessions.get.return_value = caller
+    tool, runtime = _terminate_tool(terminal, sessions)
+
+    with (
+        patch(
+            "gobby.mcp_proxy.tools.sessions._terminal_termination.get_request_principal",
+            AsyncMock(return_value=object()),
+        ),
+        session_context_for_test(caller.id),
+    ):
+        result = asyncio.run(tool(reference=terminal.id))
+
+    assert result == {"success": True, "terminal_id": terminal.id, "state": "exited"}
+    assert runtime.killed_ids == {terminal.id}
+
+
+def test_terminate_terminal_refuses_an_agent_credential_without_a_session() -> None:
     terminal = make_memory_terminal()
     sessions = MagicMock()
     tool, runtime = _terminate_tool(terminal, sessions)
@@ -145,6 +168,30 @@ def test_terminate_terminal_refuses_managed_agent_principal() -> None:
     with patch(
         "gobby.mcp_proxy.tools.sessions._terminal_termination.get_request_principal",
         AsyncMock(return_value=object()),
+    ):
+        result = asyncio.run(tool(reference=terminal.id))
+
+    assert result["success"] is False
+    assert result["error_code"] == "forbidden"
+    assert terminal.state == "live"
+    assert runtime.killed == []
+
+
+def test_terminate_terminal_refuses_a_rejected_credential() -> None:
+    terminal = make_memory_terminal()
+    terminal.project_id = "project-1"
+    caller = SimpleNamespace(id="caller", project_id="project-1", agent_run_id=None)
+    sessions = MagicMock()
+    sessions.resolve_session_reference.side_effect = lambda reference, _project_id=None: reference
+    sessions.get.return_value = caller
+    tool, runtime = _terminate_tool(terminal, sessions)
+
+    with (
+        patch(
+            "gobby.mcp_proxy.tools.sessions._terminal_termination.get_request_principal",
+            AsyncMock(return_value=False),
+        ),
+        session_context_for_test(caller.id),
     ):
         result = asyncio.run(tool(reference=terminal.id))
 

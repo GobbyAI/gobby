@@ -75,6 +75,18 @@ impl RecoverySlot {
     pub const fn pre_spawn(self) -> bool {
         matches!(self, Self::PendingInteractionExpire)
     }
+
+    /// Whether the slot's step installs a hold scoped to the barrier's queued sessions
+    /// and therefore must run on every worker start.
+    pub const fn installs_hold(self) -> bool {
+        matches!(
+            self,
+            Self::DeadHandoffResume
+                | Self::WakeReplayOpen
+                | Self::CompletionSubscriberRecovery
+                | Self::PipelineRecovery
+        )
+    }
 }
 
 /// When a registration runs: on every worker start, or once per supervisor process.
@@ -191,8 +203,8 @@ pub struct RecoveryRegistry {
 }
 
 impl RecoveryRegistry {
-    /// Registers `step` for `slot`. Each slot takes one registration, the barrier slots take
-    /// no once-per-process timing, and a registration after `freeze` is refused.
+    /// Registers `step` for `slot`. Each slot takes one registration. Barrier and hold-installing
+    /// slots refuse `OncePerProcess` timing. All registrations after `freeze` are refused.
     pub fn register(
         &self,
         family: &'static str,
@@ -214,6 +226,9 @@ impl RecoveryRegistry {
             )
         {
             return Err(RecoveryRefused::BarrierSlotOncePerProcess { slot });
+        }
+        if timing == StepTiming::OncePerProcess && slot.installs_hold() {
+            return Err(RecoveryRefused::HoldSlotOncePerProcess { slot });
         }
         if let Some(holder) = state.entries.iter().find(|entry| entry.slot == slot) {
             return Err(RecoveryRefused::SlotTaken {
@@ -253,6 +268,10 @@ pub enum RecoveryRefused {
     /// `HookInboxDrain` and `HookBarrierClassification` feed the barrier, whose output every
     /// spawn needs, so neither may be skipped on a respawn.
     BarrierSlotOncePerProcess {
+        slot: RecoverySlot,
+    },
+    /// A hold-installing step must run on every spawn to hold the barrier's queued sessions.
+    HoldSlotOncePerProcess {
         slot: RecoverySlot,
     },
 }

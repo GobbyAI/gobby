@@ -515,16 +515,20 @@ Capture can fall back to transcript-tail evidence; inspect `via` and truncation
 metadata before treating it as a live screen. `send_keys` requires caller context
 and the `send_keys` capability, which only the Orchestrator and Assistant
 definitions hold; the operator's unspawned terminal is exempt. It permits only
-self, same-project, or ancestor/descendant targets, and its target must show an
-idle agent CLI composer. The bundled `no-send-keys` rule enforces the capability
-gate. The bundled `block-cross-project-send-keys` rule enforces target scope on
+self, same-project, or ancestor/descendant targets. The bundled `no-send-keys` rule
+enforces the capability gate. The bundled `no-send-keys-over-composer` rule refuses
+pasted text and Enter while the target composer holds a draft, held daemon text, or
+content the keystroke ledger cannot confirm; clear and interrupt keys pass, and a
+definition granting `send_keys_over_composer` is exempt. The bundled `block-cross-project-send-keys` rule enforces target scope on
 `send_keys` and `capture_output` before dispatch, and a condition that fails to
 evaluate refuses the call. The handler refuses bare shells, empty or dead
-terminals, sessions with no live agent CLI, draft or held composers, and
-credential prompts. The bundled `block-web-chat-send-keys` rule refuses both
+terminals, sessions with no live agent CLI, and credential prompts. `send_wake`
+additionally requires an idle composer in its handler. The bundled `block-web-chat-send-keys` rule refuses both
 tools to web-chat sessions. Use `gobby-agents:send_message` for messages.
 `terminate_terminal` applies the same actor scope and is the explicit operation
-that may kill an external terminal; workspace close operations still release
+that may kill an external terminal. The bundled `no-terminate-terminal` rule
+withholds it from every caller except the operator's unspawned terminal and a
+definition granting the `terminate_terminal` capability; workspace close operations still release
 external terminals without killing them.
 A literal trailing newline requests one Enter. `/fast` is operator-only; an
 indeterminate write requires inspecting state before retrying.

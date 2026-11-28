@@ -158,6 +158,7 @@ def register_send_keys_tool(
         *,
         literal: bool,
         clear_held: bool,
+        composer_gate: bool,
         resolved_key: str,
     ) -> dict[str, Any]:
         """Gate the target's terminal, then write keys through the coordinator."""
@@ -168,6 +169,7 @@ def register_send_keys_tool(
             terminal_runtime_registry,
             terminal_context=getattr(target_session, "terminal_context", None),
             clear_held=clear_held,
+            composer_gate=composer_gate,
         )
         if isinstance(refusal, ComposerCleared):
             return {"success": True, "cleared": True, "idempotency_key": resolved_key}
@@ -309,6 +311,8 @@ def register_send_keys_tool(
             keys,
             literal=literal,
             clear_held=clear_held,
+            # Workflow rules decide whether keys may go over an occupied composer.
+            composer_gate=False,
             resolved_key=resolved_key,
         )
 
@@ -318,8 +322,8 @@ def register_send_keys_tool(
             "Wake a session whose agent is stuck at its prompt by typing one fixed line into "
             f"its terminal: `{WAKE_LINE}`, then Enter. Takes only session_id; no text can be "
             "supplied. The target must admit the caller under its message_sender_capabilities, "
-            "the same admission gobby-agents:send_message applies, and it passes the same "
-            "terminal checks as send_keys. Use gobby-agents:send_message for any other message."
+            "the same admission gobby-agents:send_message applies, and its terminal must show an "
+            "idle agent composer. Use gobby-agents:send_message for any other message."
         ),
     )
     async def send_wake(session_id: str) -> dict[str, Any]:
@@ -340,5 +344,6 @@ def register_send_keys_tool(
             f"{WAKE_LINE}\n",
             literal=True,
             clear_held=False,
+            composer_gate=True,
             resolved_key=resolved_key,
         )
