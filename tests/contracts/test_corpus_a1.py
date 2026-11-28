@@ -460,8 +460,7 @@ def test_sentinel_secret_create_template_holds_placeholder() -> None:
     text = (pilot_family.V3_DIR / f"{SECRET_CASE}.json").read_text()
     assert SECRET_TEMPLATE_VALUE in text, "the recorded case holds no secret placeholder"
     files = pilot_family.family_files([cases[SECRET_CASE]], ("a1_config",))
-    own = [path for path in files if path != pilot_family.MANIFEST_PATH]
-    leaking = _run_value_files(own)
+    leaking = _run_value_files(files)
     assert not leaking, f"secret-create files that hold a run-generated secret value: {leaking}"
     hits = pilot_scan.scan_dirs(files)
     assert not hits, f"the secret-create files hold refused shapes: {hits}"
