@@ -107,6 +107,9 @@ mod run_modes;
 #[path = "schema_cli.rs"]
 mod schema_cli;
 
+#[path = "service_lifecycle/mod.rs"]
+mod service_lifecycle;
+
 #[path = "startup_hub.rs"]
 mod startup_hub;
 
