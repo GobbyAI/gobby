@@ -15,7 +15,8 @@
 //! a class A cookie, whose refusals the front door adjudicates. Every other request is
 //! relayed whole through the proxy, as the fallback relays it.
 //!
-//! When the family context holds a [`SessionTable`], every `/mcp` relay also keeps it: an
+//! When the family context holds a [`NativeRuntime`] with a [`SessionTable`], every `/mcp`
+//! relay also keeps that table: an
 //! `initialize` from an API key or a class A cookie is teed for its result, the owner's
 //! DELETE is tracked, requests in a session are counted on its entry, and a relayed 404
 //! drops the entry. The answers themselves are unchanged.
@@ -41,6 +42,7 @@ use http_body_util::{BodyExt, Limited, StreamBody};
 use hyper::body::Frame;
 use serde_json::Value;
 
+use super::runtime::NativeRuntime;
 use super::session::{
     DeleteAnswer, DeleteToken, OwnerKey, PendingInitialize, SESSION_HEADER, SessionTable,
 };
@@ -167,8 +169,9 @@ async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body>
     } else {
         request
     };
-    match state.context.extension::<SessionTable>() {
-        Some(table) => relay(state, &table, request).await,
+    let runtime = state.context.extension::<NativeRuntime>();
+    match runtime.as_deref().and_then(NativeRuntime::sessions) {
+        Some(table) => relay(state, table, request).await,
         None => proxy::forward(state, request).await,
     }
 }

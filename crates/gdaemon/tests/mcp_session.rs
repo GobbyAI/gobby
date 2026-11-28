@@ -28,8 +28,7 @@ use gobby_core::admission::{
 };
 use gobby_core::api_key_format;
 use gobby_core::family::{
-    BackendStatus, ConfigEpoch, ContextParts, DegradedServices, Extensions as ContextExtensions,
-    FamilyContext, FramePublisher, PublishRefused, config_channel,
+    BackendStatus, ConfigEpoch, Extensions as ContextExtensions, FamilyContext,
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
@@ -41,6 +40,7 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::{InternalCaller, VerifiedCredential};
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::{
     DeleteAnswer, EffectBarrier, EntryState, OwnerKey, PROBE_ID_PREFIX, PendingInitialize,
     ProbeOutcome, SessionTable, Settlement, Stale, Ticket, session_not_found,
@@ -57,6 +57,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::mcp_mount::{CLASS_A_USER, class_a_database};
+use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 /// The session id every fixture entry and the stub backend's `initialize` use.
 const SESSION: &str = "stub-session-1";
@@ -334,28 +335,42 @@ impl EffectBarrier for Gap {
     }
 }
 
-/// One table over its own backend status channel and fake internal caller.
+/// One table over its own backend status channel and fake internal caller, built by the
+/// native runtime start of a context holding both.
 struct Fixture {
     table: Arc<SessionTable>,
     backend: watch::Sender<BackendStatus>,
     internal: Arc<FakeInternal>,
     gap: Arc<Gap>,
+    _context: FamilyContext,
 }
 
-fn fixture(reply: Reply) -> Fixture {
+/// The session table of a context's native runtime: the context holds the runtime, and the
+/// runtime holds the table.
+fn sessions_of(context: &FamilyContext) -> Arc<SessionTable> {
+    let table = context
+        .extension::<NativeRuntime>()
+        .and_then(|runtime| runtime.sessions().cloned());
+    assert!(table.is_some(), "the native runtime holds a session table");
+    table.unwrap_or_else(|| unreachable!("asserted above"))
+}
+
+async fn fixture(reply: Reply) -> Fixture {
     let (backend, receiver) = watch::channel(starting());
     let internal = FakeInternal::new(reply);
     let gap = Arc::new(Gap::default());
-    let table = Arc::new(SessionTable::new(
-        receiver,
-        Arc::clone(&internal) as Arc<dyn InternalCall>,
-        Some(Arc::clone(&gap) as Arc<dyn EffectBarrier>),
-    ));
+    let mut extensions = ContextExtensions::new();
+    extensions.insert(Arc::clone(&internal) as Arc<dyn InternalCall>);
+    extensions.insert(Arc::clone(&gap) as Arc<dyn EffectBarrier>);
+    let context = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
+        .install(extensions, GatewayMount::Native, no_node_name())
+        .await;
     Fixture {
-        table,
+        table: sessions_of(&context),
         backend,
         internal,
         gap,
+        _context: context,
     }
 }
 
@@ -575,7 +590,7 @@ fn fingerprint(bytes: &[u8]) -> (usize, u64) {
 /// tee and reads it whole: the owner of the entry it created, if any, and the fingerprint
 /// of what the client got (`None` when the stream broke).
 async fn tee(handshake: Handshake, owner: OwnerKey) -> (Option<OwnerKey>, Option<(usize, u64)>) {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let pending = PendingInitialize {
         request_id: json!(1),
         owner,
@@ -694,7 +709,7 @@ async fn only_a_correlated_initialize_result_creates_an_entry() {
 /// answer whole does.
 #[tokio::test]
 async fn a_client_disconnect_before_the_initialize_result_creates_no_entry() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let answer = |session: &'static str| {
         Response::builder()
             .status(200)
@@ -724,7 +739,7 @@ async fn a_client_disconnect_before_the_initialize_result_creates_no_entry() {
 /// A backend publish after the snapshot and before the result is seen creates no entry.
 #[tokio::test]
 async fn a_publish_during_the_relayed_initialize_creates_no_entry() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let quiet = fx.table.snapshot();
     let created_quiet = fx
         .table
@@ -745,7 +760,7 @@ async fn a_publish_during_the_relayed_initialize_creates_no_entry() {
 /// a gateway id; a session with no entry is not probed.
 #[tokio::test]
 async fn the_probe_sends_one_ping_in_the_session_on_the_current_credentials() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let current = parts_with(api_key_extensions("key-1"));
     let outcome = fx.table.probe(&current, SESSION).await;
@@ -824,7 +839,7 @@ async fn the_probe_passes_only_on_a_correlated_ping_result() {
     let mut observed = Vec::new();
     let mut expected = Vec::new();
     for (reply, outcome, kept) in cases {
-        let fx = fixture(reply);
+        let fx = fixture(reply).await;
         let created = fx
             .table
             .admit(SESSION, api_key_owner("key-1"), &fx.table.snapshot())
@@ -849,7 +864,7 @@ async fn the_probe_passes_only_on_a_correlated_ping_result() {
 /// entry in flight until its guard drops.
 #[tokio::test]
 async fn a_proceeding_probe_yields_a_ticket_that_checks_and_commits() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let incarnation = open(&fx.table, SESSION, api_key_owner("key-1"));
     let ticket = ticket(&fx.table, SESSION).await;
     let checked = check(&fx.table, ticket.as_ref());
@@ -887,7 +902,7 @@ async fn a_proceeding_probe_yields_a_ticket_that_checks_and_commits() {
 async fn anything_in_the_gap_between_probe_and_commit_makes_the_commit_stale() {
     let mut observed = Vec::new();
     for gap in ["nothing", "delete", "replacement", "coalesced pair"] {
-        let fx = fixture(Reply::Result);
+        let fx = fixture(Reply::Result).await;
         let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
         let ticket = ticket(&fx.table, SESSION).await;
         let table = Arc::clone(&fx.table);
@@ -926,7 +941,7 @@ async fn anything_in_the_gap_between_probe_and_commit_makes_the_commit_stale() {
 /// relays before the policy runs.
 #[tokio::test]
 async fn a_failed_check_before_the_policy_pass_relays() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let ticket = ticket(&fx.table, SESSION).await;
     let before = check(&fx.table, ticket.as_ref());
@@ -944,7 +959,7 @@ async fn a_failed_check_before_the_policy_pass_relays() {
 /// the entry on its confirmation.
 #[tokio::test]
 async fn a_commit_taken_before_a_delete_runs_to_completion() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let ticket = ticket(&fx.table, SESSION).await;
     let guard = ticket.as_ref().map(|ticket| fx.table.commit(ticket));
@@ -973,7 +988,7 @@ async fn a_commit_taken_before_a_delete_runs_to_completion() {
 /// and a fresh probe's ticket passes.
 #[tokio::test]
 async fn check_and_commit_are_stale_while_a_delete_is_unsettled() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let old = ticket(&fx.table, SESSION).await;
     let owner = api_key_owner("key-1");
@@ -1019,7 +1034,7 @@ async fn check_and_commit_are_stale_while_a_delete_is_unsettled() {
 /// passes and it commits once.
 #[tokio::test]
 async fn a_rejected_delete_keeps_the_session_for_the_next_native_call() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let token = fx.table.begin_delete(SESSION, &api_key_owner("key-1"));
     if let Some(token) = token {
@@ -1039,7 +1054,7 @@ async fn a_rejected_delete_keeps_the_session_for_the_next_native_call() {
 /// probe's 404 then drops it and relays.
 #[tokio::test]
 async fn an_ambiguous_delete_reopens_until_a_probe_meets_404() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let token = fx.table.begin_delete(SESSION, &api_key_owner("key-1"));
     if let Some(token) = token {
@@ -1067,7 +1082,7 @@ async fn an_ambiguous_delete_reopens_until_a_probe_meets_404() {
 /// a ticket from before the DELETE stays stale.
 #[tokio::test]
 async fn after_an_ambiguous_delete_a_fresh_probe_revalidates() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let old = ticket(&fx.table, SESSION).await;
     let token = fx.table.begin_delete(SESSION, &api_key_owner("key-1"));
@@ -1092,11 +1107,11 @@ async fn after_an_ambiguous_delete_a_fresh_probe_revalidates() {
 
 /// A 401 settles as a rejection and a 204 as unknown: each reopens the entry and moves its
 /// state version twice (to Closing and back).
-#[test]
-fn a_401_and_a_204_to_a_tracked_delete_reopen_the_entry() {
+#[tokio::test]
+async fn a_401_and_a_204_to_a_tracked_delete_reopen_the_entry() {
     let mut observed = Vec::new();
     for status in [StatusCode::UNAUTHORIZED, StatusCode::NO_CONTENT] {
-        let fx = fixture(Reply::Result);
+        let fx = fixture(Reply::Result).await;
         let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
         let before = state_of(&fx.table, SESSION).map(|(_, version)| version);
         let token = fx.table.begin_delete(SESSION, &api_key_owner("key-1"));
@@ -1122,14 +1137,14 @@ fn a_401_and_a_204_to_a_tracked_delete_reopen_the_entry() {
 
 /// Two overlapping DELETEs, the first rejected and the second confirmed, leave the entry
 /// gone in either settlement order; the rejection never reopens a newer DELETE's mark.
-#[test]
-fn overlapping_deletes_end_with_the_entry_gone_in_either_order() {
+#[tokio::test]
+async fn overlapping_deletes_end_with_the_entry_gone_in_either_order() {
     let rejected = DeleteAnswer::Status(StatusCode::FORBIDDEN);
     let confirmed = DeleteAnswer::Status(StatusCode::OK);
     let mut observed = Vec::new();
     let mut expected = Vec::new();
     for rejection_first in [true, false] {
-        let fx = fixture(Reply::Result);
+        let fx = fixture(Reply::Result).await;
         let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
         let owner = api_key_owner("key-1");
         let first = fx.table.begin_delete(SESSION, &owner);
@@ -1163,9 +1178,9 @@ fn overlapping_deletes_end_with_the_entry_gone_in_either_order() {
 
 /// A DELETE rejected after a backend publish leaves the entry dead: it is not served, and
 /// a sweep removes it.
-#[test]
-fn a_rejected_delete_after_a_publish_leaves_the_entry_dead() {
-    let fx = fixture(Reply::Result);
+#[tokio::test]
+async fn a_rejected_delete_after_a_publish_leaves_the_entry_dead() {
+    let fx = fixture(Reply::Result).await;
     let owner = api_key_owner("key-1");
     let opened = open(&fx.table, SESSION, owner.clone()).is_some();
     let served = fx.table.serves(SESSION, &owner);
@@ -1194,9 +1209,9 @@ fn a_rejected_delete_after_a_publish_leaves_the_entry_dead() {
 
 /// A settlement for one incarnation leaves a newer entry for the same session id as it
 /// is.
-#[test]
-fn a_settlement_for_an_old_incarnation_leaves_a_newer_entry_unchanged() {
-    let fx = fixture(Reply::Result);
+#[tokio::test]
+async fn a_settlement_for_an_old_incarnation_leaves_a_newer_entry_unchanged() {
+    let fx = fixture(Reply::Result).await;
     let owner = api_key_owner("key-1");
     let first = open(&fx.table, SESSION, owner.clone());
     let token = fx.table.begin_delete(SESSION, &owner);
@@ -1222,9 +1237,9 @@ fn a_settlement_for_an_old_incarnation_leaves_a_newer_entry_unchanged() {
 
 /// A DELETE from another credential of the same user is not tracked and leaves the entry
 /// Open at its state version; the owner's own DELETE is tracked.
-#[test]
-fn a_foreign_key_delete_is_not_tracked() {
-    let fx = fixture(Reply::Result);
+#[tokio::test]
+async fn a_foreign_key_delete_is_not_tracked() {
+    let fx = fixture(Reply::Result).await;
     let opened = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
     let before = state_of(&fx.table, SESSION);
     let foreign = fx.table.begin_delete(SESSION, &api_key_owner("key-2"));
@@ -1246,9 +1261,9 @@ fn a_foreign_key_delete_is_not_tracked() {
 /// user, or another cookie session of the same user, naming a live entry is not served
 /// (its request relays and Python answers), and neither is a credential of the other
 /// class.
-#[test]
-fn a_foreign_credential_naming_a_live_entry_is_not_served() {
-    let fx = fixture(Reply::Result);
+#[tokio::test]
+async fn a_foreign_credential_naming_a_live_entry_is_not_served() {
+    let fx = fixture(Reply::Result).await;
     let opened = (
         open(&fx.table, SESSION, api_key_owner("key-1")).is_some(),
         open(&fx.table, OTHER_SESSION, browser_owner("token-a")).is_some(),
@@ -1316,7 +1331,7 @@ async fn any_backend_publish_drops_every_entry_once_cleanup_runs() {
     ];
     let mut observed = Vec::new();
     for status in statuses {
-        let fx = fixture(Reply::Result);
+        let fx = fixture(Reply::Result).await;
         let snapshot = fx.table.snapshot();
         let opened = [SESSION, OTHER_SESSION]
             .iter()
@@ -1350,7 +1365,7 @@ async fn any_backend_publish_drops_every_entry_once_cleanup_runs() {
 /// is in flight or a relayed GET stream is open.
 #[tokio::test(start_paused = true)]
 async fn idle_expiry_drops_only_quiet_entries() {
-    let fx = fixture(Reply::Result);
+    let fx = fixture(Reply::Result).await;
     let owner = api_key_owner("key-1");
     let opened = ["quiet", "in flight", "streaming", "recent"]
         .iter()
@@ -1414,14 +1429,6 @@ fn auth(resolver: Arc<dyn KeyResolver>) -> Arc<AuthState> {
     Arc::new(
         AuthState::new("boot-secret".into(), Some(resolver), PathBuf::new()).expect("auth state"),
     )
-}
-
-struct NoFrames;
-
-impl FramePublisher for NoFrames {
-    fn publish_frames(&self, _filter: &Value, _frames: Vec<String>) -> Result<(), PublishRefused> {
-        Err(PublishRefused)
-    }
 }
 
 /// What the stub backend answers to a DELETE and to a POST in a session.
@@ -1542,23 +1549,13 @@ impl Doors {
             BackendState::Down,
             auth(Arc::new(FixedKey("key-1"))),
         ));
-        let table = SessionTable::new(receiver.clone(), Arc::new(internal), None);
         let mut extensions = ContextExtensions::new();
-        extensions.insert(table);
-        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
-        let context = Arc::new(FamilyContext::new(ContextParts {
-            publisher: Arc::new(NoFrames),
-            backend: Some(receiver),
-            lease: None,
-            budget: None,
-            serve_pool: None,
-            config,
-            home: PathBuf::new(),
-            degraded: DegradedServices::default(),
-            config_publisher,
-            startup: None,
-            extensions,
-        }));
+        extensions.insert(Arc::new(internal) as Arc<dyn InternalCall>);
+        let context = Arc::new(
+            ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
+                .install(extensions, GatewayMount::Native, no_node_name())
+                .await,
+        );
         let home = tempfile::tempdir().expect("a temporary gobby home");
         let mut file = OpenOptions::new()
             .write(true)
@@ -1579,9 +1576,7 @@ impl Doors {
     }
 
     fn sessions(&self) -> Arc<SessionTable> {
-        let table = self.context.extension::<SessionTable>();
-        assert!(table.is_some(), "the context holds the session table");
-        table.unwrap_or_else(|| unreachable!("asserted above"))
+        sessions_of(&self.context)
     }
 
     /// A door built with `mount` whose keys resolve through `resolver`.

@@ -98,6 +98,9 @@ mod mcp_mount;
 #[path = "mcp_routing.rs"]
 mod mcp_routing;
 
+#[path = "mcp_runtime.rs"]
+mod mcp_runtime;
+
 #[path = "mcp_session.rs"]
 #[cfg(unix)]
 mod mcp_session;
