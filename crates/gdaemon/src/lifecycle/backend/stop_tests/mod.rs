@@ -22,6 +22,7 @@ use crate::lifecycle::stop::budget;
 use crate::lifecycle::stop::control::{MarkerSpec, StopControl, StopIntent, StopRequest};
 use crate::lifecycle::worker_ops::WorkerOps;
 
+mod cut;
 mod exchange;
 mod generation;
 mod marker;
@@ -141,12 +142,18 @@ fn logs() -> Lines {
         .clone()
 }
 
-/// A Rust-mode supervisor over the stop fixture worker, with the free groups' lease.
-fn stop_supervisor(home: &Path, script: &Value) -> BackendSupervisor {
+/// The backend config whose child is the stop fixture worker running `script`.
+fn stop_config(home: &Path, script: &Value) -> BackendConfig {
     let mut config = fixture_config(home, script);
     config.command[1] = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/stop_worker.py")
         .into_os_string();
+    config
+}
+
+/// A Rust-mode supervisor over the stop fixture worker, with the free groups' lease.
+fn stop_supervisor(home: &Path, script: &Value) -> BackendSupervisor {
+    let config = stop_config(home, script);
     let probe = LeaseProbe::new(free_groups());
     BackendSupervisor::with_runner(None, claim(home), config, RunnerMode::Rust)
         .with_recovery(recovery_driver(Vec::new()))

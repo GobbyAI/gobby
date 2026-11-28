@@ -152,6 +152,12 @@ filter = 'package(gobby-daemon) & test(/^lifecycle::recovery::spawn_tests::/)'
 test-group = 'harness-full-daemon'
 
 [[profile.default.overrides]]
+# The periodic cut's detach tests hold a real lease on the shared hub (J13c), so they join the
+# serial database group ahead of the stop tests' slot below.
+filter = 'package(gobby-daemon) & test(/^lifecycle::backend::periodic::tests::stop_tests::cut::detach::/)'
+test-group = 'serial-db'
+
+[[profile.default.overrides]]
 # The stop driver's tests time SIGTERM and the worker's exit against real Python fixture
 # workers, so they take the same one slot rather than starve each other's imports.
 filter = 'package(gobby-daemon) & test(/^lifecycle::backend::periodic::tests::stop_tests::/)'

@@ -1,0 +1,525 @@
+//! The periodic cut a stop makes at W0 (J7, J9 (1), J12) and T1's fallback (J9 (2), J10): the
+//! stop driver fences the lease's periodic work before W1, cuts it at
+//! `min(W0 + NATIVE_STOP_BOUND + 250 ms, reap_end(sigterm_cap) - 250 ms)` (J13d), and the
+//! lifetime's end awaits that cut until 250 ms past it, then goes on without it.
+//!
+//! The lease's native group runs one synthetic step whose behavior each test picks. The two
+//! detach tests hold a real lease on the test hub, so T2's release is observable (J13c).
+
+use super::*;
+use crate::lease::{ActiveDaemonLease, NamedLock};
+use crate::periodic::driver::NATIVE_STOP_BOUND;
+
+/// R4's line when the cut fires with periodic tasks still running.
+const OUTLIVED: &str = "periodic tasks outlived their stop bound; aborting them";
+/// The lifetime end's line when the aborted tasks are still joining at T1's bound.
+const T1_LINE: &str = "periodic tasks did not finish aborting inside T1; exiting without them";
+/// The injected worker wait, so the cut comes at t0 + 2.75 s.
+const WORKER_WAIT: Duration = Duration::from_secs(2);
+/// J13d's margin, and T1's bound past the cut.
+const MARGIN: Duration = Duration::from_millis(250);
+/// Scheduling slack on a loaded host.
+const TOLERANCE: Duration = Duration::from_millis(500);
+
+/// The cut for a stop committed at `t0` under the injected worker wait.
+fn cut_at(t0: Instant) -> Instant {
+    let mut budget = budget::StopBudget::starting(t0);
+    budget.worker_wait = WORKER_WAIT;
+    (t0 + NATIVE_STOP_BOUND + MARGIN).min(budget.reap_end(budget.sigterm_cap) - MARGIN)
+}
+
+/// A std gate a native step blocks its thread on.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+    entered: AtomicBool,
+}
+
+impl Gate {
+    fn block(&self) {
+        self.entered.store(true, Ordering::SeqCst);
+        let mut open = lock(&self.open);
+        while !*open {
+            open = self
+                .opened
+                .wait(open)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn open(&self) {
+        *lock(&self.open) = true;
+        self.opened.notify_all();
+    }
+
+    fn is_open(&self) -> bool {
+        *lock(&self.open)
+    }
+
+    fn entered(&self) -> bool {
+        self.entered.load(Ordering::SeqCst)
+    }
+}
+
+/// What the native step does once it runs.
+#[derive(Clone, Copy)]
+enum Hold {
+    /// Finishes at once.
+    Done,
+    /// Finishes `linger` after its stop signal.
+    Linger(Duration),
+    /// Ignores its stop signal, so only an abort ends it.
+    Ignore,
+    /// At its stop signal, blocks its thread inside its poll until the gate opens.
+    BlockPoll,
+    /// Ignores its stop signal, and its drop blocks on the gate.
+    BlockDrop,
+}
+
+/// The step's state, shared by every run.
+struct Probe {
+    hold: Hold,
+    runs: AtomicUsize,
+    stopped_at: Mutex<Option<std::time::Instant>>,
+    finished: AtomicBool,
+    ended: AtomicBool,
+    gate: Gate,
+}
+
+impl Probe {
+    fn new(hold: Hold) -> Arc<Self> {
+        Arc::new(Self {
+            hold,
+            runs: AtomicUsize::new(0),
+            stopped_at: Mutex::new(None),
+            finished: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            gate: Gate::default(),
+        })
+    }
+
+    fn runs(&self) -> usize {
+        self.runs.load(Ordering::SeqCst)
+    }
+
+    fn stopped_at(&self) -> Option<std::time::Instant> {
+        *lock(&self.stopped_at)
+    }
+
+    /// Whether a run finished on its own.
+    fn finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    /// Whether a run's future was dropped, finished or aborted.
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    fn note_stopped(&self) {
+        lock(&self.stopped_at).get_or_insert_with(std::time::Instant::now);
+    }
+}
+
+/// Marks the run ended when its future drops.
+struct Ended(Arc<Probe>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.ended.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Blocks the dropping thread on the gate.
+struct BlockingDrop(Arc<Probe>);
+
+impl Drop for BlockingDrop {
+    fn drop(&mut self) {
+        self.0.gate.block();
+    }
+}
+
+struct CutNative(Arc<Probe>);
+
+impl NativeStep for CutNative {
+    fn run(&self, mut stop: NativeStop) -> NativeFuture {
+        let probe = Arc::clone(&self.0);
+        probe.runs.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let _ended = Ended(Arc::clone(&probe));
+            match probe.hold {
+                Hold::Done => {}
+                Hold::Linger(linger) => {
+                    stop.stopped().await;
+                    probe.note_stopped();
+                    tokio::time::sleep(linger).await;
+                }
+                Hold::Ignore => {
+                    stop.stopped().await;
+                    probe.note_stopped();
+                    std::future::pending::<()>().await;
+                }
+                Hold::BlockPoll => {
+                    stop.stopped().await;
+                    probe.note_stopped();
+                    probe.gate.block();
+                }
+                Hold::BlockDrop => {
+                    let _blocking = BlockingDrop(Arc::clone(&probe));
+                    stop.stopped().await;
+                    probe.note_stopped();
+                    std::future::pending::<()>().await;
+                }
+            }
+            probe.finished.store(true, Ordering::SeqCst);
+            NativeOutcome {
+                ok: true,
+                error: None,
+            }
+        })
+    }
+}
+
+/// A Rust-mode supervisor over the stop fixture worker whose lease runs `probe`'s native step,
+/// with the injected worker wait.
+fn cut_supervisor(
+    home: &Path,
+    probe: &Arc<Probe>,
+    lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
+) -> BackendSupervisor {
+    let probe = Arc::clone(probe);
+    let build = move || {
+        let registry = Arc::new(Registry::new(free_groups()));
+        registry
+            .bind_native(NATIVE_STEP, Arc::new(CutNative(Arc::clone(&probe))))
+            .expect("the native step binds before the lease's driver starts");
+        registry
+    };
+    BackendSupervisor::with_runner(
+        lease,
+        claim(home),
+        stop_config(home, &json!({ "periodic_groups": [FREE_A, FREE_B] })),
+        RunnerMode::Rust,
+    )
+    .with_recovery(recovery_driver(Vec::new()))
+    .with_periodic(build, HUB)
+    .with_worker_wait(WORKER_WAIT)
+}
+
+/// The warn lines, at any target, that start with `prefix`, with when each was logged.
+fn warned_at(lines: &Lines, prefix: &str) -> Vec<std::time::Instant> {
+    lock(&lines.0)
+        .iter()
+        .filter(|line| line.level == tracing::Level::WARN && line.message.starts_with(prefix))
+        .map(|line| line.at)
+        .collect()
+}
+
+/// The std instant `at` stands for.
+fn std_at(at: Instant) -> std::time::Instant {
+    at.into_std()
+}
+
+/// One stop against a running native step: what the test saw, and when.
+struct CutRun {
+    exit: anyhow::Result<SupervisorExit>,
+    t0: Instant,
+    ended: bool,
+    ended_at: std::time::Instant,
+}
+
+/// Starts the lifetime, waits for the native step's run, commits `request` and waits up to
+/// `ceiling` for the lifetime to end.
+async fn stop_with_native(
+    home: &Path,
+    probe: &Arc<Probe>,
+    request: StopRequest,
+    ceiling: Duration,
+) -> CutRun {
+    let mut supervisor = cut_supervisor(home, probe, None);
+    let control = supervisor.stop_control();
+    let ops = supervisor.worker_ops();
+    let life = Lifetime::new();
+    let (exit, (t0, ended, ended_at)) = life
+        .run(&mut supervisor, async {
+            assert!(attached(&ops, home).await, "generation 1 attached");
+            assert!(
+                wait_until(ADMIT_WAIT, || probe.runs() == 1).await,
+                "the native step runs at the lease's start"
+            );
+            let t0 = commit(&control, request).t0;
+            let ended = wait_until(ceiling, || life.exited()).await;
+            (t0, ended, std::time::Instant::now())
+        })
+        .await;
+    CutRun {
+        exit,
+        t0,
+        ended,
+        ended_at,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_reap_waits_for_a_running_native_up_to_its_step_bound() {
+    let lines = logs();
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = Probe::new(Hold::Linger(Duration::from_secs(1)));
+    let run = stop_with_native(tempdir.path(), &probe, signal_request(), SPAWN_WAIT).await;
+    assert!(run.ended, "the lifetime ended");
+    assert_eq!(
+        run.exit.as_ref().ok(),
+        Some(&SupervisorExit::Stopped),
+        "{:?}",
+        run.exit
+    );
+    assert!(
+        probe.finished(),
+        "the native step finished on its own before the lifetime ended"
+    );
+    assert!(
+        run.ended_at <= std_at(cut_at(run.t0) + MARGIN + TOLERANCE),
+        "the lifetime ended by the cut's T1 bound"
+    );
+    assert!(
+        warned_at(&lines, OUTLIVED).is_empty() && warned_at(&lines, T1_LINE).is_empty(),
+        "a step that finishes inside its bound is neither cut nor left behind"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_reap_with_no_native_running_keeps_t1_at_a_quarter_second() {
+    let lines = logs();
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = Probe::new(Hold::Done);
+    let run = stop_with_native(tempdir.path(), &probe, signal_request(), SPAWN_WAIT).await;
+    assert!(run.ended, "the lifetime ended");
+    assert_eq!(
+        run.exit.as_ref().ok(),
+        Some(&SupervisorExit::Stopped),
+        "{:?}",
+        run.exit
+    );
+    let reaped = lines
+        .phase_at("stop phase worker_reaped")
+        .expect("the worker was reaped");
+    assert!(
+        run.ended_at <= reaped + MARGIN + TOLERANCE,
+        "with no native running the lifetime ends 250 ms after the reap: took {:?}",
+        run.ended_at.saturating_duration_since(reaped)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_native_is_cut_at_the_w0_deadline_with_todays_record() {
+    let lines = logs();
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = Probe::new(Hold::Ignore);
+    let run = stop_with_native(tempdir.path(), &probe, signal_request(), SPAWN_WAIT).await;
+    let cut = std_at(cut_at(run.t0));
+    let outlived = warned_at(&lines, OUTLIVED);
+    assert!(
+        outlived.len() == 1 && outlived[0] >= cut && outlived[0] <= cut + TOLERANCE,
+        "R4's warn line is logged once, at the W0 cut: {:?} against the cut",
+        outlived
+            .iter()
+            .map(|at| at.saturating_duration_since(cut))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        probe.ended() && !probe.finished(),
+        "the step that ignored its stop was aborted"
+    );
+    assert!(run.ended, "the lifetime ended");
+    assert!(
+        run.ended_at <= cut + MARGIN + TOLERANCE,
+        "the lifetime ended by the cut's T1 bound"
+    );
+    assert!(
+        warned_at(&lines, T1_LINE).is_empty(),
+        "an aborted step that joined at once is not left behind"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_drain_by_is_called_at_w0_before_the_marker_write() {
+    let lines = logs();
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = Probe::new(Hold::Linger(Duration::ZERO));
+    let run = stop_with_native(tempdir.path(), &probe, http_stop(), SPAWN_WAIT).await;
+    assert!(run.ended, "the lifetime ended: {:?}", run.exit);
+    let written = lines.phase_at("stop phase marker_written").expect("W1 ran");
+    let stopped = probe.stopped_at();
+    assert!(
+        stopped.is_some_and(|stopped| stopped <= written),
+        "the native step was told to stop before W1 ended"
+    );
+    assert_eq!(probe.runs(), 1, "no native run started after W0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_detaches_only_the_generation_and_the_handle_serves_the_respawn() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path();
+    let probe = Probe::new(Hold::Linger(Duration::ZERO));
+    let mut supervisor = cut_supervisor(home, &probe, None);
+    let control = supervisor.stop_control();
+    let ops = supervisor.worker_ops();
+    let life = Lifetime::new();
+    let (exit, (respawned, stopped_at_respawn)) = life
+        .run(&mut supervisor, async {
+            assert!(attached(&ops, home).await, "generation 1 attached");
+            assert!(
+                wait_until(ADMIT_WAIT, || probe.runs() == 1).await,
+                "the native step runs at the lease's start"
+            );
+            commit(&control, http_restart(false));
+            let respawned = respawned(&life, &ops, home).await
+                && wait_until(ADMIT_WAIT, || {
+                    ops.current().is_some_and(|client| client.generation() == 2)
+                })
+                .await;
+            (respawned, probe.stopped_at())
+        })
+        .await;
+    assert!(respawned, "the restart respawned generation 2");
+    assert_eq!(
+        stopped_at_respawn, None,
+        "the restart left the lease's periodic work running"
+    );
+    assert_eq!(
+        exit.as_ref().ok(),
+        Some(&SupervisorExit::Stopped),
+        "{exit:?}"
+    );
+    assert!(
+        probe.stopped_at().is_some(),
+        "the lifetime's own end drained the same periodic work"
+    );
+}
+
+/// J13c: the lease is held on the hub, so T2's release shows as a standby acquiring it.
+mod detach {
+    use super::*;
+    use crate::startup::gate::tests::hub::hub_case;
+
+    /// What the test saw around T1 and T2, with the native step held on its gate throughout.
+    struct Detached {
+        exit: anyhow::Result<SupervisorExit>,
+        t0: Instant,
+        released_while_held: bool,
+        ended: bool,
+        ended_at: std::time::Instant,
+        runs: usize,
+    }
+
+    async fn detach_case(hold: Hold) -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let lines = logs();
+            let mut lease = hub.lease()?;
+            anyhow::ensure!(lease.try_acquire().await?, "the case acquires the lease");
+            let lease = Arc::new(NamedLock::new(lease));
+            let tempdir = tempfile::tempdir()?;
+            let home = tempdir.path();
+            let probe = Probe::new(hold);
+            let mut supervisor = cut_supervisor(home, &probe, Some(lease));
+            let control = supervisor.stop_control();
+            let ops = supervisor.worker_ops();
+            let mut standby = hub.lease()?;
+            let life = Lifetime::new();
+            let (exit, observed) = life
+                .run(&mut supervisor, async {
+                    assert!(attached(&ops, home).await, "generation 1 attached");
+                    assert!(
+                        wait_until(ADMIT_WAIT, || probe.runs() == 1).await,
+                        "the native step runs at the lease's start"
+                    );
+                    let t0 = commit(&control, signal_request()).t0;
+                    let ceiling = cut_at(t0) + MARGIN + Duration::from_secs(5);
+                    // A drain that drops the step inline blocks this task's thread with it, so
+                    // only another thread can open the gate; the case then fails, not hangs.
+                    let watchdog = Arc::clone(&probe);
+                    let wake = std_at(ceiling) + Duration::from_secs(10);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(
+                            wake.saturating_duration_since(std::time::Instant::now()),
+                        );
+                        watchdog.gate.open();
+                    });
+                    let mut released = false;
+                    while !released && Instant::now() < ceiling {
+                        released = standby.try_acquire().await.unwrap_or(false);
+                        if !released {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                    let released_while_held = released && !probe.gate.is_open();
+                    let ended = wait_until(Duration::from_secs(5), || life.exited()).await;
+                    let ended_at = std::time::Instant::now();
+                    let runs = probe.runs();
+                    // Only now does the held step go on.
+                    probe.gate.open();
+                    (t0, released_while_held, ended, ended_at, runs)
+                })
+                .await;
+            let (t0, released_while_held, ended, ended_at, runs) = observed;
+            let seen = Detached {
+                exit,
+                t0,
+                released_while_held,
+                ended,
+                ended_at,
+                runs,
+            };
+            assert_detached(&lines, &probe, &seen);
+            Ok(())
+        })
+        .await
+    }
+
+    fn assert_detached(lines: &Lines, probe: &Probe, seen: &Detached) {
+        let cut = std_at(cut_at(seen.t0));
+        assert!(probe.gate.entered(), "the step blocked on its gate");
+        let outlived = warned_at(lines, OUTLIVED);
+        assert!(
+            outlived.len() == 1 && outlived[0] >= cut && outlived[0] <= cut + TOLERANCE,
+            "R4's warn line is logged once, at the W0 cut"
+        );
+        let t1 = warned_at(lines, T1_LINE);
+        assert!(
+            t1.len() == 1 && t1[0] >= cut + MARGIN && t1[0] <= cut + MARGIN + TOLERANCE,
+            "the T1 line is logged once, 250 ms past the cut: {:?} against the cut",
+            t1.iter()
+                .map(|at| at.saturating_duration_since(cut))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            seen.released_while_held,
+            "T2 released the lease while the step was still held on its gate"
+        );
+        assert_eq!(seen.runs, 1, "no step was admitted after W0");
+        assert!(seen.ended, "the lifetime ended: {:?}", seen.exit);
+        assert!(
+            seen.ended_at <= cut + MARGIN + TOLERANCE,
+            "the lifetime ended by the cut's T1 bound"
+        );
+        assert_eq!(
+            seen.exit.as_ref().ok(),
+            Some(&SupervisorExit::Stopped),
+            "{:?}",
+            seen.exit
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_blocked_inside_its_poll_is_detached_after_deadline_plus_250ms()
+    -> anyhow::Result<()> {
+        detach_case(Hold::BlockPoll).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_whose_cancellation_cleanup_blocks_is_detached() -> anyhow::Result<()> {
+        detach_case(Hold::BlockDrop).await
+    }
+}
