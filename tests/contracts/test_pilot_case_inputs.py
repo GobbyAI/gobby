@@ -1929,12 +1929,19 @@ def test_replay_groups_close_daemons_concurrently(
     from threading import Barrier
 
     overlap = Barrier(2, timeout=5)
-    first = SimpleNamespace(close=overlap.wait)
-    second = SimpleNamespace(close=overlap.wait)
+    arrivals: list[int] = []
+
+    def close() -> None:
+        arrivals.append(overlap.wait())
+
+    first = SimpleNamespace(close=close)
+    second = SimpleNamespace(close=close)
     groups = pilot_replay.ReplayGroups((), scratch=tmp_path)
     monkeypatch.setattr(groups, "_daemons", {"first": first, "second": second})
 
     groups.close()
+
+    assert sorted(arrivals) == [0, 1]
 
 
 def test_replay_groups_close_every_daemon_and_reraise_the_first_error(
