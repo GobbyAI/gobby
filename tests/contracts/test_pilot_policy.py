@@ -706,6 +706,27 @@ def test_refusal_only_rows_are_decided_by_the_grant_header_not_the_caller_kind(
     assert not refused, f"grantless session and run cases refused on refusal-only rows: {refused}"
 
 
+def test_refusal_only_row_sends_a_declared_expired_agent_run(tmp_path: Path) -> None:
+    policy = pilot_policy.load_policy()
+    rows = _refusal_only_rows(policy)
+    assert rows, "the policy lists no refusal-only row"
+    # The expired-run recipe presents the run token with the run and session headers.
+    headers = _headers("agent_run:caller", "")
+    refused: list[str] = []
+    for index, (method, route) in enumerate(rows):
+        case = _case("synthetic_expired_run", "agent_run_expired:caller", method, route)
+        outcome = _sent_or_refused(
+            tmp_path / str(index), case, headers=headers, body=_post_body(method)
+        )
+        if outcome != "sent":
+            refused.append(f"{method} {route}: {outcome}")
+    assert not refused, f"an expired agent run is refused on refusal-only rows: {refused}"
+    # The daemon refuses the presented expired token, so the kind is classed as refusing.
+    assert "agent_run_expired" in pilot_policy.REFUSING_KINDS, (
+        "the expired agent run is not a refusing kind"
+    )
+
+
 def test_files_proxy_hop_header_is_a_listed_template_override(tmp_path: Path) -> None:
     case = _case(
         "synthetic_files_hop",
