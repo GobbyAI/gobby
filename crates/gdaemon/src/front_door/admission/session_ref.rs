@@ -282,7 +282,17 @@ mod tests {
     fn a_qualified_reference_splits_at_its_last_hash() {
         assert_eq!(qualified("gobby#42"), Some(("gobby", "42")));
         assert_eq!(qualified("a#b#7"), Some(("a#b", "7")));
-        for refused in ["#42", "##42", " x#42", "gobby#", "gobby#4a", "gobby"] {
+        // Python's `.` takes no newline, so a project part holding one is no match.
+        for refused in [
+            "#42",
+            "##42",
+            " x#42",
+            "gobby#",
+            "gobby#4a",
+            "gobby",
+            "gob\nby#42",
+            "gobby\n#42",
+        ] {
             assert_eq!(qualified(refused), None, "{refused}");
         }
     }

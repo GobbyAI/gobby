@@ -233,3 +233,28 @@ fn octal_escape(rest: &[char]) -> Option<char> {
     let value = digit(*first, '3')? * 64 + digit(*second, '7')? * 8 + digit(*third, '7')?;
     char::from_u32(value)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_py_space_takes_the_latin1_characters_python_isspace_takes() {
+        // `[chr(c) for c in range(256) if chr(c).isspace()]` in Python.
+        let python: Vec<u32> = (0x09..=0x0d)
+            .chain(0x1c..=0x20)
+            .chain([0x85, 0xa0])
+            .collect();
+        let native: Vec<u32> = (0u32..=0xff)
+            .filter(|&code| char::from_u32(code).is_some_and(is_py_space))
+            .collect();
+        assert_eq!(native, python);
+    }
+
+    #[test]
+    fn py_strip_strips_python_whitespace_from_both_ends() {
+        assert_eq!(py_strip("\x1f\t #3 \x0b"), "#3");
+        assert_eq!(py_strip("\u{a0}a b\u{85}"), "a b");
+        assert_eq!(py_strip(" \t\n"), "");
+    }
+}
