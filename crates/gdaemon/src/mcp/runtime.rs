@@ -24,6 +24,7 @@ use gobby_core::tailscale;
 use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 
+use super::cancel::Registry;
 use super::guards::{Exposure, ExposureMode, HostPolicy, listener_hosts};
 use super::intercept::NativeTools;
 use super::session::{EffectBarrier, SessionTable};
@@ -45,10 +46,17 @@ pub struct NativeRuntime {
     sessions: Option<Arc<SessionTable>>,
     tools: Option<Arc<NativeTools>>,
     pub(super) metrics_pool: Option<Arc<gobby_core::postgres_pool::Pool>>,
+    cancel: Option<Arc<Registry>>,
     cleanup: Option<JoinHandle<()>>,
 }
 
 impl NativeRuntime {
+    /// The cancel registry every call this listener serves is admitted in, or none when
+    /// the mount serves nothing natively.
+    pub fn cancel(&self) -> Option<&Arc<Registry>> {
+        self.cancel.as_ref()
+    }
+
     /// The native tools the gateway dispatches to, or none when the mount serves nothing
     /// natively; with none, every request is relayed.
     pub fn tools(&self) -> Option<&Arc<NativeTools>> {
@@ -102,6 +110,7 @@ async fn start_with_epoch(
             sessions: None,
             tools: None,
             metrics_pool: None,
+            cancel: None,
             cleanup: None,
         };
     }
@@ -125,6 +134,7 @@ async fn start_with_epoch(
         sessions,
         tools: ctx.extension::<NativeTools>(),
         metrics_pool: ctx.serve_pool(),
+        cancel: Some(Arc::new(Registry::new())),
         cleanup,
     }
 }

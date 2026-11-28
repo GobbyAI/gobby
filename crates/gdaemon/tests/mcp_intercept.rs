@@ -45,6 +45,7 @@ use gobby_daemon::front_door::cors::CorsPolicy;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::cancel::{Refused, Scope};
 use gobby_daemon::mcp::dispatch::{
     CallContext, CanonicalCall, PolicyError, PolicyOutcome, PostDispatch, PreDispatch,
 };
@@ -1840,4 +1841,148 @@ async fn a_panicking_tool_answers_the_error_code_pythons_classifier_gives_its_me
         expected.push((message, Some(200), want, guided));
     }
     assert_eq!(observed, expected);
+}
+
+// The cancel boundary on the native mount.
+
+/// The cancel route.
+const CANCEL: &str = "/api/mcp/tools/cancel";
+
+/// A cancel of `call-1` on the cancel route, from an API key.
+fn cancel_probe() -> Probe {
+    Probe::post(&json!({"call_id": "call-1"}))
+        .target(CANCEL)
+        .without("mcp-session-id")
+        .without("mcp-protocol-version")
+}
+
+/// Python's answer to a wrapper call whose caller session does not resolve: FastAPI's
+/// rendering of the 409 HTTPException raised at request_context.py:49-58, with no terminal
+/// context header seen.
+const SESSION_REQUIRED: &str = "{\"detail\":{\"success\":false,\"error_code\":\"SESSION_REQUIRED\",\"error\":\"Wrapper caller session could not be resolved\",\"terminal_context_seen\":false}}";
+
+/// The status, content type and body of an answer.
+fn verdict(answer: &Answer) -> (u16, Option<String>, String) {
+    let content_type = answer
+        .headers
+        .iter()
+        .find(|(name, _)| name == "content-type")
+        .map(|(_, value)| value.clone());
+    (answer.status, content_type, answer.body.clone())
+}
+
+/// The 409 an unbound cancel answers on the native mount, with nothing relayed.
+fn session_required() -> ((u16, Option<String>, String), usize) {
+    (
+        (
+            409,
+            Some("application/json".to_owned()),
+            SESSION_REQUIRED.to_owned(),
+        ),
+        0,
+    )
+}
+
+/// An API key and break-glass carry no bound session, so a cancel from either has no
+/// namespace and answers 409 on the native mount, without reaching Python.
+#[tokio::test]
+async fn a_cancel_from_a_caller_with_no_bound_session_answers_409_session_required() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let rows = [
+        ("api key", cancel_probe()),
+        (
+            "break-glass",
+            cancel_probe()
+                .without("authorization")
+                .set("x-gobby-break-glass", BREAK_GLASS),
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (label, probe) in rows {
+        let answer = send(&door, &probe).await;
+        observed.push((label, (verdict(&answer), gateway.effects().relayed)));
+        expected.push((label, session_required()));
+    }
+    assert_eq!(observed, expected);
+}
+
+/// A class A cookie carries no bound session either, so its cancel answers 409. The class A
+/// session lives in a run database on the test hub.
+#[test]
+fn a_cancel_from_a_class_a_cookie_answers_409_session_required() {
+    // A fixed fixture value with no secret in it.
+    let token = "class-a-cancel-fixture-".repeat(3);
+    let run = class_a_database(&token);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-intercept-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let verifier = Arc::new(SessionCookieVerifier::new(Arc::new(pool)));
+        let gateway = Gateway::new().await;
+        let door = gateway.door_with(GatewayMount::Native, "key-1", Some(verifier));
+        let probe = cancel_probe()
+            .without("authorization")
+            .set("cookie", &format!("gobby_session={token}"));
+        let answer = send(&door, &probe).await;
+        assert_eq!(
+            (verdict(&answer), gateway.effects().relayed),
+            session_required()
+        );
+    });
+}
+
+/// No class admitted on `/mcp` carries a bound session, so an `/mcp` call has no cancel
+/// namespace: a tombstone for its call id in the namespace of the very session it resolves
+/// to leaves it dispatched, a reused call id is dispatched again, and the tombstone stays
+/// live in its own namespace.
+#[tokio::test]
+async fn an_mcp_call_has_no_cancel_namespace() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    gateway.ensure_entry(api_key_owner("key-1"));
+    let registry = gateway
+        .context
+        .extension::<NativeRuntime>()
+        .and_then(|runtime| runtime.cancel().cloned());
+    let namespace = Scope::new(CALLER_SESSION);
+    let tombstoned = registry
+        .as_ref()
+        .map(|registry| registry.cancel(&namespace, "call-1"));
+    let first = Probe::call(2, "native_echo", json!({})).set("x-gobby-call-id", "call-1");
+    let second = Probe::call(3, "native_echo", json!({})).set("x-gobby-call-id", "call-1");
+    let answers = (
+        send(&door, &first).await.body,
+        send(&door, &second).await.body,
+    );
+    let effects = gateway.effects();
+    let still_live = registry
+        .as_ref()
+        .map(|registry| registry.admit(Some(&namespace), Some("call-1")).map(drop));
+    assert_eq!(
+        (tombstoned, answers, effects, still_live),
+        (
+            Some(true),
+            (native(2, ECHO_TEXT, false), native(3, ECHO_TEXT, false)),
+            Effects {
+                probes: 2,
+                passes: 2,
+                dispatched: 2,
+                relayed: 0
+            },
+            Some(Err(Refused::Cancelled)),
+        )
+    );
 }
