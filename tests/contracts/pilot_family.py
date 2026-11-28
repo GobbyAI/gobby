@@ -58,13 +58,23 @@ def case_file_names(cases: Sequence[Mapping[str, Any]]) -> list[str]:
 
 
 def _referenced_yaml(node: Any) -> Iterator[Path]:
-    pending = [node]
+    active: set[int] = set()
+    pending = [(node, False)]
     while pending:
-        current = pending.pop()
+        current, leaving = pending.pop()
+        if leaving:
+            active.remove(id(current))
+            continue
+        if isinstance(current, (Mapping, list)):
+            identity = id(current)
+            if identity in active:
+                raise ValueError("cyclic container in YAML reference scan")
+            active.add(identity)
+            pending.append((current, True))
         if isinstance(current, Mapping):
-            pending.extend(reversed(tuple(current.values())))
+            pending.extend((child, False) for child in reversed(tuple(current.values())))
         elif isinstance(current, list):
-            pending.extend(reversed(current))
+            pending.extend((child, False) for child in reversed(current))
         elif isinstance(current, str) and current.endswith((".yaml", ".yml")):
             path = (V3_DIR / current).resolve()
             if path.is_file() and path.is_relative_to(V3_DIR):
@@ -148,9 +158,19 @@ def is_discovery_case(case: Mapping[str, Any]) -> bool:
 
 def _blank_discovery_text(node: Any) -> Any:
     root: list[Any] = [None]
-    pending: list[tuple[dict[Any, Any] | list[Any], Any, Any]] = [(root, 0, node)]
+    active: set[int] = set()
+    pending: list[tuple[dict[Any, Any] | list[Any] | None, Any, Any]] = [(root, 0, node)]
     while pending:
         parent, key, value = pending.pop()
+        if parent is None:
+            active.remove(id(value))
+            continue
+        if isinstance(value, (Mapping, list)):
+            identity = id(value)
+            if identity in active:
+                raise ValueError("cyclic container in discovery text scan")
+            active.add(identity)
+            pending.append((None, None, value))
         if isinstance(value, Mapping):
             mapping: dict[Any, Any] = {}
             parent[key] = mapping

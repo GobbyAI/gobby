@@ -237,9 +237,19 @@ def _escape(token: str) -> str:
 
 def _strings(node: Any, pointer: str = "") -> Iterator[tuple[str, str, bool]]:
     """Every string of a document with its pointer; the flag marks a key."""
-    pending = [(pointer, node, False)]
+    active: set[int] = set()
+    pending: list[tuple[str, Any, bool | None]] = [(pointer, node, False)]
     while pending:
         current, value, is_key = pending.pop()
+        if is_key is None:
+            active.remove(id(value))
+            continue
+        if isinstance(value, (Mapping, list)):
+            identity = id(value)
+            if identity in active:
+                raise ValueError(f"cyclic container at JSON pointer {current!r}")
+            active.add(identity)
+            pending.append(("", value, None))
         if isinstance(value, Mapping):
             for key, child in reversed(tuple(value.items())):
                 key_text = str(key)
