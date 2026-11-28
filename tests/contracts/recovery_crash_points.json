@@ -2839,7 +2839,7 @@
             "agent_name": "r5-drain-agent",
             "status": "running",
             "terminal": {
-              "state": "live"
+              "state": "exited"
             },
             "resume_metadata": {},
             "age_minutes": 1
@@ -2885,7 +2885,51 @@
         "pending_interactions",
         "coordination_waits",
         "terminals"
-      ]
+      ],
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "drain-run",
+              "present": true,
+              "status": "cancelled",
+              "terminal_reason": "daemon_stop",
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": true,
+              "reconciliation_pending": false
+            }
+          ],
+          "pending_interactions": [
+            {
+              "label": "question",
+              "present": true,
+              "status": "expired",
+              "decision": "timeout"
+            }
+          ],
+          "coordination_waits": [
+            {
+              "label": "hold",
+              "present": true,
+              "outcome": "waiting"
+            }
+          ],
+          "terminals": [
+            {
+              "run": "drain-run",
+              "present": true,
+              "state": "exited"
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
     },
     {
       "name": "drain-kill-after-admission-close",
@@ -2907,7 +2951,7 @@
             "agent_name": "r5-drain-agent",
             "status": "running",
             "terminal": {
-              "state": "live"
+              "state": "exited"
             },
             "resume_metadata": {},
             "age_minutes": 1
@@ -2953,7 +2997,51 @@
         "pending_interactions",
         "coordination_waits",
         "terminals"
-      ]
+      ],
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "drain-run",
+              "present": true,
+              "status": "cancelled",
+              "terminal_reason": "daemon_stop",
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": true,
+              "reconciliation_pending": false
+            }
+          ],
+          "pending_interactions": [
+            {
+              "label": "question",
+              "present": true,
+              "status": "expired",
+              "decision": "timeout"
+            }
+          ],
+          "coordination_waits": [
+            {
+              "label": "hold",
+              "present": true,
+              "outcome": "waiting"
+            }
+          ],
+          "terminals": [
+            {
+              "run": "drain-run",
+              "present": true,
+              "state": "exited"
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
     },
     {
       "name": "drain-kill-during-delivery-finalizers",
@@ -2975,7 +3063,7 @@
             "agent_name": "r5-drain-agent",
             "status": "running",
             "terminal": {
-              "state": "live"
+              "state": "exited"
             },
             "resume_metadata": {},
             "age_minutes": 1
@@ -3021,7 +3109,51 @@
         "pending_interactions",
         "coordination_waits",
         "terminals"
-      ]
+      ],
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "drain-run",
+              "present": true,
+              "status": "cancelled",
+              "terminal_reason": "daemon_stop",
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": true,
+              "reconciliation_pending": false
+            }
+          ],
+          "pending_interactions": [
+            {
+              "label": "question",
+              "present": true,
+              "status": "expired",
+              "decision": "timeout"
+            }
+          ],
+          "coordination_waits": [
+            {
+              "label": "hold",
+              "present": true,
+              "outcome": "waiting"
+            }
+          ],
+          "terminals": [
+            {
+              "run": "drain-run",
+              "present": true,
+              "state": "exited"
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
     }
   ]
 }
