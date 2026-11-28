@@ -87,6 +87,11 @@ def test_inproc_has_cases() -> None:
     assert CASES, "the catalog_skills family has no recorded in-process case"
 
 
+def test_project_sync_consumer_is_documented_in_family_policy() -> None:
+    policy = corpus.CATALOG_DIR / FAMILY / "family-policy.md"
+    assert f"`{PROJECT_SYNC_CONSUMER}`" in policy.read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("name", list(NAMED))
 def test_named_fault_case_is_recorded(name: str) -> None:
     assert name in CASES, f"{name} is not recorded"

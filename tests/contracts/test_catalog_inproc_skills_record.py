@@ -1,7 +1,8 @@
 """Record entry point for the catalog_skills in-process cases (``GOBBY_CORPUS_RECORD=1``).
 
 Set ``GOBBY_CATALOG_SKILLS_SCRATCH`` to keep both recorder outputs outside the checkout.
-The committed corpus remains available for comparison against either output.
+This test compares the two fresh recordings, forward and reverse. A comparison with a
+committed recording, such as ``faults.json``, is a separate check.
 """
 
 from __future__ import annotations

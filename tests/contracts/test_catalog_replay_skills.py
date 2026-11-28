@@ -225,6 +225,10 @@ def _named() -> dict[str, str]:
     for tool, cases in MCP_BEHAVIOUR.items():
         named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for case in cases}
     named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for tool, case in CONSUMER_SCENARIOS}
+    named |= {
+        f"{FAMILY}_mcp_install_skill_{case}": "MCP HTTP gobby:call_tool"
+        for case in CALLER_OVERRIDES
+    }
     named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for tool, case in CURSOR}
     return {_case_id(name): row for name, row in named.items()}
 
@@ -273,20 +277,15 @@ def test_consumer_tool_has_a_family_policy_row(tool: str) -> None:
 
 
 @pytest.mark.parametrize("scenario", CALLER_OVERRIDES)
-def test_caller_override_has_a_wire_limitation_and_evidence_twin(scenario: str) -> None:
+def test_caller_override_declares_both_wrapper_selectors(scenario: str) -> None:
     wire = _case_id(f"{FAMILY}_mcp_install_skill_{scenario}")
-    twin = _case_id(f"{FAMILY}_inproc_{scenario}")
-    policy = next(
-        (
-            row
-            for row in pilot_policy.cannot_record_index(POLICY)
-            if row.get("family") == FAMILY and row.get("item") == wire
-        ),
-        None,
-    )
-    assert policy is not None, wire
-    assert twin in policy["reason"], twin
-    assert policy["owner"], wire
+    arguments = _arguments(CASES[wire])
+    assert arguments["server_name"] == "gobby-skills"
+    assert arguments["tool_name"] == "install_skill"
+    assert arguments["arguments"]["project_scoped"] is True
+    assert arguments["session_id"] == "@session_id:caller@"
+    matches = arguments["project_id"] == pilot_family.case_project_id(wire)
+    assert matches is scenario.endswith("matching")
 
 
 @pytest.mark.parametrize("name", list(CURSOR_ARGUMENTS))

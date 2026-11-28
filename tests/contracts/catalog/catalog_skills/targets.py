@@ -36,6 +36,7 @@ from gobby.mcp_proxy.tools.skills import create_skills_registry
 from gobby.servers.routes.skills import create_skills_router
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.skills import LocalSkillManager
+from tests.contracts.catalog.catalog_skills.consumer_targets import project_targets
 
 ID_NAMESPACE = uuid.UUID("9d4c2b1a-6e5f-4a3b-8c7d-0e1f2a3b4c5d")
 SEEDED_AT = "2026-01-01T00:00:00+00:00"
@@ -268,6 +269,4 @@ def mcp_targets(db: HubDatabase) -> dict[str, Callable[..., Any]]:
 
 def all_targets(db: HubDatabase) -> dict[str, Callable[..., Any]]:
     """Every target the family's cases name."""
-    from tests.contracts.catalog.catalog_skills.consumer_targets import project_targets
-
     return {**route_targets(db), **mcp_targets(db), **project_targets(db)}

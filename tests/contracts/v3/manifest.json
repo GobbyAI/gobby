@@ -1441,6 +1441,8 @@
     "catalog_skills_mcp_install_skill_soft_deleted_project_slot_reinstall.json",
     "catalog_skills_mcp_move_skill_to_project_soft_deleted_destination_slot.json",
     "catalog_skills_mcp_move_skill_to_installed_soft_deleted_destination_slot.json",
+    "catalog_skills_mcp_install_skill_caller_project_override_refused.json",
+    "catalog_skills_mcp_install_skill_caller_project_override_matching.json",
     "catalog_plans_mcp_list_tools_gobby_plans.json",
     "catalog_plans_mcp_create_plan_ok.json",
     "catalog_plans_mcp_create_plan_invalid_kind.json",

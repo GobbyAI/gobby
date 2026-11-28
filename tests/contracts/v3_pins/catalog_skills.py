@@ -344,4 +344,6 @@ CATALOG_SKILLS: tuple[str, ...] = (
     "catalog_skills_mcp_install_skill_soft_deleted_project_slot_reinstall.json",
     "catalog_skills_mcp_move_skill_to_project_soft_deleted_destination_slot.json",
     "catalog_skills_mcp_move_skill_to_installed_soft_deleted_destination_slot.json",
+    "catalog_skills_mcp_install_skill_caller_project_override_refused.json",
+    "catalog_skills_mcp_install_skill_caller_project_override_matching.json",
 )

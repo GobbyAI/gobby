@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_install_skill_caller_project_override_refused",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "group": "consumer_replay",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "install_skill",
+      "arguments": {
+        "source": "@checkout@/skills/synthetic-override-refused",
+        "project_scoped": true
+      },
+      "session_id": "@session_id:caller@",
+      "project_id": "974b6800-b99e-54f1-a218-93d854869dd6"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_install_skill_caller_project_override_refused.sql"
+    },
+    {
+      "file": {
+        "path": "skills/synthetic-override-refused/SKILL.md",
+        "text": "---\nname: synthetic-override-refused\ndescription: Synthetic caller override.\n---\n\nSynthetic override body.\n",
+        "mtime": "2026-01-01T00:00:00Z"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "content",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}
