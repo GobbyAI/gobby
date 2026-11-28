@@ -33,6 +33,7 @@ from gobby.runtime_grants.signed_request import (
 from gobby.runtime_grants.signing import sign_grant, signature_matches
 from gobby.utils import local_token
 from gobby.utils.break_glass import break_glass_path
+from tests.contracts.pilot_key_set import RunKey
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_seeds import EXECUTIONS_DIR, Principal
 
@@ -144,6 +145,9 @@ class RecipeContext:
     principals: Mapping[str, Principal] = field(default_factory=dict)
     project_id: str = ""
     owned: dict[str, str] = field(default_factory=dict, repr=False)
+    # Every family's issued token declarations and the run's key for each, by block name.
+    issued_tokens: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    issued_keys: Mapping[str, RunKey] = field(default_factory=dict, repr=False)
 
 
 def parse_credential(name: str) -> Credential:
