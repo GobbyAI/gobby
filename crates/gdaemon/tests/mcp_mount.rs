@@ -20,7 +20,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -196,24 +196,20 @@ impl AgentAuthority for EveryAgentLive {
     }
 }
 
-/// A Gobby home holding [`SIGNING_KEY`] as the capability signing key, written once and
-/// kept for the test process, because every door's state names it.
-fn signing_home() -> PathBuf {
-    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let home = tempfile::tempdir().expect("a temporary gobby home");
-        write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
-        home
-    })
-    .path()
-    .to_owned()
+/// A Gobby home holding [`SIGNING_KEY`] as the capability signing key. The test that makes
+/// it holds it for as long as its doors serve, and the directory is removed when it drops.
+fn signing_home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().expect("a temporary gobby home");
+    write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
+    home
 }
 
 /// The listener state every door starts from: a resolver for every key, and agent bearers
-/// verified with [`SIGNING_KEY`] against hub state under which every capability is live.
-fn base_state(backend: SocketAddr) -> FrontDoorState {
+/// verified with [`SIGNING_KEY`], read from `home`, against hub state under which every
+/// capability is live.
+fn base_state(backend: SocketAddr, home: &tempfile::TempDir) -> FrontDoorState {
     FrontDoorState::new(backend, BackendState::Down, auth(true))
-        .with_credential_home(signing_home())
+        .with_credential_home(home.path().to_owned())
         .with_agent_authority(Arc::new(EveryAgentLive))
 }
 
@@ -677,8 +673,21 @@ const UNPARSABLE: &str = include_str!(concat!(
 
 /// Python's recorded answer to `authorization` on a protected native route, as the front
 /// door makes it: the recorded status, content-type and body bytes with the CORS
-/// decoration. Python answers such a bearer alike on every protected route, so the native
-/// route's recording is the answer `/mcp` owes.
+/// decoration. The recording is of `GET /api/mcp/bridge/tool-timeouts`, and it is the
+/// answer `POST /mcp` owes, because Python refuses both before routing, by the same code:
+/// - `src/gobby/servers/app_factory.py:201` adds `AuthMiddleware` to the app, and
+///   `app_factory.py:217-218` (through `_register_mcp_http_route`, line 74) puts `/mcp` on
+///   that app's router, so the middleware runs before either route is reached;
+/// - `src/gobby/servers/middleware/auth.py:52-56` lists both `/api/` and `/mcp` as
+///   protected, and neither is a public path or prefix (lines 88-92);
+/// - neither is a signed-request route, so `auth.py:106-115` calls `authenticate`;
+/// - neither is a grant route, so `src/gobby/servers/auth_service.py:332-337` takes
+///   `_legacy_rejection`, where `auth_service.py:470-476` answers a bare `Bearer` with
+///   `missing_auth` and hands any other bearer to `_classify_agent_token`, whose first step
+///   (lines 659-661, `classify_agent_api_token`) reads only the token and the signing key,
+///   so `not-a-token` is `invalid_token` before the route is consulted;
+/// - `auth.py:183-194` then returns the 401 with the login guidance and the code, without
+///   calling the route.
 fn pythons_refusal(authorization: &str) -> Answer {
     let document: Value = serde_json::from_str(UNPARSABLE).expect("the recorded fixture");
     let row = document["rows"]
@@ -811,8 +820,9 @@ fn initialize() -> Value {
 #[tokio::test]
 async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
     let (backend, _seen) = stub_backend().await;
-    let state = base_state(backend);
-    let mut listener = base_state(backend);
+    let signing = signing_home();
+    let state = base_state(backend, &signing);
+    let mut listener = base_state(backend, &signing);
     listener.ws_listener = true;
     let upgrade = [("connection", "upgrade"), ("upgrade", "websocket")];
     let probes: Vec<(Probe, Option<RouteClaim>)> = vec![
@@ -914,6 +924,7 @@ async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
 #[tokio::test]
 async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_mount() {
     let (backend, seen) = stub_backend().await;
+    let signing = signing_home();
     let key = bearer_key();
     let agent = agent_bearer();
     let call = json_rpc(
@@ -1103,13 +1114,13 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
     let mut native_expected = Vec::new();
     for (label, configure, probe, refused_natively) in &rows {
         let without = send(
-            &door(Mount::Unmounted, configure(base_state(backend))),
+            &door(Mount::Unmounted, configure(base_state(backend, &signing))),
             &seen,
             probe,
         )
         .await;
         let with_default = send(
-            &door(Mount::Default, configure(base_state(backend))),
+            &door(Mount::Default, configure(base_state(backend, &signing))),
             &seen,
             probe,
         )
@@ -1128,7 +1139,7 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
             continue;
         }
         let (answer, received) = send(
-            &door(Mount::Native, configure(base_state(backend))),
+            &door(Mount::Native, configure(base_state(backend, &signing))),
             &seen,
             probe,
         )
@@ -1162,13 +1173,14 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
 #[tokio::test]
 async fn the_native_mount_relays_every_landed_mcp_case_as_the_fallback_does() {
     let (backend, seen) = stub_backend().await;
+    let signing = signing_home();
     let home = break_glass_home();
     let key = bearer_key();
     let class_b = class_b_cookie();
     let configure = |state: FrontDoorState| state.with_credential_home(home.path().to_owned());
-    let state = configure(base_state(backend));
-    let unmounted = door(Mount::Unmounted, configure(base_state(backend)));
-    let native = door(Mount::Native, configure(base_state(backend)));
+    let state = configure(base_state(backend, &signing));
+    let unmounted = door(Mount::Unmounted, configure(base_state(backend, &signing)));
+    let native = door(Mount::Native, configure(base_state(backend, &signing)));
     let native_table = table(Mount::Native, &state);
     let credentials: [(&str, Vec<(&str, &str)>); 3] = [
         ("api key", vec![("authorization", key.as_str())]),
@@ -1215,7 +1227,7 @@ async fn the_native_mount_relays_every_landed_mcp_case_as_the_fallback_does() {
     // The WebSocket listener door: an upgrade falls through to the splice and a plain
     // request gets the listener's 426, as without the mount.
     let listener = |mount| {
-        let mut state = configure(base_state(backend));
+        let mut state = configure(base_state(backend, &signing));
         state.ws_listener = true;
         door(mount, state)
     };
@@ -1334,11 +1346,12 @@ fn oversize_rows(credential: &[(&str, &str)]) -> Vec<(String, Probe)> {
 #[tokio::test]
 async fn the_native_mount_answers_413_above_4_mib_only_for_an_api_key() {
     let (backend, seen) = stub_backend().await;
+    let signing = signing_home();
     let home = break_glass_home();
     let key = bearer_key();
     let configure = |state: FrontDoorState| state.with_credential_home(home.path().to_owned());
-    let unmounted = door(Mount::Unmounted, configure(base_state(backend)));
-    let native = door(Mount::Native, configure(base_state(backend)));
+    let unmounted = door(Mount::Unmounted, configure(base_state(backend, &signing)));
+    let native = door(Mount::Native, configure(base_state(backend, &signing)));
     let api = [("authorization", key.as_str())];
     let oversize = padded_call(BODY_CAP + 1);
     let mut refused: Vec<(String, Probe)> = oversize_rows(&api);
@@ -1407,7 +1420,8 @@ async fn the_native_mount_answers_413_above_4_mib_only_for_an_api_key() {
 #[tokio::test]
 async fn an_agent_bearer_on_the_native_mount_gets_pythons_route_not_permitted_refusal() {
     let (backend, seen) = stub_backend().await;
-    let native = door(Mount::Native, base_state(backend));
+    let signing = signing_home();
+    let native = door(Mount::Native, base_state(backend, &signing));
     let agent = agent_bearer();
     let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "probe", "arguments": {}}});
     let probe = Probe::new(
@@ -1542,10 +1556,11 @@ fn python_preflight_headers(case: &Value) -> Vec<(String, String)> {
 #[tokio::test]
 async fn a_preflight_on_mcp_gets_pythons_recorded_answer_on_the_native_mount() {
     let (backend, seen) = stub_backend().await;
+    let signing = signing_home();
     let key = bearer_key();
-    let unmounted = door(Mount::Unmounted, base_state(backend));
-    let default = door(Mount::Default, base_state(backend));
-    let native = door(Mount::Native, base_state(backend));
+    let unmounted = door(Mount::Unmounted, base_state(backend, &signing));
+    let default = door(Mount::Default, base_state(backend, &signing));
+    let native = door(Mount::Native, base_state(backend, &signing));
     let cases = recorded_preflights();
     let mut observed = Vec::new();
     let mut expected = Vec::new();
@@ -1657,9 +1672,10 @@ fn a_class_a_cookie_gets_413_above_4_mib_and_relays_every_case_below_it() {
         .expect("a run database pool");
         let verifier = Arc::new(SessionCookieVerifier::new(Arc::new(pool)));
         let (backend, seen) = stub_backend().await;
+        let signing = signing_home();
         let configure = |state: FrontDoorState| state.with_session_cookies(Arc::clone(&verifier));
-        let unmounted = door(Mount::Unmounted, configure(base_state(backend)));
-        let native = door(Mount::Native, configure(base_state(backend)));
+        let unmounted = door(Mount::Unmounted, configure(base_state(backend, &signing)));
+        let native = door(Mount::Native, configure(base_state(backend, &signing)));
         let cookie = format!("gobby_session={token}");
         let pairs = [("cookie", cookie.as_str())];
         let mut observed = Vec::new();

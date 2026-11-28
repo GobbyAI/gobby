@@ -15,15 +15,17 @@
 //! - a port wildcard (`host:*`) admits only a port of digits, where the SDK admits any
 //!   `host:` prefix;
 //! - the body is parsed by serde_json, which refuses a few texts the SDK's parser accepts
-//!   (`NaN` and `Infinity` tokens, nesting past its depth limit), and reads an integer
-//!   beyond 64 bits as a float, so such an id is not a request id here;
-//! - for the same reason an error code that is a whole float at or above 2^64, or at or
-//!   below -2^63, reads as an integer, where the SDK refuses one written as a float, so the
-//!   message reads as a response, which is never served natively.
+//!   (`NaN` and `Infinity` tokens, nesting past its depth limit, an integer too large for a
+//!   float), and reads an integer beyond 64 bits as a float, so such an id is not a request
+//!   id here. An error code beyond 64 bits is told apart by its own text instead: written
+//!   as an integer it reads, and written as a float it does not, as the SDK reads both.
 //!
 //! Nothing here logs: a refused Host or Origin value is never written anywhere.
 
+use std::collections::BTreeMap;
+
 use axum::http::{HeaderMap, Method};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use super::session::SESSION_HEADER;
@@ -429,11 +431,10 @@ const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
 /// The SDK's lax integer reading of a value, or `None` when it refuses the value.
 ///
 /// A boolean reads as 0 or 1. A float reads when it is whole and strictly inside the signed
-/// 64-bit range. serde_json holds a JSON integer beyond 64 bits as a float too, and the SDK
-/// reads that integer, so a whole float at or above 2^64, or at or below -2^63, reads as an
-/// integer beyond them. No JSON integer becomes a float from 2^63 up to 2^64, so a float
-/// there was written as one, and the SDK refuses it. A string reads as [`lax_integer_text`]
-/// reads it.
+/// 64-bit range; the SDK refuses any other float. serde_json holds a JSON integer beyond
+/// 64 bits as a float too, which the SDK reads, so a float outside the range is refused
+/// here and only its text can tell whether it was written as an integer
+/// ([`code_written_as_integer`]). A string reads as [`lax_integer_text`] reads it.
 fn lax_integer(value: &Value) -> Option<LaxInteger> {
     match value {
         Value::Bool(flag) => Some(LaxInteger::Fits(i64::from(*flag))),
@@ -445,16 +446,9 @@ fn lax_integer(value: &Value) -> Option<LaxInteger> {
                 return Some(LaxInteger::Beyond);
             }
             let float = number.as_f64()?;
-            if !float.is_finite() || float.fract() != 0.0 {
-                None
-            } else if float > -TWO_POW_63 && float < TWO_POW_63 {
-                // Whole and strictly inside the signed 64-bit range, so the cast is exact.
-                Some(LaxInteger::Fits(float as i64))
-            } else if float <= -TWO_POW_63 || float >= 2.0 * TWO_POW_63 {
-                Some(LaxInteger::Beyond)
-            } else {
-                None
-            }
+            // Whole and strictly inside the signed 64-bit range, so the cast is exact.
+            (float.fract() == 0.0 && float > -TWO_POW_63 && float < TWO_POW_63)
+                .then_some(LaxInteger::Fits(float as i64))
         }
         Value::String(text) => lax_integer_text(text),
         _ => None,
@@ -511,19 +505,37 @@ fn lax_integer_text(text: &str) -> Option<LaxInteger> {
     Some(signed.parse().map_or(LaxInteger::Beyond, LaxInteger::Fits))
 }
 
-/// The SDK's error member: an object with an integer code and a string message.
-fn error_member(value: Option<&Value>) -> bool {
+/// Whether the body's `error.code` is written as a JSON integer, read from the code's own
+/// text: serde_json holds an integer beyond 64 bits as a float, as it holds a float literal.
+/// Members are read as serde_json reads them into a [`Value`], so a repeated name keeps its
+/// last value.
+fn code_written_as_integer(body: &[u8]) -> bool {
+    let member = |text: &[u8], name: &str| {
+        serde_json::from_slice::<BTreeMap<String, &RawValue>>(text)
+            .ok()
+            .and_then(|members| members.get(name).map(|raw| raw.get().to_owned()))
+    };
+    member(body, "error")
+        .and_then(|error| member(error.as_bytes(), "code"))
+        .is_some_and(|code| !code.contains(['.', 'e', 'E']))
+}
+
+/// The SDK's error member: an object with an integer code and a string message. A code
+/// serde_json holds only as a float reads when `body` writes it as an integer.
+fn error_member(value: Option<&Value>, body: &[u8]) -> bool {
     let Some(Value::Object(error)) = value else {
         return false;
     };
-    error.get("code").and_then(lax_integer).is_some()
-        && error.get("message").is_some_and(Value::is_string)
+    let code = error.get("code").is_some_and(|code| {
+        lax_integer(code).is_some() || (code.is_f64() && code_written_as_integer(body))
+    });
+    code && error.get("message").is_some_and(Value::is_string)
 }
 
 /// The SDK's reading of one JSON-RPC message. When the body fits more than one shape the
 /// SDK takes the one that sets the most fields, counting an error member's own fields, so
 /// a valid error wins over a request, and a request over a result or a notification.
-fn classify(value: &Value) -> Option<Message> {
+fn classify(value: &Value, body: &[u8]) -> Option<Message> {
     let Value::Object(map) = value else {
         return None;
     };
@@ -536,7 +548,7 @@ fn classify(value: &Value) -> Option<Message> {
         map.get("params"),
         None | Some(Value::Null) | Some(Value::Object(_))
     );
-    if id.is_some_and(|id| id.is_null() || request_id(id)) && error_member(map.get("error")) {
+    if id.is_some_and(|id| id.is_null() || request_id(id)) && error_member(map.get("error"), body) {
         return Some(Message::Response);
     }
     if let (Some(id), Some(method)) = (id, method)
@@ -565,7 +577,7 @@ fn classify(value: &Value) -> Option<Message> {
 pub fn message(body: &[u8]) -> Result<Message, SdkAnswer> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|error| rpc_answer(400, PARSE_ERROR, format!("Parse error: {error}")))?;
-    classify(&value).ok_or_else(|| {
+    classify(&value, body).ok_or_else(|| {
         rpc_answer(
             400,
             INVALID_PARAMS,

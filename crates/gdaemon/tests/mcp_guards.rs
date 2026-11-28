@@ -679,7 +679,9 @@ fn the_body_is_one_json_rpc_message_or_the_sdk_refusal() {
 
 /// Bodies that fit more than one JSON-RPC shape, or fit one only loosely, read as the SDK's
 /// own message adapter reads them: a valid error member wins over a request, an id that is
-/// not an integer or a string leaves a notification, and an error code is a lax integer.
+/// not an integer or a string leaves a notification, and an error code is a lax integer. A
+/// code beyond the signed 64-bit range reads when it is written as an integer and not when it
+/// is written as a float, whatever float the parser holds for either.
 #[test]
 fn a_body_fitting_several_shapes_reads_as_the_sdk_reads_it() {
     let request = |id: Value| {
@@ -839,6 +841,31 @@ fn a_body_fitting_several_shapes_reads_as_the_sdk_reads_it() {
             r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"½","message":"m"}}"#,
             request(json!(1)),
         ),
+        (
+            "a request with a float code of 2^64",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":18446744073709551616.0,"message":"m"}}"#,
+            request(json!(1)),
+        ),
+        (
+            "a request with a float code one below -2^63",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":-9223372036854775809.0,"message":"m"}}"#,
+            request(json!(1)),
+        ),
+        (
+            "a request with an exponent code of 1e20",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":1e20,"message":"m"}}"#,
+            request(json!(1)),
+        ),
+        (
+            "a request with an integer code of 10^20",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":100000000000000000000,"message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a request with an integer code one below -2^63",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":-9223372036854775809,"message":"m"}}"#,
+            Ok(Message::Response),
+        ),
     ];
     let (observed, expected) = table(rows, |body| message(body.as_bytes()).map_err(fixed));
     assert_eq!(observed, expected);
@@ -849,7 +876,8 @@ fn a_body_fitting_several_shapes_reads_as_the_sdk_reads_it() {
 /// and as the request when it is not. Underscores may run freely inside leading zeros and
 /// stand alone elsewhere, a fraction is one or more zeros, digits are ASCII, a numeric
 /// string holds at most 4300 digits after its leading zeros counting a minus sign, and a
-/// float code reads only when it is whole and inside the signed 64-bit range.
+/// code written as a float reads only when it is whole and strictly inside the signed 64-bit
+/// range, while one written as an integer reads at any size.
 #[test]
 fn an_error_code_reads_as_the_sdks_lax_integer_reads_it() {
     let text = |code: &str| Value::String(code.to_owned()).to_string();
@@ -983,6 +1011,12 @@ fn an_error_code_reads_as_the_sdks_lax_integer_reads_it() {
             "9223372036854775808.0".to_owned(),
             not_integer.clone(),
         ),
+        (
+            "a float of -2^63",
+            "-9223372036854775808.0".to_owned(),
+            not_integer.clone(),
+        ),
+        ("a float of 1e300", "1e300".to_owned(), not_integer.clone()),
     ];
     let (observed, expected) = table(rows, |code| {
         let body = format!(
