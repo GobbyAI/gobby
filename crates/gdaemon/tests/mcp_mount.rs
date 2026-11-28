@@ -660,9 +660,11 @@ fn too_large() -> Answer {
     front_door_answer(413, None, TOO_LARGE)
 }
 
-/// Python's 401 for a protected path with no credential.
-fn missing_auth() -> Answer {
-    let body = json!({"error": LOGIN_GUIDANCE, "code": "missing_auth"}).to_string();
+/// Python's 401 with the login guidance and `code` for a protected path: `missing_auth`
+/// with no credential, `invalid_token` for a bearer that is neither an agent token nor an
+/// API key.
+fn login_refusal(code: &str) -> Answer {
+    let body = json!({"error": LOGIN_GUIDANCE, "code": code}).to_string();
     front_door_answer(401, Some("application/json"), &body)
 }
 
@@ -876,9 +878,10 @@ async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
 
 /// The compiled default answers every dormancy row exactly as a front door built without
 /// the gateway, and Python receives the same bytes. On the native mount the same rows relay
-/// identically, every upgrade included, except that a request with no credential, or a
-/// refused one, on a claimed path that is not an upgrade gets the front door's own 401 and
-/// never reaches Python. The native preflight is pinned by its own test.
+/// identically, every upgrade included, except that a request with no credential, or with a
+/// bearer that is neither an agent token nor an API key, on a claimed path that is not an
+/// upgrade gets the front door's own 401 with Python's code and never reaches Python. The
+/// native preflight is pinned by its own test.
 #[tokio::test]
 async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_mount() {
     let (backend, seen) = stub_backend().await;
@@ -895,9 +898,9 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
         ("authorization", key.as_str()),
     ];
     let cancel_body = json_rpc(&json!({"call_id": "fixture-call"}));
-    // Each row: a label, the listener state, the request, and whether the native mount's
-    // answer is the front door's own 401 rather than the relayed one.
-    let rows: Vec<(&str, Configure, Probe, bool)> = vec![
+    // Each row: a label, the listener state, the request, and the code of the front door's
+    // own 401 when the native mount refuses the request rather than relaying it.
+    let rows: Vec<(&str, Configure, Probe, Option<&str>)> = vec![
         (
             "preflight with origin",
             keep,
@@ -910,7 +913,7 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
                 ],
                 Payload::Empty,
             ),
-            false,
+            None,
         ),
         (
             "malformed api key",
@@ -921,61 +924,56 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
                 &rpc_headers(&[("authorization", "Bearer not-a-key")]),
                 call.clone(),
             ),
-            false,
+            Some("invalid_token"),
         ),
         (
             "well-formed api key the resolver refuses",
             refusing_resolver,
             Probe::new(Method::POST, "/mcp", &api, call.clone()),
-            false,
+            None,
         ),
         (
             "no key resolver",
             no_resolver,
             Probe::new(Method::POST, "/mcp", &api, call.clone()),
-            false,
+            None,
         ),
         (
             "backend unavailable",
             unreachable_backend,
             Probe::new(Method::POST, "/mcp", &api, call.clone()),
-            false,
+            None,
         ),
         (
             "refused backend",
             refused_backend,
             Probe::new(Method::POST, "/mcp", &api, call.clone()),
-            false,
+            None,
         ),
         (
             "standby",
             standby,
             Probe::new(Method::POST, "/mcp", &api, call.clone()),
-            false,
+            None,
         ),
         (
             "sse stream",
             keep,
             Probe::new(Method::GET, "/mcp", &sse, Payload::Empty),
-            false,
+            None,
         ),
-        (
-            "upgrade with no credential",
-            keep,
-            upgrade_probe(&[]),
-            false,
-        ),
+        ("upgrade with no credential", keep, upgrade_probe(&[]), None),
         (
             "upgrade with a malformed api key",
             keep,
             upgrade_probe(&[("authorization", "Bearer not-a-key")]),
-            false,
+            None,
         ),
         (
             "upgrade with an api key the resolver refuses",
             refusing_resolver,
             upgrade_probe(&[("authorization", key.as_str())]),
-            false,
+            None,
         ),
         (
             "agent bearer",
@@ -986,49 +984,49 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
                 &rpc_headers(&[("authorization", agent.as_str())]),
                 call.clone(),
             ),
-            false,
+            None,
         ),
         (
             "no credential",
             keep,
             Probe::new(Method::POST, "/mcp", &rpc_headers(&[]), call.clone()),
-            true,
+            Some("missing_auth"),
         ),
         (
             "/mcp",
             keep,
             Probe::new(Method::POST, "/mcp", &api, call.clone()),
-            false,
+            None,
         ),
         (
             "/mcp?x=1",
             keep,
             Probe::new(Method::POST, "/mcp?x=1", &api, call.clone()),
-            false,
+            None,
         ),
         (
             "/mcp/",
             keep,
             Probe::new(Method::POST, "/mcp/", &api, call.clone()),
-            false,
+            None,
         ),
         (
             "/mcp/x",
             keep,
             Probe::new(Method::POST, "/mcp/x", &api, call.clone()),
-            false,
+            None,
         ),
         (
             "/%6Dcp",
             keep,
             Probe::new(Method::POST, "/%6Dcp", &api, call.clone()),
-            false,
+            None,
         ),
         (
             "cancel with an api key",
             keep,
             Probe::new(Method::POST, CANCEL, &api, cancel_body.clone()),
-            false,
+            None,
         ),
         (
             "cancel with an agent bearer",
@@ -1039,13 +1037,13 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
                 &rpc_headers(&[("authorization", agent.as_str())]),
                 cancel_body.clone(),
             ),
-            false,
+            None,
         ),
         (
             "cancel with no credential",
             keep,
             Probe::new(Method::POST, CANCEL, &rpc_headers(&[]), cancel_body),
-            true,
+            Some("missing_auth"),
         ),
     ];
     let mut dormant = Vec::new();
@@ -1084,9 +1082,9 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
             probe,
         )
         .await;
-        if *refused_natively {
+        if let Some(code) = refused_natively {
             native.push((label.to_string(), (answer.literal(), received)));
-            native_expected.push((label.to_string(), (missing_auth(), Vec::new())));
+            native_expected.push((label.to_string(), (login_refusal(code), Vec::new())));
         } else {
             native.push((label.to_string(), (answer, received)));
             native_expected.push((label.to_string(), without));
