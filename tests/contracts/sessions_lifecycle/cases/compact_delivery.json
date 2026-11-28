@@ -171,12 +171,27 @@
             "method": "send_key",
             "pane": "synthetic-pane",
             "keys": [
-              "ctrl_u",
-              "ctrl_k",
-              "backspace",
-              "delete"
+              "insert"
             ],
-            "repeat": 8
+            "repeat": 1
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "delete",
+              "ctrl_k"
+            ],
+            "repeat": 128
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "backspace",
+              "ctrl_u"
+            ],
+            "repeat": 128
           },
           {
             "method": "type_text",
@@ -481,12 +496,27 @@
             "method": "send_key",
             "pane": "synthetic-pane",
             "keys": [
-              "ctrl_u",
-              "ctrl_k",
-              "backspace",
-              "delete"
+              "insert"
             ],
-            "repeat": 8
+            "repeat": 1
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "delete",
+              "ctrl_k"
+            ],
+            "repeat": 128
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "backspace",
+              "ctrl_u"
+            ],
+            "repeat": 128
           },
           {
             "method": "type_text",
@@ -651,7 +681,8 @@
             "method": "send_key",
             "pane": "synthetic-pane",
             "keys": [
-              "escape"
+              "escape",
+              "insert"
             ],
             "repeat": 1
           },
@@ -659,12 +690,19 @@
             "method": "send_key",
             "pane": "synthetic-pane",
             "keys": [
-              "ctrl_u",
-              "ctrl_k",
-              "backspace",
-              "delete"
+              "delete",
+              "ctrl_k"
             ],
-            "repeat": 8
+            "repeat": 128
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "backspace",
+              "ctrl_u"
+            ],
+            "repeat": 128
           },
           {
             "method": "type_text",
@@ -797,12 +835,27 @@
             "method": "send_key",
             "pane": "synthetic-pane",
             "keys": [
-              "ctrl_u",
-              "ctrl_k",
-              "backspace",
-              "delete"
+              "insert"
             ],
-            "repeat": 8
+            "repeat": 1
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "delete",
+              "ctrl_k"
+            ],
+            "repeat": 128
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "backspace",
+              "ctrl_u"
+            ],
+            "repeat": 128
           },
           {
             "method": "type_text",
@@ -914,7 +967,7 @@
             "method": "send_key",
             "pane": "synthetic-pane",
             "keys": [
-              "ctrl_u"
+              "insert"
             ],
             "repeat": 1
           }
@@ -932,7 +985,7 @@
                 "delivery_pending": false,
                 "delivery_state": "failed_not_deliverable",
                 "error_code": "composer_not_clean",
-                "reason": "composer could not be cleared before /compact: native key write failed (none): ctrl_u",
+                "reason": "composer could not be cleared before /compact: native key write failed (none): insert",
                 "recovery_guidance": "Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it.",
                 "retry_guidance": "Terminal handoff delivery failed after set_handoff returned. Retry gobby-sessions:set_handoff after clearing any held provider command; recover the payload first if needed."
               },
@@ -954,7 +1007,7 @@
           {
             "to_session": "@synthetic-seat@",
             "message_type": "handoff_continuation",
-            "content": "Gobby handoff delivery failed: composer could not be cleared before /compact: native key write failed (none): ctrl_u. Terminal handoff delivery failed after set_handoff returned. Retry gobby-sessions:set_handoff after clearing any held provider command; recover the payload first if needed. Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it."
+            "content": "Gobby handoff delivery failed: composer could not be cleared before /compact: native key write failed (none): insert. Terminal handoff delivery failed after set_handoff returned. Retry gobby-sessions:set_handoff after clearing any held provider command; recover the payload first if needed. Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it."
           }
         ]
       }
@@ -1020,7 +1073,7 @@
             "method": "send_key",
             "pane": "synthetic-pane",
             "keys": [
-              "ctrl_u"
+              "insert"
             ],
             "repeat": 1
           }
@@ -1038,7 +1091,7 @@
                 "delivery_pending": false,
                 "delivery_state": "failed_not_deliverable",
                 "error_code": "handoff_delivery_abandoned",
-                "reason": "composer could not be cleared before /compact: native key write failed (none): ctrl_u",
+                "reason": "composer could not be cleared before /compact: native key write failed (none): insert",
                 "recovery_guidance": "Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it.",
                 "retry_guidance": "Terminal handoff delivery failed twice in a row; delivery is abandoned for this session. Do not call set_handoff again. Continue the task with the remaining context and keep tool results small."
               },
@@ -1061,7 +1114,7 @@
           {
             "to_session": "@synthetic-seat@",
             "message_type": "handoff_continuation",
-            "content": "Gobby handoff delivery failed: composer could not be cleared before /compact: native key write failed (none): ctrl_u. Terminal handoff delivery failed twice in a row; delivery is abandoned for this session. Do not call set_handoff again. Continue the task with the remaining context and keep tool results small. Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it."
+            "content": "Gobby handoff delivery failed: composer could not be cleared before /compact: native key write failed (none): insert. Terminal handoff delivery failed twice in a row; delivery is abandoned for this session. Do not call set_handoff again. Continue the task with the remaining context and keep tool results small. Authored content is available through gobby-sessions:get_handoff(failed_attempt_id='@hex:1@'); this explicit read does not deliver it."
           }
         ]
       }
@@ -1127,12 +1180,27 @@
             "method": "send_key",
             "pane": "synthetic-pane",
             "keys": [
-              "ctrl_u",
-              "ctrl_k",
-              "backspace",
-              "delete"
+              "insert"
             ],
-            "repeat": 8
+            "repeat": 1
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "delete",
+              "ctrl_k"
+            ],
+            "repeat": 128
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "backspace",
+              "ctrl_u"
+            ],
+            "repeat": 128
           },
           {
             "method": "type_text",
@@ -1266,12 +1334,27 @@
             "method": "send_key",
             "pane": "synthetic-pane",
             "keys": [
-              "ctrl_u",
-              "ctrl_k",
-              "backspace",
-              "delete"
+              "insert"
             ],
-            "repeat": 8
+            "repeat": 1
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "delete",
+              "ctrl_k"
+            ],
+            "repeat": 128
+          },
+          {
+            "method": "send_key",
+            "pane": "synthetic-pane",
+            "keys": [
+              "backspace",
+              "ctrl_u"
+            ],
+            "repeat": 128
           },
           {
             "method": "type_text",
