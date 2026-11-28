@@ -91,7 +91,7 @@ MERGE_OUTCOMES = {
         "refresh_empty_pending",
         "different_active_pending",
         "target_checked_out_as_source",
-        "no_ff_creates_merge_commit",
+        "no_ff_bypasses_reuse",
         "local_target_ref",
         "explicit_origin_target_ref",
         "refresh_stale_resolved",
@@ -110,7 +110,7 @@ MERGE_OUTCOMES = {
         "unknown_conflict",
         "invalid_conflict_id",
         "ai_resolves_current_hunks",
-        "llm_unavailable",
+        "llm_resolution_exception",
         "llm_empty_response",
         "llm_hunk_count_mismatch",
         "manual_markers_refused",
@@ -149,6 +149,11 @@ MERGE_OUTCOMES = {
         "unscoped_test",
         "filters_environment",
         "binary_missing",
+        "final_dirty_tree",
+        "env_wrapper_without_assignment",
+        "unknown_worktree",
+        "pathless_worktree",
+        "ambiguous_worktree",
     ),
     "probe_branch_protection": (
         "missing_path",
@@ -160,10 +165,11 @@ MERGE_OUTCOMES = {
         "path_missing_on_disk",
     ),
     "predict_conflicts": (
-        "conflicting_pair",
+        "clean_pair",
         "empty_worktree_ids",
         "unknown_worktree",
         "ambiguous_worktree",
+        "no_branch",
         "merge_tree_failed",
     ),
     "cherry_pick_into_worktree": (
@@ -205,6 +211,45 @@ EXPECTED_MERGE = tuple(
     for tool, outcomes in MERGE_OUTCOMES.items()
     for outcome in outcomes
 )
+
+
+EXPECTED_MERGE_GAPS = (
+    ("merge_start", "parallel_start"),
+    ("merge_start", "storage_error"),
+    ("merge_resolve", "llm_service_unavailable"),
+    ("merge_resolve", "parallel_resolve"),
+    ("merge_resolve", "resolver_error"),
+    ("merge_apply", "head_lookup_after_commit_failed"),
+    ("merge_apply", "malformed_conflict_never_reports_git_auto"),
+    ("merge_abort", "git_abort_failed"),
+    ("analyze_merge_landscape", "worktree_manager_missing"),
+    ("analyze_merge_landscape", "git_manager_missing"),
+    ("predict_conflicts", "worktree_manager_missing"),
+    ("predict_conflicts", "git_manager_missing"),
+    ("cherry_pick_into_worktree", "worktree_manager_missing"),
+    ("cherry_pick_into_worktree", "git_manager_missing"),
+    ("merge_subset", "worktree_manager_missing"),
+    ("merge_subset", "git_manager_missing"),
+    ("merge_subset", "git_add_failed"),
+    ("inspect_merge_state", "worktree_manager_missing"),
+    ("inspect_merge_state", "git_manager_missing"),
+    ("verify_in_worktree", "worktree_manager_missing"),
+    ("verify_in_worktree", "git_manager_missing"),
+    ("verify_in_worktree", "status_failed_after_verification"),
+    ("verify_in_worktree", "command_timeout"),
+)
+
+
+@pytest.mark.parametrize(("tool", "outcome"), EXPECTED_MERGE_GAPS)
+def test_merge_gap_has_in_process_evidence(tool: str, outcome: str) -> None:
+    name = merge_case_name(tool, outcome)
+    rows = pilot_policy.load_family_policies()[FAMILY]["cannot_record"]
+    matches = [row for row in rows if row["item"] == name]
+    assert len(matches) == 1, f"{name} needs one cannot_record row"
+    row = matches[0]
+    assert row["reason"]
+    assert row["evidence"].startswith("catalog_src_inproc_")
+    assert row["owner"] == "Rust SRC chunk"
 
 
 @pytest.mark.parametrize(("name", "tool"), EXPECTED_MERGE)
