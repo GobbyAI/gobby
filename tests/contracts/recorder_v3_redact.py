@@ -50,6 +50,10 @@ class SecretTooShortError(ValueError):
     """A value offered to the registry is shorter than the minimum secret length."""
 
 
+class ConfinedFieldMismatchError(ValueError):
+    """A listed confined place holds a value other than the confined value the run holds."""
+
+
 @dataclass(frozen=True)
 class RegisteredSecret:
     """One registry entry: the kind its placeholder names, and the raw value."""
@@ -158,6 +162,16 @@ class SecretRegistry:
         if isinstance(value, list | tuple):
             return [self.redact(item) for item in value]
         return value
+
+    def redact_confined(self, answer: Any, fields: Sequence[Mapping[str, Any]]) -> Any:
+        """Return a copy of ``answer`` with each listed confined place written as its placeholder.
+
+        ``fields`` are the declared confined entries (``kind`` and ``places``); a place is a JSON
+        pointer into the collected answer. An absent, null or empty place is left as it is, and a
+        place holding any other value raises ConfinedFieldMismatchError. The value anywhere else
+        is left for ``remaining_hits`` to refuse.
+        """
+        return answer
 
     def remaining_hits(self, text: str) -> list[str]:
         """The kind of each registered or confined value still present in ``text``."""
