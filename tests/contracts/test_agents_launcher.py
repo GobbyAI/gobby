@@ -1,7 +1,7 @@
 """The fake CLI launcher and its no-subprocess guard.
 
-Every launch entry point is first replaced by a recording tripwire, so no test here can
-start a real process whatever state the guard is in.
+Every launch and signal entry point is first replaced by a recording tripwire, so no test
+here can start or signal a real process whatever state the guard is in.
 """
 
 from __future__ import annotations
@@ -61,6 +61,9 @@ LAUNCH_CALLS = (
     "gobby.utils.spawn.create_subprocess_exec",
     "gobby.utils.spawn.create_session_exec",
 )
+# The signal entry points: a case that reached one would signal a real process id.
+SIGNAL_CALLS = ("os.kill", "os.killpg")
+TRIPPED_CALLS = (*LAUNCH_CALLS, *SIGNAL_CALLS)
 
 
 def _split(name: str) -> tuple[Any, str]:
@@ -78,9 +81,9 @@ class Tripwires:
 
 @pytest.fixture(autouse=True)
 def tripwires(monkeypatch: pytest.MonkeyPatch) -> Tripwires:
-    """Replace every launch entry point with a stub that records it was reached."""
+    """Replace every launch and signal entry point with a stub that records it was reached."""
     wires = Tripwires()
-    for name in LAUNCH_CALLS:
+    for name in TRIPPED_CALLS:
         module, attribute = _split(name)
 
         def tripwire(*_args: object, _name: str = name, **_kwargs: object) -> None:
@@ -106,13 +109,13 @@ def _spawn_request(**overrides: Any) -> SpawnRequest:
     return SpawnRequest(**values)
 
 
-def test_guarded_calls_name_every_launch_entry_point() -> None:
-    missing = sorted(set(LAUNCH_CALLS) - set(GUARDED_CALLS))
+def test_guarded_calls_name_every_launch_and_signal_entry_point() -> None:
+    missing = sorted(set(TRIPPED_CALLS) - set(GUARDED_CALLS))
 
-    assert missing == [], "the guard covers every process-launch entry point"
+    assert missing == [], "the guard covers every process-launch and signal entry point"
 
 
-@pytest.mark.parametrize("name", LAUNCH_CALLS)
+@pytest.mark.parametrize("name", TRIPPED_CALLS)
 def test_guard_refuses_each_launch_and_restores_it(name: str, tripwires: Tripwires) -> None:
     module, attribute = _split(name)
 
