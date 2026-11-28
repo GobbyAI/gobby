@@ -424,9 +424,33 @@ keeps the Telegram channel in webhook mode, so it never polls. Record it with
   gives the daemon the raw public key in hex under that secret, and signs `{timestamp}{body}` as
   the request leaves. Both declarations share the webhook route, so every webhook request carries
   both signatures; each adapter reads only its own headers.
-- Owed to a later commit, with no case and no cannot-record row: the decision-answer claim and
-  block (a decision click carries a callback token the daemon mints) and the
-  `send_proactive_message` success (it needs a signed Teams inbound).
+- `comms_ext_decision_answer_block` and `comms_ext_decision_answer_claim` record the two ends of
+  a Telegram decision answer's delivery. Each seeds a session with source `comms` (only a comms
+  asker's answer is delivered by the responder) and its Telegram identity, then has that session
+  send a decision through the `send_message` tool with an inline keyboard. The seed's
+  `capture_edge` binds the callback token the daemon put in the `sendMessage` body to
+  `@decision_token@`, and the case clicks it with a `callback_query` webhook on the keyboard's
+  message (the edge answers every `sendMessage` with message id 5001). The startup Telegram
+  channel's webhook secret points at `corpus_telegram_webhook_secret` (startup sql
+  `seeds/comms_ext_telegram_webhook_secret.sql`), and `family_policy/comms_ext.json` declares the
+  `X-Telegram-Bot-Api-Secret-Token` static token on the webhook route, so every webhook request
+  now carries all three signatures. Block runs on the startup config, whose responder is off:
+  the answer ends `blocked`, its mailbox row is closed, and the decision shows the status. Claim
+  turns the responder on for the synthetic persona `synthetic-comms-responder` with the `claude`
+  provider: the answer is claimed (an epoch, masked) and its agent turn runs through the fake
+  `claude` of `agents/comms_ext_claude.json`, so the family startup also sets `fake_agents` and
+  turns `web_chat_sandbox.enabled` off. The turn returns no text, because a second
+  `sendMessage` to the same chat would get id 5001 again and fail the stored message's unique
+  platform id; the reply delivery is therefore not recorded. The claim case waits for the
+  turn's end through the `llm_edge` capture's settle predicate
+  (`seeds/comms_ext_decision_answer_claim_settled.sql`) with an empty script; the family is
+  never pointed at that edge, so its recorded `[]` proves nothing about model calls. The claim
+  case keeps no provider-edge capture, because the turn's typing action races the webhook's own
+  callback answer. Every Telegram edge path carries the run's bot token, so block masks those
+  paths (each call's recorded text still tells them apart), and both cases mask the mailbox
+  row's content, which embeds the decision's random row id.
+- Owed to a later commit, with no case and no cannot-record row: the `send_proactive_message`
+  success (it needs a signed Teams inbound).
 - The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
   `../comms/retention_vectors.json`, not as cases.
 

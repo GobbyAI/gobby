@@ -1606,6 +1606,8 @@
     "comms_ext_webhook_message_redelivered.json",
     "comms_ext_pipeline_compose_report.json",
     "comms_ext_webhook_interaction_ping.json",
+    "comms_ext_decision_answer_block.json",
+    "comms_ext_decision_answer_claim.json",
     "chat_history_get_full.json",
     "chat_history_get_page.json",
     "chat_history_get_out_of_range.json",
@@ -1916,7 +1918,8 @@
       }
     },
     "comms_ext": {
-      "config": {"communications.enabled": true, "communications.webhook_base_url": "https://corpus-webhooks.test"},
+      "config": {"communications.enabled": true, "communications.webhook_base_url": "https://corpus-webhooks.test", "web_chat_sandbox.enabled": false},
+      "fake_agents": {"claude": "agents/comms_ext_claude.json"},
       "channels": [
         {
           "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
@@ -1944,13 +1947,14 @@
           "config": {"bot_token": "$secret:corpus_discord_bot_token", "enable_gateway": false}
         }
       ],
-      "secrets": ["corpus_slack_bot_token", "corpus_slack_signing_secret", "corpus_telegram_bot_token", "corpus_discord_bot_token", "corpus_discord_public_key"],
-      "sql": ["comms_ext_discord_public_key.sql"],
+      "secrets": ["corpus_slack_bot_token", "corpus_slack_signing_secret", "corpus_telegram_bot_token", "corpus_discord_bot_token", "corpus_discord_public_key", "corpus_telegram_webhook_secret"],
+      "sql": ["comms_ext_discord_public_key.sql", "comms_ext_telegram_webhook_secret.sql"],
       "definitions": {
         "agents": [
           {"name": "synthetic-comms-seat", "definition": {"name": "synthetic-comms-seat", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}},
           {"name": "synthetic-comms-admin", "definition": {"name": "synthetic-comms-admin", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "communications_admin": true}},
-          {"name": "synthetic-comms-operator", "definition": {"name": "synthetic-comms-operator", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "operator_messaging": true, "capabilities": ["auto_attach_operator_conversations"]}}
+          {"name": "synthetic-comms-operator", "definition": {"name": "synthetic-comms-operator", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "operator_messaging": true, "capabilities": ["auto_attach_operator_conversations"]}},
+          {"name": "synthetic-comms-responder", "definition": {"name": "synthetic-comms-responder", "surfaces": ["persona"], "prompts": {"persona": "Synthetic responder."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}}
         ],
         "pipelines": [
           {"name": "synthetic-compose-report", "definition": {"name": "synthetic-compose-report", "operator_messaging": true, "steps": [{"id": "compose", "mcp": {"server": "gobby-communications", "tool": "compose_status_report", "arguments": {"channel": "corpus-telegram", "integration_branch": "main", "operator_timezone": "UTC", "load_threshold": 1000000.0}}}]}}

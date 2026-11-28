@@ -46,6 +46,12 @@
       "value": "{signature}",
       "encoding": "hex",
       "secret": "corpus_discord_public_key"
+    },
+    "comms_ext_telegram_webhook": {
+      "route": "POST /api/comms/webhooks/{channel_name}",
+      "header": "X-Telegram-Bot-Api-Secret-Token",
+      "kind": "static_token",
+      "secret": "corpus_telegram_webhook_secret"
     }
   },
   "pipelines": ["synthetic-compose-report"],
@@ -66,6 +72,7 @@
       {"server": "gobby-communications", "tool": "remove_channel"},
       {"server": "gobby-communications", "tool": "resolve_operator_conversation"},
       {"server": "gobby-communications", "tool": "send_attachment"},
+      {"server": "gobby-communications", "tool": "send_message"},
       {"server": "gobby-communications", "tool": "send_operator_attachment"},
       {"server": "gobby-communications", "tool": "send_operator_message"},
       {"server": "gobby-communications", "tool": "set_channel_project"}

@@ -6,17 +6,17 @@ surfaces, the success of each of those tools, the webhook's challenge, ping, acc
 redelivered branches, the attachment refusals, the operator-message recovery and decision-answer
 joins, and the WebSocket ``communications_event`` push for each event kind Python emits. State
 reaches each behaviour in ``MUST_RECORD`` (seeded channels, callers and identities, the loopback
-provider edge, Python-written mailbox rows, Slack and Discord webhook requests the recorder signs
-at send time with the run's own keys), so each needs a recorded case, and a row in the family's
-cannot-record file never closes one.
+provider edge, Python-written mailbox rows, Slack, Discord and Telegram webhook requests the
+recorder signs at send time with the run's own keys, and a Telegram decision click carrying the
+callback token the daemon sent the edge), so each needs a recorded case, and a row in the
+family's cannot-record file never closes one.
 
 Only a daemon-run pipeline step may compose a status report, so its success is recorded through
 the pipeline run route: one case runs a synthetic pipeline, declared in the family file, whose
 single step composes the report. That case is the one family case off the comms surfaces.
 
-The behaviours in ``OWED`` follow in a later commit, because each needs a send the recorder
-does not build yet: a decision click carrying the callback token the daemon minted, or a signed
-Teams inbound (send_proactive_message). Until then an owed
+The behaviour in ``OWED`` follows in a later commit, because it needs a send the recorder does
+not build yet: a signed Teams inbound (send_proactive_message). Until then an owed
 behaviour has no case and no cannot-record row, and the later commit moves it into
 ``MUST_RECORD``. ``MAY_INDEX``, the behaviours a cannot-record row may close, is empty. The
 compose_status_report forbidden refusal stays recorded. Every test
@@ -77,6 +77,12 @@ JOIN_CASES: dict[str, str] = {
     "decision answer block": "comms_ext_decision_answer_block",
 }
 JOIN_TABLES = frozenset({"comms_messages", "inter_session_messages"})
+# How each decision answer's delivery ends: refused by the channel's current responder policy, or
+# claimed and run as an agent turn.
+DECISION_OUTCOMES: dict[str, str] = {
+    "decision answer block": "blocked",
+    "decision answer claim": "delivered",
+}
 
 
 def _cases() -> list[dict[str, Any]]:
@@ -339,17 +345,10 @@ BEHAVIOURS = frozenset(
         *(_success_item(tool) for tool in REFUSAL_ONLY_TOOLS),
     }
 )
-# The behaviours a later commit records, each needing a send the recorder does not build yet: the
-# decision click with its daemon-minted callback token (its claim side runs an agent turn as
-# well), and the signed Teams inbound that a proactive send needs. Each has no case and no
-# cannot-record row until that commit moves it to MUST_RECORD.
-OWED = frozenset(
-    {
-        _join_item("decision answer claim"),
-        _join_item("decision answer block"),
-        _success_item("send_proactive_message"),
-    }
-)
+# The behaviour a later commit records, needing a send the recorder does not build yet: the
+# signed Teams inbound that a proactive send needs. It has no case and no cannot-record row until
+# that commit moves it to MUST_RECORD.
+OWED = frozenset({_success_item("send_proactive_message")})
 # The behaviours seeded state reaches, which only a recorded case covers.
 MUST_RECORD = BEHAVIOURS - OWED
 # The behaviours a family-file row may close: none.
@@ -648,6 +647,60 @@ def test_mailbox_joins_are_recorded_through_their_surfaces() -> None:
         if not JOIN_TABLES <= tables:
             problems.append(f"{name}: recorded rows touch only {sorted(tables)}")
     assert not problems, f"mailbox joins missing: {problems}"
+
+
+def _click_placeholder_bound_by_a_seed(case: Mapping[str, Any]) -> bool:
+    """Whether the case's click carries a placeholder an earlier seed captured from the edge."""
+    body = pilot_family.request_body(case)
+    query = body.get("callback_query") if isinstance(body, Mapping) else None
+    data = query.get("data") if isinstance(query, Mapping) else None
+    captured = {
+        str(placeholder)
+        for step in case.get("seed", []) or []
+        if isinstance(step, Mapping) and isinstance(step.get("http"), Mapping)
+        for placeholder in ((step["http"].get("capture_edge") or {}).get("fields") or {}).values()
+    }
+    return isinstance(data, str) and data in captured
+
+
+def test_decision_answers_close_their_delivery_from_a_captured_click() -> None:
+    by_name = {str(case["name"]): case for case in _cases()}
+    problems: list[str] = []
+    for behaviour, outcome in DECISION_OUTCOMES.items():
+        name = JOIN_CASES[behaviour]
+        case = by_name.get(name)
+        if case is None:
+            problems.append(f"{behaviour}: no case {name}")
+            continue
+        if case.get("ledger_key") != WEBHOOK_KEY or not _click_placeholder_bound_by_a_seed(case):
+            problems.append(f"{name}: not a webhook click with a token a seed captured")
+        answers = [
+            row
+            for row in _added(case, "comms_messages")
+            if isinstance(row.get("metadata_json"), Mapping)
+            and row["metadata_json"].get("answer_delivery") == "responder"
+        ]
+        outcomes = [row["metadata_json"].get("answer_outcome") for row in answers]
+        if outcomes != [outcome]:
+            problems.append(f"{name}: responder answers end {outcomes}, expected [{outcome!r}]")
+        claimed = [row for row in answers if "answer_epoch" in row["metadata_json"]]
+        if bool(claimed) != (outcome == "delivered"):
+            problems.append(f"{name}: a claim epoch is stamped on {len(claimed)} answers")
+        deliveries = _added(case, "inter_session_messages")
+        if len(deliveries) != 1 or deliveries[0].get("delivered_at") is None:
+            problems.append(f"{name}: the answer's mailbox row is not closed: {deliveries}")
+    assert not problems, f"decision answers in the wrong state: {problems}"
+    startup = pilot_family.startup(FAMILY)
+    assert startup.get("fake_agents"), f"the {FAMILY} claim turn would reach a real agent CLI"
+    document = json.loads(FAMILY_POLICY.read_text(encoding="utf-8"))
+    tokens = {
+        str(entry.get("secret"))
+        for entry in document.get("signed_headers", {}).values()
+        if entry.get("kind") == "static_token"
+    }
+    assert tokens, f"{FAMILY_POLICY.name} declares no static webhook token"
+    unseeded = sorted(tokens - set(startup.get("secrets", []) or []))
+    assert not unseeded, f"static webhook tokens the startup never seeds: {unseeded}"
 
 
 def test_comms_ext_family_records_no_cli_case() -> None:
