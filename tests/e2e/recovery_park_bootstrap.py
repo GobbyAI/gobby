@@ -235,8 +235,11 @@ def _record_ready(home: Path, transport: bool) -> Callable[[Any], Any]:
     def wrap(original: Any) -> Any:
         @functools.wraps(original)
         def recorded(runner: Any, failed_steps: tuple[str, ...]) -> Any:
-            payload = {"pid": os.getpid(), "failed_steps": list(failed_steps)}
-            (home / READY).write_text(json.dumps(payload), encoding="utf-8")
+            pid = os.getpid()
+            payload = {"pid": pid, "failed_steps": list(failed_steps)}
+            temporary_ready = home / f"{READY}.{pid}.tmp"
+            temporary_ready.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(temporary_ready, home / READY)
             if transport:
                 observed = {
                     "live_wake": _live_wake_holders(runner),
