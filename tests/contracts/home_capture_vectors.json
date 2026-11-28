@@ -163,6 +163,32 @@
       "before": {},
       "after": {},
       "expect": "refused"
+    },
+    {
+      "id": "runtime_raw_path_tie_break",
+      "match": {"root": "runtime", "glob": "**/*"},
+      "before": {},
+      "after": {
+        "runtime/groups/40000000-0000-4000-8000-000000000004/entry": "four",
+        "runtime/groups/30000000-0000-4000-8000-000000000003/entry": "three",
+        "runtime/groups/20000000-0000-4000-8000-000000000002/entry": "two",
+        "runtime/groups/10000000-0000-4000-8000-000000000001/entry": "one",
+        "runtime/refs/10000000-0000-4000-8000-000000000001/one": "one",
+        "runtime/refs/20000000-0000-4000-8000-000000000002/two": "two",
+        "runtime/refs/30000000-0000-4000-8000-000000000003/three": "three",
+        "runtime/refs/40000000-0000-4000-8000-000000000004/four": "four"
+      },
+      "expect": "captures",
+      "captures": [
+        {"path": "groups/@uuid:1@/entry", "present": true},
+        {"path": "groups/@uuid:2@/entry", "present": true},
+        {"path": "groups/@uuid:3@/entry", "present": true},
+        {"path": "groups/@uuid:4@/entry", "present": true},
+        {"path": "refs/@uuid:4@/four", "present": true},
+        {"path": "refs/@uuid:1@/one", "present": true},
+        {"path": "refs/@uuid:3@/three", "present": true},
+        {"path": "refs/@uuid:2@/two", "present": true}
+      ]
     }
   ]
 }

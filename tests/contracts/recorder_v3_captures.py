@@ -61,16 +61,15 @@ def home_captures(delta: Mapping[str, list[str]], match: Mapping[str, Any]) -> l
     A ``files`` or ``backups`` root keeps each changed path with its change. The ``runtime`` root
     holds files with minted material, so each changed path is kept with its presence only, and
     each path segment that is a whole UUID (the daemon mints a managed execution's directory name)
-    becomes ``@uuid:N@``. Captures sort on the path with those segments masked, then on presence,
-    and N numbers the minted ids by first appearance in that order, so a recording does not depend
-    on the ids one run minted.
+    becomes ``@uuid:N@``. Captures sort by masked path, presence, then raw path. N numbers the
+    minted ids by first appearance in that order.
     """
     if match.get("root", FILES_ROOT) != RUNTIME_ROOT:
         return files_captures(delta)
     removed = set(delta["removed"])
     changed = sorted(
         ((path, path not in removed) for path in {p for paths in delta.values() for p in paths}),
-        key=lambda item: (_masked(item[0]), item[1]),
+        key=lambda item: (_masked(item[0]), item[1], item[0]),
     )
     ordinals: dict[str, int] = {}
 
