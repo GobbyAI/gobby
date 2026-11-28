@@ -1191,6 +1191,7 @@
     "catalog_plans_mcp_cancel_expansion_run_not_found.json",
     "catalog_plans_mcp_cancel_expansion_run_not_active.json",
     "catalog_plans_mcp_cancel_expansion_run_active_unscheduled_run.json",
+    "catalog_plans_mcp_cancel_expansion_run_active_scheduled_run.json",
     "catalog_plans_mcp_get_expansion_run_completed.json",
     "catalog_plans_mcp_get_expansion_run_failed.json",
     "catalog_plans_mcp_get_expansion_run_cancelled.json",
@@ -1507,6 +1508,31 @@
     },
     "gateway": {
       "store_failure": {}
+    },
+    "catalog_plans": {
+      "held_expansion": {
+        "config": {
+          "ai.generation.endpoints.synthetic-expansion.api_base": "@loopback:synthetic-expansion@/v1",
+          "ai.generation.endpoints.synthetic-expansion.model": "synthetic-model"
+        },
+        "loopback_fakes": {
+          "synthetic-expansion": {
+            "replies": [
+              {
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "hold": true,
+                "body": {
+                  "id": "synthetic-held",
+                  "object": "chat.completion",
+                  "model": "synthetic-model",
+                  "choices": [{"index": 0, "message": {"role": "assistant", "content": "{}"}, "finish_reason": "stop"}]
+                }
+              }
+            ]
+          }
+        }
+      }
     },
     "callers": {
       "configured_origins": {"keep_cors_origins": true}

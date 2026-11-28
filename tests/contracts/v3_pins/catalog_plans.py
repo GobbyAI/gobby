@@ -94,6 +94,7 @@ CATALOG_PLANS: tuple[str, ...] = (
     "catalog_plans_mcp_cancel_expansion_run_not_found.json",
     "catalog_plans_mcp_cancel_expansion_run_not_active.json",
     "catalog_plans_mcp_cancel_expansion_run_active_unscheduled_run.json",
+    "catalog_plans_mcp_cancel_expansion_run_active_scheduled_run.json",
     "catalog_plans_mcp_get_expansion_run_completed.json",
     "catalog_plans_mcp_get_expansion_run_failed.json",
     "catalog_plans_mcp_get_expansion_run_cancelled.json",
