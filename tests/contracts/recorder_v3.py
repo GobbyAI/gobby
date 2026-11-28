@@ -980,7 +980,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         shared = set(manifest.get("shared_families", []))
         documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
         for document in (doc for doc in documents if doc.get("family") not in shared):
-            startup = startup_for(str(document.get("family", "")), manifest)
+            group = f"{pilot_replay.OWN_PREFIX}{document.get('name', '')}"
+            startup = pilot_replay.group_startup(group, str(document.get("family", "")), manifest)
             registry = SecretRegistry()
             case = record_in_own_run(
                 document, scratch=scratch, startup=startup, edge=edge, registry=registry
