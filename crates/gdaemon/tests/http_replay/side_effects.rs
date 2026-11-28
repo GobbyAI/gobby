@@ -144,7 +144,10 @@ pub fn home_root_snapshot(home: &Path, capture_match: &Value) -> io::Result<File
     if std::fs::symlink_metadata(&target).is_err() {
         return Ok(snapshot);
     }
-    let resolved = target.canonicalize()?;
+    let resolved = match target.canonicalize() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(snapshot),
+        result => result?,
+    };
     if !resolved.starts_with(home.canonicalize()?) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -438,6 +441,17 @@ mod tests {
             home_root_snapshot(&home, &json!({"root": "backups", "glob": "*/tasks.jsonl"}))
                 .is_err();
         assert!(refused, "a root linked outside the run home is refused");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_capture_root_has_an_empty_snapshot() {
+        let home = tempfile::tempdir().expect("home");
+        std::os::unix::fs::symlink(home.path().join("missing"), home.path().join("files"))
+            .expect("root link");
+        let snapshot = home_root_snapshot(home.path(), &json!({"root": "files"}))
+            .expect("dangling root is empty");
+        assert!(snapshot.is_empty());
     }
 
     #[test]
