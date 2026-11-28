@@ -347,6 +347,74 @@ fn a_real_cli_reads_the_replay_seed_from_its_checkout() {
     );
 }
 
+fn directory_vectors() -> Value {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/cli_directory_capture_vectors.json"
+    )))
+    .expect("directory capture vectors")
+}
+
+async fn observe_directory_probe(vectors: &Value, effects: Vec<Value>) -> Vec<Value> {
+    let mut case = case_with_cwd(json!("git"));
+    case.side_effects = effects;
+    let script = vectors["script"]
+        .as_array()
+        .expect("probe lines")
+        .iter()
+        .map(|line| line.as_str().expect("probe line"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let transports = transports_for(probe(dir.path(), "gobby-directory-probe", &script));
+    let observed = observe(&case, dir.path(), &open_window(), &transports)
+        .await
+        .expect("observe the sealed CLI");
+    assert_eq!(observed.response["exit"], 0, "{}", observed.response);
+    observed.side_effects
+}
+
+#[tokio::test]
+async fn live_cli_replay_captures_directory_presence_and_skips_symlinks() {
+    let vectors = directory_vectors();
+    let rows = vectors["effects"].as_array().expect("capture vectors");
+    let effects = rows
+        .iter()
+        .map(|row| json!({"channel": "cli_files_write", "match": row["match"], "recorded": []}))
+        .collect();
+    let expected: Vec<_> = rows.iter().map(|row| row["recorded"].clone()).collect();
+    assert_eq!(
+        observe_directory_probe(&vectors, effects).await,
+        expected,
+        "live CLI captures must include directory presence and omit symlinks"
+    );
+}
+
+#[tokio::test]
+async fn live_cli_replay_preserves_existing_cli_file_effects() {
+    let vectors = directory_vectors();
+    let effects: Vec<_> = vectors["existing_cases"]
+        .as_array()
+        .expect("legacy cases")
+        .iter()
+        .flat_map(|name| {
+            let (_, case) = v3_case(name.as_str().expect("case file name"));
+            case.side_effects
+                .into_iter()
+                .filter(|effect| effect["channel"] == "cli_files_write")
+        })
+        .collect();
+    assert!(
+        !effects.is_empty(),
+        "the existing cases record file effects"
+    );
+    let expected: Vec<_> = effects
+        .iter()
+        .map(|effect| effect["recorded"].clone())
+        .collect();
+    assert_eq!(observe_directory_probe(&vectors, effects).await, expected);
+}
+
 /// The archive fixture's spec from the shared fixture file.
 fn archive_spec() -> Value {
     fixtures()["archive"].clone()
