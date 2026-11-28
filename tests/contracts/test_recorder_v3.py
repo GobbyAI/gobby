@@ -91,6 +91,29 @@ def test_normalizer_vector(vector: dict[str, Any]) -> None:
 
 
 @pytest.mark.unit
+def test_normalizer_applies_to_list_index() -> None:
+    document = {"response": {"result": {"feedback_ids": ["first", "second"]}}}
+
+    normalized = normalizers_v3.normalize_document(
+        document, {"/response/result/feedback_ids/0": "alias"}, window=WINDOW
+    )
+
+    assert normalized == {"response": {"result": {"feedback_ids": ["@alias:1@", "second"]}}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("token", ["1", "missing"])
+def test_normalizer_rejects_unresolvable_list_index(token: str) -> None:
+    pointer = f"/feedback_ids/{token}"
+    message = f"normalizer pointer {pointer} matches nothing"
+
+    with pytest.raises(normalizers_v3.NormalizationError, match=re.escape(message)):
+        normalizers_v3.normalize_document(
+            {"feedback_ids": ["first"]}, {pointer: "alias"}, window=WINDOW
+        )
+
+
+@pytest.mark.unit
 def test_vectors_are_ordered_and_unique() -> None:
     ids = [vector["id"] for vector in VECTORS["vectors"]]
     assert ids == sorted(set(ids))
