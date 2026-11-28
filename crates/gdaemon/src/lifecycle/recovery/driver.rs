@@ -446,6 +446,14 @@ impl RecoveryDriver {
         row.pending();
     }
 
+    /// The stored round's worker was reaped: an exit status was read for it. A caller that
+    /// only dropped the child, without reaping it, never calls this.
+    pub(crate) fn note_worker_reaped(&self) {
+        if let Some(writer) = &self.admission {
+            writer.worker_exited(self.round().n);
+        }
+    }
+
     /// A supervisor lease lifetime ended, so its worker's recovery row goes back to pending
     /// on every exit. A standby or a lost lease also forgets the once-per-process successes
     /// and the recovery completion, so the next spawn drains from its own phase end.

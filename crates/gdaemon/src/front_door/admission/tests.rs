@@ -397,6 +397,92 @@ async fn admission_snapshot_reset_cancels_wait_and_ignores_late_events() {
     assert!(handle.wait_open(2).await.is_ok());
 }
 
+#[tokio::test]
+async fn protected_run_probe_is_refused_unbound_and_reaches_a_sealed_worker() {
+    const PROBE: &str = "/api/admin/cron/protected-runs";
+    let worker = Worker::listen().await;
+    let body = unavailable(proxy::forward(&worker.state, request(Method::GET, PROBE)).await).await;
+    assert_eq!(body["backend"]["admission"]["state"], "unbound");
+    assert_eq!(body["backend"]["admission"]["opened_worker_live"], true);
+    worker.assert_no_connections();
+
+    worker.writer.bound(1);
+    worker.seal(false);
+    let response = proxy::forward(&worker.state, request(Method::GET, PROBE)).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a sealed gate admits the GET"
+    );
+    assert_eq!(worker.connections.load(Ordering::SeqCst), 1);
+}
+
+fn open(writer: &AdmissionWriter, generation: u64) {
+    writer.reset(generation);
+    writer.bound(generation);
+    writer.carry_set(generation, true, None);
+    assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+}
+
+#[test]
+fn opened_worker_live_starts_true_at_supervisor_start() {
+    let (_writer, handle) = AdmissionWriter::new();
+    let snapshot = handle.snapshot();
+    assert_eq!(snapshot.state, AdmissionState::Unbound);
+    assert!(
+        snapshot.opened_worker_live,
+        "a fresh supervisor cannot prove no worker is live"
+    );
+    assert_eq!(snapshot.report()["opened_worker_live"], true);
+}
+
+#[test]
+fn opened_worker_live_clears_only_at_the_opened_workers_observed_exit() {
+    let (writer, handle) = AdmissionWriter::new();
+    open(&writer, 1);
+    assert!(handle.snapshot().opened_worker_live);
+    // The drain resets admission before the opened worker exits; the flag survives that.
+    writer.reset(1);
+    assert!(handle.snapshot().opened_worker_live);
+    writer.worker_exited(1);
+    let snapshot = handle.snapshot();
+    assert!(!snapshot.opened_worker_live);
+    assert_eq!(snapshot.report()["opened_worker_live"], false);
+    // The next generation starts with no opened worker live, and stays so until it opens.
+    writer.reset(2);
+    assert!(!handle.snapshot().opened_worker_live);
+    open(&writer, 2);
+    assert!(handle.snapshot().opened_worker_live, "Open sets the flag");
+    writer.reset(3);
+    assert!(
+        handle.snapshot().opened_worker_live,
+        "a reset keeps the flag"
+    );
+}
+
+#[test]
+fn opened_worker_live_is_never_cleared_by_a_generation_that_did_not_open() {
+    let (writer, handle) = AdmissionWriter::new();
+    // A fresh supervisor's generations that never open leave the conservative flag alone.
+    writer.reset(1);
+    writer.bound(1);
+    writer.carry_set(1, false, Some(RecoverySlot::HookBarrierClassification));
+    writer.worker_exited(1);
+    assert!(handle.snapshot().opened_worker_live);
+    writer.reset(2);
+    writer.bound(2);
+    writer.carry_set(2, true, None);
+    writer.worker_exited(2);
+    assert!(handle.snapshot().opened_worker_live);
+    // An opened generation's flag is not cleared by another generation's exit.
+    open(&writer, 3);
+    writer.worker_exited(2);
+    writer.worker_exited(4);
+    assert!(handle.snapshot().opened_worker_live);
+    writer.worker_exited(3);
+    assert!(!handle.snapshot().opened_worker_live);
+}
+
 #[test]
 fn incomplete_admission_logs_once_per_generation_with_the_slot_and_count() {
     use std::io::{self, Write};
@@ -1015,6 +1101,7 @@ async fn admission_report_persists_across_resets_and_clears_on_open() {
         "state": "sealed",
         "failing_slot": "hook_barrier_classification",
         "incomplete_generations": 2,
+        "opened_worker_live": true,
     });
     let gated =
         unavailable(proxy::forward(&worker.state, request(Method::POST, "/example")).await).await;

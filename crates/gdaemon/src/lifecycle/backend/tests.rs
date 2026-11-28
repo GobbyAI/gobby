@@ -451,6 +451,7 @@ async fn assert_admission_resets_on_exit(
         writer.carry_set(generation, true, None);
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
         assert_eq!(admission.snapshot().state, AdmissionState::Open);
+        assert!(admission.snapshot().opened_worker_live);
         if let Some(loss) = loss {
             loss.publish();
         } else {
@@ -466,12 +467,124 @@ async fn assert_admission_resets_on_exit(
     let snapshot = admission.snapshot();
     assert_eq!(snapshot.generation, generation?);
     assert_eq!(snapshot.state, AdmissionState::Unbound);
+    assert!(
+        !snapshot.opened_worker_live,
+        "the supervisor reaped the worker it opened, so no opened worker is live"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn admission_resets_when_the_backend_drains() -> Result<()> {
     assert_admission_resets_on_exit(None, SupervisorExit::Stopped).await
+}
+
+/// What one observed stop drain showed: whether the worker was still alive when admission
+/// closed, and how long after the stop admission stayed Open.
+struct ObservedDrain {
+    alive_at_close: bool,
+    open_after_stop: Duration,
+}
+
+/// A stop drain leaves the generation Open through the worker's grace window, so the Stop hooks
+/// sent then are forwarded, and closes admission only once the worker has been reaped.
+#[tokio::test]
+async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> Result<()> {
+    // The worker ignores SIGTERM, so it lives through the whole grace and is reaped only after
+    // the drain's kill.
+    let observed = observe_stop_drain(
+        r#"["/bin/sh","-c","trap '' TERM; sleep 60"]"#,
+        Duration::from_secs(2),
+    )
+    .await?;
+    assert!(
+        !observed.alive_at_close,
+        "admission closed while the draining worker was still alive"
+    );
+    Ok(())
+}
+
+/// A worker that leaves early in the grace closes admission at its exit, not at the grace's end.
+#[tokio::test]
+async fn a_worker_that_exits_inside_the_grace_closes_admission_at_its_exit() -> Result<()> {
+    // sleep ends at once on the drain's SIGTERM; the grace is far longer than the test's bound.
+    let grace = Duration::from_secs(20);
+    let observed = observe_stop_drain(r#"["/bin/sleep","60"]"#, grace).await?;
+    assert!(!observed.alive_at_close);
+    assert!(
+        observed.open_after_stop < Duration::from_secs(5),
+        "admission stayed Open {:?} after the worker exited, inside a {grace:?} grace",
+        observed.open_after_stop
+    );
+    Ok(())
+}
+
+/// Opens a generation for `command`'s worker, stops the supervisor, and watches admission until
+/// it closes. The worker never answers its handshake, so only the stop drain ends it.
+async fn observe_stop_drain(command: &str, drain_timeout: Duration) -> Result<ObservedDrain> {
+    use crate::front_door::admission::{AdmissionState, AdmissionWriter};
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
+
+    let home = tempfile::tempdir()?;
+    let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
+        .context("claim the test PID file")?;
+    let mut config = BackendConfig::from_command_json(home.path(), Some(command))?;
+    config.drain_timeout = drain_timeout;
+    config.heartbeat_interval = Duration::from_millis(100);
+    let (writer, admission) = AdmissionWriter::new();
+    let driver = RecoveryDriver::new(
+        &[],
+        Vec::new(),
+        Vec::new(),
+        FamilyContext::unconfigured(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        0,
+    )
+    .with_admission(writer.clone());
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust)
+        .with_recovery(Arc::new(driver));
+    let mut states = supervisor.subscribe();
+    let (stop, shutdown) = watch::channel(false);
+    let observe = async {
+        let pid = match *states
+            .wait_for(|state| matches!(state, BackendStatus::Starting { .. }))
+            .await?
+        {
+            BackendStatus::Starting { pid } => pid,
+            _ => anyhow::bail!("wait_for returned a status other than Starting"),
+        };
+        let generation = admission.snapshot().generation;
+        writer.bound(generation);
+        writer.carry_set(generation, true, None);
+        assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        let stopped_at = std::time::Instant::now();
+        stop.send_replace(true);
+        while admission.snapshot().state == AdmissionState::Open {
+            // test-quality: allow SLEEP_IN_TEST -- a poll interval inside the test's deadline; the admission handle offers no change wait, and paused time would skip the real drain grace
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let open_after_stop = stopped_at.elapsed();
+        // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
+        let alive = unsafe { libc::kill(i32::try_from(pid)?, 0) } == 0;
+        Ok::<_, anyhow::Error>((generation, alive, open_after_stop))
+    };
+    let (exit, observed) = timeout(Duration::from_secs(30), async {
+        tokio::join!(supervisor.run(shutdown), observe)
+    })
+    .await?;
+    assert_eq!(exit?, SupervisorExit::Stopped);
+    let (generation, alive_at_close, open_after_stop) = observed?;
+    let snapshot = admission.snapshot();
+    assert_eq!(snapshot.generation, generation);
+    assert_eq!(snapshot.state, AdmissionState::Unbound);
+    assert!(!snapshot.opened_worker_live);
+    Ok(ObservedDrain {
+        alive_at_close,
+        open_after_stop,
+    })
 }
 
 #[tokio::test]
@@ -1324,10 +1437,17 @@ async fn rust_mode_channel_loss_respawns_with_a_new_generation() -> anyhow::Resu
 }
 
 /// A Rust-mode start of the real worker answers the handshake over its attached channel with the
-/// embedded schema identity and the three commands. The worker's boot does no database work, so the
-/// isolated test hub is named only through the environment.
+/// embedded schema identity and the three commands. As in production, the supervisor's lease holds
+/// this home's deployment_runtime row before the spawn: the worker binds its read-only view of that
+/// row before serving. The row lives in a run database on the isolated test hub.
 #[tokio::test]
 async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
+    use crate::lease::LeaseMode;
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_test_support::{
+        database::start_run_database,
+        hub_guard::{check_test_hub, database_url_for_tests},
+    };
     use std::os::unix::fs::PermissionsExt;
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1337,9 +1457,42 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
         "the real-worker test needs the checkout's interpreter at {}",
         python.display()
     );
-    let database_url =
-        std::env::var("DATABASE_URL").context("DATABASE_URL must name the isolated test hub")?;
+    let hub_url =
+        database_url_for_tests().context("DATABASE_URL must name the isolated test hub")?;
+    let guard = check_test_hub(Some(&hub_url), &|name| std::env::var(name).ok(), None)?;
+    let database = start_run_database(&guard)?;
+    let database_url = database.url().to_owned();
+    let (client, connection) =
+        tokio_postgres::connect(&database_url, tokio_postgres::NoTls).await?;
+    let connection = tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE TABLE deployment_runtime (deployment_token text PRIMARY KEY, \
+             fencing_epoch bigint NOT NULL, grant_signing_secret text NOT NULL, \
+             epoch_updated_at timestamptz NOT NULL)",
+        )
+        .await?;
+    drop(client);
+    connection.await??;
     let home = tempfile::tempdir()?;
+    let pool = Pool::build(
+        &database_url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-real-worker-handshake-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let mut lease = ActiveDaemonLease::new(
+        Arc::new(pool),
+        "real-worker-handshake-test",
+        &gobby_core::grant::deployment_token(home.path()),
+        LeaseMode::Hub,
+    )?;
+    assert!(
+        lease.try_acquire().await?,
+        "the test lease writes the deployment row"
+    );
     let files_home = home.path().join("files-home");
     std::fs::create_dir(&files_home)?;
     let bootstrap = home.path().join("bootstrap.yaml");
