@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.contracts.catalog.daemon_cases import case_boundary, git_delta_items
+from tests.contracts.recorder_v3_git import GitHistoryError
 from tests.contracts.recorder_v3_support import RecorderError
 
 pytestmark = pytest.mark.unit
@@ -103,23 +104,26 @@ def test_git_delta_compares_equivalent_histories_and_detects_extra_commits(repo:
     daemon = SimpleNamespace(home=repo / "home")
     before = case_boundary(daemon, [effect], repo)[0]
 
-    git(repo, "commit", "--allow-empty", "--date=2026-01-01T00:00:01Z", "-m", "Synthetic edit")
+    git(repo, "commit", "--allow-empty", "-m", "Synthetic first")
+    git(repo, "commit", "--allow-empty", "--date=2026-01-01T00:00:01Z", "-m", "Synthetic second")
     first_sha = git(repo, "rev-parse", "HEAD")
     first = git_delta_items(daemon, effect, before, repo)
 
     git(repo, "checkout", "-B", "trunk", base)
-    git(repo, "commit", "--allow-empty", "--date=2026-01-01T00:00:02Z", "-m", "Synthetic edit")
+    git(repo, "commit", "--allow-empty", "-m", "Synthetic first")
+    with_missing = git_delta_items(daemon, effect, before, repo)
+    git(repo, "commit", "--allow-empty", "--date=2026-01-01T00:00:02Z", "-m", "Synthetic second")
     second_sha = git(repo, "rev-parse", "HEAD")
     second = git_delta_items(daemon, effect, before, repo)
     git(repo, "commit", "--allow-empty", "-m", "Synthetic extra")
     with_extra = git_delta_items(daemon, effect, before, repo)
-    git(repo, "checkout", "-B", "trunk", base)
-    with_missing = git_delta_items(daemon, effect, before, repo)
 
     assert first_sha != second_sha
     assert first == second
     assert first != with_extra
     assert first != with_missing
+    assert len(first[0]["delta"]["commits"]) == 2
+    assert len(with_missing[0]["delta"]["commits"]) == 1
 
 
 def test_git_delta_names_annotated_tags_and_ids_in_refs_and_messages(repo: Path) -> None:
@@ -130,7 +134,11 @@ def test_git_delta_names_annotated_tags_and_ids_in_refs_and_messages(repo: Path)
     first = git(repo, "rev-parse", "HEAD")
     git(repo, "branch", f"synthetic-ref-{first[:12]}")
     git(repo, "tag", "-a", "synthetic-tag", "-m", "Synthetic annotation")
-    git(repo, "commit", "--allow-empty", "-m", f"Synthetic follow-up to {first} and {first[:4]}")
+    six, seven = first[:6], first[:7]
+    message = f"Synthetic follow-up to {first}, {six}, and {seven}"
+    git(repo, "commit", "--allow-empty", "-m", message)
+    (repo / f"synthetic-six-{six}").touch()
+    (repo / f"synthetic-seven-{seven}").touch()
 
     delta = git_delta_items(daemon, effect, before, repo)[0]["delta"]
 
@@ -138,9 +146,13 @@ def test_git_delta_names_annotated_tags_and_ids_in_refs_and_messages(repo: Path)
         "refs/heads/synthetic-ref-<new-commit-2>": "<new-commit-2>",
         "refs/tags/synthetic-tag": "<new-tag-1>",
     }
+    assert delta["status"]["after"] == [
+        "?? synthetic-seven-<new-commit-2>",
+        f"?? synthetic-six-{six}",
+    ]
     assert delta["tags"] == {"<new-tag-1>": {"target": "<new-commit-2>"}}
     assert delta["commits"]["<new-commit-1>"]["message"] == (
-        f"Synthetic follow-up to <new-commit-2> and {first[:4]}"
+        f"Synthetic follow-up to <new-commit-2>, {six}, and <new-commit-2>"
     )
 
 
@@ -162,6 +174,34 @@ def test_git_delta_preserves_both_parents_of_a_merge_commit(repo: Path) -> None:
         "parents": [base, "<new-commit-2>"],
         "message": "Synthetic merge",
     }
+
+
+def test_git_delta_refuses_equivalent_abbreviations_in_ref_keys(repo: Path) -> None:
+    effect = {"channel": "git_delta", "match": {"repos": ["checkout"], "new_commits": "ordinal"}}
+    daemon = SimpleNamespace(home=repo / "home")
+    before = case_boundary(daemon, [effect], repo)[0]
+    git(repo, "commit", "--allow-empty", "-m", "Synthetic branch tip")
+    sha = git(repo, "rev-parse", "HEAD")
+    git(repo, "branch", f"synthetic-ref-{sha[:7]}")
+    git(repo, "branch", f"synthetic-ref-{sha[:12]}")
+
+    with pytest.raises(RecorderError, match="Git delta keys collide") as error:
+        git_delta_items(daemon, effect, before, repo)
+
+    assert error.value.__cause__ is None
+
+
+def test_git_delta_refuses_an_annotated_tree_tag_with_the_git_cause(repo: Path) -> None:
+    effect = {"channel": "git_delta", "match": {"repos": ["checkout"], "new_commits": "ordinal"}}
+    daemon = SimpleNamespace(home=repo / "home")
+    before = case_boundary(daemon, [effect], repo)[0]
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    git(repo, "tag", "-a", "synthetic-tree-tag", tree, "-m", "Synthetic tree annotation")
+
+    with pytest.raises(RecorderError, match="Git delta could not name new objects") as error:
+        git_delta_items(daemon, effect, before, repo)
+
+    assert isinstance(error.value.__cause__, GitHistoryError)
 
 
 @pytest.mark.parametrize("mode", ["unknown", None])

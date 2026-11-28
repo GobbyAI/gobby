@@ -54,7 +54,7 @@ from tests.contracts.catalog.harness_startup import (
 )
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3_captures import git_state, git_state_delta
-from tests.contracts.recorder_v3_git import _git
+from tests.contracts.recorder_v3_git import GitHistoryError, _git
 from tests.contracts.recorder_v3_isolation import install_stub_executables
 from tests.contracts.recorder_v3_startup import StartupError
 from tests.contracts.recorder_v3_support import RecorderError
@@ -365,7 +365,7 @@ def _new_git_tags(
             continue
         sha, target = values.split(" ", 1)
         if sha not in previous:
-            tags[sha] = _git(repo, "rev-parse", "--verify", f"{target}^{{}}", home=run_root)
+            tags[sha] = _git(repo, "rev-parse", "--verify", f"{target}^{{commit}}", home=run_root)
     return tags
 
 
@@ -447,8 +447,13 @@ def git_delta_items(
         delta = git_state_delta(before[repo], after[repo])
         if mode == "ordinal":
             path = _repo(daemon, repo, checkout)
-            commits = _new_git_commits(path, before[repo], after[repo], run_root)
-            tags = _new_git_tags(path, before[repo], after[repo], run_root)
+            try:
+                tags = _new_git_tags(path, before[repo], after[repo], run_root)
+                commits = _new_git_commits(path, before[repo], after[repo], run_root)
+            except GitHistoryError as error:
+                raise RecorderError(
+                    f"Git delta could not name new objects in {repo}: {error}"
+                ) from error
             if commits or tags:
                 delta = _ordinal_git_delta(delta, commits, tags, names)
         items.append({"repo": repo, "delta": delta})
