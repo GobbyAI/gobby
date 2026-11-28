@@ -42,6 +42,8 @@ GUARDED_CALLS: tuple[str, ...] = (
     "os.posix_spawn",
     "os.posix_spawnp",
     "os.system",
+    "os.kill",
+    "os.killpg",
     "asyncio.create_subprocess_exec",
     "asyncio.create_subprocess_shell",
     "asyncio.subprocess.create_subprocess_exec",
@@ -51,7 +53,7 @@ GUARDED_CALLS: tuple[str, ...] = (
     "gobby.utils.spawn.create_subprocess_exec",
     "gobby.utils.spawn.create_session_exec",
 )
-"""``module.attribute`` names the guard replaces while it is active."""
+"""``module.attribute`` names the guard replaces while it is active: launches and signals."""
 
 SYNTHETIC_BIN_DIR = "/synthetic/bin"
 """Where ``shutil.which`` finds an executable the case did not script."""
