@@ -181,12 +181,27 @@ impl NativeStep for CutNative {
     }
 }
 
-/// A Rust-mode supervisor over the stop fixture worker whose lease runs `probe`'s native step,
-/// with the injected worker wait.
+/// Opens the probe's gate when the test ends, however it ends.
+struct OpenOnDrop(Arc<Probe>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.gate.open();
+    }
+}
+
+/// The fixture script for a worker that runs to its stop.
+fn free_script() -> Value {
+    json!({ "periodic_groups": [FREE_A, FREE_B] })
+}
+
+/// A Rust-mode supervisor over the stop fixture worker, run by `script`, whose lease runs
+/// `probe`'s native step, with the injected worker wait.
 fn cut_supervisor(
     home: &Path,
     probe: &Arc<Probe>,
     lease: Option<Arc<NamedLock<ActiveDaemonLease>>>,
+    script: &Value,
 ) -> BackendSupervisor {
     let probe = Arc::clone(probe);
     let build = move || {
@@ -199,7 +214,7 @@ fn cut_supervisor(
     BackendSupervisor::with_runner(
         lease,
         claim(home),
-        stop_config(home, &json!({ "periodic_groups": [FREE_A, FREE_B] })),
+        stop_config(home, script),
         RunnerMode::Rust,
     )
     .with_recovery(recovery_driver(Vec::new()))
@@ -237,7 +252,7 @@ async fn stop_with_native(
     request: StopRequest,
     ceiling: Duration,
 ) -> CutRun {
-    let mut supervisor = cut_supervisor(home, probe, None);
+    let mut supervisor = cut_supervisor(home, probe, None, &free_script());
     let control = supervisor.stop_control();
     let ops = supervisor.worker_ops();
     let life = Lifetime::new();
@@ -363,7 +378,7 @@ async fn restart_detaches_only_the_generation_and_the_handle_serves_the_respawn(
     let tempdir = tempfile::tempdir().expect("a temporary home");
     let home = tempdir.path();
     let probe = Probe::new(Hold::Linger(Duration::ZERO));
-    let mut supervisor = cut_supervisor(home, &probe, None);
+    let mut supervisor = cut_supervisor(home, &probe, None, &free_script());
     let control = supervisor.stop_control();
     let ops = supervisor.worker_ops();
     let life = Lifetime::new();
@@ -399,19 +414,72 @@ async fn restart_detaches_only_the_generation_and_the_handle_serves_the_respawn(
     );
 }
 
+/// J9/J10 hold on the worker-less path too: a Stop committed in the crash backoff fences and
+/// cuts the lease's periodic work at W0, and T1 goes on without a native whose drop blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_in_the_crash_backoff_cuts_and_detaches_a_held_native() {
+    let lines = logs();
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path();
+    let probe = Probe::new(Hold::BlockDrop);
+    // Armed before the step can run, so a panic opens the gate as it unwinds.
+    let _release = OpenOnDrop(Arc::clone(&probe));
+    let mut supervisor = cut_supervisor(home, &probe, None, &crash_script());
+    let control = supervisor.stop_control();
+    let mut status = supervisor.subscribe();
+    let life = Lifetime::new();
+    let (exit, (crashed, t0, ended, ended_at)) = life
+        .run(&mut supervisor, async {
+            assert!(
+                wait_until(ADMIT_WAIT, || probe.runs() == 1).await,
+                "the native step runs at the lease's start"
+            );
+            let crashed = ready_ran(home, 1).await && backoff_entered(&mut status).await;
+            let t0 = commit(&control, http_stop()).t0;
+            let ceiling = cut_at(t0) + MARGIN + Duration::from_secs(5);
+            // An unbounded join on the blocked drop holds the lifetime, so only another thread
+            // can open the gate; the test then fails, not hangs.
+            let watchdog = Arc::clone(&probe);
+            let wake = std_at(ceiling) + Duration::from_secs(10);
+            std::thread::spawn(move || {
+                std::thread::sleep(wake.saturating_duration_since(std::time::Instant::now()));
+                watchdog.gate.open();
+            });
+            let ended = wait_until(ceiling - Instant::now(), || life.exited()).await;
+            let ended_at = std::time::Instant::now();
+            probe.gate.open();
+            (crashed, t0, ended, ended_at)
+        })
+        .await;
+    assert!(crashed, "spawn 1 crashed into the backoff");
+    let cut = std_at(cut_at(t0));
+    assert!(probe.gate.entered(), "the step's drop blocked on its gate");
+    let t1 = warned_at(&lines, T1_LINE);
+    assert!(
+        t1.len() == 1 && t1[0] >= cut + MARGIN && t1[0] <= cut + MARGIN + TOLERANCE,
+        "the T1 line is logged once, 250 ms past the cut: {:?} against the cut",
+        t1.iter()
+            .map(|at| at.saturating_duration_since(cut))
+            .collect::<Vec<_>>()
+    );
+    assert!(ended, "the lifetime ended: {exit:?}");
+    assert!(
+        ended_at <= cut + MARGIN + TOLERANCE,
+        "the lifetime ended by the cut's T1 bound: took {:?} past the cut",
+        ended_at.saturating_duration_since(cut)
+    );
+    assert_eq!(
+        exit.as_ref().ok(),
+        Some(&SupervisorExit::Stopped),
+        "{exit:?}"
+    );
+    assert!(!booted_after(home, 1), "no second worker was spawned");
+}
+
 /// J13c: the lease is held on the hub, so T2's release shows as a standby acquiring it.
 mod detach {
     use super::*;
     use crate::startup::gate::tests::hub::hub_case;
-
-    /// Opens the probe's gate when the case ends, however it ends.
-    struct OpenOnDrop(Arc<Probe>);
-
-    impl Drop for OpenOnDrop {
-        fn drop(&mut self) {
-            self.0.gate.open();
-        }
-    }
 
     /// What the test saw around T1 and T2, with the native step held on its gate throughout.
     struct Detached {
@@ -435,7 +503,7 @@ mod detach {
             // Armed before the step can run, so a panic anywhere in the case opens the gate as
             // it unwinds and no held step outlives the case's runtime.
             let _release = OpenOnDrop(Arc::clone(&probe));
-            let mut supervisor = cut_supervisor(home, &probe, Some(lease));
+            let mut supervisor = cut_supervisor(home, &probe, Some(lease), &free_script());
             let control = supervisor.stop_control();
             let ops = supervisor.worker_ops();
             let mut standby = hub.lease()?;

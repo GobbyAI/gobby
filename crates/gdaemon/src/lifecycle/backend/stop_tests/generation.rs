@@ -295,24 +295,11 @@ async fn periodic_request_queued_before_begin_writes_no_frame_during_held_w1() {
     );
 }
 
-/// Waits until the supervisor enters a crash backoff, so a stop committed at once lands in its
-/// 1 s delay. A poll for the dead worker can see it only after that delay on a loaded host.
-async fn backoff_entered(status: &mut watch::Receiver<BackendStatus>) -> bool {
-    let backoff = status.wait_for(|status| matches!(status, BackendStatus::Backoff { .. }));
-    tokio::time::timeout(SPAWN_WAIT, backoff)
-        .await
-        .is_ok_and(|seen| seen.is_ok())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_backoff_ends_without_a_second_spawn() {
     let tempdir = tempfile::tempdir().expect("a temporary home");
     let home = tempdir.path();
-    let script = json!({
-        "periodic_groups": [FREE_A, FREE_B],
-        "by_spawn": { "1": { "exit_after": READY, "exit_status": 1, "exit_delay_ms": 200 } },
-    });
-    let mut supervisor = stop_supervisor(home, &script);
+    let mut supervisor = stop_supervisor(home, &crash_script());
     let control = supervisor.stop_control();
     let mut status = supervisor.subscribe();
     let life = Lifetime::new();

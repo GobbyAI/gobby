@@ -351,6 +351,23 @@ async fn respawned(life: &Lifetime, ops: &WorkerOps, home: &Path) -> bool {
             .await
 }
 
+/// Waits until the supervisor enters a crash backoff, so a stop committed at once lands in its
+/// 1 s delay. A poll for the dead worker can see it only after that delay on a loaded host.
+async fn backoff_entered(status: &mut watch::Receiver<BackendStatus>) -> bool {
+    let backoff = status.wait_for(|status| matches!(status, BackendStatus::Backoff { .. }));
+    tokio::time::timeout(SPAWN_WAIT, backoff)
+        .await
+        .is_ok_and(|seen| seen.is_ok())
+}
+
+/// Spawn 1 crashes 200 ms after its order.
+fn crash_script() -> Value {
+    json!({
+        "periodic_groups": [FREE_A, FREE_B],
+        "by_spawn": { "1": { "exit_after": READY, "exit_status": 1, "exit_delay_ms": 200 } },
+    })
+}
+
 /// How many `op` frames reached spawn `spawn` after its readiness op. The recovery order calls
 /// some of the same ops before it, and the fixture holds none of those, so they are left out.
 /// A held op also writes a `reply` record, which this leaves out too.
