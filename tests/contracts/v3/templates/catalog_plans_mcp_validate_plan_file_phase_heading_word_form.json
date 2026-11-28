@@ -38,5 +38,8 @@
   ],
   "db_delta": [],
   "side_effects": [],
-  "mask": []
+  "mask": [],
+  "normalizers": {
+    "/response/result/errors/0": "skill_reference_pointer"
+  }
 }
