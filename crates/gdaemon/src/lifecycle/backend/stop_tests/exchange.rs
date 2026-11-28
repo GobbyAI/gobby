@@ -229,6 +229,7 @@ async fn held_reply_reaches_its_caller_after_an_early_reap() {
     let home = tempdir.path().to_path_buf();
     let wait = Duration::from_secs(5);
     let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let lines = logs();
     let mut supervisor = stop_supervisor(&home, &script).with_worker_wait(wait);
     let control = supervisor.stop_control();
     let ops = supervisor.worker_ops();
@@ -250,9 +251,14 @@ async fn held_reply_reaches_its_caller_after_an_early_reap() {
                 "the lend began before the stop"
             );
             commit(&control, http_stop());
-            // The worker exits at SIGTERM; its reap comes long before the worker deadline.
-            let gone = wait_until(DRAIN_BOUND, || !alive(pid)).await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // The worker exits at SIGTERM, so its reap comes long before the worker deadline.
+            // The reaped phase line is logged in the poll that ends the reap, the one that once
+            // dropped the drain, so the gate opens only after it.
+            let reaped = wait_until(DRAIN_BOUND, || {
+                lines.phase_at("stop phase worker_reaped").is_some()
+            })
+            .await;
+            let gone = reaped && !alive(pid);
             let _ = open.send(());
             (gone, reply.await.expect("the caller's task finishes"))
         })

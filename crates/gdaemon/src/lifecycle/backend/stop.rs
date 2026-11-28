@@ -8,8 +8,6 @@
 //! W5 reads the marker as the base loop does; an HTTP stop then follows its committed intent, a
 //! signal stop the marker read at exit.
 
-use std::convert::Infallible;
-use std::pin::pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{io, path::Path, sync::Arc};
 
@@ -136,30 +134,29 @@ impl BackendSupervisor {
         };
         phase("marker_written");
         // W2: SIGTERM whatever the write's outcome, without waiting for the exchange.
-        let signalled = self.sigterm(backend)?;
+        let signalled = self.sigterm(backend);
         let sigterm_at = Instant::now();
+        // The slot closes before a failed SIGTERM ends the stop, so no late writer renames
+        // after it.
         let pending = request.marker.is_some() && self.close_marker_slot(stop_id, pulse).await;
+        let signalled = signalled?;
         let worker_deadline = budget.worker_deadline(sigterm_at);
         let reap_end = budget.reap_end(sigterm_at);
-        {
-            // The exchange drains beside W2 and W3, so a reply in flight reaches its caller,
-            // and it is dropped once the worker is reaped.
-            let mut drain = pin!(async move {
-                if let Some(exchange) = exchange {
-                    exchange.drain_by(worker_deadline).await;
-                }
-                std::future::pending::<Infallible>().await
-            });
-            let ended = end_worker(backend, signalled, worker_deadline, reap_end);
-            pulse
-                .through(None, async {
-                    tokio::select! { biased;
-                        ended = ended => ended,
-                        never = &mut drain => match never {},
-                    }
-                })
-                .await?;
-        }
+        // The exchange drains beside W2 and W3 to its own end, so a reply in flight reaches its
+        // caller even when the reap comes first (P9.4). `drain_by` ends by the worker deadline
+        // plus its join slack, inside `reap_end`.
+        let drain = async move {
+            if let Some(exchange) = exchange {
+                exchange.drain_by(worker_deadline).await;
+            }
+        };
+        let ended = end_worker(backend, signalled, worker_deadline, reap_end);
+        pulse
+            .through(None, async {
+                let (ended, ()) = tokio::join!(ended, drain);
+                ended
+            })
+            .await?;
         // The worker is reaped: no caller reaches its generation any more.
         self.wait.send_replace(None);
         if let Some(driver) = self.recovery_driver() {

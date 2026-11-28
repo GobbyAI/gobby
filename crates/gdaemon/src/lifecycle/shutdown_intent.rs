@@ -225,10 +225,15 @@ pub fn open_slot(slot: &MarkerSlot, stop_id: u64) {
     *slot.lock() = SlotState::Open(stop_id);
 }
 
-/// Closes `slot`, so a writer still running publishes nothing. Blocking: it waits for a writer
-/// that is inside its renames.
-pub fn close_slot(slot: &MarkerSlot, _stop_id: u64) {
-    *slot.lock() = SlotState::Closed;
+/// Closes `slot` for the stop `stop_id`, so its writer still running publishes nothing. A slot
+/// a later stop already opened stays open: a close that missed its bound and runs after a
+/// respawn leaves the successor's writer alone. Blocking: it waits for a writer that is inside
+/// its renames.
+pub fn close_slot(slot: &MarkerSlot, stop_id: u64) {
+    let mut state = slot.lock();
+    if *state == SlotState::Open(stop_id) {
+        *state = SlotState::Closed;
+    }
 }
 
 const ACTIVE_MARKER: &str = "shutdown_intent_active.json";

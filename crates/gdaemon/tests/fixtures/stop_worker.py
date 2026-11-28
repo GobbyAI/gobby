@@ -13,7 +13,8 @@ stop test sees what the worker saw when the stop's SIGTERM reached it:
 ``<home>/fixture.json`` scripts it as the base worker's script does, plus:
 
 - ``"on_sigterm"``: ``"exit"`` (the default) exits at once after the record, ``"ignore"``
-  keeps serving, and ``{"exit_after_ms": N}`` exits N ms after the record.
+  keeps serving, and ``{"exit_after_ms": N}`` exits N ms after the record, even when the link
+  closes first.
 - ``"linger_after_eof": true`` keeps the process alive after the link closes, so a worker
   that ignores SIGTERM ends only by the supervisor's SIGKILL.
 - ``"<op name>": {"hold_ms": N}`` replies after N ms; ``{"abort_on_sigterm": true}`` waits for
@@ -91,6 +92,7 @@ class StopWorker(base._Worker):
     def __init__(self, spawn: int) -> None:
         super().__init__(spawn)
         self.ready = False
+        self.exit_scheduled = False
         if self.script.get("descendants"):
             _start_descendants(spawn)
 
@@ -113,6 +115,7 @@ class StopWorker(base._Worker):
         if isinstance(mode, dict) and "exit_after_ms" in mode:
             delay = int(mode["exit_after_ms"]) / 1000
             asyncio.get_running_loop().call_later(delay, os._exit, 0)
+            self.exit_scheduled = True
 
     async def answer(self, op: str, params: dict[str, Any], default: object) -> object:
         if op == base.READY:
@@ -145,7 +148,10 @@ async def serve(worker: base._Worker, channel_fd: int, credential: str) -> None:
         else:
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, worker.on_term)
     await _serve(worker, channel_fd, credential)
-    if worker.script.get("linger_after_eof"):
+    # A scheduled exit keeps the loop alive past the link's close, so the worker exits when its
+    # script says. Interpreter teardown would take seconds on a loaded host.
+    scheduled = isinstance(worker, StopWorker) and worker.exit_scheduled
+    if scheduled or worker.script.get("linger_after_eof"):
         await asyncio.Event().wait()
 
 
