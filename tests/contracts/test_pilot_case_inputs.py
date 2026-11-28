@@ -75,6 +75,7 @@ from tests.contracts import (
     pilot_writer,
     recorder_daemon_v3,
     recorder_v3,
+    recorder_v3_captures,
     recorder_v3_credentials,
     recorder_v3_isolation,
     recorder_v3_seeds,
@@ -671,8 +672,12 @@ def _leaves() -> list[str]:
     return [str(leaf) for leaf in pilot_policy.load_policy()["GRANT_FILE_SECRET_LEAVES"]]
 
 
+def _grant_file(execution_id: str = EXECUTION_ID) -> Path:
+    return Path("runtime") / "managed-executions" / execution_id / "grant.json"
+
+
 def _grant_writer(
-    home: Path, written: list[dict[str, str]]
+    home: Path, written: list[dict[str, str]], *, grant_file: Path = GRANT_FILE
 ) -> Callable[[httpx.Request], httpx.Response]:
     """A daemon that writes a fresh grant file on each request and echoes three of its secrets."""
 
@@ -694,7 +699,7 @@ def _grant_writer(
                 }
             },
         }
-        path = home / GRANT_FILE
+        path = home / grant_file
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(grant))
         written.append(values)
@@ -724,10 +729,11 @@ def test_grant_file_leaves_do_not_appear_in_a_written_case(
     assert placed, f"the echoed grant token is not the {token_kind} placeholder"
 
 
-RUNTIME_CAPTURE = {
-    "channel": "files_home_write",
-    "match": {"root": "runtime", "glob": "**/grant.json"},
-}
+RUNTIME_MATCH: dict[str, Any] = {"root": "runtime", "glob": "**/grant.json"}
+RUNTIME_CAPTURE: dict[str, Any] = {"channel": "files_home_write", "match": RUNTIME_MATCH}
+
+
+CANONICAL_GRANT_PATH = "managed-executions/@uuid:1@/grant.json"
 
 
 @pytest.mark.parametrize("rotated", [False, True], ids=["issued", "rotated"])
@@ -735,11 +741,12 @@ def test_a_grant_file_a_case_writes_is_recorded_as_path_and_presence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rotated: bool
 ) -> None:
     home, operator = _run_home(tmp_path)
+    grant_file = _grant_file(str(uuid.uuid4()))
     if rotated:
-        (home / GRANT_FILE).parent.mkdir(parents=True)
-        (home / GRANT_FILE).write_text(json.dumps({"signature": secrets.token_hex(32)}))
+        (home / grant_file).parent.mkdir(parents=True)
+        (home / grant_file).write_text(json.dumps({"signature": secrets.token_hex(32)}))
     written: list[dict[str, str]] = []
-    _scripted_pool(monkeypatch, _grant_writer(home, written))
+    _scripted_pool(monkeypatch, _grant_writer(home, written, grant_file=grant_file))
     registry = SecretRegistry()
     method, path = GRANT_ROUTE
     template = {
@@ -754,14 +761,27 @@ def test_a_grant_file_a_case_writes_is_recorded_as_path_and_presence(
         refusal = str(error)
     assert refusal is None, f"the recorder refuses the runtime capture root: {refusal}"
     recorded = case["side_effects"][0]["recorded"]
-    relative = GRANT_FILE.relative_to("runtime").as_posix()
-    expected = [{"path": relative, "present": True}]
+    expected = [{"path": CANONICAL_GRANT_PATH, "present": True}]
     assert recorded == expected, f"the grant file is recorded as {recorded}"
     text = _written(case, registry, tmp_path / "out")
     values = written[0] if len(written) == 1 else {}
     leaked = sorted(label for label, value in values.items() if value in text)
     clean = bool(values) and not leaked
     assert clean, f"grant file leaves appear in the written case: {leaked}"
+
+
+def test_runtime_captures_of_two_executions_do_not_depend_on_their_minted_ids() -> None:
+    recordings = []
+    for _ in range(8):
+        kept, gone = (_grant_file(str(uuid.uuid4())).relative_to("runtime") for _ in range(2))
+        delta = {"created": [kept.as_posix()], "modified": [], "removed": [gone.as_posix()]}
+        recordings.append(recorder_v3_captures.home_captures(delta, RUNTIME_MATCH))
+    expected = [
+        {"path": CANONICAL_GRANT_PATH, "present": False},
+        {"path": "managed-executions/@uuid:2@/grant.json", "present": True},
+    ]
+    differing = sum(1 for recorded in recordings if recorded != expected)
+    assert not differing, f"{differing} of 8 recordings differ from the canonical captures"
 
 
 def _fake_run(monkeypatch: pytest.MonkeyPatch, daemon: Any, edges: list[Any]) -> None:

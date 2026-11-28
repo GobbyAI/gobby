@@ -21,6 +21,7 @@ import pytest
 
 from gobby.workflows.agent_models import AgentDefinitionBody
 from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_writer
+from tests.contracts.recorder_v3_case import SECRET_VALUE_BYTES
 from tests.contracts.recorder_v3_isolation import presents_grant, role_issuer_block
 from tests.contracts.recorder_v3_redact import (
     SecretRegistry,
@@ -39,7 +40,8 @@ GLOBAL_CONFIG_STATE = "global config store and config revision"
 PUBLISHER_STATE = "publisher start state"
 SECRET_CASE = "a1_config_secret_create_ok"
 SECRET_TEMPLATE_VALUE = "@secret_value@"
-SECRET_KIND = "secret_value"
+# A hex run at least as long as the run-generated secret value: the value or a copy holding it.
+RUN_SECRET_SHAPE = re.compile(rf"[0-9a-f]{{{2 * SECRET_VALUE_BYTES},}}")
 HANDSHAKE_PREFIX = "a1_runtime_handshake_"
 PRINCIPAL_TABLE = "principal_bindings"
 # The owner kind of the principal the recorder's own grant mint issues: its operator handshake
@@ -439,13 +441,27 @@ def test_sentinel_handshake_grant_redacted() -> None:
     assert refusals, "the writer accepts a confined value copied into an unlisted field"
 
 
+def _run_value_files(paths: list[Path]) -> list[str]:
+    """Names of the files that hold a hex run of the run-generated secret value's length.
+
+    The value is generated at send time and never stored, so its shape stands in for it. A
+    failure names files, never the matched text.
+    """
+    return sorted(path.name for path in paths if RUN_SECRET_SHAPE.search(path.read_text()))
+
+
 def test_sentinel_secret_create_template_holds_placeholder() -> None:
     cases = {str(c["name"]): c for c in _cases("a1_config")}
     assert SECRET_CASE in cases, f"the case {SECRET_CASE} is not recorded"
     template = pilot_family.V3_DIR / "templates" / f"{SECRET_CASE}.json"
     assert template.is_file(), f"the template of {SECRET_CASE} is absent"
     assert SECRET_TEMPLATE_VALUE in template.read_text(), "the template holds no secret placeholder"
+    # The recorded request keeps the template placeholder: replay resolves it to send the create.
     text = (pilot_family.V3_DIR / f"{SECRET_CASE}.json").read_text()
-    assert placeholder(SECRET_KIND) in text, "the recorded case holds no redacted secret value"
-    hits = pilot_scan.scan_dirs(pilot_family.family_files([cases[SECRET_CASE]], ("a1_config",)))
+    assert SECRET_TEMPLATE_VALUE in text, "the recorded case holds no secret placeholder"
+    files = pilot_family.family_files([cases[SECRET_CASE]], ("a1_config",))
+    own = [path for path in files if path != pilot_family.MANIFEST_PATH]
+    leaking = _run_value_files(own)
+    assert not leaking, f"secret-create files that hold a run-generated secret value: {leaking}"
+    hits = pilot_scan.scan_dirs(files)
     assert not hits, f"the secret-create files hold refused shapes: {hits}"
