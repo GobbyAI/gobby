@@ -1722,15 +1722,17 @@ def test_own_run_recording_takes_no_default_provider_edge() -> None:
     assert required, "a recording in its own run still defaults its provider edge"
 
 
-def test_own_run_recording_with_no_provider_edge_reaches_no_launcher(
+def test_own_run_recording_without_a_provider_edge_opens_no_run_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    databases: list[str] = []
     started: list[str] = []
     recorded: list[str] = []
     _counted_launcher(monkeypatch, started)
 
     @contextmanager
-    def fake_database() -> Iterator[Any]:
+    def counted_database() -> Iterator[Any]:
+        databases.append("opened")
         yield SimpleNamespace(name="gobby_harness_1_0123456789ab", url="", base_url="")
 
     def fake_record(
@@ -1739,7 +1741,7 @@ def test_own_run_recording_with_no_provider_edge_reaches_no_launcher(
         recorded.append(str(template["name"]))
         return dict(template)
 
-    monkeypatch.setattr(recorder_v3, "open_run_database", fake_database)
+    monkeypatch.setattr(recorder_v3, "open_run_database", counted_database)
     monkeypatch.setattr(recorder_v3, "record_template", fake_record)
     refusal: str | None = None
     try:
@@ -1749,8 +1751,11 @@ def test_own_run_recording_with_no_provider_edge_reaches_no_launcher(
     except Exception as error:
         refusal = _edge_refusal(error)
     assert refusal is not None, "a recording in its own run without a provider edge is not refused"
-    nothing = started == [] and recorded == []
-    assert nothing, "a refused recording in its own run started a daemon or recorded its case"
+    nothing = databases == [] and started == [] and recorded == []
+    assert nothing, (
+        "a refused recording in its own run opened a run database, started a daemon or recorded"
+        f" its case: databases={databases} started={started} recorded={recorded}"
+    )
 
 
 def _resolved_isolated_daemon_config(database: PostgresHubDatabase, tmp_path: Path) -> DaemonConfig:
