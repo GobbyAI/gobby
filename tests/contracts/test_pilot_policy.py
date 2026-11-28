@@ -851,11 +851,14 @@ def test_global_state_check_requires_isolation_and_tags() -> None:
         case("tasks_ops_reindex_tasks_all_projects", daemon="own"),
         case("hooks_fence_operator_unpinned"),
         case("hooks_fence_operator_mismatch", tags=["scope:peer-resolvable"]),
+        case("agents_http_cancel_foreign_machine"),
+        case("agents_http_cancel_foreign_machine", daemon="own"),
         case("gateway_rest_native_ok"),
     ]
     problems = pilot_scan.check_global_state("synthetic", cases=cases)
     flagged = sorted(line.split(":", 1)[0] for line in problems)
     assert flagged == [
+        "agents_http_cancel_foreign_machine",
         "gateway_rest_store_failure_inline",
         "hooks_fence_operator_unpinned",
         "tasks_mcp_list_cross_project_tasks_ok",
