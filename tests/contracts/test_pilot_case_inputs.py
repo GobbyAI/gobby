@@ -1921,3 +1921,50 @@ def test_isolated_daemon_schema_step_runs_the_stable_gdaemon_copy(
     stable = len(programs) == 1 and programs[0].is_relative_to(stable_dir)
     assert stable, "the schema step did not run the stable gdaemon copy"
     assert ran[0][1:] == ["schema", "apply"], "the schema step did not run schema apply"
+
+
+def test_replay_groups_close_daemons_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from threading import Barrier
+
+    overlap = Barrier(2, timeout=5)
+    first = SimpleNamespace(close=overlap.wait)
+    second = SimpleNamespace(close=overlap.wait)
+    groups = pilot_replay.ReplayGroups((), scratch=tmp_path)
+    monkeypatch.setattr(groups, "_daemons", {"first": first, "second": second})
+
+    groups.close()
+
+
+def test_replay_groups_close_every_daemon_and_reraise_the_first_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed: list[str] = []
+    failure = RuntimeError("synthetic first close failure")
+
+    def close_first() -> None:
+        closed.append("first")
+        raise failure
+
+    def close_second() -> None:
+        closed.append("second")
+        raise RuntimeError("synthetic second close failure")
+
+    groups = pilot_replay.ReplayGroups((), scratch=tmp_path)
+    monkeypatch.setattr(
+        groups,
+        "_daemons",
+        {
+            "first": SimpleNamespace(close=close_first),
+            "second": SimpleNamespace(close=close_second),
+        },
+    )
+    monkeypatch.setattr(groups, "_edge", SimpleNamespace(stop=lambda: closed.append("edge")))
+
+    with pytest.raises(RuntimeError) as error:
+        groups.close()
+
+    assert error.value is failure
+    assert sorted(closed[:-1]) == ["first", "second"]
+    assert closed[-1] == "edge"
