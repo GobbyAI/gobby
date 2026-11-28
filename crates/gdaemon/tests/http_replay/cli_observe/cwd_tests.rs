@@ -50,6 +50,62 @@ fn case_with_cwd(cwd: Value) -> Case {
     parse_case(&value).expect("the cli case with a cwd fixture loads")
 }
 
+#[test]
+fn a_declared_transcript_archive_has_the_shared_gzip_bytes() {
+    let mut case = case_with_cwd(json!("scratch"));
+    let Some(invocation) = case.invocation.as_mut() else {
+        panic!("the CLI case has no invocation");
+    };
+    invocation["transcript_archive"] = json!("cli-fixture-transcript");
+    let dir = tempfile::tempdir().expect("probe directory");
+    let binary = probe(
+        dir.path(),
+        "transcript-probe",
+        "exec /usr/bin/od -An -v -tx1 \"$GOBBY_HOME/session_transcripts/cli-fixture-transcript.jsonl.gz\"",
+    );
+    let result = super::run_sealed(&case, &binary, TARGET_URL);
+    assert!(
+        result.is_ok(),
+        "the transcript fixture was refused: {result:?}"
+    );
+    let response = result.expect("sealed replay").response;
+    assert_eq!(response["exit"], 0, "{response}");
+    let data: Vec<u8> = response["stdout"]
+        .as_str()
+        .expect("hex output")
+        .split_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).expect("encoded gzip byte"))
+        .collect();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(data)),
+        fixtures()["transcript_archive"]["variants"]["cli-fixture-transcript"]["sha256"]
+            .as_str()
+            .expect("shared gzip digest")
+    );
+}
+
+#[test]
+fn invalid_transcript_archive_variants_are_refused() {
+    let mut case = case_with_cwd(json!("scratch"));
+    let dir = tempfile::tempdir().expect("probe directory");
+    let binary = probe(dir.path(), "transcript-tripwire", "exit 99");
+    for variant in [
+        json!("not-listed"),
+        json!("../outside"),
+        json!(3),
+        json!(null),
+    ] {
+        case.invocation.as_mut().expect("CLI invocation")["transcript_archive"] = variant;
+        let result = super::run_sealed(&case, &binary, TARGET_URL);
+        let error = result.expect_err("an undeclared variant must be refused");
+        let detail = error.to_string();
+        assert!(
+            detail.contains("transcript_archive") && detail.contains("variant"),
+            "{detail}"
+        );
+    }
+}
+
 /// The policy's refusal of a `status` case whose invocation names `cwd`, or `None`.
 fn policy_refusal(cwd: Value) -> Option<String> {
     invocation_refusal(json!({"argv": ["status"], "stdin": null, "cwd": cwd}))
