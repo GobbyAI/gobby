@@ -203,6 +203,11 @@ def _run_token(context: RecipeContext, principal: Principal) -> str:
     return token
 
 
+def run_token_payload(context: RecipeContext, principal: Principal) -> str:
+    """The payload segment of the principal's run token, registered when it is made."""
+    return ""
+
+
 def _tool_token(context: RecipeContext, principal: Principal) -> str:
     token = local_token.issue_tool_api_token(
         _signing_key(context),
