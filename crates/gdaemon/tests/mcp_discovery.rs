@@ -44,7 +44,7 @@ use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::{EffectBarrier, OwnerKey, SessionTable};
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_test_support::database::{RunDatabase, start_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -90,6 +90,11 @@ impl ToolFamily for Family {
                         async { Ok(json!({"success": true})) }
                     },
                 );
+                let definition = if *name == "second_tool" {
+                    definition.output_schema::<bool>()
+                } else {
+                    definition
+                };
                 match brief {
                     Some(brief) => definition.brief(brief),
                     None => definition,
@@ -209,6 +214,12 @@ enum Listing {
     Listed,
     /// Python does not know the server.
     NotFound,
+    /// Python reports a close server name along with the missing server.
+    Suggestion,
+    /// Python refuses the caller session.
+    Refused,
+    /// Python could not discover the server's tools.
+    DiscoveryError,
     /// Python answers with a JSON-RPC error.
     Failed,
 }
@@ -277,6 +288,18 @@ impl InternalCall for FakePython {
                     &id,
                     &json!({"success": false, "tools": [], "error": format!("Server '{MIXED}' not found")}),
                 ),
+                Listing::Suggestion => python_answer(
+                    &id,
+                    &json!({"success": false, "tools": [], "error": format!("Server '{MIXED}' not found. Did you mean 'fixture-listed'?")}),
+                ),
+                Listing::Refused => python_answer(
+                    &id,
+                    &json!({"success": false, "error": "Caller session not found"}),
+                ),
+                Listing::DiscoveryError => python_answer(
+                    &id,
+                    &json!({"success": false, "tools": [], "error": "Discovery connection closed"}),
+                ),
                 Listing::Failed => json_response(
                     200,
                     &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}),
@@ -336,7 +359,6 @@ struct Discovery {
     passes: Shared<usize>,
     dispatched: Shared<usize>,
     leases: Arc<Leases>,
-    registry: ToolRegistry,
 }
 
 /// What a fixture observed for one request, beyond its answer.
@@ -404,7 +426,6 @@ impl Discovery {
             passes,
             dispatched,
             leases,
-            registry: composed,
         }
     }
 
@@ -470,20 +491,6 @@ impl Discovery {
             relayed: take(&self.relayed).len(),
         }
     }
-
-    /// The payload Python's `get_tool_schema` answers for a registry tool.
-    fn schema_payload(&self, server: &str, tool: &str) -> Value {
-        let registered = self.registry.tool(server, tool).expect("a fixture tool");
-        let mut described = json!({
-            "name": registered.name(),
-            "description": registered.description(),
-            "inputSchema": registered.input_schema(),
-        });
-        if let (Some(output), Value::Object(map)) = (registered.output_schema(), &mut described) {
-            map.insert("outputSchema".into(), output.clone());
-        }
-        json!({"success": true, "tool": described})
-    }
 }
 
 // Requests.
@@ -535,14 +542,28 @@ fn relay_effects(probes: usize) -> Effects {
     }
 }
 
-/// Python's answer to `list_tools` of a server listing `first_tool` and `second_tool`,
-/// request id 2, byte for byte as the SDK sent it (read-only probe of the worktree's
-/// Python, `GobbyDaemonTools.list_tools` on the SDK app).
-const PYTHON_NATIVE_LIST: &str = concat!(
-    "event: message\r\ndata: ",
-    r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"first_tool\",\n      \"brief\": \"First café.\"\n    },\n    {\n      \"name\": \"second_tool\",\n      \"brief\": \"Second.\"\n    }\n  ],\n  \"tool_count\": 2\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"first_tool","brief":"First café."},{"name":"second_tool","brief":"Second."}],"tool_count":2}}}"#,
-    "\r\n\r\n"
-);
+// Python's SDK wire payloads for the fixture contract, captured at request id 2.
+const NATIVE_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"first_tool\",\n      \"brief\": \"First café.\"\n    },\n    {\n      \"name\": \"second_tool\",\n      \"brief\": \"Second.\"\n    }\n  ],\n  \"tool_count\": 2\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"first_tool","brief":"First café."},{"name":"second_tool","brief":"Second."}],"tool_count":2}}}"#;
+const MERGED_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"python_only\",\n      \"brief\": \"Python only.\"\n    },\n    {\n      \"name\": \"native_early\",\n      \"brief\": \"Native early.\"\n    },\n    {\n      \"name\": \"proxy_tool\",\n      \"brief\": \"Python proxy.\"\n    },\n    {\n      \"name\": \"compare_tool\",\n      \"brief\": \"Python compare.\"\n    },\n    {\n      \"name\": \"native_late\",\n      \"brief\": \"Native late.\"\n    },\n    {\n      \"name\": \"native_only\",\n      \"brief\": \"Native only.\"\n    }\n  ],\n  \"tool_count\": 6\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"python_only","brief":"Python only."},{"name":"native_early","brief":"Native early."},{"name":"proxy_tool","brief":"Python proxy."},{"name":"compare_tool","brief":"Python compare."},{"name":"native_late","brief":"Native late."},{"name":"native_only","brief":"Native only."}],"tool_count":6}}}"#;
+const NATIVE_ONLY_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"native_late\",\n      \"brief\": \"Native late.\"\n    },\n    {\n      \"name\": \"native_early\",\n      \"brief\": \"Native early.\"\n    },\n    {\n      \"name\": \"native_only\",\n      \"brief\": \"Native only.\"\n    }\n  ],\n  \"tool_count\": 3\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"native_late","brief":"Native late."},{"name":"native_early","brief":"Native early."},{"name":"native_only","brief":"Native only."}],"tool_count":3}}}"#;
+const FIRST_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"first_tool\",\n    \"description\": \"First café. More.\",\n    \"inputSchema\": {}\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"first_tool","description":"First café. More.","inputSchema":{}}}}}"#;
+const SECOND_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"second_tool\",\n    \"description\": \"Second. More text.\",\n    \"inputSchema\": {},\n    \"outputSchema\": {\n      \"type\": \"boolean\"\n    }\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"second_tool","description":"Second. More text.","inputSchema":{},"outputSchema":{"type":"boolean"}}}}}"#;
+const EARLY_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"native_early\",\n    \"description\": \"Native early. Detail.\",\n    \"inputSchema\": {}\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"native_early","description":"Native early. Detail.","inputSchema":{}}}}}"#;
+
+fn pinned_sse(id: u64, data: &str) -> String {
+    let data = data.replacen(r#""id":2"#, &format!(r#""id":{id}"#), 1);
+    format!("event: message\r\ndata: {data}\r\n\r\n")
+}
+
+fn schema_pin(id: u64, tool: &str) -> String {
+    let data = match tool {
+        "first_tool" => FIRST_SCHEMA_DATA,
+        "second_tool" => SECOND_SCHEMA_DATA,
+        "native_early" => EARLY_SCHEMA_DATA,
+        _ => panic!("no Python schema recording for {tool}"),
+    };
+    pinned_sse(id, data)
+}
 
 /// `list_tools` of a server whose every tool is Native is answered from the composed
 /// registry in Python's wire shape, with Python's briefs and headers: one probe, no fetch
@@ -554,21 +575,12 @@ async fn list_tools_for_an_all_native_server_answers_the_registry_in_pythons_sha
     let door = gateway.door("key-1");
     let held = gateway.ensure_entry(api_key_owner("key-1"));
     let answer: Answer = send(&door, &list(2, NATIVE)).await;
-    let payload = json!({
-        "success": true,
-        "tools": [
-            {"name": "first_tool", "brief": "First caf\u{e9}."},
-            {"name": "second_tool", "brief": "Second."},
-        ],
-        "tool_count": 2,
-    });
     assert_eq!(
         (
             held,
             answer.status,
             answer.headers,
             answer.body,
-            python_sse(&json!(2), &payload),
             gateway.effects(),
             take(&store.appends),
         ),
@@ -576,8 +588,7 @@ async fn list_tools_for_an_all_native_server_answers_the_registry_in_pythons_sha
             true,
             200,
             native_headers(),
-            PYTHON_NATIVE_LIST.to_owned(),
-            PYTHON_NATIVE_LIST.to_owned(),
+            pinned_sse(2, NATIVE_LIST_DATA),
             native_effects(0),
             Vec::new(),
         )
@@ -595,45 +606,38 @@ async fn list_tools_for_a_mixed_server_overlays_native_entries_on_pythons_list()
     let store = Arc::new(RecordingStore::default());
     let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
     let door = gateway.door("key-1");
-    let merged = json!({
-        "success": true,
-        "tools": [
-            {"name": "python_only", "brief": "Python only."},
-            {"name": "native_early", "brief": "Native early."},
-            {"name": "proxy_tool", "brief": "Python proxy."},
-            {"name": "compare_tool", "brief": "Python compare."},
-            {"name": "native_late", "brief": "Native late."},
-            {"name": "native_only", "brief": "Native only."},
-        ],
-        "tool_count": 6,
-    });
-    let alone = json!({
-        "success": true,
-        "tools": [
-            {"name": "native_late", "brief": "Native late."},
-            {"name": "native_early", "brief": "Native early."},
-            {"name": "native_only", "brief": "Native only."},
-        ],
-        "tool_count": 3,
-    });
     let fetch = Fetched {
         method: Method::POST,
         path: "/mcp".into(),
         session: Some(SESSION.into()),
         params: json!({"name": "list_tools", "arguments": {"server_name": MIXED, "session_id": CALLER_REF}}),
     };
+    let relayed = Effects {
+        fetches: 1,
+        ..relay_effects(1)
+    };
     let rows = [
-        (Listing::Listed, 2, Some(merged), native_effects(1)),
-        (Listing::NotFound, 3, Some(alone), native_effects(1)),
         (
-            Listing::Failed,
-            4,
-            None,
-            Effects {
-                fetches: 1,
-                ..relay_effects(1)
-            },
+            Listing::Listed,
+            2,
+            Some(MERGED_LIST_DATA),
+            native_effects(1),
         ),
+        (
+            Listing::NotFound,
+            3,
+            Some(NATIVE_ONLY_LIST_DATA),
+            native_effects(1),
+        ),
+        (
+            Listing::Suggestion,
+            4,
+            Some(NATIVE_ONLY_LIST_DATA),
+            native_effects(1),
+        ),
+        (Listing::Refused, 5, None, relayed.clone()),
+        (Listing::DiscoveryError, 6, None, relayed.clone()),
+        (Listing::Failed, 7, None, relayed),
     ];
     let mut observed = Vec::new();
     let mut wanted = Vec::new();
@@ -653,10 +657,7 @@ async fn list_tools_for_a_mixed_server_overlays_native_entries_on_pythons_list()
             fetched,
             take(&store.appends),
         ));
-        let body = payload.map_or_else(
-            || probe.relayed(),
-            |payload| python_sse(&json!(id), &payload),
-        );
+        let body = payload.map_or_else(|| probe.relayed(), |data| pinned_sse(id, data));
         wanted.push((listing, 200, body, effects, vec![fetch.clone()], Vec::new()));
     }
     assert_eq!(observed, wanted);
@@ -672,6 +673,15 @@ async fn get_tool_schema_of_a_native_tool_answers_the_registry_schema_and_record
     let store = Arc::new(RecordingStore::default());
     let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
     let door = gateway.door("key-1");
+    let logs = Shared::default();
+    let writer_logs = Arc::clone(&logs);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || LogWriter(Arc::clone(&writer_logs)))
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
     let lease = |entry: &str| vec![(CALLER_SESSION.to_owned(), entry.to_owned())];
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Step {
@@ -733,20 +743,51 @@ async fn get_tool_schema_of_a_native_tool_answers_the_registry_schema_and_record
         wanted.push((
             label,
             200,
-            python_sse(&json!(id), &gateway.schema_payload(server, tool)),
+            schema_pin(id, tool),
             native_effects(0),
             appended,
             unrecorded,
         ));
     }
+    let logs = String::from_utf8(take(&logs)).expect("UTF-8 lease logs");
+    let messages: Vec<_> = logs
+        .lines()
+        .filter(|line| line.trim_start().starts_with("WARN "))
+        .filter_map(|line| line.split_once("schema lease ").map(|(_, message)| message))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            format!(
+                "fixture-native:second_tool not recorded for session {CALLER_SESSION}: the caller session id is not a session UUID"
+            ),
+            "fixture-native:first_tool not recorded: the session went stale".to_owned(),
+        ]
+    );
     assert_eq!(observed, wanted);
+}
+
+struct LogWriter(Shared<Vec<u8>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("captured logs")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// What a discovery row expects.
 #[derive(Clone, Debug)]
 enum Expect {
-    /// A native list answer with this payload, recording no lease.
-    List(Value),
+    /// The native list answer, recording no lease.
+    List,
     /// A native schema answer for this server:tool, recording its lease.
     Schema(&'static str, &'static str),
     /// The request relayed whole, before the probe or after it.
@@ -776,17 +817,9 @@ async fn discovery_failing_any_condition_relays_whole_with_no_fetch_and_no_lease
     let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
     let door = gateway.door("key-1");
     let foreign = gateway.door("key-2");
-    let native_list = json!({
-        "success": true,
-        "tools": [
-            {"name": "first_tool", "brief": "First caf\u{e9}."},
-            {"name": "second_tool", "brief": "Second."},
-        ],
-        "tool_count": 2,
-    });
-    let caller = |id, tool, session: Value| {
+    let caller = |id, tool, session: Option<Value>| {
         let mut arguments = json!({"server_name": NATIVE, "tool_name": "first_tool"});
-        if !session.is_null() {
+        if let Some(session) = session {
             arguments["session_id"] = session;
         }
         if tool == "list_tools" {
@@ -804,12 +837,7 @@ async fn discovery_failing_any_condition_relays_whole_with_no_fetch_and_no_lease
             schema(2, NATIVE, "first_tool"),
             Expect::Schema(NATIVE, "first_tool"),
         ),
-        (
-            "a native list",
-            Prep::None,
-            list(3, NATIVE),
-            Expect::List(native_list.clone()),
-        ),
+        ("a native list", Prep::None, list(3, NATIVE), Expect::List),
         (
             "a Proxy tool's schema",
             Prep::None,
@@ -849,25 +877,25 @@ async fn discovery_failing_any_condition_relays_whole_with_no_fetch_and_no_lease
         (
             "no caller session",
             Prep::None,
-            caller(10, "list_tools", Value::Null),
+            caller(10, "list_tools", None),
             Expect::Relay,
         ),
         (
             "a null caller session",
             Prep::None,
-            caller(11, "get_tool_schema", json!("null")),
+            caller(11, "get_tool_schema", Some(Value::Null)),
             Expect::Relay,
         ),
         (
             "a list as the caller session",
             Prep::None,
-            caller(12, "list_tools", json!("[1]")),
+            caller(12, "list_tools", Some(json!([1]))),
             Expect::Relay,
         ),
         (
             "an unresolved caller session",
             Prep::None,
-            caller(13, "get_tool_schema", json!("#99")),
+            caller(13, "get_tool_schema", Some(json!("#99"))),
             Expect::Relay,
         ),
         (
@@ -912,13 +940,13 @@ async fn discovery_failing_any_condition_relays_whole_with_no_fetch_and_no_lease
             take(&store.appends),
         ));
         let (body, effects, appended) = match &expect {
-            Expect::List(payload) => (
-                python_sse(&json!(id), payload),
+            Expect::List => (
+                pinned_sse(id, NATIVE_LIST_DATA),
                 native_effects(0),
                 Vec::new(),
             ),
             Expect::Schema(server, tool) => (
-                python_sse(&json!(id), &gateway.schema_payload(server, tool)),
+                schema_pin(id, tool),
                 native_effects(0),
                 vec![(CALLER_SESSION.to_owned(), format!("{server}:{tool}"))],
             ),
@@ -930,17 +958,9 @@ async fn discovery_failing_any_condition_relays_whole_with_no_fetch_and_no_lease
     assert_eq!(observed, wanted);
 }
 
-/// A run database with the schema, the fixture user, machine and project, and the fixture
-/// caller session, or `None` after printing a skip line when no test hub is configured.
-fn lease_database() -> Option<RunDatabase> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+/// A run database with the schema and the fixture caller's user, machine and project.
+fn lease_database() -> RunDatabase {
+    let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = start_run_database(&guard).expect("start a run database");
@@ -962,7 +982,7 @@ fn lease_database() -> Option<RunDatabase> {
              VALUES ('{CALLER_SESSION}', 'fixture-caller', '{machine}', 'codex', '{CALLER_PROJECT}');"
         ))
         .expect("seed the caller session");
-    Some(run)
+    run
 }
 
 /// The caller session's stored variables, or none when it has no row.
@@ -983,9 +1003,7 @@ fn stored_variables(run: &RunDatabase) -> Option<Value> {
 /// whose session went stale before the write add nothing, and the last is counted.
 #[test]
 fn a_native_schema_lookup_writes_the_lease_row_python_reads_and_a_relayed_one_writes_none() {
-    let Some(run) = lease_database() else {
-        return;
-    };
+    let run = lease_database();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1008,31 +1026,23 @@ fn a_native_schema_lookup_writes_the_lease_row_python_reads_and_a_relayed_one_wr
             "get_tool_schema",
             json!({"server_name": NATIVE, "tool_name": "second_tool", "session_id": "#99"}),
         );
-        let native_list = json!({
-            "success": true,
-            "tools": [
-                {"name": "first_tool", "brief": "First caf\u{e9}."},
-                {"name": "second_tool", "brief": "Second."},
-            ],
-            "tool_count": 2,
-        });
         let rows: Vec<(u64, Probe, Want, bool)> = vec![
             (
                 2,
                 schema(2, NATIVE, "first_tool"),
-                Want::Schema(NATIVE, "first_tool"),
+                Want::Schema("first_tool"),
                 false,
             ),
             (
                 3,
                 schema(3, MIXED, "native_early"),
-                Want::Schema(MIXED, "native_early"),
+                Want::Schema("native_early"),
                 false,
             ),
             (
                 4,
                 schema(4, NATIVE, "first_tool"),
-                Want::Schema(NATIVE, "first_tool"),
+                Want::Schema("first_tool"),
                 false,
             ),
             (5, schema(5, MIXED, "proxy_tool"), Want::Relay, false),
@@ -1041,7 +1051,7 @@ fn a_native_schema_lookup_writes_the_lease_row_python_reads_and_a_relayed_one_wr
             (
                 8,
                 schema(8, NATIVE, "second_tool"),
-                Want::Schema(NATIVE, "second_tool"),
+                Want::Schema("second_tool"),
                 true,
             ),
         ];
@@ -1054,10 +1064,8 @@ fn a_native_schema_lookup_writes_the_lease_row_python_reads_and_a_relayed_one_wr
             }
             observed.push(send(&door, &probe).await.body);
             wanted.push(match want {
-                Want::Schema(server, tool) => {
-                    python_sse(&json!(id), &gateway.schema_payload(server, tool))
-                }
-                Want::List => python_sse(&json!(id), &native_list),
+                Want::Schema(tool) => schema_pin(id, tool),
+                Want::List => pinned_sse(id, NATIVE_LIST_DATA),
                 Want::Relay => probe.relayed(),
             });
         }
@@ -1078,7 +1086,7 @@ fn a_native_schema_lookup_writes_the_lease_row_python_reads_and_a_relayed_one_wr
 /// What a hub row expects: a native schema answer, the native list, or a relay.
 #[derive(Clone, Copy, Debug)]
 enum Want {
-    Schema(&'static str, &'static str),
+    Schema(&'static str),
     List,
     Relay,
 }

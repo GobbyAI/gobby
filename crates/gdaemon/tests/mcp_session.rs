@@ -1737,9 +1737,7 @@ async fn only_an_api_key_initialize_creates_an_entry_through_the_native_mount() 
 fn a_class_a_initialize_creates_an_entry_only_through_the_native_mount() {
     // A fixed fixture value with no secret in it.
     let token = "class-a-session-fixture-".repeat(3);
-    let Some(run) = class_a_database(&token) else {
-        return;
-    };
+    let run = class_a_database(&token);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

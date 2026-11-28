@@ -341,17 +341,21 @@ async fn the_session_cleanup_runs_while_the_runtime_lives_and_stops_when_it_drop
     let published = status.send(BackendStatus::Stopped).is_ok();
     let drained =
         within_five_seconds(|| table.as_ref().is_some_and(|table| table.is_empty())).await;
+    // Keep the table alive and observe the cleanup future dropping its own watch receiver.
+    let receivers_while_running = status.receiver_count();
+    drop(runtime);
+    let stopped =
+        within_five_seconds(|| status.receiver_count() + 1 == receivers_while_running).await;
     let released = table.as_ref().map(Arc::downgrade);
     drop(table);
-    drop(runtime);
-    let stopped = within_five_seconds(|| {
+    let allocation_released = within_five_seconds(|| {
         released
             .as_ref()
             .is_some_and(|table| table.upgrade().is_none())
     })
     .await;
     assert_eq!(
-        (opened, published, drained, stopped),
-        (true, true, true, true)
+        (opened, published, drained, stopped, allocation_released),
+        (true, true, true, true, true)
     );
 }

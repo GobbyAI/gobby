@@ -85,6 +85,16 @@ pub async fn start(
     mount: GatewayMount,
     node_name: NodeNameRead,
 ) -> NativeRuntime {
+    start_with_epoch(ctx, bind_host, mount, node_name, || ctx.config_epoch()).await
+}
+
+async fn start_with_epoch(
+    ctx: &FamilyContext,
+    bind_host: &str,
+    mount: GatewayMount,
+    node_name: NodeNameRead,
+    read_epoch: impl FnOnce() -> gobby_core::family::ConfigEpoch,
+) -> NativeRuntime {
     if mount == GatewayMount::Proxy {
         return NativeRuntime {
             host_policy: None,
@@ -93,7 +103,7 @@ pub async fn start(
             cleanup: None,
         };
     }
-    let epoch = ctx.config_epoch();
+    let epoch = read_epoch();
     let name = read_node_name(&epoch.active_values, node_name).await;
     let host_policy = listener_hosts(mount, &epoch.active_values, &mut || name.clone())
         .and_then(|admitted| HostPolicy::for_bind(bind_host, &admitted));
@@ -130,5 +140,29 @@ async fn read_node_name(values: &Map<String, Value>, node_name: NodeNameRead) ->
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn native_listener_start_reads_the_config_epoch_once() {
+        let ctx = FamilyContext::unconfigured();
+        let mut reads = 0;
+        let _runtime = start_with_epoch(
+            &ctx,
+            "127.0.0.1",
+            GatewayMount::Native,
+            Arc::new(|| None),
+            || {
+                reads += 1;
+                ctx.config_epoch()
+            },
+        )
+        .await;
+
+        assert_eq!(reads, 1);
     }
 }

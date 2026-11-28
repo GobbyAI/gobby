@@ -1364,24 +1364,37 @@ async fn a_wait_tool_past_its_guard_gets_the_wrapper_timeout_payload() {
     let door = gateway.door(GatewayMount::Native, "key-1");
     let wait = wait_tool();
     let timed_out = format!(
-        "{{\n  \"completed\": false,\n  \"timeout_seconds\": 1.0,\n  \"effective_timeout_seconds\": 1.0,\n  \"mcp_wrapper_timeout\": true,\n  \"background_call_continues\": true,\n  \"tool_name\": \"{wait}\"\n}}"
+        "{{\n  \"completed\": false,\n  \"timeout_seconds\": 300.0,\n  \"effective_timeout_seconds\": 300.0,\n  \"mcp_wrapper_timeout\": true,\n  \"background_call_continues\": true,\n  \"tool_name\": \"{wait}\",\n  \"_mcp_metadata\": {{\n    \"requested_timeout_seconds\": 900.0,\n    \"effective_timeout_seconds\": 300.0,\n    \"wait_timeout_capped_by_mcp_wrapper\": true\n  }}\n}}"
     );
-    let probe = Probe::call(2, wait, json!({"timeout": 1, "stall": true}));
+    let probe = Probe::call(2, wait, json!({"timeout": 900, "stall": true}));
     let held = gateway.ensure_entry(api_key_owner("key-1"));
-    let answer = send(&door, &probe).await;
+    let peer = PEER.parse().expect("a fixture peer");
+    let started = tokio::time::Instant::now();
+    let response = tokio::time::timeout(
+        Duration::from_secs(306),
+        door.handle(probe.build(), peer, false),
+    )
+    .await
+    .expect("the native wait guard should answer within 305 seconds");
+    let elapsed = started.elapsed();
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.expect("SSE body");
+    let text = String::from_utf8(body.to_bytes().to_vec()).expect("UTF-8 SSE");
     assert_eq!(
         (
             held,
-            answer.status,
-            answer.body,
+            elapsed,
+            status,
+            text,
             take(&gateway.dispatched),
             take(&gateway.relayed).len()
         ),
         (
             true,
+            Duration::from_secs(305),
             200,
             native(2, &timed_out, false),
-            vec![dispatched(wait, json!({"timeout": 1, "stall": true}))],
+            vec![dispatched(wait, json!({"timeout": 300.0, "stall": true}))],
             0
         )
     );
@@ -1617,9 +1630,7 @@ async fn fall_through_spellings_and_upgrades_are_never_served_natively() {
 fn a_class_a_cookie_meeting_every_condition_is_served_natively() {
     // A fixed fixture value with no secret in it.
     let token = "class-a-intercept-fixture-".repeat(3);
-    let Some(run) = class_a_database(&token) else {
-        return;
-    };
+    let run = class_a_database(&token);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

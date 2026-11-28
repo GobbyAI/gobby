@@ -51,7 +51,7 @@ use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
 use gobby_test_support::database::{RunDatabase, start_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -1612,15 +1612,8 @@ pub(crate) const CLASS_A_USER: &str = "41000000-0000-4000-8000-000000000001";
 
 /// A run database with the schema, one user and a live class A session for `token`, or
 /// `None` after printing a skip line when no test hub is configured.
-pub(crate) fn class_a_database(token: &str) -> Option<RunDatabase> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+pub(crate) fn class_a_database(token: &str) -> RunDatabase {
+    let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = start_run_database(&guard).expect("start a run database");
@@ -1644,7 +1637,7 @@ pub(crate) fn class_a_database(token: &str) -> Option<RunDatabase> {
             &[&user, &token_hash(token)],
         )
         .expect("insert the session row");
-    Some(run)
+    run
 }
 
 /// A class A cookie is adjudicated by the front door like an API key: above 4 MiB it gets
@@ -1655,9 +1648,7 @@ fn a_class_a_cookie_gets_413_above_4_mib_and_relays_every_case_below_it() {
     // A fixed fixture value with no secret in it.
     let token = "class-a-fixture-".repeat(4);
     let token = token.as_str();
-    let Some(run) = class_a_database(token) else {
-        return;
-    };
+    let run = class_a_database(token);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
