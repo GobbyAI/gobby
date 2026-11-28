@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -175,6 +176,39 @@ def test_catalog_freshness_accepts_matching_checkout_candidate(native_cargo_targ
     _PROVE_CATALOG_FRESHNESS(repo, candidate)
 
 
+# The root tables a member crate inherits with `workspace = true`, copied from the real root.
+_INHERITED_WORKSPACE_TABLES = ("package", "lints", "dependencies")
+
+
+def _toml_literal(value: object) -> str:
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_literal(item) for item in value) + "]"
+    raise TypeError(f"cannot render {value!r} as a TOML literal")
+
+
+def _emit_toml_table(lines: list[str], path: list[str], table: dict[str, object]) -> None:
+    lines.append(f"[{'.'.join(path)}]")
+    for key, value in table.items():
+        if not isinstance(value, dict):
+            lines.append(f"{key} = {_toml_literal(value)}")
+    lines.append("")
+    for key, value in table.items():
+        if isinstance(value, dict):
+            _emit_toml_table(lines, [*path, key], value)
+
+
+def _trimmed_workspace_manifest(repo: Path, members: tuple[str, ...]) -> str:
+    """Render a root manifest for ``members`` that carries the real root's inherited tables."""
+    real = tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    kept: dict[str, object] = {"members": list(members), "resolver": real["resolver"]}
+    kept.update({name: real[name] for name in _INHERITED_WORKSPACE_TABLES if name in real})
+    lines: list[str] = []
+    _emit_toml_table(lines, ["workspace"], kept)
+    return "\n".join(lines) + "\n"
+
+
 @pytest.mark.integration
 @pytest.mark.timeout(_CATALOG_TEST_TIMEOUT_SECONDS)
 def test_stale_embedded_catalog_refuses_cutover_before_promotion(
@@ -184,24 +218,23 @@ def test_stale_embedded_catalog_refuses_cutover_before_promotion(
     repo = Path(__file__).resolve().parents[2]
     # Reuse dependencies across temporary crate roots instead of cold-building each run.
     monkeypatch.setenv("CARGO_TARGET_DIR", str(cargo_release_dir(repo).parent / "catalog-fixture"))
-    fixture = tmp_path / "candidate-core"
+    # A trimmed workspace of the two crates gcore needs: gcore's dev-dependency on
+    # gobby-test-support inherits the root's package and lints tables.
+    fixture = tmp_path / "candidate-workspace"
     fixture.mkdir()
-    core = repo / "crates/gcore"
-    for name in ("src", "assets"):
-        shutil.copytree(core / name, fixture / name)
-    shutil.copyfile(core / "Cargo.toml", fixture / "Cargo.toml")
-    shutil.copyfile(repo / "Cargo.lock", fixture / "Cargo.lock")
-    (fixture / "tests").mkdir()
-    shutil.copyfile(
-        core / "tests/catalog_manifest_freshness.rs",
-        fixture / "tests/catalog_manifest_freshness.rs",
+    (fixture / "Cargo.toml").write_text(
+        _trimmed_workspace_manifest(repo, ("crates/gcore", "crates/gtest-support"))
     )
-    manifest_path = fixture / "assets/schema/catalog.manifest.json"
+    shutil.copyfile(repo / "Cargo.lock", fixture / "Cargo.lock")
+    for name in ("gcore", "gtest-support"):
+        shutil.copytree(repo / "crates" / name, fixture / "crates" / name)
+    core = fixture / "crates/gcore"
+    manifest_path = core / "assets/schema/catalog.manifest.json"
     manifest = json.loads(manifest_path.read_text())
     removed = manifest["functions"].pop()
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    (fixture / "examples").mkdir()
-    (fixture / "examples/catalog_candidate_24042.rs").write_text(
+    (core / "examples").mkdir(exist_ok=True)
+    (core / "examples/catalog_candidate_24042.rs").write_text(
         'fn main() { if std::env::args().nth(1).as_deref() == Some("--version") '
         '{ println!("gdaemon 1.0.0"); return; } println!("{}", serde_json::to_string('
         "&gobby_core::schema::SchemaIdentityContract::embedded()).unwrap()); }\n"
