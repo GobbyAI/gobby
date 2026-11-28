@@ -57,7 +57,7 @@ from tests.contracts.normalizers_v3 import (
     normalize_document,
     unordered_key,
 )
-from tests.contracts.recorder_daemon_v3 import recorder_daemon
+from tests.contracts.recorder_daemon_v3 import own_run_daemon
 from tests.contracts.recorder_v3_captures import PgNotifyCapture as PgNotifyCapture
 from tests.contracts.recorder_v3_captures import WsPublishCapture as WsPublishCapture
 from tests.contracts.recorder_v3_captures import (
@@ -967,12 +967,7 @@ def record_in_own_run(
     newly records in the run database must match the role issuer block.
     """
     require_provider_edge(edge, "a recording in its own run")
-    with (
-        open_run_database() as run,
-        recorder_daemon(
-            base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
-        ) as daemon,
-    ):
+    with own_run_daemon(startup=startup, edge=edge) as (run, daemon):
         return record_template(
             run,
             daemon,
