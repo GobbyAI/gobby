@@ -554,10 +554,15 @@ impl Probe {
     fn build(&self) -> Request<Body> {
         let mut headers = HeaderMap::new();
         headers.insert("host", HeaderValue::from_static(HOST));
+        // A value is latin-1, as the recorded authorizations are: each character is one byte.
         for (name, value) in &self.pairs {
+            let bytes: Vec<u8> = value
+                .chars()
+                .map(|c| u8::try_from(c).expect("a latin-1 header value"))
+                .collect();
             headers.append(
                 axum::http::HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
-                HeaderValue::from_str(value).expect("a fixture header value"),
+                HeaderValue::from_bytes(&bytes).expect("a fixture header value"),
             );
         }
         let body = match &self.payload {
@@ -671,38 +676,38 @@ const UNPARSABLE: &str = include_str!(concat!(
     "/tests/fixtures/unparsable_bearer.json"
 ));
 
-/// Python's recorded answer to `authorization` on a protected native route, as the front
-/// door makes it: the recorded status, content-type and body bytes with the CORS
-/// decoration. The recording is of `GET /api/mcp/bridge/tool-timeouts`, and it is the
-/// answer `POST /mcp` owes, because Python refuses both before routing, by the same code:
-/// - `src/gobby/servers/app_factory.py:201` adds `AuthMiddleware` to the app, and
-///   `app_factory.py:217-218` (through `_register_mcp_http_route`, line 74) puts `/mcp` on
-///   that app's router, so the middleware runs before either route is reached;
-/// - `src/gobby/servers/middleware/auth.py:52-56` lists both `/api/` and `/mcp` as
-///   protected, and neither is a public path or prefix (lines 88-92);
-/// - neither is a signed-request route, so `auth.py:106-115` calls `authenticate`;
-/// - neither is a grant route, so `src/gobby/servers/auth_service.py:332-337` takes
-///   `_legacy_rejection`, where `auth_service.py:470-476` answers a bare `Bearer` with
-///   `missing_auth` and hands any other bearer to `_classify_agent_token`, whose first step
-///   (lines 659-661, `classify_agent_api_token`) reads only the token and the signing key,
-///   so `not-a-token` is `invalid_token` before the route is consulted;
-/// - `auth.py:183-194` then returns the 401 with the login guidance and the code, without
-///   calling the route.
-fn pythons_refusal(authorization: &str) -> Answer {
+/// Every `authorization` Python's recording sent to `POST /mcp`, with Python's answer as the
+/// front door makes it: the recorded status, content-type and body bytes with the CORS
+/// decoration. Each recorded request was refused before it reached the route.
+fn pythons_mcp_refusals() -> Vec<(String, Answer)> {
     let document: Value = serde_json::from_str(UNPARSABLE).expect("the recorded fixture");
-    let row = document["rows"]
+    let refusals: Vec<(String, Answer)> = document["rows"]
         .as_array()
         .expect("recorded rows")
         .iter()
-        .find(|row| row["role"] == "native" && row["authorization"] == authorization)
-        .unwrap_or_else(|| panic!("a recorded native answer for {authorization:?}"));
-    let status =
-        u16::try_from(row["status"].as_u64().expect("a recorded status")).expect("a status code");
-    front_door_answer(
-        status,
-        row["content_type"].as_str(),
-        row["body"].as_str().expect("a recorded body"),
-    )
+        .filter(|row| row["role"] == "mcp")
+        .map(|row| {
+            assert_eq!(
+                (&row["method"], &row["path"], &row["reached"]),
+                (&json!("POST"), &json!("/mcp"), &json!(false)),
+                "a recorded /mcp row is a POST /mcp refused before the route"
+            );
+            let status = u16::try_from(row["status"].as_u64().expect("a recorded status"))
+                .expect("a status code");
+            let answer = front_door_answer(
+                status,
+                row["content_type"].as_str(),
+                row["body"].as_str().expect("a recorded body"),
+            );
+            let authorization = row["authorization"].as_str().expect("a recorded bearer");
+            (authorization.to_owned(), answer)
+        })
+        .collect();
+    assert!(
+        !refusals.is_empty(),
+        "the fixture records POST /mcp bearers"
+    );
+    refusals
 }
 
 /// Every entry of `observed` that differs from `expected`, by label, with both values in
@@ -938,9 +943,14 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
         ("authorization", key.as_str()),
     ];
     let cancel_body = json_rpc(&json!({"call_id": "fixture-call"}));
+    let recorded = pythons_mcp_refusals();
+    let recorded_labels: Vec<String> = recorded
+        .iter()
+        .map(|(authorization, _)| format!("recorded bearer {authorization:?}"))
+        .collect();
     // Each row: a label, the listener state, the request, and the front door's own answer
     // when the native mount refuses the request rather than relaying it.
-    let rows: Vec<(&str, Configure, Probe, Option<Answer>)> = vec![
+    let mut rows: Vec<(&str, Configure, Probe, Option<Answer>)> = vec![
         (
             "preflight with origin",
             keep,
@@ -965,28 +975,6 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
                 call.clone(),
             ),
             Some(login_refusal("invalid_token")),
-        ),
-        (
-            "bearer neither agent nor api key shaped",
-            keep,
-            Probe::new(
-                Method::POST,
-                "/mcp",
-                &rpc_headers(&[("authorization", "Bearer not-a-token")]),
-                call.clone(),
-            ),
-            Some(pythons_refusal("Bearer not-a-token")),
-        ),
-        (
-            "bare bearer",
-            keep,
-            Probe::new(
-                Method::POST,
-                "/mcp",
-                &rpc_headers(&[("authorization", "Bearer")]),
-                call.clone(),
-            ),
-            Some(pythons_refusal("Bearer")),
         ),
         (
             "well-formed api key the resolver refuses",
@@ -1108,6 +1096,21 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
             Some(login_refusal("missing_auth")),
         ),
     ];
+    // Every bearer Python's recording sent to POST /mcp: the native mount answers each with
+    // Python's recorded bytes.
+    for ((authorization, answer), label) in recorded.iter().zip(&recorded_labels) {
+        rows.push((
+            label.as_str(),
+            keep,
+            Probe::new(
+                Method::POST,
+                "/mcp",
+                &rpc_headers(&[("authorization", authorization.as_str())]),
+                call.clone(),
+            ),
+            Some(answer.clone()),
+        ));
+    }
     let mut dormant = Vec::new();
     let mut dormant_expected = Vec::new();
     let mut native = Vec::new();
