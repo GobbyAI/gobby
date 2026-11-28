@@ -236,6 +236,17 @@ impl NativeWs {
         entry: EntryMode,
         peer: SocketAddr,
     ) -> Response<Body> {
+        self.accept_with_backend_state(request, entry, peer, BackendState::Down)
+            .await
+    }
+
+    pub(crate) async fn accept_with_backend_state(
+        &self,
+        request: Request<Body>,
+        entry: EntryMode,
+        peer: SocketAddr,
+        backend_state: BackendState,
+    ) -> Response<Body> {
         let refusal = admission::admit(
             self.admission.as_ref(),
             request.method(),
@@ -248,7 +259,7 @@ impl NativeWs {
         {
             return unavailable_with_admission(
                 self.inner.backend,
-                BackendState::Starting,
+                backend_state,
                 None,
                 Some(snapshot),
             );

@@ -116,6 +116,72 @@ async fn unavailable(response: Response<Body>) -> Value {
     body
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn admission_503_keeps_the_supervisor_state_for_every_worker_leg() {
+    use crate::state::RuntimeState;
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::BackendStatus;
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    let worker = Worker::listen().await;
+    let mut state = worker.state.clone();
+    let (backend, statuses) = watch::channel(BackendStatus::Backoff {
+        delay: Duration::from_secs(1),
+    });
+    let (_wait, backend_wait) = watch::channel(None);
+    state.runtime = Some(Arc::new(RuntimeState {
+        mode: RunMode::Standalone,
+        lease: None,
+        lease_state: None,
+        backend: statuses,
+        backend_wait,
+        write_token: Default::default(),
+        terminal_route: Default::default(),
+    }));
+    let proxy_routes = super::routes::RouteTable::new(&[], &Default::default(), &state);
+    let proxy_door = super::FrontDoor::new(state.clone(), proxy_routes);
+
+    state.ws_listener = true;
+    state.native_ws = state.native_ws.with_admission(state.admission.clone());
+    let native_routes = super::routes::RouteTable::new(&[], &Default::default(), &state);
+    assert_eq!(
+        native_routes.claim_owner(&Method::GET, "/example", true),
+        Some("ws_native")
+    );
+    let native_door = super::FrontDoor::new(state, native_routes);
+    let peer = worker.state.target;
+    for (status, expected) in [
+        (
+            BackendStatus::Backoff {
+                delay: Duration::from_secs(1),
+            },
+            "down",
+        ),
+        (BackendStatus::Stopped, "down"),
+        (BackendStatus::Starting { pid: 42 }, "starting"),
+    ] {
+        backend.send_replace(status);
+        let mut proxy_upgrade = request(Method::GET, "/example");
+        upgrade(&mut proxy_upgrade);
+        let mut native_upgrade = request(Method::GET, "/example");
+        upgrade(&mut native_upgrade);
+        let mut observed = Vec::new();
+        for (door, req) in [
+            (&proxy_door, request(Method::GET, "/example")),
+            (&proxy_door, proxy_upgrade),
+            (&native_door, native_upgrade),
+        ] {
+            let body = unavailable(door.handle(req, peer, false).await).await;
+            assert_eq!(body["backend"]["admission"]["state"], "unbound");
+            observed.push(body["backend"]["state"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(observed, [expected; 3], "HTTP, spliced WS, native WS");
+    }
+    worker.assert_no_connections();
+}
+
 #[tokio::test]
 async fn every_worker_leg_refuses_unbound_admission_without_connecting() {
     use crate::websocket::{publish, subscriptions::EntryMode, transport::NativeWs};

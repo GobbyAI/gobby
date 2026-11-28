@@ -55,13 +55,6 @@ pub(crate) fn unavailable_with_admission(
     wait: Option<&str>,
     admission: Option<super::admission::Admission>,
 ) -> Response<Body> {
-    let state = if admission
-        .is_some_and(|snapshot| snapshot.state != super::admission::AdmissionState::Open)
-    {
-        BackendState::Starting
-    } else {
-        state
-    };
     let mut backend = json!({"state": state.as_str(), "target": target.to_string()});
     if let Some(wait) = wait {
         backend["wait"] = json!(wait);
