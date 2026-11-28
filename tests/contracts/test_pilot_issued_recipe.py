@@ -8,8 +8,9 @@ key-set host sits under the reserved ``.test`` suffix. The run keys are minted a
 the recipe's client and the run pool both send into a transport that only counts requests, so
 nothing opens a socket.
 
-No assertion here prints a minted bearer: every check on a value that can hold one is reduced to
-a boolean before it is asserted.
+No assertion here can print a minted bearer. Each check on a value that can hold one is reduced
+to a named boolean, an assertion names only the checks that failed, and no assertion expression
+mentions headers, a token or recorded text, so pytest's assertion rewriting has none to show.
 """
 
 from __future__ import annotations
@@ -115,10 +116,9 @@ def _issued_headers(context: RecipeContext) -> dict[str, str]:
 
 
 def _bearer(headers: Mapping[str, str]) -> str:
+    """The token of the headers' bearer, or an empty string when they send none."""
     value = headers.get("Authorization", "")
-    is_bearer = value.startswith("Bearer ") and len(value) > len("Bearer ")
-    assert is_bearer, f"the recipe sends no bearer; it sends the headers {sorted(headers)}"
-    return value.removeprefix("Bearer ")
+    return value.removeprefix("Bearer ") if value.startswith("Bearer ") else ""
 
 
 def _verified_claims(token: str, key: pilot_key_set.RunKey) -> dict[str, Any] | None:
@@ -134,23 +134,40 @@ def _verified_claims(token: str, key: pilot_key_set.RunKey) -> dict[str, Any] | 
         return None
 
 
+def _names_kid(token: str, kid: str) -> bool:
+    try:
+        return jwt.get_unverified_header(token).get("kid") == kid
+    except jwt.InvalidTokenError:
+        return False
+
+
+def _failed(checks: Mapping[str, bool]) -> list[str]:
+    """The names of the checks that do not hold; a name never carries a checked value."""
+    return [name for name, held in checks.items() if not held]
+
+
 def test_the_issued_recipe_mints_a_bearer_from_the_run_key_with_the_declared_claims(
     tmp_path: Path,
 ) -> None:
     context, counting = _context(tmp_path)
     headers = _issued_headers(context)
     token = _bearer(headers)
-    assert sorted(headers) == ["Authorization"], f"the recipe also sends {sorted(headers)}"
-    claims = _verified_claims(token, context.issued_keys[BLOCK])
-    verified = claims is not None
-    assert verified, "the bearer does not verify under the served run key, issuer and audience"
-    assert claims is not None
-    assert claims.get("serviceUrl") == SERVICE_URL, "the body claim is not read from the wire body"
-    kid = jwt.get_unverified_header(token).get("kid")
-    assert kid == DECLARATION["kid"], f"the bearer names the key id {kid!r}"
-    registered = token in {entry.value for entry in context.registry.entries()}
-    assert registered, "the minted bearer is not registered"
-    assert counting.requests == [], "the recipe sent a request to mint the bearer"
+    claims = _verified_claims(token, context.issued_keys[BLOCK]) if token else None
+    registered_values = {entry.value for entry in context.registry.entries()}
+    checks = {
+        "it sends no request to mint the bearer": counting.requests == [],
+        "it sends a bearer": bool(token),
+        "it sends the Authorization header alone": set(headers) == {"Authorization"},
+        "the bearer verifies under the served run key, issuer and audience": claims is not None,
+        "the serviceUrl claim is read from the wire body": (
+            claims is not None and claims.get("serviceUrl") == SERVICE_URL
+        ),
+        "the bearer names the declared key id": bool(token)
+        and _names_kid(token, DECLARATION["kid"]),
+        "the bearer is registered as a secret": bool(token) and token in registered_values,
+    }
+    failed = _failed(checks)
+    assert not failed, f"the issued recipe's bearer fails: {failed}"
 
 
 def test_the_issued_recipe_placeholder_round_trips(tmp_path: Path) -> None:
@@ -158,30 +175,51 @@ def test_the_issued_recipe_placeholder_round_trips(tmp_path: Path) -> None:
     assert parsed == Credential(kind="issued", label=BLOCK), f"{CREDENTIAL} parses as {parsed}"
     context, _counting = _context(tmp_path)
     expected = {"Authorization": f"Bearer {placeholder(TOKEN_KIND)}"}
+    checks: dict[str, bool] = {}
     tokens: list[str] = []
     sent: dict[str, str] = {}
+    # Two sends: the registry ignores a value it already holds, and each send must redact.
     for send in range(2):
         sent = _issued_headers(context)
-        tokens.append(_bearer(sent))
-        redacted_to_placeholder = context.registry.redact(sent) == expected
-        assert redacted_to_placeholder, f"send {send}: the recorded bearer is not the placeholder"
-    text = json.dumps(context.registry.redact({"credential": CREDENTIAL, "sent": sent}))
-    holds_a_segment = any(part in text for token in tokens for part in token.split("."))
-    assert not holds_a_segment, "a recorded send holds a segment of the minted bearer"
-    assert placeholder(TOKEN_KIND) in text, "the recorded send does not hold the placeholder"
-
-
-def test_the_issued_recipe_refuses_an_undeclared_block_or_a_run_without_its_key(
-    tmp_path: Path,
-) -> None:
-    context, _counting = _context(tmp_path / "declared")
-    with pytest.raises(CredentialError, match="no issued token 'issuer_gamma_missing' is declared"):
-        recorder_v3_credentials.credential_headers(
-            "issued:issuer_gamma_missing", context=context, request=REQUEST
+        token = _bearer(sent)
+        tokens.append(token)
+        checks[f"send {send} sends a bearer"] = bool(token)
+        checks[f"send {send} redacts to the placeholder"] = (
+            context.registry.redact(sent) == expected
         )
-    unkeyed, _counting = _context(tmp_path / "unkeyed", keyed=False)
-    with pytest.raises(CredentialError, match=f"the run holds no key for the issued token {BLOCK}"):
-        recorder_v3_credentials.credential_headers(CREDENTIAL, context=unkeyed, request=REQUEST)
+    text = json.dumps(context.registry.redact({"credential": CREDENTIAL, "sent": sent}))
+    segments = {part for token in tokens for part in token.split(".") if part}
+    checks["the recorded send holds no segment of a minted bearer"] = not any(
+        part in text for part in segments
+    )
+    checks["the recorded send holds the placeholder"] = placeholder(TOKEN_KIND) in text
+    failed = _failed(checks)
+    assert not failed, f"the issued placeholder does not round-trip: {failed}"
+
+
+def _recipe_refusal(credential: str, context: RecipeContext) -> str | None:
+    """The recipe's refusal of ``credential``, or None when it sends headers for it."""
+    try:
+        recorder_v3_credentials.credential_headers(credential, context=context, request=REQUEST)
+    except CredentialError as error:
+        return str(error)
+    return None
+
+
+def test_the_issued_recipe_refuses_an_undeclared_block(tmp_path: Path) -> None:
+    context, _counting = _context(tmp_path)
+    refusal = _recipe_refusal("issued:issuer_gamma_missing", context)
+    expected = "no issued token 'issuer_gamma_missing' is declared"
+    refused = refusal is not None and expected in refusal
+    assert refused, f"an undeclared block is not refused with {expected!r}: {refusal}"
+
+
+def test_the_issued_recipe_refuses_a_run_without_its_key(tmp_path: Path) -> None:
+    unkeyed, _counting = _context(tmp_path, keyed=False)
+    refusal = _recipe_refusal(CREDENTIAL, unkeyed)
+    expected = f"the run holds no key for the issued token {BLOCK}"
+    refused = refusal is not None and expected in refusal
+    assert refused, f"a run without the block's key is not refused with {expected!r}: {refusal}"
 
 
 def _pool_send(
@@ -219,11 +257,18 @@ def test_a_recipe_minted_bearer_reaches_the_transport_only_on_its_declared_route
     context, _counting = _context(tmp_path)
     headers = _issued_headers(context)
     minted = _bearer(headers)
-    counting, refusal = _pool_send(tmp_path, FAMILY, HOOK_PATH, headers)
-    assert refusal is None, f"the minted bearer on its declared route is refused: {refusal}"
-    assert len(counting.requests) == 1, "the admitted send did not reach the transport once"
-    sent_minted = counting.requests[0].headers.get("Authorization") == f"Bearer {minted}"
-    assert sent_minted, "the bearer that left is not the minted one"
-    counting, refusal = _pool_send(tmp_path, OTHER, OTHER_PATH, headers)
-    refused = refusal is not None and counting.requests == []
-    assert refused, "the minted bearer reached the transport on another family's route"
+    elsewhere, elsewhere_refusal = _pool_send(tmp_path, OTHER, OTHER_PATH, headers)
+    declared, declared_refusal = _pool_send(tmp_path, FAMILY, HOOK_PATH, headers)
+    left = [request.headers.get("Authorization") for request in declared.requests]
+    checks = {
+        "another family's route refuses it before the transport": (
+            elsewhere_refusal is not None and elsewhere.requests == []
+        ),
+        "the recipe mints a bearer": bool(minted),
+        "its declared route admits it": declared_refusal is None,
+        "the admitted send reaches the transport once": len(left) == 1,
+        "the bearer that leaves is the minted one": left == [f"Bearer {minted}"],
+    }
+    failed = _failed(checks)
+    # A policy refusal names the case and the rule it broke, never a header value.
+    assert not failed, f"{failed}; refused on the declared route with: {declared_refusal}"
