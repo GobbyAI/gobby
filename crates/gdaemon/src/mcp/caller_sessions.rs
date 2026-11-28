@@ -18,13 +18,15 @@
 //! Resolution is exact or it does not answer. A reference or project holding text outside
 //! ASCII, a UUID-length text Python's `uuid.UUID` might read through `int`'s looser
 //! syntax, and every hub error give no context, so Python answers those calls itself.
+//! A hub or pool error is logged with a fixed message and its SQLSTATE only, because the
+//! error's own text can quote the caller's reference or project.
 
 use std::sync::Arc;
 
 use axum::http::request::Parts;
 use deadpool_postgres::tokio_postgres::types::ToSql;
 use deadpool_postgres::tokio_postgres::{Client, Error, Row};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, PoolError};
 use gobby_core::route_family::BoxFut;
 
 use super::dispatch::CallContext;
@@ -58,20 +60,34 @@ impl CallerSessions for HubCallerSessions {
             let client = match self.pool.get().await {
                 Ok(client) => client,
                 Err(error) => {
-                    tracing::warn!("caller session not resolved; the call relays: {error}");
+                    let state = match &error {
+                        PoolError::Unavailable { source, .. } => source.code().map(|s| s.code()),
+                        _ => None,
+                    };
+                    warn_unresolved(state);
                     return None;
                 }
             };
             match context(&client, inbound, reference, project).await {
                 Ok(context) => context,
                 Err(Unread::Hub(error)) => {
-                    tracing::warn!("caller session not resolved; the call relays: {error}");
+                    warn_unresolved(error.code().map(|state| state.code()));
                     None
                 }
                 Err(Unread::Doubt) => None,
             }
         })
     }
+}
+
+/// The warning a hub or pool error leaves: a fixed message and the error's SQLSTATE
+/// (`none` when it carries none), never the error's text.
+fn warn_unresolved(sqlstate: Option<&str>) {
+    let sqlstate = sqlstate.unwrap_or("none");
+    tracing::warn!(
+        sqlstate = %sqlstate,
+        "caller session not resolved on the hub; the call relays"
+    );
 }
 
 /// Why a lookup gives no answer of its own: a hub error, or text Python may read in a way
