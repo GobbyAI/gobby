@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 from functools import partial
 from subprocess import CompletedProcess
@@ -21,6 +22,7 @@ from openai import AsyncOpenAI
 
 from gobby.ai import embeddings
 from gobby.cli import services
+from gobby.utils import spawn
 
 
 async def ensure_ready(*, model: str, api_base: str) -> dict[str, Any]:
@@ -65,8 +67,8 @@ async def ollama_not_found_reload(*, model: str, api_base: str) -> dict[str, obj
         with (
             patch("openai.AsyncOpenAI", partial(AsyncOpenAI, http_client=client)),
             patch.object(embeddings, "_last_reload_attempt", float("-inf")),
-            patch.object(services.shutil, "which", return_value="ollama"),
-            patch.object(services.spawn, "run", pull),
+            patch.object(shutil, "which", return_value="ollama"),
+            patch.object(spawn, "run", pull),
         ):
             result = await embeddings._fetch_embeddings(
                 ["synthetic missing model"],

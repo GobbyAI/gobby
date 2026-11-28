@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest import mock
 
 from fastapi import APIRouter
+from fastapi.routing import APIRoute
 
 from gobby.hub.node_client import NodeCommandError
 from gobby.servers.routes import source_control, source_control_git
@@ -181,7 +182,9 @@ def _doubles(*, remote: bool) -> Iterator[Callable[..., Any]]:
             cast("HTTPServer", _Server())
         )
         endpoint = next(
-            route.endpoint for route in router.routes if getattr(route, "path", "") == STATUS_PATH
+            route.endpoint
+            for route in router.routes
+            if isinstance(route, APIRoute) and route.path == STATUS_PATH
         )
         try:
             yield endpoint
