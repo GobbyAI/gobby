@@ -942,6 +942,7 @@ def test_down_loopback_stub_changes_the_recorded_and_replayed_answer(
         finally:
             hooks.remove(seed_status)
         assert fake.requests() == []
+        # The test process runs the stub, standing in for a daemon that runs a recovery stub.
         if wake:
             subprocess.run([stub, "wake"], check=True, timeout=10)
         return headers
@@ -960,6 +961,7 @@ def test_down_loopback_stub_changes_the_recorded_and_replayed_answer(
     assert len(_effect(outcome.case, "provider_loopback")) == int(wake)
     replayed = _replay_group(group_key, [name], tmp_path)[name]
     assert replayed.error is None, replayed.error
+    # With the fake down, the second consumer fails after two seeds. The test asserts no cooldown.
     assert statuses == [200] * (2 if wake else 4)
 
 
