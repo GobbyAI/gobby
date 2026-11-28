@@ -14,6 +14,9 @@ use super::{FrontDoorState, auth, health, proxy, ws};
 use crate::front_door::admission::{AdmissionState, AdmissionWriter};
 use gobby_core::recovery_step::RecoverySlot;
 
+#[path = "auth_order.rs"]
+mod auth_order;
+
 struct Worker {
     state: FrontDoorState,
     writer: AdmissionWriter,
