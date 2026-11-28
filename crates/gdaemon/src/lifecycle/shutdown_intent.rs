@@ -281,6 +281,12 @@ impl MarkerSlot {
         let state = self.lock();
         (state, Publishing::begin(self, stop_id))
     }
+
+    /// Whether `stop_id`'s close has revoked its writer.
+    #[cfg(test)]
+    pub(crate) fn revoked(&self, stop_id: u64) -> bool {
+        self.revoked.load(SeqCst) == stop_id
+    }
 }
 
 impl Default for MarkerSlot {

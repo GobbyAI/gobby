@@ -333,6 +333,76 @@ async fn stop_during_backoff_ends_without_a_second_spawn() {
     assert!(!booted_after(home, 1), "no second worker was spawned");
 }
 
+/// A writer inside its renames when its stop's close runs, finishing `after` it: a publication
+/// that ran past its deadline on a merely slow file system.
+struct FinishesAfterClose {
+    after: Duration,
+    finished: AtomicBool,
+}
+
+impl MarkerPublish for FinishesAfterClose {
+    fn publish(
+        &self,
+        _home: &Path,
+        slot: &MarkerSlot,
+        stop_id: u64,
+        _source: &str,
+        _intent: MarkerIntent,
+        _details: Option<Map<String, Value>>,
+    ) -> std::io::Result<Published> {
+        let _held = slot.hold_publishing(stop_id);
+        let bound = std::time::Instant::now() + Duration::from_secs(10);
+        while !slot.revoked(stop_id) && std::time::Instant::now() < bound {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(self.after);
+        self.finished.store(true, Ordering::SeqCst);
+        Ok(Published::Renamed)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_in_backoff_respawns_when_the_rename_ends_inside_the_close_allowance() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path();
+    let script = json!({
+        "periodic_groups": [FREE_A, FREE_B],
+        "by_spawn": { "1": { "exit_after": READY, "exit_status": 1, "exit_delay_ms": 200 } },
+    });
+    let publish = Arc::new(FinishesAfterClose {
+        after: Duration::from_millis(10),
+        finished: AtomicBool::new(false),
+    });
+    let mut supervisor = stop_supervisor(home, &script).with_marker_publish(publish.clone());
+    let control = supervisor.stop_control();
+    let ops = supervisor.worker_ops();
+    let life = Lifetime::new();
+    let (exit, (crashed, respawned)) = life
+        .run(&mut supervisor, async {
+            let crashed = ready_ran(home, 1).await
+                && life
+                    .wait(SPAWN_WAIT, || {
+                        boot_pid(home, 1).is_some_and(|pid| !alive(pid))
+                    })
+                    .await;
+            // Inside the first crash's 1 s backoff.
+            commit(&control, http_restart(false));
+            (crashed, respawned(&life, &ops, home).await)
+        })
+        .await;
+    assert!(crashed, "spawn 1 crashed after its order");
+    assert!(
+        wait_until(ADMIT_WAIT, || publish.finished.load(Ordering::SeqCst)).await,
+        "the writer was inside its renames at the close and finished after it"
+    );
+    assert!(
+        respawned,
+        "the restart respawned: a rename ending inside the close allowance is not pending: \
+         {exit:?}"
+    );
+    assert!(exit.is_ok(), "the lifetime ends cleanly: {exit:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hold_without_child_ends_on_a_committed_stop() {
     let tempdir = tempfile::tempdir().expect("a temporary home");
