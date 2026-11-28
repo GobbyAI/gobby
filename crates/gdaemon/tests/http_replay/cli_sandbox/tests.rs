@@ -232,12 +232,17 @@ fn a_missing_venv_interpreter_reaches_the_replay_as_its_typed_missing_cli_error(
     .into_driver_error("cli_schema_help");
 
     assert!(
-        matches!(&error, DriverError::MissingCli { path } if *path == absent),
+        matches!(
+            &error,
+            DriverError::MissingCli { case, path } if case == "cli_schema_help" && *path == absent
+        ),
         "a missing venv interpreter does not reach the replay as MissingCli: {error:?}"
     );
     let message = error.to_string();
     assert!(
-        message.contains(&absent.display().to_string()) && message.contains("uv sync --frozen"),
+        message.contains("cli_schema_help")
+            && message.contains(&absent.display().to_string())
+            && message.contains("uv sync --frozen"),
         "the replay error names neither the missing interpreter nor `uv sync --frozen`: {message}"
     );
 }

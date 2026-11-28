@@ -12,7 +12,8 @@ import secrets
 import shutil
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,6 +30,7 @@ from gobby.utils.local_token import read_local_api_token
 from tests.contracts import corpus_v3, pilot_writer, recorder_v3, recorder_v3_cli
 from tests.contracts.cli_send_policy import CliSendRefusedError
 from tests.contracts.cli_text_aliases import alias_texts
+from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 from tests.contracts.recorder_v3 import RunDatabase
@@ -761,6 +763,18 @@ def test_a_recorded_managed_database_refusal_names_the_run_database_and_hub_user
     assert json.loads(recorded)["response"] == case["response"]
 
 
+@contextmanager
+def _started_edge(root: Path) -> Iterator[FakeEdge]:
+    """A loopback provider edge under ``root``, started for the block: a daemon needs one."""
+    root.mkdir(parents=True, exist_ok=True)
+    edge = FakeEdge(root)
+    edge.start()
+    try:
+        yield edge
+    finally:
+        edge.stop()
+
+
 @pytest.mark.e2e
 def test_a_test_hub_cli_case_applies_schema_to_the_run_database_with_the_checkout_gdaemon(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -789,8 +803,11 @@ def test_a_test_hub_cli_case_applies_schema_to_the_run_database_with_the_checkou
     }
     startup = {SYNTHETIC_ONLY_KEY: True}
     with (
+        _started_edge(tmp_path / "edge") as edge,
         recorder_v3.open_run_database() as run,
-        recorder_daemon(base_url=run.base_url, database_url=run.url, startup=startup) as daemon,
+        recorder_daemon(
+            base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
+        ) as daemon,
     ):
         response = recorder_v3_cli.send_cli_case(case, run=run, daemon=daemon, scratch=tmp_path)
     assert "gdaemon is required" not in response["stderr"], response

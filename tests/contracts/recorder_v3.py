@@ -58,7 +58,7 @@ from tests.contracts.normalizers_v3 import (
     normalize_document,
     unordered_key,
 )
-from tests.contracts.recorder_daemon_v3 import recorder_daemon
+from tests.contracts.recorder_daemon_v3 import own_run_daemon
 from tests.contracts.recorder_v3_captures import PgNotifyCapture as PgNotifyCapture
 from tests.contracts.recorder_v3_captures import WsPublishCapture as WsPublishCapture
 from tests.contracts.recorder_v3_captures import (
@@ -73,7 +73,11 @@ from tests.contracts.recorder_v3_delta import files_delta as files_delta
 from tests.contracts.recorder_v3_delta import snapshot_files as snapshot_files
 from tests.contracts.recorder_v3_delta import snapshot_table as snapshot_table
 from tests.contracts.recorder_v3_delta import table_delta as table_delta
-from tests.contracts.recorder_v3_isolation import role_issuer_block, role_issuers_checked
+from tests.contracts.recorder_v3_isolation import (
+    require_provider_edge,
+    role_issuer_block,
+    role_issuers_checked,
+)
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
@@ -930,22 +934,19 @@ def record_in_own_run(
     *,
     scratch: Path,
     startup: Mapping[str, Any] | None = None,
-    edge: FakeEdge | None = None,
+    edge: FakeEdge | None,
     registry: SecretRegistry | None = None,
 ) -> dict[str, Any]:
     """Record one template in a run database and a daemon of its own.
 
     No case reads another case's writes, so every case starts from an empty run. The daemon
-    starts from the case family's startup block, if it has one, and routes through the edge.
+    starts from the case family's startup block, if it has one, and routes through the edge,
+    which the caller always names: a missing edge is refused before the run database opens.
     A passed registry is seeded with the run's secrets before the case runs. The roles the case
     newly records in the run database must match the role issuer block.
     """
-    with (
-        open_run_database() as run,
-        recorder_daemon(
-            base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
-        ) as daemon,
-    ):
+    require_provider_edge(edge, "a recording in its own run")
+    with own_run_daemon(startup=startup, edge=edge) as (run, daemon):
         return record_template(
             run,
             daemon,

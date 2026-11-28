@@ -19,6 +19,8 @@ import os
 import subprocess
 import sys
 import tarfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +45,7 @@ from tests.contracts import (
     recorder_v3_cli,
     recorder_v3_cli_fixtures,
 )
+from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 from tests.contracts.recorder_v3 import RunDatabase
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
@@ -702,14 +705,31 @@ def test_a_synthetic_only_startup_leaves_no_bundled_definition_in_the_family_pro
     assert left == [], f"the family project still holds the bundled definitions {left}"
 
 
+@contextmanager
+def _started_edge(root: Path) -> Iterator[FakeEdge]:
+    """A loopback provider edge under ``root``, started for the block: a daemon needs one."""
+    root.mkdir(parents=True, exist_ok=True)
+    edge = FakeEdge(root)
+    edge.start()
+    try:
+        yield edge
+    finally:
+        edge.stop()
+
+
 @pytest.mark.e2e
-def test_a_synthetic_only_family_daemon_and_its_project_hold_no_bundled_definition() -> None:
+def test_a_synthetic_only_family_daemon_and_its_project_hold_no_bundled_definition(
+    tmp_path: Path,
+) -> None:
     from gobby.storage.hub.postgres import PostgresHubDatabase
 
     startup = {recorder_v3_cli_fixtures.SYNTHETIC_ONLY_KEY: True}
     with (
+        _started_edge(tmp_path / "edge") as edge,
         recorder_v3.open_run_database() as run,
-        recorder_daemon(base_url=run.base_url, database_url=run.url, startup=startup) as daemon,
+        recorder_daemon(
+            base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
+        ) as daemon,
     ):
         # A project cwd case runs in this directory, so a verb that reads its definition files
         # would list what it holds.

@@ -120,15 +120,35 @@ fn daemon_endpoint(url: &str) -> Result<(&str, u16), DriverError> {
 }
 
 /// The CLI entry point, resolved once before the run: a missing file is a typed error that names
-/// the path and the command that creates it.
-fn resolved_binary(binary: &Path) -> Result<PathBuf, DriverError> {
+/// the case, the path and the command that creates it.
+fn resolved_binary(case: &Case, binary: &Path) -> Result<PathBuf, DriverError> {
     binary
         .canonicalize()
         .ok()
         .filter(|path| path.is_file())
         .ok_or_else(|| DriverError::MissingCli {
+            case: case.name.clone(),
             path: binary.to_path_buf(),
         })
+}
+
+/// The absent path that keeps `binary` from running in `cwd`: `binary` itself, or the interpreter
+/// its `#!` line names (a venv entry point whose interpreter is gone). A bare-name interpreter is
+/// checked against `cwd`, the child's working directory, where the kernel resolves it, and is
+/// named as the `#!` line spells it. `None` when neither is found absent; a not-found spawn then
+/// names `binary`.
+fn missing_entry_point(binary: &Path, cwd: &Path) -> Option<PathBuf> {
+    if !binary.exists() {
+        return Some(binary.to_path_buf());
+    }
+    let text = std::fs::read(binary).ok()?;
+    let line = text
+        .split(|byte| *byte == b'\n')
+        .next()?
+        .strip_prefix(b"#!")?;
+    let interpreter = String::from_utf8_lossy(line);
+    let interpreter = Path::new(interpreter.split_whitespace().next()?);
+    (!cwd.join(interpreter).exists()).then(|| interpreter.to_path_buf())
 }
 
 /// Run the case's argv in a sealed home bound to the daemon at `url`: its exit, stdout and
@@ -145,7 +165,7 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
     let policy = load_cli_policy(Path::new(POLICY_PATH))
         .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let (host, port) = daemon_endpoint(url)?;
-    let binary = resolved_binary(binary)?;
+    let binary = resolved_binary(case, binary)?;
     let sandbox = tempfile::Builder::new()
         .prefix("gobby-cli-sandbox-")
         .tempdir()
@@ -204,7 +224,17 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         .env("GOBBY_DAEMON_URL", url)
         .env("GOBBY_TEST_PROTECT", "1")
         .env("PATH", path);
-    let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(DriverError::Io)?;
+    // A not-found spawn of a present entry point is an absent `#!` interpreter.
+    let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            DriverError::MissingCli {
+                case: case.name.clone(),
+                path: missing_entry_point(&binary, &cwd).unwrap_or_else(|| binary.clone()),
+            }
+        } else {
+            DriverError::Io(error)
+        }
+    })?;
     let calls = captured_argv(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The sandbox root was created by this run, so it is owned by the account the child ran as.
     let account_uid = std::fs::metadata(&root).map_err(DriverError::Io)?.uid();

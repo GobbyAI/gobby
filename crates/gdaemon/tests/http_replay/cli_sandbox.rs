@@ -157,7 +157,10 @@ impl HostRootError {
     /// replay's typed missing CLI error naming the interpreter, any other failure a shape error.
     pub(super) fn into_driver_error(self, case: &str) -> DriverError {
         match self {
-            Self::MissingInterpreter { path } => DriverError::MissingCli { path },
+            Self::MissingInterpreter { path } => DriverError::MissingCli {
+                case: case.to_owned(),
+                path,
+            },
             Self::Unresolved(_) => shape(format!("{case}: {self}")),
         }
     }

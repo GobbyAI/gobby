@@ -16,7 +16,7 @@ from scripts.parity_waivers import DIFF, PASSED, WAIVED, Waiver
 from tests.contracts import corpus_v3, http_corpus, recorder_v3, v3_pins
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError, classify_replay
-from tests.contracts.recorder_daemon_v3 import recorder_daemon
+from tests.contracts.recorder_daemon_v3 import own_run_daemon
 
 V2_CASE_COUNT = 17
 # The schema 3 case files in manifest order, from the pin package. Adding or dropping a case
@@ -801,12 +801,7 @@ def test_v3_proxy_self_replay(case: dict[str, Any], v3_replay_edge: tuple[FakeEd
     """
     edge, scratch = v3_replay_edge
     startup = recorder_v3.startup_for(case["family"], corpus_v3.load_manifest(corpus_v3.V3_DIR))
-    with (
-        recorder_v3.open_run_database() as run,
-        recorder_daemon(
-            base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
-        ) as daemon,
-    ):
+    with own_run_daemon(startup=startup, edge=edge) as (run, daemon):
         outcome = recorder_v3.replay_case(
             run,
             daemon,
@@ -1221,7 +1216,9 @@ PATTERN_RULES: list[dict[str, Any]] = json.loads(
 
 @pytest.mark.unit
 def test_the_loader_takes_a_pattern_normalizer(tmp_path: Path) -> None:
-    declared = {"/body/text": {"name": "pattern", "pattern": UUID_PATTERN, "sample": UUID_SAMPLE}}
+    declared = {
+        "/response/body/text": {"name": "pattern", "pattern": UUID_PATTERN, "sample": UUID_SAMPLE}
+    }
     refusal = _refusal(
         _write_corpus(tmp_path / "ok", version=3, cases=[_v3_http(normalizers=declared)])
     )
@@ -1238,7 +1235,9 @@ def test_the_loader_takes_a_pattern_normalizer(tmp_path: Path) -> None:
         for label, spec in malformed.items()
         if _refusal(
             _write_corpus(
-                tmp_path / label, version=3, cases=[_v3_http(normalizers={"/body/text": spec})]
+                tmp_path / label,
+                version=3,
+                cases=[_v3_http(normalizers={"/response/body/text": spec})],
             )
         )
         is None
@@ -1252,7 +1251,7 @@ def test_the_loader_checks_a_pattern_sample_and_refuses_a_zero_width_match(
 ) -> None:
     problems: dict[str, str] = {}
     for rule in PATTERN_RULES:
-        case = _v3_http(normalizers={"/body/text": rule["spec"]})
+        case = _v3_http(normalizers={"/response/body/text": rule["spec"]})
         text = _refusal(_write_corpus(tmp_path / rule["id"], version=3, cases=[case]))
         if rule["expect"] == "pass" and text is not None:
             problems[rule["id"]] = f"refused with {text}"

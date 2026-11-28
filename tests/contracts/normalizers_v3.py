@@ -34,8 +34,10 @@ Normalizers (names are exact):
   match of the regex inside a string value becomes ``@pattern@``, and the rest of the string is
   kept as it is. A value that is not a string fails, and so does a string the regex does not
   match. The regex is written in the syntax both Python ``re`` and the Rust replay read, it must
-  match its sample in full, and it must not match the empty string anywhere. The Rust self-replay
-  writes the sample where a recording holds ``@pattern@``.
+  match its sample in full, and it must not match the empty string anywhere. Both loaders admit
+  it only as a case-level normalizer whose pointer is ``/response`` or starts with
+  ``/response/``, on an http or mcp case; the Rust self-replay writes the sample where such a
+  response holds ``@pattern@``.
 - ``bytes`` and ``none``: identity. ``bytes`` marks terminal, envelope and grant fields.
 - ``set`` is not a field normalizer. A db_delta table with ``order: "set"`` is sorted by its key
   (by the JSON text of each key value, in key order) before its unit is normalized.
