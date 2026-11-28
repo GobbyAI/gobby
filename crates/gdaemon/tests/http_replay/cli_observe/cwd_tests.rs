@@ -293,6 +293,60 @@ async fn a_project_cwd_case_is_refused_by_a_replay_with_no_family_project() {
     );
 }
 
+#[test]
+fn a_checkout_cwd_without_a_seeded_checkout_is_refused() {
+    let case = case_with_cwd(json!("checkout"));
+    let dir = tempfile::tempdir().expect("probe dir");
+    let binary = probe(dir.path(), "gobby-checkout-marker", "exit 0\n");
+    let outcome = super::run_sealed(&case, &binary, TARGET_URL);
+    let message = outcome
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        message.contains(&case.name) && message.contains("no seeded checkout"),
+        "the refusal must name the missing seeded checkout: {message:?}"
+    );
+}
+
+#[test]
+fn a_real_cli_reads_the_replay_seed_from_its_checkout() {
+    let (mut value, _) = v3_case("cli_schema_help.json");
+    value["ledger_key"] = json!("CLI gobby skills validate");
+    value["invocation"] = json!({
+        "argv": ["skills", "validate", "@root:cwd@/fixture/SKILL.md"],
+        "cwd": "checkout"
+    });
+    value["seed"] = json!([{"file": {
+        "path": "fixture/SKILL.md",
+        "text": "---\nname: fixture\ndescription: Inspect the orchard.\n---\nCheck the trees.\n",
+        "mtime": "2026-01-01T00:00:00Z"
+    }}]);
+    let ordered = super::super::corpus_pilot::V3_KEY_ORDER
+        .into_iter()
+        .filter_map(|key| value.get(key).map(|item| (key.to_owned(), item.clone())))
+        .collect();
+    let case = parse_case(&Value::Object(ordered)).expect("the seeded CLI case loads");
+    let binary = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.venv/bin/gobby"
+    ));
+    let outcome = super::run_sealed(&case, binary, TARGET_URL);
+    assert!(
+        outcome.is_ok(),
+        "the seeded checkout was refused: {:?}",
+        outcome.as_ref().err()
+    );
+    let response = outcome.expect("checked above").response;
+    assert_eq!(response["exit"], 0, "the seeded CLI failed: {response}");
+    assert!(
+        response["stdout"]
+            .as_str()
+            .is_some_and(|text| text.contains("Valid: fixture")),
+        "the CLI did not validate the seeded file: {response}"
+    );
+}
+
 /// The archive fixture's spec from the shared fixture file.
 fn archive_spec() -> Value {
     fixtures()["archive"].clone()
