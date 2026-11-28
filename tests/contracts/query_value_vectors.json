@@ -41,5 +41,15 @@
       "query": {"before": "1", "labels": [], "after": "2"},
       "pairs": [["before", "1"], ["after", "2"]]
     }
+  ],
+  "refused_about": "Query numbers the Rust sender refuses, naming the key, because it cannot write them as the Python sender writes them: a float whose Python text has an exponent (1e+20, 1.5e-07, 5e-05) and an integer outside 64 bits, which the Rust reader holds only as a float. A refused number inside a list is refused the same way.",
+  "refused": [
+    {"name": "large_float", "query": {"ceiling": 1e20}, "key": "ceiling"},
+    {"name": "float_at_the_exponent_edge", "query": {"edge": 1e16}, "key": "edge"},
+    {"name": "small_float", "query": {"floor": 1.5e-7}, "key": "floor"},
+    {"name": "float_below_one_ten_thousandth", "query": {"tolerance": 0.00005}, "key": "tolerance"},
+    {"name": "integer_above_64_bits", "query": {"counter": 18446744073709551616}, "key": "counter"},
+    {"name": "integer_below_64_bits", "query": {"delta": -9223372036854775809}, "key": "delta"},
+    {"name": "integer_above_64_bits_in_a_list", "query": {"ids": [1, 18446744073709551616]}, "key": "ids"}
   ]
 }
