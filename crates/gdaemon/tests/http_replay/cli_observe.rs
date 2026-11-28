@@ -52,6 +52,9 @@ mod cwd;
 #[cfg(test)]
 #[path = "cli_observe/cwd_tests.rs"]
 mod cwd_tests;
+#[cfg(test)]
+#[path = "cli_observe/env_tests.rs"]
+mod env_tests;
 
 use super::cli_sandbox::{
     CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
