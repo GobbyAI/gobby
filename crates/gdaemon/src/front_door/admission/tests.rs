@@ -347,6 +347,380 @@ async fn worker_admission_blocks_dispatch_posts_until_the_first_hold() {
     assert_eq!(worker.writes.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn compare_health_preserves_worker_parity_and_includes_the_admission_report() {
+    use gobby_core::bootstrap::RouteBackend;
+
+    let mut worker = Worker::listen().await;
+    let home = tempfile::tempdir().unwrap();
+    worker.state.compare_log = Some(Arc::new(
+        super::compare::CompareLog::open(home.path()).unwrap(),
+    ));
+    worker.writer.bound(1);
+    worker.seal(false);
+    let table = super::routes::RouteTable::new(
+        &[&health::HealthFamily],
+        &[("health".into(), RouteBackend::Compare)].into(),
+        &worker.state,
+    );
+    let door = super::FrontDoor::new(worker.state.clone(), table);
+    let response = door
+        .handle(
+            request(Method::GET, "/api/health"),
+            worker.state.target,
+            false,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["gdaemon"]["admission"]["state"], "sealed");
+
+    let log =
+        std::fs::read_to_string(home.path().join("logs").join(super::compare::LOG_FILE)).unwrap();
+    let line: super::compare::Record = serde_json::from_str(log.trim()).unwrap();
+    assert_eq!(line.outcome, super::compare::Outcome::Match);
+    assert_eq!(line.detail, None);
+}
+
+#[cfg(unix)]
+mod recovery_publication {
+    use super::*;
+    use crate::front_door::admission::AdmissionHandle;
+    use crate::lifecycle::recovery::driver::{RecoveryDriver, RecoveryRow};
+    use crate::lifecycle::recovery::{SlotOwner, SlotSpec};
+    use crate::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::recovery_step::{Reached, RecoveryProgress, RecoveryRegistry};
+    use gobby_core::startup_step::StepOutcome;
+    use serde_json::json;
+
+    const OPEN: &str = "services.communications_inbound_open";
+    const ORDER: &[SlotSpec] = &[
+        slot(RecoverySlot::HookInboxDrain, "fixture.drain"),
+        slot(RecoverySlot::HookBarrierClassification, "fixture.classify"),
+        slot(RecoverySlot::DeadHandoffResume, "fixture.handoff"),
+        slot(RecoverySlot::WakeReplayOpen, "fixture.wake"),
+        slot(
+            RecoverySlot::CompletionSubscriberRecovery,
+            "fixture.completion",
+        ),
+        slot(RecoverySlot::PipelineRecovery, "fixture.pipeline"),
+        slot(RecoverySlot::RecoveryReady, "fixture.ready"),
+    ];
+
+    const fn slot(slot: RecoverySlot, op: &'static str) -> SlotSpec {
+        SlotSpec {
+            slot,
+            python_op: Some(op),
+            owner: SlotOwner::R3,
+            census: &[],
+            hub_only: false,
+            node_only: false,
+        }
+    }
+
+    struct Row;
+
+    impl RecoveryRow for Row {
+        fn pending(&self) {}
+        fn ready(&self) {}
+        fn record(&self, _: &'static str, _: StepOutcome) {}
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct Script {
+        fail_drain: bool,
+        fail_classify: bool,
+        fail_first_hold: bool,
+        fail_all_holds: bool,
+        fail_inbound: bool,
+    }
+
+    struct Channel {
+        script: Script,
+        progress: RecoveryProgress,
+        admission: AdmissionHandle,
+        seen: Vec<(String, AdmissionState, Reached, Value)>,
+    }
+
+    impl WorkerChannel for Channel {
+        async fn exchange(&mut self, request: &[u8], _: usize) -> Result<Vec<u8>, ChannelError> {
+            let frame: Value = serde_json::from_slice(request).unwrap();
+            let op = frame["body"]["op"].as_str().unwrap();
+            self.seen.push((
+                op.into(),
+                self.admission.snapshot().state,
+                self.progress.current(),
+                frame["body"]["params"].clone(),
+            ));
+            let script = self.script;
+            let result = match op {
+                "fixture.drain" if script.fail_drain => None,
+                "fixture.drain" => Some(json!({
+                    "_type": "HookInboxBarrierResult", "replayed": 0, "timed_out": false,
+                    "unresolved_run_ids": [], "unresolved_session_ids": [], "residue_hook_count": 0,
+                    "live_hook_count": 0, "receipt_count": 0,
+                })),
+                "fixture.classify" => Some(json!({
+                    "settled": !script.fail_classify, "session_recovery_safe": !script.fail_classify,
+                    "excluded_session_ids": [], "queued_run_ids": [], "queued_session_ids": [],
+                })),
+                "fixture.handoff" if script.fail_first_hold => None,
+                "fixture.handoff" | "fixture.wake" | "fixture.completion" | "fixture.pipeline"
+                    if script.fail_all_holds =>
+                {
+                    None
+                }
+                "fixture.pipeline" => Some(json!({"completed": [], "errors": []})),
+                "fixture.ready" => Some(json!(true)),
+                OPEN if script.fail_inbound => None,
+                _ => Some(json!(0)),
+            };
+            let mut reply = json!({"protocol_version": 1, "generation": frame["generation"], "operation_id": frame["operation_id"]});
+            if let Some(value) = result {
+                reply["result"] = value;
+            } else {
+                reply["error"] = json!({"code": "op_failed", "message": "fixture"});
+            }
+            Ok(serde_json::to_vec(&reply).unwrap())
+        }
+    }
+
+    async fn run(script: Script, mode: RunMode, attach: bool) -> (Channel, bool) {
+        let progress = RecoveryProgress::new();
+        let (writer, admission) = AdmissionWriter::new();
+        let driver = RecoveryDriver::new(
+            ORDER,
+            RecoveryRegistry::default().freeze(),
+            Vec::new(),
+            FamilyContext::unconfigured(),
+            progress.clone(),
+            mode,
+            10,
+        );
+        let driver = if attach {
+            driver.with_admission(writer.clone())
+        } else {
+            driver
+        };
+        let mut channel = Channel {
+            script,
+            progress,
+            admission,
+            seen: Vec::new(),
+        };
+        let round = driver.begin_round(&Row);
+        writer.bound(round.n);
+        let mut session = WorkerSession::new(1).unwrap();
+        let result = driver
+            .run_order(&mut channel, &mut session, round, 20, &Row)
+            .await;
+        (channel, result.is_ok())
+    }
+
+    #[tokio::test]
+    async fn publishes_the_sealed_carry_and_opens_inbound_after_the_first_successful_hold() {
+        let script = Script {
+            fail_first_hold: true,
+            fail_inbound: true,
+            ..Script::default()
+        };
+        let (channel, succeeded) = run(script, RunMode::Standalone, true).await;
+        let (control, control_succeeded) = run(script, RunMode::Standalone, false).await;
+        assert!(succeeded && control_succeeded);
+        let ops: Vec<_> = channel.seen.iter().map(|entry| entry.0.as_str()).collect();
+        assert_eq!(
+            ops,
+            [
+                "fixture.drain",
+                "fixture.classify",
+                "fixture.handoff",
+                "fixture.wake",
+                OPEN,
+                "fixture.completion",
+                "fixture.pipeline",
+                "fixture.ready"
+            ]
+        );
+        assert_eq!(channel.seen[1].1, AdmissionState::Pending);
+        assert_eq!(channel.seen[2].1, AdmissionState::Sealed { complete: true });
+        assert_eq!(channel.seen[3].1, AdmissionState::Sealed { complete: true });
+        assert_eq!(channel.seen[4].1, AdmissionState::Open);
+        assert!(
+            channel.seen[4]
+                .2
+                .succeeded
+                .contains(&RecoverySlot::WakeReplayOpen)
+        );
+        assert_eq!(
+            channel.seen.last().unwrap().3,
+            control.seen.last().unwrap().3
+        );
+        assert_eq!(channel.progress.current(), control.progress.current());
+        let prerequisite = [RecoverySlot::WakeReplayOpen];
+        assert_eq!(
+            channel.progress.wait_satisfied(&prerequisite).await,
+            control.progress.wait_satisfied(&prerequisite).await
+        );
+    }
+
+    #[tokio::test]
+    async fn skips_inbound_for_incomplete_all_failed_and_node_attempts() {
+        for (script, mode, expected, cause, succeeds) in [
+            (
+                Script {
+                    fail_drain: true,
+                    ..Script::default()
+                },
+                RunMode::Standalone,
+                AdmissionState::Sealed { complete: false },
+                Some(RecoverySlot::HookInboxDrain),
+                false,
+            ),
+            (
+                Script {
+                    fail_classify: true,
+                    ..Script::default()
+                },
+                RunMode::Standalone,
+                AdmissionState::Sealed { complete: false },
+                Some(RecoverySlot::HookBarrierClassification),
+                false,
+            ),
+            (
+                Script {
+                    fail_all_holds: true,
+                    ..Script::default()
+                },
+                RunMode::Standalone,
+                AdmissionState::Sealed { complete: true },
+                None,
+                true,
+            ),
+            (
+                Script::default(),
+                RunMode::Node,
+                AdmissionState::Open,
+                None,
+                true,
+            ),
+        ] {
+            let (channel, succeeded) = run(script, mode, true).await;
+            assert_eq!(succeeded, succeeds);
+            let snapshot = channel.admission.snapshot();
+            assert_eq!(snapshot.state, expected);
+            assert_eq!(snapshot.failing_slot, cause);
+            assert_eq!(snapshot.incomplete_generations, u64::from(cause.is_some()));
+            assert!(channel.seen.iter().all(|entry| entry.0 != OPEN));
+            if cause.is_some() {
+                assert!(channel.seen.iter().all(|entry| !matches!(
+                    entry.0.as_str(),
+                    "fixture.wake" | "fixture.completion"
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn periodic_admission_waits_for_open_and_superseded_generations_start_no_group() {
+    use crate::lifecycle::worker_handshake::RunnerMode;
+    use crate::periodic::{
+        self, AdmissionDeps, Attachment, Cadence, Delivered, GroupSpec, PeriodicRequest, PortError,
+        PortFuture, Registry, SegmentSpec, WorkerPort,
+    };
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio::time::{Instant, timeout};
+
+    struct Port(mpsc::UnboundedSender<PeriodicRequest>);
+
+    impl WorkerPort for Port {
+        fn request(&self, request: PeriodicRequest) -> PortFuture {
+            let schedule = matches!(request, PeriodicRequest::Schedule { .. });
+            self.0.send(request).unwrap();
+            Box::pin(async move {
+                if !schedule {
+                    return Err(PortError::Closed);
+                }
+                let now = Instant::now();
+                Ok(Delivered {
+                    reply: json!({"groups": [{"group": "fixture", "first_run_ms": 0, "segments": [{"kind": "python", "segment": 0}]}]}),
+                    dispatched_at: now,
+                    received_at: now,
+                })
+            })
+        }
+    }
+
+    let (writer, handle) = AdmissionWriter::new();
+    let registry = Registry::new(vec![GroupSpec {
+        group: "fixture".into(),
+        segments: vec![SegmentSpec::Python {
+            steps: vec!["fixture".into()],
+        }],
+        slots: Vec::new(),
+        node_slots: None,
+        hub_only: false,
+        iteration_timeout: None,
+        cadence: Cadence {
+            first_run: Duration::ZERO,
+            next: Duration::from_secs(1),
+        },
+    }]);
+    let driver = periodic::start(
+        RunnerMode::Rust,
+        Arc::new(registry),
+        AdmissionDeps { hub: true },
+    )
+    .unwrap();
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    for generation in [1, 2] {
+        writer.reset(generation);
+        writer.bound(generation);
+        writer.carry_set(generation, true, None);
+        driver.attach_after_open(
+            Attachment {
+                generation,
+                port: Arc::new(Port(tx.clone())),
+                succeeded: Default::default(),
+            },
+            handle.clone(),
+            generation,
+        );
+        assert!(
+            timeout(Duration::from_millis(10), requests.recv())
+                .await
+                .is_err()
+        );
+        if generation == 1 {
+            writer.reset(generation);
+            assert!(handle.wait_open(generation).await.is_err());
+            driver.detach(generation);
+            assert!(
+                timeout(Duration::from_millis(10), requests.recv())
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+            assert!(matches!(
+                requests.recv().await,
+                Some(PeriodicRequest::Schedule { generation: 2, .. })
+            ));
+            assert!(matches!(
+                requests.recv().await,
+                Some(PeriodicRequest::Start { .. })
+            ));
+        }
+    }
+    driver.lease_lost().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn admission_leaves_native_claims_and_node_hub_relay_available() {
