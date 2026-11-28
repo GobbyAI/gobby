@@ -2,8 +2,8 @@
 
 A CLI response is text, so the field normalizers of ``normalizers_v3`` (which replace whole JSON
 values) cannot reach the ids, timestamps, run paths, ports and SHAs a verb prints. This module
-rewrites those spans inside the text itself. Nothing is masked to a constant: every alias keeps
-equality, and timestamps also keep their order. The Rust port is
+rewrites those spans inside the text itself. Only a printed response time is masked to a
+constant: every other alias keeps equality, and timestamps also keep their order. The Rust port is
 ``crates/gdaemon/tests/http_replay/text_alias.rs``; both replay
 ``tests/contracts/cli_text_alias_vectors.json``.
 
@@ -15,24 +15,31 @@ The passes run in this order, and a later pass never scans the text an earlier p
 1. Run roots. Each declared root (a name and an absolute path) becomes ``@root:<name>@`` wherever
    the path occurs with no path character (``[A-Za-z0-9._-]``) directly before or after it. The
    longest root is tried first, so a nested root wins over the root that holds it.
-2. UUIDs. A lowercase canonical UUID becomes ``@uuid:<n>@``, ``n`` its first-appearance index.
-3. SHAs. A run of exactly 40 or exactly 64 lowercase hex digits becomes ``@sha:<n>@``, ``n`` its
+2. The run database. When the run names its database URL (``with_run_database``), the database
+   name that URL's path names becomes ``@run:database@``, and then the user it names (the test
+   hub user) becomes ``@run:hub_user@``, wherever each stands as a whole word: no
+   ``[A-Za-z0-9_]`` character directly before or after it.
+3. Response times. In ``Response time: <digits>ms`` with no ASCII letter or digit after the
+   ``ms``, the digits become the constant ``@elapsed@``. A duration differs on every run and
+   carries no identity, so it is a mask, not a numbered alias.
+4. UUIDs. A lowercase canonical UUID becomes ``@uuid:<n>@``, ``n`` its first-appearance index.
+5. SHAs. A run of exactly 40 or exactly 64 lowercase hex digits becomes ``@sha:<n>@``, ``n`` its
    first-appearance index (one counter for both lengths).
-4. Timestamps. ``YYYY-MM-DD[T ]HH:MM:SS``, with an optional fraction of 1 to 6 digits and an
+6. Timestamps. ``YYYY-MM-DD[T ]HH:MM:SS``, with an optional fraction of 1 to 6 digits and an
    optional ``Z`` or ``+HH:MM`` / ``-HH:MM`` offset, becomes ``@ts:<r>@``, ``r`` its dense rank by
    instant among the unit's timestamps (equal instants share a rank). A timestamp without an
    offset is read as UTC. A span of that shape that is not a valid date and time stays literal.
-5. Tokens. A maximal run of exactly 43 characters of ``[A-Za-z0-9_-]`` (the shape of
+7. Tokens. A maximal run of exactly 43 characters of ``[A-Za-z0-9_-]`` (the shape of
    ``secrets.token_urlsafe(32)``, the hold token ``gobby rollback hold set`` prints) becomes
    ``@token:<n>@``, ``n`` its first-appearance index. A run is maximal when no character of that
    class directly precedes or follows it, so longer and shorter runs stay literal. A JSON string
    escape (``\\b``, ``\\f``, ``\\n``, ``\\r``, ``\\t`` or ``\\uXXXX``, behind an odd number of
    backslashes) also bounds a run on its left, so a token that JSON output prints straight after
    an escape is masked too.
-6. Ports. Each declared port (a name and a number) becomes ``@port:<name>@`` where its digits
+8. Ports. Each declared port (a name and a number) becomes ``@port:<name>@`` where its digits
    stand alone.
 
-Passes 2 to 4 and 6 match only where no ASCII letter or digit directly precedes or follows the span.
+Passes 4 to 6 and 8 match only where no ASCII letter or digit directly precedes or follows the span.
 Uppercase UUIDs and SHAs, short SHAs and every undeclared number stay literal.
 
 Each pass scans left to right and never backtracks: at each position it reads the longest span
@@ -44,9 +51,19 @@ over: a span an earlier pass aliased still shows its own characters to its neigh
 run that starts right after, or ends right before, an aliased span is bounded by that span's
 characters, and a run that would reach into an aliased span stays literal.
 
+A case's captured stub calls (``alias_external_argv``) are a unit of their own: every argv string
+of every call, in call order, apart from the case's stdout and stderr. Before the passes run, an
+argument that starts with launchctl's per-user domain ``gui/<uid>`` or ``user/<uid>``, whose
+maximal run of digits is the account uid in decimal and is followed by the argument's end or a
+``/``, has those digits aliased as ``@account:uid@``; the rest of that argument still goes through
+the passes. The uid anywhere else stays literal. Tool names and every other key of a call are
+kept. An account uid that is not a non-negative integer is refused.
+
 A run's declarations are refused when a name is not a token name (``[a-z][a-z0-9_]*``), a root
 is not absolute, is ``/`` or ends with ``/``, two names share a root or a port, or a port is not
-an integer from 1 to 65535.
+an integer from 1 to 65535. A run database URL is refused when it is not a PostgreSQL URL, names
+no database or no user, names one that is not a word of ``[A-Za-z0-9_]``, or names one word for
+both; the error never echoes the URL.
 """
 
 from __future__ import annotations
@@ -54,8 +71,9 @@ from __future__ import annotations
 import re
 import string
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+from urllib.parse import urlsplit
 
 
 class TextAliasError(ValueError):
@@ -64,10 +82,13 @@ class TextAliasError(ValueError):
 
 @dataclass(frozen=True)
 class RunText:
-    """What one run's text may name that differs per run: its roots and its ports, by name."""
+    """What one run's text may name that differs per run: its roots and its ports, by name, and
+    its database's name and hub user once ``with_run_database`` has read them."""
 
     roots: tuple[tuple[str, str], ...] = ()
     ports: tuple[tuple[str, int], ...] = ()
+    database: str | None = None
+    hub_user: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +132,14 @@ _JSON_ESCAPE_LETTERS = frozenset("bfnrt")
 _JSON_HEX = frozenset(string.hexdigits)
 _MAX_FRACTION_DIGITS = 6
 _MICROS = 1_000_000
+_POSTGRES_SCHEMES = frozenset({"postgresql", "postgres"})
+_WORD = re.compile(r"[A-Za-z0-9_]+")
+_WORD_CHARS = frozenset(string.ascii_letters + string.digits + "_")
+_RESPONSE_TIME = "Response time: "
+_ELAPSED = _Alias("@elapsed@")
+# launchctl's per-user domains, whose uid an argv string's leading domain names.
+_ACCOUNT_DOMAINS = ("gui/", "user/")
+_ACCOUNT_UID = _Alias("@account:uid@")
 
 
 def _check_name(kind: str, name: object) -> None:
@@ -144,6 +173,34 @@ def run_text(roots: Mapping[str, Any], ports: Mapping[str, Any]) -> RunText:
         roots=tuple((name, path) for path, name in root_owner.items()),
         ports=tuple((name, port) for port, name in port_owner.items()),
     )
+
+
+def with_run_database(run: RunText, database_url: str) -> RunText:
+    """``run`` with its database's name and its hub user, both read from ``database_url``.
+
+    A URL that is not a PostgreSQL URL, names no database or no user, names one that is not a word
+    of ``[A-Za-z0-9_]``, or names one word for both is refused, and the error never echoes the
+    URL, which may carry a password.
+    """
+    try:
+        parts = urlsplit(database_url)
+    except ValueError:
+        raise TextAliasError("run database URL is not a PostgreSQL URL") from None
+    if parts.scheme not in _POSTGRES_SCHEMES:
+        raise TextAliasError("run database URL is not a PostgreSQL URL")
+    database = parts.path[1:] if parts.path.startswith("/") else ""
+    if not database:
+        raise TextAliasError("run database URL names no database")
+    user = parts.username
+    if not user:
+        raise TextAliasError("run database URL names no user")
+    if _WORD.fullmatch(database) is None:
+        raise TextAliasError("run database name is not a word of [A-Za-z0-9_]")
+    if _WORD.fullmatch(user) is None:
+        raise TextAliasError("run database URL's user is not a word of [A-Za-z0-9_]")
+    if database == user:
+        raise TextAliasError("run database and hub user share one name")
+    return replace(run, database=database, hub_user=user)
 
 
 def _char(text: str, index: int) -> str:
@@ -193,6 +250,32 @@ def _root_matcher(name: str, path: str) -> _Matcher:
         return end, alias
 
     return match
+
+
+def _word_matcher(word: str, alias: _Alias) -> _Matcher:
+    def match(text: str, index: int, limit: int) -> tuple[int, _Alias] | None:
+        end = index + len(word)
+        if end > limit or not text.startswith(word, index):
+            return None
+        if _char(text, index - 1) in _WORD_CHARS or _char(text, end) in _WORD_CHARS:
+            return None
+        return end, alias
+
+    return match
+
+
+def _elapsed(text: str, index: int, limit: int) -> tuple[int, _Alias] | None:
+    """The digits of a printed ``Response time: <digits>ms`` that start at ``index``."""
+    if not text.endswith(_RESPONSE_TIME, 0, index):
+        return None
+    end = index
+    while _char(text, end) in _DIGITS:
+        end += 1
+    if end == index or end > limit or not text.startswith("ms", end):
+        return None
+    if _alnum(_char(text, end + 2)):
+        return None
+    return end, _ELAPSED
 
 
 def _numbered(kind: str, seen: dict[str, int], value: str) -> _Alias:
@@ -392,9 +475,18 @@ def _joined(text: str, pieces: list[_Piece]) -> str:
 
 def alias_texts(texts: Sequence[str], run: RunText) -> list[str]:
     """Alias one unit's texts, in order, with one set of counters and ranks."""
-    units: list[list[_Piece]] = [[_Literal(0, len(text))] if text else [] for text in texts]
+    return _alias_units(texts, [[_Literal(0, len(text))] if text else [] for text in texts], run)
+
+
+def _alias_units(texts: Sequence[str], units: list[list[_Piece]], run: RunText) -> list[str]:
+    """Run every pass over ``units``, the pieces each text starts with, and join the results."""
     for name, path in sorted(run.roots, key=lambda root: (-len(root[1].encode()), root[0])):
         units = _scan_all(texts, units, _root_matcher(name, path))
+    if run.database is not None:
+        units = _scan_all(texts, units, _word_matcher(run.database, _Alias("@run:database@")))
+    if run.hub_user is not None:
+        units = _scan_all(texts, units, _word_matcher(run.hub_user, _Alias("@run:hub_user@")))
+    units = _scan_all(texts, units, _elapsed)
     units = _scan_all(texts, units, _uuid_matcher({}))
     units = _scan_all(texts, units, _sha_matcher({}))
     units = _ranked(_scan_all(texts, units, _timestamp))
@@ -409,3 +501,43 @@ def alias_cli_response(response: Mapping[str, Any], run: RunText) -> dict[str, A
     keys = [key for key in ("stdout", "stderr") if isinstance(response.get(key), str)]
     aliased = alias_texts([response[key] for key in keys], run)
     return {**response, **dict(zip(keys, aliased, strict=True))}
+
+
+def alias_external_argv(
+    calls: Sequence[Mapping[str, Any]], run: RunText, *, account_uid: int
+) -> list[dict[str, Any]]:
+    """Alias one case's captured stub calls (``{"tool", "argv"}``) for ``run``, as one unit.
+
+    Every string of every call's argv is aliased with one set of counters and ranks; the account
+    uid in a leading launchctl per-user domain becomes ``@account:uid@``. Other keys, and argv
+    items that are not strings, are kept as they are.
+    """
+    if isinstance(account_uid, bool) or not isinstance(account_uid, int) or account_uid < 0:
+        raise TextAliasError("account uid must be a non-negative integer")
+    uid = str(account_uid)
+    out = [dict(call) for call in calls]
+    slots: list[tuple[list[Any], int]] = []
+    for call in out:
+        argv = call.get("argv")
+        if isinstance(argv, list):
+            call["argv"] = argv = list(argv)
+            slots.extend((argv, index) for index, item in enumerate(argv) if isinstance(item, str))
+    texts = [argv[index] for argv, index in slots]
+    aliased = _alias_units(texts, [_argv_pieces(text, uid) for text in texts], run)
+    for (argv, index), text in zip(slots, aliased, strict=True):
+        argv[index] = text
+    return out
+
+
+def _argv_pieces(text: str, uid: str) -> list[_Piece]:
+    """The pieces an argv string starts with: the uid of a leading account domain aliased."""
+    for prefix in _ACCOUNT_DOMAINS:
+        if not text.startswith(prefix):
+            continue
+        start = end = len(prefix)
+        while _char(text, end) in _DIGITS:
+            end += 1
+        if text[start:end] == uid and _char(text, end) in ("", "/"):
+            rest: list[_Piece] = [_Literal(end, len(text))] if end < len(text) else []
+            return [_Literal(0, start), _ACCOUNT_UID, *rest]
+    return [_Literal(0, len(text))] if text else []

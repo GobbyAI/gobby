@@ -40,6 +40,7 @@ from websockets.sync.client import connect
 
 from scripts.parity_waivers import Waiver
 from tests.contracts import (
+    b64json_placeholder,
     corpus_v3,
     http_corpus,
     pilot_large_body,
@@ -48,6 +49,7 @@ from tests.contracts import (
     pilot_writer,
     recorder_v3_pins,
 )
+from tests.contracts.catalog import daemon_cases
 from tests.contracts.cli_send_policy import check_cli_send
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
@@ -58,7 +60,7 @@ from tests.contracts.normalizers_v3 import (
     normalize_document,
     unordered_key,
 )
-from tests.contracts.recorder_daemon_v3 import recorder_daemon
+from tests.contracts.recorder_daemon_v3 import own_run_daemon
 from tests.contracts.recorder_v3_captures import PgNotifyCapture as PgNotifyCapture
 from tests.contracts.recorder_v3_captures import WsPublishCapture as WsPublishCapture
 from tests.contracts.recorder_v3_captures import (
@@ -73,7 +75,11 @@ from tests.contracts.recorder_v3_delta import files_delta as files_delta
 from tests.contracts.recorder_v3_delta import snapshot_files as snapshot_files
 from tests.contracts.recorder_v3_delta import snapshot_table as snapshot_table
 from tests.contracts.recorder_v3_delta import table_delta as table_delta
-from tests.contracts.recorder_v3_isolation import role_issuer_block, role_issuers_checked
+from tests.contracts.recorder_v3_isolation import (
+    require_provider_edge,
+    role_issuer_block,
+    role_issuers_checked,
+)
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
@@ -172,6 +178,8 @@ def open_run_database(
 
 
 # Seeds: ordered, applied before the before-snapshot, results not asserted.
+# The seed kinds a case's preparation applies, besides git, which these steps pass over.
+PER_CASE_SEED_KINDS = ("project", "principal", "team", "file", "symlink")
 
 
 def apply_seed(
@@ -195,7 +203,7 @@ def apply_seed(
             if send_http is None:
                 raise RecorderError(f"seed step {index} is an http step with no sender")
             send_http(step["http"])
-        elif "git" in step or next(iter(step), "") in ("project", "principal", "team"):
+        elif "git" in step or next(iter(step), "") in PER_CASE_SEED_KINDS:
             # Per-case seeds: applied before these steps, when the case is prepared.
             continue
         else:
@@ -580,6 +588,8 @@ def _run_case(
             for index, effect in enumerate(effects)
             if effect["channel"] == "files_home_write"
         }
+        checkout = prepared.seeded.checkout
+        git_before = daemon_cases.case_boundary(daemon, effects, checkout)
         if any(effect["channel"] == "provider_edge" for effect in effects):
             if edge is None:
                 raise RecorderError("a provider_edge side effect needs an edge")
@@ -606,6 +616,10 @@ def _run_case(
                     assert edge is not None, "the case boundary above requires the edge"
                     captures[index] = stack.enter_context(
                         ProviderEdgeCapture(edge, effect["match"]["hosts"])
+                    )
+                elif channel == "provider_loopback":
+                    captures[index] = stack.enter_context(
+                        daemon_cases.loopback_capture(daemon, effect)
                     )
                 elif channel == "external_argv":
                     from tests.contracts import recorder_v3_cli
@@ -636,6 +650,7 @@ def _run_case(
                     context=context,
                     run=run,
                     cli_files=cli_files,
+                    edge=edge,
                 )
 
             sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)
@@ -665,6 +680,8 @@ def _run_case(
             delta = files_delta(files_before[index], snapshot_files(root, effect["match"]["glob"]))
             items: list[Any] = home_captures(delta, effect["match"])
             check_home_captures(items, effect["match"], project_id=prepared.seeded.project_id)
+        elif effect["channel"] == "git_delta":
+            items = daemon_cases.git_delta_items(daemon, effect, git_before[index], checkout)
         else:
             items = drained[index]
         observed_effects.append(
@@ -702,17 +719,20 @@ def _send(
     context: Any = None,
     run: RunDatabase | None = None,
     cli_files: Sequence[Any] = (),
+    edge: ProviderEdgeLog | None = None,
 ) -> Any:
     """Send one case of the given kind and return its raw response, redacted by kind.
 
     With a recipe ``context`` the case's declared credential sends its recipe's headers. A cli
     case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``,
-    and arms its ``cli_files`` captures just before its child starts.
-    Each large-body placeholder is expanded here, just before the request leaves.
+    and arms its ``cli_files`` captures just before its child starts. A cli case's child goes
+    through ``edge``, the run's provider edge, as the run's daemon does.
+    Each base64url-JSON and large-body placeholder is expanded here, just before the request
+    leaves.
     """
     from tests.contracts.recorder_v3_case import case_headers
 
-    case = pilot_large_body.expand(case)
+    case = pilot_large_body.expand(b64json_placeholder.expand(case))
 
     def credential() -> dict[str, str]:
         return case_headers(
@@ -731,7 +751,7 @@ def _send(
             request["path"],
             params=request["query"],
             headers=headers,
-            json=request["body"],
+            **http_corpus.request_body_arguments(request),
         )
         # Redacted with allowlisted headers but not masked: _normalize_response masks the answer
         # after it sorts the unordered collections.
@@ -754,11 +774,15 @@ def _send(
     if kind == "ws":
         return send_ws(f"ws://127.0.0.1:{daemon.ws_port}/", invocation["frames"], operator=operator)
     if kind == "cli":
-        from tests.contracts.recorder_v3_cli import send_cli_case
+        from tests.contracts.recorder_v3_cli import CliProviderEdge, send_cli_case
 
         if run is None:
             raise RecorderError("a cli case needs its run database")
-        return send_cli_case(case, run=run, daemon=daemon, scratch=scratch, cli_files=cli_files)
+        if edge is not None and not isinstance(edge, CliProviderEdge):
+            raise RecorderError("a cli case's provider edge names no proxy or test authority")
+        return send_cli_case(
+            case, run=run, daemon=daemon, scratch=scratch, cli_files=cli_files, edge=edge
+        )
     raise RecorderError(f"unknown kind {kind!r}")
 
 
@@ -930,22 +954,19 @@ def record_in_own_run(
     *,
     scratch: Path,
     startup: Mapping[str, Any] | None = None,
-    edge: FakeEdge | None = None,
+    edge: FakeEdge | None,
     registry: SecretRegistry | None = None,
 ) -> dict[str, Any]:
     """Record one template in a run database and a daemon of its own.
 
     No case reads another case's writes, so every case starts from an empty run. The daemon
-    starts from the case family's startup block, if it has one, and routes through the edge.
+    starts from the case family's startup block, if it has one, and routes through the edge,
+    which the caller always names: a missing edge is refused before the run database opens.
     A passed registry is seeded with the run's secrets before the case runs. The roles the case
     newly records in the run database must match the role issuer block.
     """
-    with (
-        open_run_database() as run,
-        recorder_daemon(
-            base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
-        ) as daemon,
-    ):
+    require_provider_edge(edge, "a recording in its own run")
+    with own_run_daemon(startup=startup, edge=edge) as (run, daemon):
         return record_template(
             run,
             daemon,

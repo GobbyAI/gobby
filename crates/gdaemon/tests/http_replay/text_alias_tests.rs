@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::corpus::parse_case;
-use super::text_alias::{alias_response, alias_texts, run_text};
+use super::text_alias::{
+    TextAliasError, account_uid, alias_external_argv, alias_response, alias_texts, run_text,
+    with_run_database,
+};
 use super::{Replay, Transports, classify, contracts_dir, no_waivers, observe, open_window};
 use super::{read_value, v3_case};
 
@@ -90,6 +93,118 @@ fn a_token_run_beside_an_earlier_alias_is_bounded_by_the_printed_text() {
             .unwrap_or_else(|error| panic!("{id}: {error}"));
         let aliased = alias_texts(&texts(&vector["texts"]), &run);
         assert_eq!(aliased, texts(&vector["aliased"]), "{id}");
+    }
+}
+
+#[test]
+fn run_database_vectors_alias_the_run_database_and_hub_user_as_whole_words() {
+    let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
+    let vectors = file["run_database_vectors"]
+        .as_array()
+        .expect("run_database_vectors");
+    assert!(
+        !vectors.is_empty(),
+        "the vector file has no run database vectors"
+    );
+    for vector in vectors {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let url = vector["database_url"]
+            .as_str()
+            .expect("a run database vector names its database_url");
+        let run = run_text(&vector["roots"], &vector["ports"])
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let run = with_run_database(run, url);
+        match vector["expect"].as_str() {
+            Some("pass") => {
+                let run = run.unwrap_or_else(|error| panic!("{id}: {error}"));
+                let aliased = alias_texts(&texts(&vector["texts"]), &run);
+                assert_eq!(aliased, texts(&vector["aliased"]), "{id}");
+            }
+            Some("fail") => {
+                let expected = vector["error"]
+                    .as_str()
+                    .expect("fail vectors name an error");
+                let Err(error) = run else {
+                    panic!("{id} must be refused with {expected:?}");
+                };
+                let message = error.to_string();
+                assert!(
+                    message.contains(expected),
+                    "{id}: {message} lacks {expected:?}"
+                );
+                assert!(!message.contains(url), "{id}: the error echoes its URL");
+            }
+            other => panic!("{id}: unknown expect {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn response_time_vectors_mask_each_printed_duration_and_nothing_else() {
+    let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
+    let vectors = file["response_time_vectors"]
+        .as_array()
+        .expect("response_time_vectors");
+    assert!(
+        !vectors.is_empty(),
+        "the vector file has no response time vectors"
+    );
+    for vector in vectors {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let run = run_text(&vector["roots"], &vector["ports"])
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let aliased = alias_texts(&texts(&vector["texts"]), &run);
+        assert_eq!(aliased, texts(&vector["aliased"]), "{id}");
+    }
+}
+
+#[test]
+fn external_argv_vectors_alias_roots_ports_ids_and_the_account_uid_domain() {
+    let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
+    let vectors = file["external_argv_vectors"]
+        .as_array()
+        .expect("external_argv_vectors");
+    let mut passed = 0;
+    for vector in vectors.iter().filter(|vector| vector["expect"] == "pass") {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let uid =
+            account_uid(&vector["account_uid"]).unwrap_or_else(|error| panic!("{id}: {error}"));
+        let run = run_text(&vector["roots"], &vector["ports"])
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let calls = vector["calls"].as_array().expect("a vector's calls");
+        let aliased = alias_external_argv(calls, &run, uid);
+        assert_eq!(Value::Array(aliased), vector["aliased"], "{id}");
+        passed += 1;
+    }
+    assert!(
+        passed > 0,
+        "the vector file has no external argv pass vectors"
+    );
+}
+
+#[test]
+fn an_external_argv_vector_refuses_an_account_uid_that_is_not_a_uid() {
+    let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
+    let vectors = file["external_argv_vectors"]
+        .as_array()
+        .expect("external_argv_vectors");
+    let failing: Vec<&Value> = vectors
+        .iter()
+        .filter(|vector| vector["expect"] == "fail")
+        .collect();
+    assert!(
+        !failing.is_empty(),
+        "the vector file has no external argv fail vectors"
+    );
+    for vector in failing {
+        let id = vector["id"].as_str().unwrap_or("vector");
+        let error = vector["error"].as_str().expect("a fail vector's error");
+        assert_eq!(
+            account_uid(&vector["account_uid"]),
+            Err(TextAliasError(error.to_owned())),
+            "{id}: the account uid {} is not refused with the vector's error",
+            vector["account_uid"]
+        );
     }
 }
 

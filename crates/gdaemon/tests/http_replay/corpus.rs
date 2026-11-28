@@ -16,6 +16,7 @@ use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
+use super::corpus_pilot::{check_git_delta, check_multipart, check_provider_loopback};
 use super::corpus_pilot::{
     check_pilot_keys, check_seed_capture, check_seed_expect, is_known_credential, is_seed_step,
     target_of,
@@ -24,6 +25,8 @@ use super::normalize::{PATTERN, parse_pattern, parse_unordered};
 
 #[path = "corpus_cli_files.rs"]
 mod cli_files;
+#[path = "corpus_startup.rs"]
+mod startup;
 
 /// The schema versions the loader accepts: v2 files as they are, and v3 files.
 pub const ACCEPTED_SCHEMAS: [u64; 2] = [2, 3];
@@ -48,13 +51,15 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 6] = [
+const CHANNELS: [&str; 8] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
     "provider_edge",
     "external_argv",
     "cli_files_write",
+    "provider_loopback",
+    "git_delta",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 /// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
@@ -103,6 +108,9 @@ pub struct Case {
     pub mask: Value,
     pub waiver: Option<String>,
     pub native_response: Option<Value>,
+    /// The comparison-document pointers whose base64url-JSON answers contract back to their clear
+    /// form (the case's `b64json_answers` key, see `b64_json.rs`).
+    pub b64json_answers: Vec<String>,
 }
 
 /// A case file that the loader refuses.
@@ -270,6 +278,8 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         mask,
         waiver,
         native_response: value.get("native_response").cloned(),
+        b64json_answers: super::b64_json::declared_answers(value)
+            .map_err(|detail| shape(&name, detail))?,
         name,
     })
 }
@@ -445,15 +455,18 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
         check_normalizers(normalizers, case, false, false, false)?;
         check_pointer_keys(normalizers, case)?;
     }
+    check_provider_loopback(case, effect)?;
+    check_git_delta(case, effect)?;
     Ok(())
 }
 
 /// A normalizer map (Python `_check_normalizers`): each value names a field normalizer, or is
-/// `{"name", "after"}` where `after` is legal only on a `db_delta` normalizer and only for timestamps.
-/// A case's own map (`allow_unordered`) may also declare a response collection
+/// `{"name", "after"}` where `after` is legal only on a `db_delta` normalizer and only for
+/// timestamps. A case's own map (`allow_unordered`) may also declare a response collection
 /// `{"name": "unordered", "key": <field>}`, which the comparison sorts by that field.
 /// A pattern rule stands only where `allow_pattern` says so: the case-level map of an http or
-/// mcp case, never a `db_delta` column or a side-effect pointer.
+/// mcp case, under a pointer that is `/response` or starts with `/response/`, never a `db_delta`
+/// column or a side-effect pointer.
 fn check_normalizers(
     normalizers: &Value,
     case: &str,
@@ -464,7 +477,7 @@ fn check_normalizers(
     let map = normalizers
         .as_object()
         .ok_or_else(|| shape(case, "normalizers must be an object"))?;
-    for spec in map.values() {
+    for (pointer, spec) in map {
         if allow_unordered && let Some(key) = parse_unordered(spec) {
             key.map_err(|_| {
                 shape(
@@ -475,7 +488,7 @@ fn check_normalizers(
             continue;
         }
         let (name, after) = normalizer_spec(spec, case)?;
-        if name == PATTERN && !allow_pattern {
+        if name == PATTERN && !(allow_pattern && under_response(pointer).is_some()) {
             return Err(shape(case, PATTERN_PLACEMENT));
         }
         if after.is_some() && !allow_after {
@@ -486,6 +499,15 @@ fn check_normalizers(
         }
     }
     Ok(())
+}
+
+/// The part of a case-level pointer below the recorded response: `""` for `/response` itself and
+/// `/rest` for `/response/rest`. A pointer that only shares the text prefix (`/responses`) is not
+/// under the response, so it yields `None`.
+pub fn under_response(pointer: &str) -> Option<&str> {
+    pointer
+        .strip_prefix("/response")
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// One normalizer spec: its field normalizer name and its `after` column, if any.
@@ -543,7 +565,7 @@ fn check_request_shape(request: &Value, case: &str) -> Result<(), CorpusError> {
     if request.get("method").is_some_and(Value::is_string)
         && request.get("path").is_some_and(Value::is_string)
     {
-        Ok(())
+        check_multipart(request, case)
     } else {
         Err(shape(case, "request needs a method and a path"))
     }
@@ -1055,6 +1077,7 @@ pub fn load_manifest(path: &Path) -> Result<Vec<Case>, CorpusError> {
             )));
         }
     }
+    startup::check_startup(&manifest).map_err(manifest_error)?;
     let listed: Vec<&str> = manifest
         .get("cases")
         .and_then(Value::as_array)

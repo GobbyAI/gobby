@@ -298,8 +298,14 @@ def apply_family_startup(
     seed_dir: Path | None = None,
 ) -> None:
     """Apply one daemon's whole startup entry: the landed keys, then the pilot keys."""
+    from tests.contracts.catalog.harness_startup import HARNESS_STARTUP_KEYS
     from tests.contracts.recorder_v3_support import apply_startup
 
+    # The harness keys are applied by the recorder daemon, which removes them before this call;
+    # one that reaches here would otherwise be dropped silently with the landed passthrough.
+    harness = sorted(HARNESS_STARTUP_KEYS & set(entry))
+    if harness:
+        raise StartupError(f"the {harness[0]} startup key is applied by the recorder daemon")
     landed = {
         key: value
         for key, value in entry.items()
