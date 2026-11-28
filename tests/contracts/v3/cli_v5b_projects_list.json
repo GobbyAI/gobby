@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_list",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby projects list",
+  "invocation": {
+    "argv": [
+      "projects",
+      "list"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Found 8 project(s):\n\n  cli-v5b-delete       c5b00000-000\n  cli-v5b-other        c5b00000-000\n  cli-v5b-plan-project 5a4db0c5-000\n  cli-v5b-project      c5b00000-000\n  cli-v5b-purge        c5b00000-000\n  cli-v5b-rename       c5b00000-000\n  cli-v5b-source       c5b00000-000\n  E2E Test Project     00000000-000\n",
+    "stderr": ""
+  },
+  "mask": []
+}

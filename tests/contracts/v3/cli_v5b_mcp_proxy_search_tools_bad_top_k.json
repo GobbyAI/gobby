@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_search_tools_bad_top_k",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy search-tools",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "search-tools",
+      "cli-v5b echo",
+      "--top-k",
+      "many"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby mcp-proxy search-tools [OPTIONS] QUERY\nTry 'gobby mcp-proxy search-tools --help' for help.\n\nError: Invalid value for '--top-k' / '-k': 'many' is not a valid integer.\n"
+  },
+  "mask": []
+}

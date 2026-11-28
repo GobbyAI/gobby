@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_channels_remove_unconfirmed",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby comms channels remove",
+  "invocation": {
+    "argv": [
+      "comms",
+      "channels",
+      "remove",
+      "cli-v5b-kept-channel"
+    ],
+    "stdin": "n\n"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "Are you sure you want to remove this channel? [y/N]: ",
+    "stderr": "Aborted!\n"
+  },
+  "mask": []
+}

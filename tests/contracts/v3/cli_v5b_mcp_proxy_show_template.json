@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_show_template",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy show-template",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "show-template",
+      "cli-v5b-template"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"name\": \"cli-v5b-template\",\n  \"description\": \"Synthetic template.\",\n  \"owner\": \"user\",\n  \"scope\": \"project\",\n  \"params\": [\n    {\n      \"name\": \"region\",\n      \"required\": false,\n      \"secret\": false,\n      \"env\": null,\n      \"arg_flag\": null,\n      \"choices\": [\n        \"north\",\n        \"south\"\n      ],\n      \"description\": \"Synthetic region.\"\n    }\n  ]\n}\nregion\n",
+    "stderr": ""
+  },
+  "mask": []
+}

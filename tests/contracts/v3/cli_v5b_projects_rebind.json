@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_rebind",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby projects rebind",
+  "invocation": {
+    "argv": [
+      "projects",
+      "rebind",
+      "cli-v5b-plan-project"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "plan"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Rebound cli-v5b-plan-project (@uuid:1@) to @root:cwd@\nNote: a running daemon caches each project's root until it restarts; run `gobby restart` so it uses the new checkout.\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "project_checkouts",
+      "key": [
+        "machine_id",
+        "project_id"
+      ],
+      "columns": [
+        "machine_id",
+        "project_id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "machine_id": "5a4db0c5-0000-4000-8000-00000000c11a",
+            "project_id": "5a4db0c5-0000-4000-8000-00000000c11b"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

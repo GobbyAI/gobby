@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_get_schema_missing_tool",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy get-schema",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "get-schema",
+      "cli-v5b-fixture"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby mcp-proxy get-schema [OPTIONS] SERVER_NAME TOOL_NAME\nTry 'gobby mcp-proxy get-schema --help' for help.\n\nError: Missing argument 'TOOL_NAME'.\n"
+  },
+  "mask": []
+}

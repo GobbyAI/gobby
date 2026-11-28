@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_rename",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby projects rename",
+  "invocation": {
+    "argv": [
+      "projects",
+      "rename",
+      "cli-v5b-rename",
+      "cli-v5b-renamed"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Renamed 'cli-v5b-rename' -> 'cli-v5b-renamed'\nNote: Existing commits with [cli-v5b-rename-#N] won't auto-link to the new name.\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "c5b00000-0000-4000-8000-000000000003"
+            },
+            "column": "name",
+            "before": "cli-v5b-rename",
+            "after": "cli-v5b-renamed"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

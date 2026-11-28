@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_files_help",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby files",
+  "invocation": {
+    "argv": [
+      "files",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby files [OPTIONS] COMMAND [ARGS]...\n\n  Operate on the hub-owned files home.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  migrate  Move leftover hub files into the provisioned files_home.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

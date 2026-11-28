@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_files_migrate_unknown_option",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby files migrate",
+  "invocation": {
+    "argv": [
+      "files",
+      "migrate",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby files migrate [OPTIONS]\nTry 'gobby files migrate --help' for help.\n\nError: No such option '--no-such-option'.\n"
+  },
+  "mask": []
+}

@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_refresh_verification",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby projects refresh-verification",
+  "invocation": {
+    "argv": [
+      "projects",
+      "refresh-verification",
+      "--ai",
+      "off"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Verification commands already up to date.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

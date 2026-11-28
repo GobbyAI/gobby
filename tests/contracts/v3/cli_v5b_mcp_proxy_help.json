@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_help",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby mcp-proxy [OPTIONS] COMMAND [ARGS]...\n\n  Manage MCP proxy servers and tools.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  add-server       Add a new MCP server configuration.\n  auth             Sign in to an HTTP/SSE MCP server in your browser.\n  call-tool        Execute a tool on an MCP server.\n  get-schema       Get full schema for a specific tool.\n  import-server    Import MCP server(s) from various sources.\n  list-servers     List all configured MCP servers.\n  list-templates   List MCP server templates visible to this project.\n  list-tools       List tools from MCP servers.\n  oauth-shape      Print which stored OAuth fields exist, as types, never...\n  recommend-tools  Get AI-powered tool recommendations for a task.\n  refresh          Refresh MCP tools - detect schema changes and re-index.\n  remove-server    Remove an MCP server configuration.\n  search-tools     Search for tools using semantic similarity.\n  show-template    Print one template's parameter contract.\n  status           Show MCP proxy status and health.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

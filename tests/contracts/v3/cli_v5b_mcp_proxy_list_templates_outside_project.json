@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_list_templates_outside_project",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy list-templates",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "list-templates"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: not inside a registered Gobby project; pass --global for a machine-wide instance\n"
+  },
+  "mask": []
+}

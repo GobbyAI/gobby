@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_rename_taken_name",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+  ],
+  "ledger_key": "CLI gobby projects rename",
+  "invocation": {
+    "argv": [
+      "projects",
+      "rename",
+      "cli-v5b-project",
+      "cli-v5b-other"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "A project named 'cli-v5b-other' already exists.\n"
+  },
+  "mask": []
+}
