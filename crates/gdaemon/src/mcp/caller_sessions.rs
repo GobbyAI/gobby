@@ -15,19 +15,28 @@
 //! written, is digits after its leading `#`s; with no caller project, `#N` takes the
 //! call's project. A caller project that does not resolve scopes nothing.
 //!
+//! The reference itself is resolved by the front door's shared session reference resolver,
+//! with a project scope only for a `#N` or `N` reference, as Python passes one
+//! (`_ref_requires_project_scope` and its use in `src/gobby/utils/session_context.py`,
+//! 274-284 and 365-371): a UUID or prefix, external ids included, is looked up across
+//! every project. The session's project is then read from its hub row.
+//!
 //! Resolution is exact or it does not answer. A reference or project holding text outside
 //! ASCII, a UUID-length text Python's `uuid.UUID` might read through `int`'s looser
-//! syntax, and every hub error give no context, so Python answers those calls itself.
-//! A hub or pool error is logged with a fixed message and its SQLSTATE only, because the
-//! error's own text can quote the caller's reference or project.
+//! syntax, a `<project>#N` whose project part holds a newline, and every hub error give no
+//! context, so Python answers those calls itself. A hub or pool error is logged with a
+//! fixed message and its SQLSTATE only, because the error's own text can quote the
+//! caller's reference or project.
 
 use std::sync::Arc;
 
 use axum::http::request::Parts;
-use deadpool_postgres::tokio_postgres::types::ToSql;
-use deadpool_postgres::tokio_postgres::{Client, Error, Row};
+use deadpool_postgres::tokio_postgres::{Client, Error};
 use gobby_core::postgres_pool::{Pool, PoolError};
 use gobby_core::route_family::BoxFut;
+
+use crate::front_door::admission::cookie::{is_py_space, py_strip};
+use crate::front_door::admission::session_ref;
 
 use super::dispatch::CallContext;
 use super::intercept::CallerSessions;
@@ -103,12 +112,6 @@ impl From<Error> for Unread {
     }
 }
 
-/// A resolved session: its id and its project's id.
-struct Session {
-    id: String,
-    project_id: String,
-}
-
 /// The call context of `reference` with the call's `project`, as Python's
 /// `_seed_call_context` and caller-session refusal leave it, or `None` where Python
 /// refuses.
@@ -139,17 +142,62 @@ async fn context(
         Some(caller) => active_project(client, &caller).await?,
         None => call_project.clone(),
     };
+    // `py_strip` reads Unicode whitespace; the ASCII check above keeps it Python's strip.
     let reference = py_strip(reference);
     if reference.is_empty() || reference.eq_ignore_ascii_case("current") {
         return Ok(None);
     }
-    let Some(session) = resolve_session(client, reference, scope.as_deref()).await? else {
+    relay_on_doubt(reference)?;
+    // The scope reaches the resolver only for a digit reference, read stripped with one
+    // leading `#` removed, so no UUID or prefix lookup is held to a project
+    // (`src/gobby/utils/session_context.py:274-284, 365-371`).
+    let scope = scope.filter(|_| is_digits(reference.strip_prefix('#').unwrap_or(reference)));
+    let Some(session_id) = session_ref::resolve(client, reference, scope.as_deref()).await? else {
+        return Ok(None);
+    };
+    let Some(session_project) = session_project(client, &session_id).await? else {
         return Ok(None);
     };
     Ok(Some(CallContext {
-        session_id: session.id,
-        project_id: Some(call_project.unwrap_or(session.project_id)),
+        session_id,
+        project_id: Some(call_project.unwrap_or(session_project)),
     }))
+}
+
+/// Refuses, as a doubt, text the shared resolver reads where this port does not follow
+/// Python's reading exactly: a `<project>#N` whose project part holds a newline, which
+/// Python's `^(?P<project>[^#\s].*)#(?P<seq>[0-9]+)$` does not match (its `.` takes no
+/// newline), and a UUID-length reference, or `<project>#N` project part, that only
+/// `int`'s looser syntax reads as hex.
+fn relay_on_doubt(reference: &str) -> Result<(), Unread> {
+    if let Some((project, seq)) = reference.rsplit_once('#')
+        && is_digits(seq)
+        && project
+            .chars()
+            .next()
+            .is_some_and(|first| first != '#' && !is_py_space(first))
+    {
+        if project.contains('\n') {
+            return Err(Unread::Doubt);
+        }
+        return python_uuid(project).map(drop);
+    }
+    if is_digits(reference.strip_prefix('#').unwrap_or(reference)) {
+        return Ok(());
+    }
+    python_uuid(reference).map(drop)
+}
+
+/// The project of the session `session_id`, read from its hub row as Python reads it
+/// (`session_manager.get` in `src/gobby/utils/session_context.py:389-392`).
+async fn session_project(client: &Client, session_id: &str) -> Result<Option<String>, Error> {
+    let row = client
+        .query_opt(
+            "SELECT project_id::text FROM sessions WHERE id = $1::text::uuid",
+            &[&session_id],
+        )
+        .await?;
+    row.map(|row| row.try_get(0)).transpose()
 }
 
 /// The caller's project as the request's headers name it: the project of the session the
@@ -199,105 +247,8 @@ fn header<'a>(inbound: &'a Parts, name: &str) -> Result<Option<&'a str>, Unread>
     }
 }
 
-/// The session `reference` (stripped, not empty) names, as Python's
-/// `resolve_session_reference` resolves it, with `scope` the project of a `#N` or `N`
-/// lookup. A UUID or prefix is looked up across every project, as Python resolves it with
-/// no project. None or more than one match is no session.
-async fn resolve_session(
-    client: &Client,
-    reference: &str,
-    scope: Option<&str>,
-) -> Result<Option<Session>, Unread> {
-    if let Some((project_ref, seq)) = qualified(reference) {
-        let Some(project) = active_project(client, project_ref).await? else {
-            return Ok(None);
-        };
-        return by_seq_num(client, &project, seq).await;
-    }
-    let (hashed, digits) = match reference.strip_prefix('#') {
-        Some(rest) => (true, rest),
-        None => (false, reference),
-    };
-    if is_digits(digits) {
-        if !hashed && digits.len() >= 8 {
-            let rows = client
-                .query(
-                    "SELECT id::text, project_id::text FROM sessions \
-                     WHERE id::text LIKE $1 ESCAPE '\\' LIMIT 2",
-                    &[&like_prefix(digits)],
-                )
-                .await?;
-            if let [row] = rows.as_slice() {
-                return Ok(Some(session_of(row)?));
-            }
-        }
-        let Some(scope) = scope else {
-            return Ok(None);
-        };
-        return by_seq_num(client, scope, digits).await;
-    }
-    if let Some(canonical) = python_uuid(reference)? {
-        let row = client
-            .query_opt(
-                "SELECT id::text, project_id::text FROM sessions WHERE id = $1::text::uuid",
-                &[&canonical],
-            )
-            .await?;
-        if let Some(row) = row {
-            return Ok(Some(session_of(&row)?));
-        }
-        let rows = client
-            .query(
-                "SELECT id::text, project_id::text FROM sessions \
-                 WHERE external_id = $1 LIMIT 5",
-                &[&canonical],
-            )
-            .await?;
-        return single(&rows);
-    }
-    let prefix = like_prefix(reference);
-    let rows = client
-        .query(
-            "SELECT id::text, project_id::text FROM sessions \
-             WHERE id::text LIKE $1 ESCAPE '\\' LIMIT 5",
-            &[&prefix],
-        )
-        .await?;
-    if !rows.is_empty() {
-        return single(&rows);
-    }
-    let rows = client
-        .query(
-            "SELECT id::text, project_id::text FROM sessions \
-             WHERE external_id LIKE $1 ESCAPE '\\' LIMIT 5",
-            &[&prefix],
-        )
-        .await?;
-    single(&rows)
-}
-
-/// The session numbered `seq` (ASCII digits) in project `project_id`. A number past the
-/// column's range names no row.
-async fn by_seq_num(
-    client: &Client,
-    project_id: &str,
-    seq: &str,
-) -> Result<Option<Session>, Unread> {
-    let Some(seq_num) = seq.parse::<i32>().ok() else {
-        return Ok(None);
-    };
-    let row = client
-        .query_opt(
-            "SELECT id::text, project_id::text FROM sessions \
-             WHERE project_id = $1::text::uuid AND seq_num = $2",
-            &[&project_id as &(dyn ToSql + Sync), &seq_num],
-        )
-        .await?;
-    Ok(row.map(|row| session_of(&row)).transpose()?)
-}
-
-/// An active project's id by UUID, then by name, as Python's `resolve_ref` and
-/// `_resolve_project_id` find it. The UUID lookup passes the reference as written, so a
+/// An active project's id by UUID, then by name, as Python's `resolve_ref` finds the call's
+/// and the caller's project. The UUID lookup passes the reference as written, so a
 /// spelling the hub's uuid input refuses is a hub error, as it is in Python.
 async fn active_project(client: &Client, project_ref: &str) -> Result<Option<String>, Unread> {
     if python_uuid(project_ref)?.is_some() {
@@ -321,54 +272,10 @@ async fn active_project(client: &Client, project_ref: &str) -> Result<Option<Str
     Ok(row.map(|row| row.try_get(0)).transpose()?)
 }
 
-/// The one session in `rows`, or `None` for none or more than one.
-fn single(rows: &[Row]) -> Result<Option<Session>, Unread> {
-    match rows {
-        [row] => Ok(Some(session_of(row)?)),
-        _ => Ok(None),
-    }
-}
-
-/// The session a row of `id, project_id` holds.
-fn session_of(row: &Row) -> Result<Session, Error> {
-    Ok(Session {
-        id: row.try_get(0)?,
-        project_id: row.try_get(1)?,
-    })
-}
-
-/// The project and sequence number of a `<project>#N` reference: Python's
-/// `^(?P<project>[^#\s].*)#(?P<seq>[0-9]+)$` in full. Digits hold no `#`, so the split is
-/// at the last one, and `.` takes no newline.
-fn qualified(reference: &str) -> Option<(&str, &str)> {
-    let (project, seq) = reference.rsplit_once('#')?;
-    let first = project.chars().next()?;
-    (is_digits(seq) && first != '#' && !is_py_space(first) && !project.contains('\n'))
-        .then_some((project, seq))
-}
-
-/// Python's `str.isdigit` on ASCII text.
+/// Python's `str.isdigit` on ASCII text, which both scope rules read: the caller-project
+/// choice (`src/gobby/mcp_proxy/server.py:423-425`) and the resolver's scope.
 fn is_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-/// Python's whitespace on ASCII text, which `str.strip` and the `\s` class take.
-fn is_py_space(c: char) -> bool {
-    matches!(c, '\t'..='\r' | '\x1c'..='\x1f' | ' ')
-}
-
-/// Python's `str.strip()` on ASCII text.
-fn py_strip(text: &str) -> &str {
-    text.trim_matches(is_py_space)
-}
-
-/// A `LIKE` pattern matching values that start with `prefix`, its wildcards escaped.
-fn like_prefix(prefix: &str) -> String {
-    let escaped = prefix
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("{escaped}%")
 }
 
 /// The canonical spelling of ASCII `text` when Python's `uuid.UUID(text)` reads it as 32
@@ -428,26 +335,30 @@ mod tests {
     }
 
     #[test]
-    fn a_qualified_reference_splits_at_its_last_hash() {
-        assert_eq!(qualified("synthetic#42"), Some(("synthetic", "42")));
-        assert_eq!(qualified("a#b#7"), Some(("a#b", "7")));
-        for refused in [
-            "#42",
-            "##42",
-            " x#42",
-            "\x1cx#42",
-            "a\nb#42",
-            "synthetic#",
-            "synthetic#4a",
-            "synthetic",
+    fn text_the_shared_resolver_reads_past_python_is_a_doubt() {
+        for doubt in [
+            "synthetic\nlined#3",
+            "+4d1a000000040008000000000000001#3",
+            "+4d1a000000040008000000000000001",
+            "4d1a_000000040008000000000000001",
         ] {
-            assert_eq!(qualified(refused), None, "{refused:?}");
+            assert!(
+                matches!(relay_on_doubt(doubt), Err(Unread::Doubt)),
+                "{doubt:?}"
+            );
         }
-    }
-
-    #[test]
-    fn strip_and_like_prefix_follow_python() {
-        assert_eq!(py_strip("\x1f\t #3 \x0b"), "#3");
-        assert_eq!(like_prefix(r"a_b%c\d"), r"a\_b\%c\\d%");
+        for read in [
+            "synthetic-away#3",
+            "4d000000-0000-4000-8000-0000000000b0#3",
+            "#3",
+            "12345678",
+            "##3",
+            " x#3",
+            "4d1a0000-0000-4000-8000-000000000001",
+            "4d1a",
+            "synthetic\nlined",
+        ] {
+            assert!(relay_on_doubt(read).is_ok(), "{read:?}");
+        }
     }
 }

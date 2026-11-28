@@ -46,6 +46,9 @@ const AWAY_NAME: &str = "synthetic-away";
 /// A soft-deleted project.
 const GONE: &str = "4d000000-0000-4000-8000-0000000000c0";
 const GONE_NAME: &str = "synthetic-gone";
+/// An active project whose name holds a newline.
+const LINED: &str = "4d000000-0000-4000-8000-0000000000d0";
+const LINED_NAME: &str = "synthetic\nlined";
 
 /// Session 3 of the home project, whose external id is [`HOME_THREE_EXTERNAL`].
 const HOME_THREE: &str = "4d1a0000-0000-4000-8000-000000000001";
@@ -63,6 +66,8 @@ const NO_SESSION: &str = "4d7f0000-0000-4000-8000-000000000007";
 const HOME_DIGITS: &str = "12345678-0000-4000-8000-000000000008";
 /// Session 87654321 of the away project.
 const AWAY_LONG_SEQ: &str = "4d3c0000-0000-4000-8000-000000000004";
+/// Session 1 of the project whose name holds a newline.
+const LINED_ONE: &str = "4d6f0000-0000-4000-8000-000000000006";
 
 const SESSION_HEADER: &str = "x-gobby-session-id";
 const PROJECT_HEADER: &str = "x-gobby-project-id";
@@ -90,13 +95,15 @@ fn caller_database() -> RunDatabase {
              INSERT INTO projects (id, name) VALUES ('{HOME}', '{HOME_NAME}'); \
              INSERT INTO projects (id, name) VALUES ('{AWAY}', '{AWAY_NAME}'); \
              INSERT INTO projects (id, name, deleted_at) VALUES ('{GONE}', '{GONE_NAME}', now()); \
+             INSERT INTO projects (id, name) VALUES ('{LINED}', '{LINED_NAME}'); \
              INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num) VALUES \
              ('{HOME_THREE}', '{HOME_THREE_EXTERNAL}', '{machine}', 'codex', '{HOME}', 3), \
              ('{HOME_FOUR}', 'twin-external', '{machine}', 'codex', '{HOME}', 4), \
              ('{AWAY_THREE}', 'twin-external', '{machine}', 'codex', '{AWAY}', 3), \
              ('{GONE_ONE}', 'gone-external', '{machine}', 'codex', '{GONE}', 1), \
              ('{HOME_DIGITS}', 'digits-external', '{machine}', 'codex', '{HOME}', 8), \
-             ('{AWAY_LONG_SEQ}', 'long-seq-external', '{machine}', 'codex', '{AWAY}', 87654321);"
+             ('{AWAY_LONG_SEQ}', 'long-seq-external', '{machine}', 'codex', '{AWAY}', 87654321), \
+             ('{LINED_ONE}', 'lined-external', '{machine}', 'codex', '{LINED}', 1);"
         ))
         .expect("seed the projects and sessions");
     run
@@ -635,6 +642,17 @@ fn text_python_reads_beyond_this_resolver_relays() {
             "uuid-length text with an underscore",
             HOME_BY_ID,
             "4d1a_000000040008000000000000001",
+            None,
+            None,
+        ),
+        // Python: the `<project>#N` pattern's `.` takes no newline
+        // (session_resolution.py:16 and 87-88), so this is no project's session 1 but a
+        // prefix that no session id or external id starts with, refused as not found
+        // (session_resolution.py:174-198, server.py:442-446).
+        row(
+            "a newline in the project part",
+            HOME_BY_ID,
+            "synthetic\nlined#1",
             None,
             None,
         ),
