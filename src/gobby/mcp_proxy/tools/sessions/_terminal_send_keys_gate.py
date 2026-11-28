@@ -278,8 +278,15 @@ async def send_keys_target_refusal(
     *,
     terminal_context: Mapping[str, Any] | None,
     clear_held: bool = False,
+    composer_gate: bool = True,
 ) -> SendKeysRefusal | ComposerCleared | None:
-    """Return why the target cannot take keys, or ``None`` when it shows an idle agent composer.
+    """Return why the target cannot take keys, or ``None`` when it may.
+
+    With ``composer_gate`` the target must show an idle agent composer: an empty
+    ledger, no draft in the frame and no provider activity. Without it only the
+    target's integrity is checked (a live terminal, an agent CLI in the foreground,
+    a readable pane, no credential prompt); workflow rules decide before the call
+    arrives whether keys may go over an occupied composer.
 
     ``clear_held`` is set for a pure clear-key request. When the ledger holds daemon
     text, the composer is drained through the pane (recording the drain, so no held
@@ -300,7 +307,7 @@ async def send_keys_target_refusal(
 
         composer = read_composer(terminal.id)
         draining = clear_held and composer.state == "held"
-        if composer.state != "empty" and not draining:
+        if composer_gate and composer.state != "empty" and not draining:
             return _refuse(
                 "send_keys_composer_not_idle",
                 f"the target composer is {composer.state}, not an idle agent composer",
@@ -310,7 +317,7 @@ async def send_keys_target_refusal(
         registry = _detection_registry(terminal_manager)
         read_frame = composer_reader(registry, cli)
         manifest = registry.for_provider(cli)
-        if manifest is None or read_frame is None:
+        if (composer_gate or draining) and (manifest is None or read_frame is None):
             return _refuse(
                 "send_keys_target_unconfirmed",
                 f"no composer probe is installed for the {cli} agent",
@@ -330,24 +337,29 @@ async def send_keys_target_refusal(
         # Composer frames can remain visible during a turn. Inspect the entire
         # pane too, so provider activity or blocking prompts override that frame.
         # Status bars include the frame rules and do not establish activity.
-        activity = manifest.match(text)
-        # A busy rule whose pattern times out reports an issue, not a match, and that
-        # uncertainty must refuse as well.
-        busy_checks = [manifest.match_rule(rule_id, text) for rule_id in _BUSY_RULE_IDS]
-        busy = any(check.match is not None or check.issues for check in busy_checks)
-        if (
-            activity.issues
-            or activity.match is None
-            or busy
-            or (activity.match.state != "idle" and activity.match.rule_id != "status_bar")
-            # A draft visible in the frame is touched by the drain alone.
-            or (not draining and read_frame is not None and read_frame(snapshot).state != "empty")
-        ):
-            return _refuse(
-                "send_keys_composer_not_idle",
-                "the target pane does not show an idle agent composer",
-            )
-        if draining:
+        if composer_gate and manifest is not None:
+            activity = manifest.match(text)
+            # A busy rule whose pattern times out reports an issue, not a match, and
+            # that uncertainty must refuse as well.
+            busy_checks = [manifest.match_rule(rule_id, text) for rule_id in _BUSY_RULE_IDS]
+            busy = any(check.match is not None or check.issues for check in busy_checks)
+            if (
+                activity.issues
+                or activity.match is None
+                or busy
+                or (activity.match.state != "idle" and activity.match.rule_id != "status_bar")
+                # A draft visible in the frame is touched by the drain alone.
+                or (
+                    not draining
+                    and read_frame is not None
+                    and read_frame(snapshot).state != "empty"
+                )
+            ):
+                return _refuse(
+                    "send_keys_composer_not_idle",
+                    "the target pane does not show an idle agent composer",
+                )
+        if draining and read_frame is not None:
             if pane is None:
                 return _refuse("send_keys_target_unconfirmed", "the target pane cannot be read")
             drained = await clear_composer(pane, cli, read_frame)

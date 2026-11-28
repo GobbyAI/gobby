@@ -1,0 +1,37 @@
+version: "1.0.0"
+tags: [send-keys, tool-hygiene, enforcement, gobby, default]
+
+# The send_keys handler checks only the target's integrity: a live terminal, an
+# agent CLI in the foreground, a readable pane and no credential prompt. This rule
+# holds the composer restriction. Pasted text, or an Enter, never goes over a
+# composer that holds a typed draft, held daemon text, or content the keystroke
+# ledger cannot vouch for. Clear, interrupt and other named keys pass, so a stuck
+# composer can be cleared or interrupted. A definition granting
+# send_keys_over_composer is exempt. The tool guard comes first, so an evaluation
+# error, which fails closed, refuses only send_keys. send_wake keeps its own idle
+# composer check in the handler.
+rules:
+  no-send-keys-over-composer:
+    description: "Block send_keys text or Enter over an occupied or unknown composer unless the definition grants send_keys_over_composer"
+    event: before_tool
+    enabled: true
+    priority: 10
+    when: >
+      tool_input.get('server_name') == 'gobby-sessions'
+      and tool_input.get('tool_name') == 'send_keys'
+      and (
+        tool_input.get('literal', True) is not False
+        or (tool_input.get('keys') or '').lower() in ['enter', 'kpenter'])
+      and not session_has_capability(
+        event.metadata.get('_platform_session_id'), 'send_keys_over_composer')
+      and session_composer_state(
+        event.metadata.get('_platform_session_id'), tool_input.get('session_id'))
+        in ['draft', 'held', 'unknown']
+    effects:
+      - type: block
+        mcp_tools: ["gobby-sessions:send_keys"]
+        reason: >-
+          The target composer holds a draft, held daemon text, or content that cannot be
+          confirmed, so pasted text and Enter are refused. Send a clear key first
+          (literal=false, for example ctrl_u) or an interrupt (ctrl_c), or use
+          gobby-agents:send_message, which queues until the seat is safe to wake.
