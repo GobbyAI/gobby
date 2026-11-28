@@ -5,9 +5,10 @@ routes carries the full admission matrix. The fault cases
 (companion-delete and source-fetch failures, unexpected faults, slow work) need an in-process
 fault seam and are named in test_catalog_inproc_skills.py.
 
+Batch delivery, caller-project selection, and soft-deleted destination slots replay here.
+The caller-project override cases also have in-process evidence for the registry check.
+
 Recorded later:
-- the batch cursor (``b.``), project sync, project caller scope and soft-deleted slot
-  scenarios;
 - the GitHub and ZIP imports, the hub-backed success and failure cases (configured
   hub search, hub install, unreachable hub), the scanner cases of POST /api/skills/scan and
   install_skill (rule hit, scanner missing, scan refusal) and the retention purge.
@@ -154,12 +155,11 @@ CONSUMER_SCENARIOS = (
     ("get_skill", "batch_cursor_stale"),
     ("get_skill_file", "batch_cursor_refused"),
     ("get_skill", "caller_project_row"),
-    ("install_skill", "caller_project_override_refused"),
-    ("install_skill", "caller_project_override_matching"),
     ("install_skill", "soft_deleted_project_slot_reinstall"),
     ("move_skill_to_project", "soft_deleted_destination_slot"),
     ("move_skill_to_installed", "soft_deleted_destination_slot"),
 )
+CALLER_OVERRIDES = ("caller_project_override_refused", "caller_project_override_matching")
 
 # The paged delivery cursor cases: tool, case, and the argument the request must send.
 CURSOR = {
@@ -264,6 +264,29 @@ def test_named_case_is_recorded_under_its_row_and_pinned(name: str) -> None:
     every = pilot_family.pin(None, "ALL") or ()
     assert f"{name}.json" in pinned, f"{name} is not in the {PIN_MODULE} pin module"
     assert f"{name}.json" in every, f"{name} is not in the pinned case list"
+
+
+@pytest.mark.parametrize("tool", sorted({tool for tool, _ in CONSUMER_SCENARIOS}))
+def test_consumer_tool_has_a_family_policy_row(tool: str) -> None:
+    skills_policy = pilot_policy.load_family_policies(policy=POLICY)[FAMILY]
+    assert {"server": "gobby-skills", "tool": tool} in skills_policy["tools"]["gobby-skills"]
+
+
+@pytest.mark.parametrize("scenario", CALLER_OVERRIDES)
+def test_caller_override_has_a_wire_limitation_and_evidence_twin(scenario: str) -> None:
+    wire = _case_id(f"{FAMILY}_mcp_install_skill_{scenario}")
+    twin = _case_id(f"{FAMILY}_inproc_{scenario}")
+    policy = next(
+        (
+            row
+            for row in pilot_policy.cannot_record_index(POLICY)
+            if row.get("family") == FAMILY and row.get("item") == wire
+        ),
+        None,
+    )
+    assert policy is not None, wire
+    assert twin in policy["reason"], twin
+    assert policy["owner"], wire
 
 
 @pytest.mark.parametrize("name", list(CURSOR_ARGUMENTS))

@@ -1,0 +1,164 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_batch_oversized_final_page",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "consumer_replay",
+  "tags": [
+    "head:408e2b10df936a36dab12bd6ef7c551703bf55b8"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill",
+    "arguments": {
+      "cursor": {
+        "@b64json": {
+          "version": 1,
+          "names": [
+            "synthetic-batch-alpha"
+          ],
+          "levels": {},
+          "index": 0,
+          "offset": 14443,
+          "content_hash": "5e1dadd7db6e34121da790d0ad6896a7cd5442083034435d32ca95a73ba4afef"
+        },
+        "prefix": "b."
+      },
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_batch_oversized_final_page.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "view": "brief",
+      "instructions": [
+        {
+          "identity": "synthetic-batch-alpha",
+          "content": "alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \nalpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row alpha row \n<!-- end: synthetic-batch-alpha -->\n"
+        }
+      ],
+      "page": {
+        "completed": [
+          "synthetic-batch-alpha"
+        ],
+        "complete": true,
+        "next_cursor": null
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_skills",
+      "key": [
+        "session_id",
+        "skill_name"
+      ],
+      "columns": [
+        "session_id",
+        "skill_name"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "session_id": "@uuid:1@",
+            "skill_name": "synthetic-batch-alpha"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "@uuid:1@"
+            },
+            "column": "variables",
+            "before": {
+              "_agent_type": "synthetic-skills-caller"
+            },
+            "after": {
+              "project": {
+                "id": "1e4ed95a-2b85-59fd-bce5-fba099583bf0",
+                "name": "catalog_skills_mcp_get_skill_batch_oversized_final_page",
+                "path": "@mask@"
+              },
+              "_agent_type": "synthetic-skills-caller",
+              "_skill_format": null,
+              "loaded_skills": [
+                "synthetic-batch-alpha"
+              ],
+              "active_task_id": null,
+              "is_spawned_agent": false,
+              "task_edited_files": {},
+              "_active_rule_names": "@mask@",
+              "_active_skill_names": null,
+              "_agent_blocked_tools": [],
+              "_agent_workspace_dir": "@mask@",
+              "session_edited_files": [],
+              "_agent_definition_hash": "83a66a49a712e62e4427b7b574ccae3cdd828b3ddccca2d040e8cc61231255ab",
+              "_agent_definition_keys": [],
+              "_agent_blocked_mcp_tools": [],
+              "_agent_workspace_injected": false,
+              "_variable_defaults_loaded": true,
+              "_agent_workspace_definition": "synthetic-skills-caller",
+              "_agent_workspace_persistent": false,
+              "_gobby_feedback_survey_active": false,
+              "_session_activation_completed": true,
+              "_agent_definition_explicit_keys": [],
+              "_session_activation_contract_hash": "95688966efbfb3e1cbf17af3d5ef65e2b963976c3d08534aeb3ca7b0f04cbcfa",
+              "_session_activation_contract_version": 1
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "b64json_answers": [
+    "/response/result/page/next_cursor"
+  ],
+  "mask": [
+    "/db_delta/1/recorded/changed/0/after/project/path",
+    "/db_delta/1/recorded/changed/0/after/_agent_workspace_dir",
+    "/db_delta/1/recorded/changed/0/after/_active_rule_names"
+  ]
+}

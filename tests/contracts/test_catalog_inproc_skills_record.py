@@ -1,9 +1,7 @@
 """Record entry point for the catalog_skills in-process cases (``GOBBY_CORPUS_RECORD=1``).
 
-``test_record_catalog_skills`` re-records ``catalog/catalog_skills/*.json`` in place through the
-one writer. With ``GOBBY_CATALOG_SKILLS_SCRATCH`` set to an empty directory outside the
-checkout, it also records the family forward and in reverse into ``<scratch>/forward`` and
-``<scratch>/reverse`` and leaves both trees there, so ``diff -r`` can be run on them.
+Set ``GOBBY_CATALOG_SKILLS_SCRATCH`` to keep both recorder outputs outside the checkout.
+The committed corpus remains available for comparison against either output.
 """
 
 from __future__ import annotations
@@ -28,13 +26,10 @@ pytestmark = [
 ]
 
 
-def test_record_catalog_skills(request: pytest.FixtureRequest) -> None:
+def test_record_catalog_skills(request: pytest.FixtureRequest, tmp_path: Path) -> None:
     every_target = targets.all_targets(request.getfixturevalue("temp_db"))
-    written = recorder.record_family(FAMILY, registry=SecretRegistry(), targets=every_target)
-    assert {path.name for path in written} == {"faults.json"}, written
-    scratch = os.environ.get(SCRATCH_ENV)
-    if scratch:
-        check = recorder.forward_reverse_check(
-            FAMILY, registry=SecretRegistry(), scratch_root=Path(scratch), targets=every_target
-        )
-        assert check.differing == (), f"forward and reverse differ in {check.differing}"
+    scratch = Path(os.environ.get(SCRATCH_ENV, str(tmp_path)))
+    check = recorder.forward_reverse_check(
+        FAMILY, registry=SecretRegistry(), scratch_root=scratch, targets=every_target
+    )
+    assert check.differing == (), f"forward and reverse differ in {check.differing}"

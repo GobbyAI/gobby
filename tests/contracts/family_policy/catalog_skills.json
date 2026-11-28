@@ -1,6 +1,17 @@
 {
   "family": "catalog_skills",
-  "cannot_record": [],
+  "cannot_record": [
+    {
+      "item": "catalog_skills_mcp_install_skill_caller_project_override_refused",
+      "reason": "The MCP REST recorder sends credential headers only (recorder_v3_support.py:349); the gateway resolves independent caller and target headers (request_context.py:156–176). Evidence: catalog_skills_inproc_caller_project_override_refused.",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "catalog_skills_mcp_install_skill_caller_project_override_matching",
+      "reason": "The MCP REST recorder sends credential headers only (recorder_v3_support.py:349); the gateway resolves independent caller and target headers (request_context.py:156–176). Evidence: catalog_skills_inproc_caller_project_override_matching.",
+      "owner": "Rust skills chunk"
+    }
+  ],
   "admits": [],
   "routes": {
     "skills": [

@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_batch_invalid_level",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "group": "consumer_replay",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:get_skill",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill",
+    "arguments": {
+      "names": [
+        "synthetic-batch-alpha"
+      ],
+      "levels": {
+        "synthetic-batch-alpha": "unavailable-level"
+      },
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_get_skill_batch_invalid_level.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_skills",
+      "key": [
+        "session_id",
+        "skill_name"
+      ],
+      "columns": [
+        "session_id",
+        "skill_name"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

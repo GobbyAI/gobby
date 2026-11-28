@@ -1426,6 +1426,21 @@
     "catalog_skills_mcp_search_skills_invalid_mode.json",
     "catalog_skills_mcp_update_skill_local_refresh.json",
     "catalog_skills_mcp_update_skill_unknown.json",
+    "catalog_skills_mcp_get_skill_batch_request_order.json",
+    "catalog_skills_mcp_get_skill_batch_whole_body_first_page.json",
+    "catalog_skills_mcp_get_skill_batch_whole_body_continuation.json",
+    "catalog_skills_mcp_get_skill_batch_oversized_first_page.json",
+    "catalog_skills_mcp_get_skill_batch_oversized_final_page.json",
+    "catalog_skills_mcp_get_skill_batch_levels_by_name.json",
+    "catalog_skills_mcp_get_skill_batch_invalid_level.json",
+    "catalog_skills_mcp_get_skill_batch_unavailable_identities.json",
+    "catalog_skills_mcp_get_skill_batch_single_arguments_refused.json",
+    "catalog_skills_mcp_get_skill_batch_cursor_stale.json",
+    "catalog_skills_mcp_get_skill_file_batch_cursor_refused.json",
+    "catalog_skills_mcp_get_skill_caller_project_row.json",
+    "catalog_skills_mcp_install_skill_soft_deleted_project_slot_reinstall.json",
+    "catalog_skills_mcp_move_skill_to_project_soft_deleted_destination_slot.json",
+    "catalog_skills_mcp_move_skill_to_installed_soft_deleted_destination_slot.json",
     "catalog_plans_mcp_list_tools_gobby_plans.json",
     "catalog_plans_mcp_create_plan_ok.json",
     "catalog_plans_mcp_create_plan_invalid_kind.json",
@@ -2044,7 +2059,7 @@
   },
   "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "catalog_skills", "catalog_plans", "catalog_ai", "a1_config", "a1_runtime", "catalog_tpl", "catalog_cron", "catalog_src"],
   "startup": {
-    "catalog_skills": {"config": {"skills.soft_delete_retention_days": 36500}, "definitions": {"agents": [{"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}}, {"name": "synthetic-skills-caller", "definition": {"name": "synthetic-skills-caller", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}}]}},
+    "catalog_skills": {"config": {"skills.soft_delete_retention_days": 36500, "databases.qdrant.url": "@loopback:skills_vectors@", "ai.embeddings.api_base": "@loopback:skills_embeddings@/v1"}, "definitions": {"agents": [{"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}}, {"name": "synthetic-skills-caller", "definition": {"name": "synthetic-skills-caller", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}}]}, "loopback_fakes": {"skills_vectors": {"replies": []}, "skills_embeddings": {"replies": []}}},
     "a1_runtime": {
       "definitions": {
         "agents": [
@@ -2522,7 +2537,7 @@
     }
   },
   "groups": {
-    "catalog_skills": {"node_stubs": {"stubs": [{"name": "node", "replies": [{"argv": ["--version"], "stdout": "v22.0.0\n", "stderr": "", "exit_code": 0}]}, {"name": "npm", "replies": [{"argv": null, "stdout": "", "stderr": "npm ERR! synthetic install failure\n", "exit_code": 1}]}]}},
+    "catalog_skills": {"consumer_replay": {}, "node_stubs": {"stubs": [{"name": "node", "replies": [{"argv": ["--version"], "stdout": "v22.0.0\n", "stderr": "", "exit_code": 0}]}, {"name": "npm", "replies": [{"argv": null, "stdout": "", "stderr": "npm ERR! synthetic install failure\n", "exit_code": 1}]}]}},
     "a1_publisher": {
       "a1_publisher_empty_store_ok": {"sql": ["a1_publisher_empty_store_ok.sql"]},
       "a1_publisher_removed_key_dropped": {"sql": ["a1_publisher_removed_key_dropped.sql"]},

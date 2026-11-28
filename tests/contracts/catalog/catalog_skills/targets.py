@@ -268,4 +268,6 @@ def mcp_targets(db: HubDatabase) -> dict[str, Callable[..., Any]]:
 
 def all_targets(db: HubDatabase) -> dict[str, Callable[..., Any]]:
     """Every target the family's cases name."""
-    return {**route_targets(db), **mcp_targets(db)}
+    from tests.contracts.catalog.catalog_skills.consumer_targets import project_targets
+
+    return {**route_targets(db), **mcp_targets(db), **project_targets(db)}

@@ -35,18 +35,21 @@ NO_CASE = "no_recorded_case"
 D5_HTTP = tuple(route for route in HTTP_ROWS if route != "import")
 D6_HTTP = ("create", "search", "update")
 TRAVERSAL_HTTP = ("file_read", "file_write")
+PROJECT_SYNC_CONSUMER = "consumer tests/skills/test_sync_project_skills.py"
 CONSUMER_SCENARIOS = {
-    "observer_credit_completed_on_partial_page": "observer",
-    "observer_wait_for_end_marker": "observer",
-    "observer_failed_batch": "observer",
-    "observer_note_unavailable": "observer",
-    "project_sync_create": "project sync",
-    "project_sync_refresh_row_and_files": "project sync",
-    "project_sync_retire_sync_owned": "project sync",
-    "project_sync_preserve_bundled_precedence": "project sync",
-    "project_sync_preserve_live_operator": "project sync",
-    "project_sync_preserve_deleted_operator": "project sync",
-    "project_sync_retire_past_first_thousand": "project sync",
+    "observer_credit_completed_on_partial_page": MCP_ROWS["get_skill"],
+    "observer_no_credit_without_end_marker": MCP_ROWS["get_skill"],
+    "observer_failed_batch": MCP_ROWS["get_skill"],
+    "observer_note_unavailable": MCP_ROWS["get_skill"],
+    "project_sync_create": PROJECT_SYNC_CONSUMER,
+    "project_sync_refresh_row_and_files": PROJECT_SYNC_CONSUMER,
+    "project_sync_retire_sync_owned": PROJECT_SYNC_CONSUMER,
+    "project_sync_preserve_bundled_precedence": PROJECT_SYNC_CONSUMER,
+    "project_sync_preserve_live_operator": PROJECT_SYNC_CONSUMER,
+    "project_sync_preserve_deleted_operator": PROJECT_SYNC_CONSUMER,
+    "project_sync_retire_past_first_thousand": PROJECT_SYNC_CONSUMER,
+    "caller_project_override_refused": MCP_ROWS["install_skill"],
+    "caller_project_override_matching": MCP_ROWS["install_skill"],
 }
 
 
