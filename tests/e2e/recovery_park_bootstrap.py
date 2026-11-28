@@ -100,6 +100,8 @@ AGENT_BIN = "recovery-agent-bin"
 DRAIN_LOG = "recovery-drain.jsonl"
 FRAMES = "recovery-frames.jsonl"
 RELEASE = "recovery-release"
+REQUESTS = "recovery-requests.jsonl"
+ROUTES_TARGET = ("gobby.servers._app_routes", "register_routes")
 SHUTDOWN = "gobby.runner_lifecycle_shutdown"
 FRAME_TARGET = ("gobby.worker.channel", "_Serving.serve_frame")
 SIGNAL_TARGET = ("gobby.runner_maintenance.lifecycle", "setup_signal_handlers")
@@ -615,12 +617,45 @@ def _record_shutdown(home: Path) -> Callable[[Any], Any]:
     return wrap
 
 
+def _record_requests(home: Path, suffix: str) -> Callable[[Any], Any]:
+    """Append each HTTP request the worker's app receives whose path ends with ``suffix``."""
+
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        def registered(app: Any, *args: Any, **kwargs: Any) -> Any:
+            result = original(app, *args, **kwargs)
+            app.add_middleware(_RequestLog, home=home, suffix=suffix)
+            return result
+
+        return registered
+
+    return wrap
+
+
+class _RequestLog:
+    """An ASGI middleware that records a matching request's arrival before the app runs it."""
+
+    def __init__(self, app: Any, home: Path, suffix: str) -> None:
+        self.app = app
+        self.home = home
+        self.suffix = suffix
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and str(scope.get("path", "")).endswith(self.suffix):
+            record = {"pid": os.getpid(), "method": scope.get("method"), "path": scope["path"]}
+            _append(self.home, REQUESTS, record)
+        await self.app(scope, receive, send)
+
+
 def install_drain(home: Path, drain: dict[str, Any]) -> None:
     """Record the stop's signal, shutdown entry, clean exit and frames; park one drain point."""
     atexit.register(_drain_event, home, "exit")
     replace(*FRAME_TARGET, _record_frames(home))
     replace(*SIGNAL_TARGET, _record_signal(home))
     replace(*SHUTDOWN_TARGET, _record_shutdown(home))
+    requests = drain.get("requests")
+    if requests is not None:
+        replace(*ROUTES_TARGET, _record_requests(home, str(requests)))
     park = drain.get("park")
     if park is None:
         return

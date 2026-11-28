@@ -13,6 +13,7 @@ mod late_marker;
 mod python_mode;
 mod start_op;
 mod stop_restart;
+mod streaming;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};

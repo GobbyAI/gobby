@@ -855,8 +855,24 @@ def _fakes(case: dict[str, Any], session_ids: dict[str, str]) -> dict[str, Any]:
     return fakes
 
 
+def _seed_transcripts(home: Path, case: dict[str, Any]) -> None:
+    """Archive a transcript for each named session, in the archive directory the daemon's home
+    resolves to: ``mebibytes`` of random content, so the archive does not compress and its
+    download streams for as long as its reader holds it back."""
+    import gzip
+
+    archive_dir = home / "session_transcripts"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    for spec in case["seed"].get("transcripts", []):
+        path = archive_dir / f"{_external_id(case, spec['session'])}.jsonl.gz"
+        with gzip.open(path, "wb", compresslevel=1) as archive:
+            for _ in range(int(spec["mebibytes"])):
+                archive.write(os.urandom(1 << 20))
+
+
 def seed(db: Any, home: Path, case: dict[str, Any], leg: str) -> dict[str, Any]:
     now = datetime.now(UTC)
+    _seed_transcripts(home, case)
     session_ids = _seed_runs(db, case, now)
     session_ids.update(_seed_sessions(db, case, now))
     _seed_messages(db, case, session_ids)
