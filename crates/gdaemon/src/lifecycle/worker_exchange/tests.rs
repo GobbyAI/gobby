@@ -565,6 +565,65 @@ async fn drain_answers_queued_requests_closed_with_no_frame_and_no_effect() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stopping_worker_gets_no_new_frame_and_keeps_its_link_until_the_drain() {
+    let worker = FakeWorker::new(GENERATION);
+    worker.delay(PROBE_OP, 5 * SECOND);
+    let mut rig = rig(&worker);
+    let in_flight = spawn_reply(accept(
+        &rig.client,
+        invoke(PROBE_OP),
+        "the in-flight invoke",
+    ));
+    assert!(began(&worker, 1).await, "the invoke is in flight");
+    let queued = spawn_reply(accept(&rig.client, poll("7:alpha:1"), "a queued poll"));
+
+    rig.driver.stop_admission();
+    run_ready().await;
+    assert_eq!(
+        rig.driver.state(),
+        ExchangeState::Stopping,
+        "a stopping worker's exchange admits nothing more"
+    );
+    assert!(closed(&rig.client), "a new request answers Closed");
+    let (outcome, _) = settled(queued).await;
+    assert_eq!(
+        outcome.err(),
+        Some(ExchangeError::Closed),
+        "the unbegun poll is answered Closed"
+    );
+    let (outcome, _) = settled(in_flight).await;
+    assert!(outcome.is_ok(), "the in-flight invoke runs to its reply");
+    run_ready().await;
+    assert!(
+        Arc::strong_count(&worker.state) > 1,
+        "the driver still holds the link after the in-flight reply"
+    );
+    assert_eq!(
+        worker.ops(),
+        [PROBE_OP],
+        "only the in-flight frame was written"
+    );
+
+    let state = timeout(SETTLE, rig.driver.drain())
+        .await
+        .expect("drain ends");
+    assert_eq!(
+        state,
+        ExchangeState::Closed,
+        "the drain still ends it Closed"
+    );
+    assert_eq!(
+        Arc::strong_count(&worker.state),
+        1,
+        "the drain released the link"
+    );
+    assert!(
+        retires(&mut rig.retires).is_empty(),
+        "a stop and a clean drain send no Retire"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn lost_reply_answers_queued_requests_closed_and_sends_one_retire() {
     let worker = FakeWorker::new(GENERATION);
     worker.script(PROBE_OP, &[Answer::Lost]);

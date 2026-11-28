@@ -524,6 +524,8 @@ impl BackendSupervisor {
                             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
                             if let Some(intent) = pulse.through(None, markers.pending(now)).await? {
                                 announced = Some((intent, Instant::now()));
+                                // The worker announced its own stop: it gets no further frame.
+                                self.stop_generation_frames();
                             }
                         }
                         // A backend that announced its own exit gets the grace to leave on its
@@ -635,6 +637,8 @@ impl BackendSupervisor {
         // are forwarded; Python closes its own admission inside that grace. Admission closes once
         // the worker is reaped. A drain that fails returns to run_ending, whose
         // note_child_exited closes it.
+        // The worker gets no frame once its stop begins; its link stays open through the grace.
+        self.stop_generation_frames();
         // The lease keeps its heartbeat through the drain, as through the pre-release end.
         pulse
             .through(None, backend.drain(self.config.drain_timeout))

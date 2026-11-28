@@ -20,6 +20,8 @@ synthetic service start ops, and it records what it served under ``GOBBY_HOME``:
   flushed, after ``"exit_delay_ms"`` (default 1000).
 - ``"park_create": true`` holds the create inside its last phase: it writes ``create-parked``
   and waits until ``create-release`` exists.
+- ``"record_sigterm": true`` keeps the worker alive through SIGTERM and records each one in
+  ``ops.jsonl`` (kind ``signal``), so a test sees which frames the daemon wrote after its stop.
 
 An unmarked start (no worker channel) records its boot and idles until it is stopped. The
 argv the harness appends (``gobby.runner --config <path>``) is ignored.
@@ -31,6 +33,7 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
 import socket
 import sys
 import time
@@ -325,6 +328,10 @@ SYNTHETIC_OPS = {
 
 async def serve(worker: _Worker, channel_fd: int, credential: str) -> None:
     facade = WorkerFacade(credential=credential, ops=SYNTHETIC_OPS, create=worker.create)
+    if worker.script.get("record_sigterm"):
+        asyncio.get_running_loop().add_signal_handler(
+            signal.SIGTERM, worker.record, {"kind": "signal", "name": "SIGTERM"}
+        )
     reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=channel_fd))
     try:
         while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
