@@ -16,7 +16,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -410,13 +410,15 @@ def isolated_daemon(
     *,
     run_root: Path | None = None,
     audit_root: Path | None = None,
+    path_bin_entries: Sequence[str] = (),
 ) -> Iterator[RecorderDaemon]:
     """Start one daemon through the recorder's own launcher, with an explicit child map.
 
     The run root is the e2e project directory and holds the run home, the run-owned native bin
     directory and the write-audit log. A root the caller does not pass is a fresh temporary
     directory, removed on exit; a passed root is left for the caller. A missing provider edge
-    is refused before any directory, project or process is prepared.
+    is refused before any directory, project or process is prepared. ``path_bin_entries``
+    names the files this start already wrote into the run's ``path-bin``.
     """
     present_edge = require_provider_edge(edge, "an isolated daemon")
     if not worktree_override_accepted(base_url):
@@ -461,6 +463,7 @@ def isolated_daemon(
             base_url=base_url,
             edge_variables=provider_edge_variables(present_edge),
             audit_root=audit_root,
+            path_bin_entries=path_bin_entries,
         )
         env.update(daemon_variables(startup))
         with start_isolated_daemon(
