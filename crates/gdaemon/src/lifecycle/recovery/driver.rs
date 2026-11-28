@@ -399,7 +399,7 @@ impl RecoveryDriver {
     /// A supervisor lease lifetime ended with `exit`. A standby or a lost lease releases the
     /// lease, so the once-per-process successes and the recovery completion are forgotten, and
     /// the next spawn drains from its own phase end.
-    pub fn after_lifetime(&self, exit: &anyhow::Result<SupervisorExit>) {
+    pub fn after_lifetime(&self, exit: &anyhow::Result<SupervisorExit>, _row: &dyn RecoveryRow) {
         if matches!(
             exit,
             Ok(SupervisorExit::Standby | SupervisorExit::LeaseLost)

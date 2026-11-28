@@ -283,7 +283,7 @@ impl BackendSupervisor {
                 );
                 let standby = Ok(SupervisorExit::Standby);
                 if let Some(driver) = self.recovery_driver() {
-                    driver.after_lifetime(&standby);
+                    driver.after_lifetime(&standby, &**shared());
                 }
                 return standby;
             }
@@ -307,7 +307,7 @@ impl BackendSupervisor {
             result
         };
         if let Some(driver) = self.recovery_driver() {
-            driver.after_lifetime(&result);
+            driver.after_lifetime(&result, &**shared());
         }
         // Nothing verifies the lease from here to its release, so the watch must not read Active
         // through the release's lock wait. A terminal restart keeps the lease, and its watch.
