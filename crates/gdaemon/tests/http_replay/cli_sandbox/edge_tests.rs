@@ -268,3 +268,19 @@ fn a_sealed_child_that_reaches_a_provider_with_no_scripted_reply_fails_closed_na
          case and the host: {result:?}"
     );
 }
+
+#[test]
+fn a_sealed_child_with_a_caller_edge_fails_closed_on_an_unscripted_host() {
+    let dir = tempfile::tempdir().expect("probe dir");
+    let edge = super::ClosedEdge::start(dir.path()).expect("caller edge");
+    let name = "cli_probe_caller_edge";
+    let probe = edge_probe(dir.path(), &edge.edge().ca_file, UNSCRIPTED_HOST, false);
+
+    let result = run_sealed_through(&named_case(name), &probe, TARGET_URL, edge.edge());
+
+    assert!(
+        matches!(&result, Err(DriverError::Shape(detail))
+            if detail.contains(name) && detail.contains(UNSCRIPTED_HOST)),
+        "the caller edge reached {UNSCRIPTED_HOST} without a typed case refusal: {result:?}"
+    );
+}
