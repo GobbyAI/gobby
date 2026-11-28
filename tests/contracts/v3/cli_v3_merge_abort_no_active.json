@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_abort_no_active",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby merge abort",
+  "invocation": {
+    "argv": [
+      "merge",
+      "abort",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: No active merge operation to abort.\n"
+  },
+  "mask": []
+}

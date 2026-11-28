@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_clones_create_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby clones create",
+  "invocation": {
+    "argv": [
+      "clones",
+      "create",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby clones create [OPTIONS] BRANCH_NAME [CLONE_PATH]\nTry 'gobby clones create --help' for help.\n\nError: No such option '--synthetic-unknown'.\n"
+  },
+  "mask": []
+}

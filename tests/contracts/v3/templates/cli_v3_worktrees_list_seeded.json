@@ -12,12 +12,14 @@
       "list",
       "--json"
     ],
-    "stdin": ""
+    "stdin": "",
+    "cwd": "project"
   },
   "seed": [
     {
       "sql": "cli_v3_state.sql"
-    }
+    },
+    {"sql": "cli_v3_worktree_created_reset.sql"}
   ],
   "mask": []
 }

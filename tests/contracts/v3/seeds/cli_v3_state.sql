@@ -36,6 +36,7 @@ SELECT 'a3110000-0000-4000-8000-000000000003', machine_id, project_id,
 FROM project_checkouts WHERE machine_id = '5a4db0c5-0000-4000-8000-00000000c11a'
   AND project_id = '00000000-0000-0000-0000-000000000e2e'
 ON CONFLICT (id) DO UPDATE SET agent_session_id = excluded.agent_session_id,
+                               machine_id = excluded.machine_id,
                                status = excluded.status;
 
 INSERT INTO clones (id, machine_id, project_id, branch_name, clone_path, status,

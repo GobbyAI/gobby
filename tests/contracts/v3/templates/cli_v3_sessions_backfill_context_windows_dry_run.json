@@ -9,7 +9,8 @@
   "invocation": {
     "argv": [
       "sessions",
-      "backfill-context-windows"
+      "backfill-context-windows",
+      "--dry-run"
     ],
     "stdin": ""
   },

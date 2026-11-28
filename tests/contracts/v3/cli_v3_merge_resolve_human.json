@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_resolve_human",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby merge resolve",
+  "invocation": {
+    "argv": [
+      "merge",
+      "resolve",
+      "README.md",
+      "--strategy",
+      "human"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_merge_worktree.sql"
+    },
+    {
+      "sql": "cli_v3_merge_pending.sql"
+    },
+    {
+      "sql": "cli_v3_merge_conflict.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Human resolution required: README.md\n",
+    "stderr": ""
+  },
+  "mask": []
+}

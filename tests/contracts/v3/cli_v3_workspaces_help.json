@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_workspaces_help",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby workspaces",
+  "invocation": {
+    "argv": [
+      "workspaces",
+      "--help"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby workspaces [OPTIONS] COMMAND [ARGS]...\n\n  Manage the daemon's workspaces.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  create         Return the workspace named NAME, creating it on first use.\n  delete         Close WORKSPACE and kill the terminals it owns.\n  list           List a node's workspaces.\n  rebalance-tab  Rebalance TAB without replacing panes or their terminal...\n  show           Show WORKSPACE with its tabs and panes.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

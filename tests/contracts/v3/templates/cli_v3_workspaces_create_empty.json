@@ -15,5 +15,8 @@
     ],
     "stdin": ""
   },
+  "db_delta": [
+    {"table": "workspaces", "key": ["name"], "columns": ["name"], "order": "set"}
+  ],
   "mask": []
 }

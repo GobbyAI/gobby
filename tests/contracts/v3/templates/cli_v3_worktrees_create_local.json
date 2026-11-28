@@ -11,12 +11,16 @@
       "worktrees",
       "create",
       "synthetic-cli-branch",
+      "--base",
+      "main",
       "--json"
     ],
     "stdin": "",
     "cwd": "project"
   },
   "seed": [
+    {"project": {}},
+    {"git": "synthetic_merge"},
     {
       "sql": "cli_v3_state.sql"
     }

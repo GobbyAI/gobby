@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby sessions",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...\nTry 'gobby sessions --help' for help.\n\nError: No such command 'synthetic-unknown'.\n"
+  },
+  "mask": []
+}

@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_sync_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby worktrees sync",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "sync",
+      "a3110000-0000-4000-8000-000000000003",
+      "--source",
+      "synthetic-merge"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "synthetic_merge"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_daemon_owner.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_unassigned.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_sync_checkout.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "branch_name"
+      ],
+      "columns": [
+        "branch_name",
+        "last_activity_at"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

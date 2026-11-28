@@ -17,7 +17,8 @@
   "seed": [
     {
       "sql": "cli_v3_state.sql"
-    }
+    },
+    {"sql": "cli_v3_worktree_daemon_owner.sql"}
   ],
   "db_delta": [
     {

@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_workspaces_create_empty",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby workspaces create",
+  "invocation": {
+    "argv": [
+      "workspaces",
+      "create",
+      "synthetic-workspace",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"workspace\": {\n    \"id\": \"@uuid:1@\",\n    \"machine_id\": \"@uuid:2@\",\n    \"ref\": 0,\n    \"name\": \"synthetic-workspace\",\n    \"focused_project_id\": null,\n    \"focused_tab_id\": null,\n    \"created_at\": \"@ts:1@\",\n    \"updated_at\": \"@ts:1@\"\n  }\n}\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "workspaces",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "name": "synthetic-workspace"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

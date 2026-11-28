@@ -11,14 +11,16 @@
       "worktrees",
       "claim",
       "a3110000-0000-4000-8000-000000000003",
-      "a3110000-0000-4000-8000-000000000001"
+      "a3110000-0000-4000-8000-000000000015"
     ],
     "stdin": ""
   },
   "seed": [
     {
       "sql": "cli_v3_state.sql"
-    }
+    },
+    {"sql": "cli_v3_worktree_daemon_owner.sql"},
+    {"sql": "cli_v3_worktree_unassigned.sql"}
   ],
   "db_delta": [
     {

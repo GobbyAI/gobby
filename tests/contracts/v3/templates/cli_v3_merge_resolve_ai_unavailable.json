@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_resolve_ai_unavailable",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby merge resolve",
+  "invocation": {
+    "argv": [
+      "merge",
+      "resolve",
+      "README.md",
+      "--strategy",
+      "ai"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_merge_worktree.sql"
+    },
+    {
+      "sql": "cli_v3_merge_pending.sql"
+    },
+    {
+      "sql": "cli_v3_merge_conflict.sql"
+    }
+  ],
+  "tags": [
+    "known_bad_candidate:cli-merge-resolver-without-llm-service"
+  ],
+  "mask": []
+}

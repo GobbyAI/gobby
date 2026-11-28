@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_restore_unknown_session",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby sessions restore",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "restore",
+      "a3110000-0000-4000-8000-000000000099",
+      "--path",
+      "@root:home@/restored.jsonl",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: Session '@uuid:1@' not found\n"
+  },
+  "mask": []
+}

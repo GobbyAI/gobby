@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_backfill_context_windows_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby sessions backfill-context-windows",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "backfill-context-windows",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby sessions backfill-context-windows [OPTIONS]\nTry 'gobby sessions backfill-context-windows --help' for help.\n\nError: No such option '--synthetic-unknown'.\n"
+  },
+  "mask": []
+}

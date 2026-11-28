@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_backfill_context_windows_dry_run",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby sessions backfill-context-windows",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "backfill-context-windows",
+      "--dry-run"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Would update 0 of 0 session(s) (0 unchanged).\n",
+    "stderr": ""
+  },
+  "mask": []
+}

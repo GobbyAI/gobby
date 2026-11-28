@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_help",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby merge",
+  "invocation": {
+    "argv": [
+      "merge",
+      "--help"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby merge [OPTIONS] COMMAND [ARGS]...\n\n  Manage merge operations with AI-powered conflict resolution.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  abort    Abort the current merge operation.\n  apply    Apply resolved changes and complete the merge.\n  resolve  Resolve a specific file conflict.\n  start    Start a merge operation with AI-powered conflict resolution.\n  status   Show the status of current merge operation.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

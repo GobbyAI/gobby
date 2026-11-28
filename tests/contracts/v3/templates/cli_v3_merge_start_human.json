@@ -17,6 +17,10 @@
     "stdin": "",
     "cwd": "project"
   },
+  "seed": [
+    {"sql": "cli_v3_state.sql"},
+    {"sql": "cli_v3_merge_worktree.sql"}
+  ],
   "db_delta": [
     {
       "table": "merge_resolutions",

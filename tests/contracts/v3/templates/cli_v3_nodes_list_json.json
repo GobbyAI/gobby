@@ -10,9 +10,12 @@
     "argv": [
       "nodes",
       "list",
+      "--node",
+      "21000000-0000-4000-8000-000000000002",
       "--json"
     ],
     "stdin": ""
   },
+  "seed": [{"sql": "cli_v3_node_identity.sql"}],
   "mask": []
 }

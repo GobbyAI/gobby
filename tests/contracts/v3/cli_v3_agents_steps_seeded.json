@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_steps_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby agents steps",
+  "invocation": {
+    "argv": [
+      "agents",
+      "steps",
+      "--session",
+      "a3110000-0000-4000-8000-000000000001",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"session_id\": \"@uuid:1@\",\n  \"has_instance\": false\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

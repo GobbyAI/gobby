@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_panes_swap_unknown",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby panes swap",
+  "invocation": {
+    "argv": [
+      "panes",
+      "swap",
+      "synthetic-pane",
+      "synthetic-other",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: Failed to swap panes: Workspace 'synthetic-pane' not found (not_found)\n"
+  },
+  "mask": []
+}

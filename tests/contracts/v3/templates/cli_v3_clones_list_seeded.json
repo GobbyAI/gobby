@@ -12,7 +12,8 @@
       "list",
       "--json"
     ],
-    "stdin": ""
+    "stdin": "",
+    "cwd": "project"
   },
   "seed": [
     {

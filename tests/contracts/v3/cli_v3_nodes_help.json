@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_nodes_help",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby nodes",
+  "invocation": {
+    "argv": [
+      "nodes",
+      "--help"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby nodes [OPTIONS] COMMAND [ARGS]...\n\n  Inspect the operator's nodes.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  list  List the operator's nodes; the daemon's own node is marked local.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

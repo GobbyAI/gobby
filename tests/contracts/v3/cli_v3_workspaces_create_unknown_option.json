@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_workspaces_create_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby workspaces create",
+  "invocation": {
+    "argv": [
+      "workspaces",
+      "create",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby workspaces create [OPTIONS] NAME\nTry 'gobby workspaces create --help' for help.\n\nError: No such option '--synthetic-unknown'.\n"
+  },
+  "mask": []
+}

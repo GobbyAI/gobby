@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_workspaces_delete_empty",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby workspaces delete",
+  "invocation": {
+    "argv": [
+      "workspaces",
+      "delete",
+      "a3110000-0000-4000-8000-000000000011"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_workspace.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "workspaces",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

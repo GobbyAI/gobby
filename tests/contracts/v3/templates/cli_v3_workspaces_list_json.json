@@ -14,5 +14,6 @@
     ],
     "stdin": ""
   },
+  "seed": [{"sql": "cli_v3_workspace.sql"}],
   "mask": []
 }

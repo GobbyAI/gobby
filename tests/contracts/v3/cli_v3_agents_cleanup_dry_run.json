@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_cleanup_dry_run",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+  ],
+  "ledger_key": "CLI gobby agents cleanup",
+  "invocation": {
+    "argv": [
+      "agents",
+      "cleanup",
+      "--dry-run"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Stale running runs (>30m): 0\nStale pending runs (>60m): 0\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_abort_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby merge abort",
+  "invocation": {
+    "argv": [
+      "merge",
+      "abort"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_merge_worktree.sql"
+    },
+    {
+      "sql": "cli_v3_merge_pending.sql"
+    },
+    {
+      "sql": "cli_v3_merge_conflict.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "source_branch"
+      ],
+      "columns": [
+        "source_branch",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "merge_conflicts",
+      "key": [
+        "file_path"
+      ],
+      "columns": [
+        "file_path",
+        "status"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}
