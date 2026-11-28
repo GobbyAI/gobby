@@ -255,7 +255,7 @@ def test_git_delta_matches_only_new_commit_ids_at_declared_response_paths(repo: 
         git(repo, "checkout", "-B", "trunk", base)
         git(repo, "commit", "--allow-empty", f"--date=2026-01-01T00:00:0{seconds}Z", "-m", "New")
         sha = git(repo, "rev-parse", "HEAD")
-        # The recorder wraps this response body in an envelope for pointer lookup.
+        # The delta helper wraps the response body in a {"response": ...} envelope.
         response = {
             "result": {
                 "commit_sha": sha,
@@ -276,15 +276,26 @@ def test_git_delta_matches_only_new_commit_ids_at_declared_response_paths(repo: 
         f"applied [<new-commit-1>] [<new-commit-1>] based on {base}",
     )
 
-    unknown_sha = "f" * 40
-    short_sha = git(repo, "rev-parse", "HEAD")[:6]
+    sha = git(repo, "rev-parse", "HEAD")
+    unknown_sha = sha[:-1] + ("a" if sha[-1] != "a" else "b")
+    short_sha = sha[:6]
     wrong_stdout = f"applied [{unknown_sha}] with [{short_sha}]"
     wrong = {"result": {"commit_sha": base, "stdout": wrong_stdout}}
     git_delta_items(daemon, effect, before, repo, response=wrong)
     assert wrong["result"] == {"commit_sha": base, "stdout": wrong_stdout}
 
 
-def test_git_delta_requires_declared_response_paths_to_exist(repo: Path) -> None:
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        (None, "is missing"),
+        ({"result": {}}, "is missing"),
+        ({"result": {"commit_sha": 42}}, "must identify a string"),
+    ],
+)
+def test_git_delta_requires_declared_response_paths_to_name_strings(
+    repo: Path, response: dict[str, object] | None, message: str
+) -> None:
     effect = {
         "channel": "git_delta",
         "match": {
@@ -296,8 +307,27 @@ def test_git_delta_requires_declared_response_paths_to_exist(repo: Path) -> None
     daemon = SimpleNamespace(home=repo / "home")
     before = case_boundary(daemon, [effect], repo)[0]
 
-    with pytest.raises(RecorderError, match="/response/result/commit_sha"):
-        git_delta_items(daemon, effect, before, repo, response={"result": {}})
+    with pytest.raises(RecorderError, match=f"/response/result/commit_sha.*{message}"):
+        git_delta_items(daemon, effect, before, repo, response=response)
+
+
+@pytest.mark.parametrize(
+    "match",
+    [
+        {"ordinal_response_paths": ["/response/sha"]},
+        {"new_commits": "ordinal", "ordinal_response_paths": "/response/sha"},
+        {"new_commits": "ordinal", "ordinal_response_paths": [42]},
+    ],
+)
+def test_git_delta_refuses_malformed_ordinal_response_options(
+    repo: Path, match: dict[str, object]
+) -> None:
+    effect = {"channel": "git_delta", "match": {"repos": ["checkout"], **match}}
+    daemon = SimpleNamespace(home=repo / "home")
+    before = case_boundary(daemon, [effect], repo)[0]
+
+    with pytest.raises(RecorderError, match="ordinal_response_paths requires ordinal mode"):
+        git_delta_items(daemon, effect, before, repo)
 
 
 def test_git_delta_refuses_an_ambiguous_response_prefix(

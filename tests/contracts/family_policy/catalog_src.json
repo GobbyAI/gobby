@@ -3,7 +3,7 @@
   "cannot_record": [
     {
       "item": "Rust replay of ordinal Git commit identities",
-      "reason": "Rust replay must apply the same ordinal token as git_delta_items in tests/contracts/catalog/daemon_cases.py to new commit SHAs in a git_delta with new_commits: ordinal.",
+      "reason": "Rust replay must apply the same ordinal tokens as git_delta_items in tests/contracts/catalog/daemon_cases.py for new_commits: ordinal and map response SHAs or unique prefixes only at ordinal_response_paths.",
       "evidence": "tests/contracts/test_catalog_harness_git_delta.py",
       "owner": "Rust SRC chunk"
     }

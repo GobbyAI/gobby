@@ -21,6 +21,7 @@ rest:
   path under the run root. The effect's optional ``match.paths`` are hashed in each state, so a
   changed tracked file shows in ``delta.files`` even when its refs and status lines do not change.
   With ``match.new_commits: ordinal``, new commit and annotated tag IDs use ordinal names.
+  ``match.ordinal_response_paths`` applies the new commit names at declared response leaves.
 """
 
 from __future__ import annotations
@@ -442,6 +443,8 @@ def _ordinal_response(
             raise RecorderError(f"git_delta ambiguous response commit prefix {prefix}")
         return tokens[0] if tokens else prefix
 
+    # Use the recorder's {"response": ...} pointer root. Mutate this body in place:
+    # the recorder returns the same object as Observation.response.
     document = {"response": response}
     for path in paths:
         try:
@@ -452,8 +455,9 @@ def _ordinal_response(
             raise RecorderError(f"git_delta ordinal response path {path!r} is missing")
         parent, key = location
         value = parent[key]
-        if isinstance(value, str):
-            parent[key] = _GIT_SHA.sub(replace, value)
+        if not isinstance(value, str):
+            raise RecorderError(f"git_delta ordinal response path {path!r} must identify a string")
+        parent[key] = _GIT_SHA.sub(replace, value)
 
 
 def git_delta_items(
@@ -464,7 +468,7 @@ def git_delta_items(
     *,
     response: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Compare repository state, optionally assigning ordinal names to new commit IDs."""
+    """Compare Git state and optionally apply its commit ordinals at declared response paths."""
     match = effect["match"]
     mode = match.get("new_commits")
     if "new_commits" in match and mode != "ordinal":
