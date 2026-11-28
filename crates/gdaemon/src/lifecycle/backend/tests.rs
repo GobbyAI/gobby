@@ -1,3 +1,4 @@
+use super::spawn::spawn_bounded;
 use super::*;
 use crate::lease::NamedLock;
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
@@ -14,8 +15,15 @@ use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError, public_
 use gobby_core::family::lifecycle::StartFailure;
 use gobby_core::schema::SchemaIdentityContract;
 use serde_json::json;
-use std::{collections::BTreeSet, sync::Mutex as StdMutex, time::Duration};
-use tokio::time::timeout;
+use std::{
+    collections::BTreeSet,
+    io,
+    os::fd::{AsRawFd, OwnedFd},
+    process::Stdio,
+    sync::Mutex as StdMutex,
+    time::Duration,
+};
+use tokio::{process::Command, time::timeout};
 
 #[tokio::test]
 async fn backend_exec_seals_inherited_descriptors() -> anyhow::Result<()> {
