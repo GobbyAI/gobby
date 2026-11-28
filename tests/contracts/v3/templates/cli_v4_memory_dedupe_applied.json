@@ -34,10 +34,7 @@
         "id",
         "deleted_at"
       ],
-      "order": "set",
-      "normalizers": {
-        "deleted_at": "timestamp"
-      }
+      "order": "set"
     }
   ],
   "mask": []

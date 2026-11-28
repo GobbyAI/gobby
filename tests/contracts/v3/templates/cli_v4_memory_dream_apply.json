@@ -24,6 +24,9 @@
     },
     {
       "sql": "cli_v4_dream_prompt.sql"
+    },
+    {
+      "sql": "cli_v4_dream_journal.sql"
     }
   ],
   "db_delta": [
@@ -43,7 +46,7 @@
       }
     },
     {
-      "table": "memory_dream_snapshots",
+      "table": "cli_v4_dream_journal",
       "key": [
         "run_id",
         "memory_id"
@@ -52,12 +55,25 @@
         "run_id",
         "memory_id",
         "action",
-        "applied"
+        "applied",
+        "status",
+        "dry_run"
       ],
       "order": "set",
       "normalizers": {
         "run_id": "uuid_ordinal"
       }
+    },
+    {
+      "table": "memories",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "last_dreamed_at"
+      ],
+      "order": "set"
     }
   ],
   "side_effects": [
@@ -70,5 +86,7 @@
       }
     }
   ],
-  "mask": []
+  "mask": [
+    "/db_delta/2/recorded/changed/0/after"
+  ]
 }

@@ -201,12 +201,22 @@ def test_v4_invalidate_and_dream_apply_pin_memory_effects(
         for table, row in pilot_family.recorded_rows(dream, "added")
     ), "Expected a completed applying dream run"
     assert any(
-        table == "memory_dream_snapshots"
+        table == "cli_v4_dream_journal"
         and row["memory_id"] == seeded_memory_id
         and row["action"] == "keep"
         and row["applied"] is True
+        and row["status"] == "completed"
+        and row["dry_run"] is False
         for table, row in pilot_family.recorded_rows(dream, "added")
-    ), "Expected an applied keep action for the seeded memory"
+    ), "Expected an applied keep action for the seeded memory in a completed applying run"
+    assert any(
+        table == "memories"
+        and row["key"]["id"] == seeded_memory_id
+        and row["column"] == "last_dreamed_at"
+        and row["before"] is None
+        and row["after"] is not None
+        for table, row in pilot_family.recorded_rows(dream, "changed")
+    ), "Expected the applying dream to stamp the seeded memory"
 
 
 def test_v4_preserves_memory_baselines(v4_cases: list[dict[str, Any]]) -> None:
