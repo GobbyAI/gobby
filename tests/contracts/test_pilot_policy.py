@@ -1260,3 +1260,84 @@ def test_an_issued_token_block_name_declared_by_two_families_is_refused(tmp_path
     error = _issued_load_error(tmp_path, families[ISSUED_FAMILY], beta)
     refused = error is not None and f"the issued token {ISSUED_BLOCK} is already declared" in error
     assert refused, f"an issued token block name declared by two families is not refused: {error}"
+
+
+# A declaration may name a route another family file owns. The loader reads the family files in
+# sorted name order, so each pair below is written twice: once with the owner sorting before the
+# declarer and once after it. The family names are synthetic and differ only in their sort key.
+ORDER_FIRST = "synthetic_order_alpha"
+ORDER_LAST = "synthetic_order_beta"
+ORDER_ROUTE = {"method": "POST", "route": "/api/synthetic-order/hooks/{hook_name}"}
+ORDER_UNOWNED = "POST /api/synthetic-order/unowned"
+ORDER_SIGNED: dict[str, Any] = {
+    "route": "POST " + ORDER_ROUTE["route"],
+    "secret": "synthetic_order_hmac_secret",
+    "kind": "hmac_sha256",
+    "header": "X-Synthetic-Order-Signature",
+    "timestamp_header": "X-Synthetic-Order-Timestamp",
+    "signs": "v0:{timestamp}:{body}",
+    "value": "v0={signature}",
+    "encoding": "hex",
+}
+ORDER_SECTIONS: dict[str, tuple[str, dict[str, Any]]] = {
+    "issued_tokens": (
+        ISSUED_BLOCK,
+        dict(ISSUED_DECLARATION, route="POST " + ORDER_ROUTE["route"]),
+    ),
+    "signed_headers": ("order_hmac", ORDER_SIGNED),
+}
+
+
+def _order_documents(
+    section: str, declarer: str, owner: str, route: str | None = None
+) -> list[dict[str, Any]]:
+    """The owner lists the hook route; the declarer declares ``section`` on ``route``."""
+    block, declaration = ORDER_SECTIONS[section]
+    chosen = dict(declaration, route=route) if route is not None else dict(declaration)
+    return [
+        _issued_document(owner, routes={"hooks": [ORDER_ROUTE]}),
+        _issued_document(declarer, **{section: {block: chosen}}),
+    ]
+
+
+@pytest.mark.parametrize("section", sorted(ORDER_SECTIONS))
+def test_a_declaration_on_another_familys_route_loads_whatever_order_they_sort_in(
+    tmp_path: Path, section: str
+) -> None:
+    block, declaration = ORDER_SECTIONS[section]
+    orders = {
+        "owner sorts first": (ORDER_LAST, ORDER_FIRST),
+        "owner sorts last": (ORDER_FIRST, ORDER_LAST),
+    }
+    problems: list[str] = []
+    for order, (declarer, owner) in orders.items():
+        directory = tmp_path / order.replace(" ", "_")
+        error, loaded = _issued_load(directory, *_order_documents(section, declarer, owner))
+        if error is not None:
+            problems.append(f"{order}: refused with {error}")
+        elif loaded.get(declarer, {}).get(section) != {block: declaration}:
+            problems.append(f"{order}: the {section} declaration is not loaded as written")
+    assert not problems, f"the {section} declaration's load depends on file order: {problems}"
+
+
+@pytest.mark.parametrize("section", sorted(ORDER_SECTIONS))
+def test_a_declaration_on_a_route_no_family_owns_is_refused_whatever_order(
+    tmp_path: Path, section: str
+) -> None:
+    expected = {
+        "issued_tokens": "issues a token on a route outside the inventory",
+        "signed_headers": "signs a route outside the inventory",
+    }[section]
+    orders = {
+        "declarer sorts first": (ORDER_FIRST, ORDER_LAST),
+        "declarer sorts last": (ORDER_LAST, ORDER_FIRST),
+    }
+    unrefused: list[str] = []
+    for order, (declarer, owner) in orders.items():
+        documents = _order_documents(section, declarer, owner, route=ORDER_UNOWNED)
+        error = _issued_load(tmp_path / order.replace(" ", "_"), *documents)[0]
+        if error is None or not error.startswith(f"{declarer}.json: ") or expected not in error:
+            unrefused.append(f"{order}: {error}")
+    assert not unrefused, (
+        f"an unowned {section} route is not refused with {expected!r}: {unrefused}"
+    )
