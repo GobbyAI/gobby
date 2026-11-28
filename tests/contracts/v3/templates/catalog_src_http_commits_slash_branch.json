@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_commits_slash_branch",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/source-control/branches/{branch_name:path}/commits",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/branches/feature/slash/commits",
+    "query": {
+      "project_id": "542dd384-09a8-55e3-b2b9-dee57260c07c"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

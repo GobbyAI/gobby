@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_diff_patch_truncated_multibyte",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/source-control/diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/diff",
+    "query": {
+      "project_id": "963ec651-4ff2-5d9b-86a3-d9ac592d6105",
+      "base": "trunk",
+      "head": "synthetic-large"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_large"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

@@ -7,6 +7,9 @@ family's builders, and record the answer plus the ordered calls into those colla
 
 - the local status git failure (a non-zero exit with unrecognized stderr, and git that cannot
   start, both 503) and the git timeout (504);
+- a checkout that is not a repository (git's exit 128 with its not-a-repository message), which
+  answers a neutral status; the daemon recorder cannot reach it, because every run root is a
+  repository and git finds the enclosing one;
 - the remote node's status reply, its refusal and its lost reply after the 15000 ms command
   timeout;
 - the 30 s status debounce: a second call inside the window answers the cached value after the
@@ -21,13 +24,14 @@ from typing import Any
 import pytest
 
 from tests.contracts.catalog import corpus
+from tests.contracts.catalog.catalog_src import targets
 
 pytestmark = pytest.mark.unit
 
 FAMILY = "catalog_src"
 CASES = {str(case["id"]): case for case in corpus.load_family(FAMILY)}
 # The family's replay builders, keyed by the target names its cases use.
-TARGETS: dict[str, Callable[..., Any]] = {}
+TARGETS: dict[str, Callable[..., Any]] = targets.status_targets()
 # The one parameter while no case is recorded, so the replay test fails rather than skipping.
 NO_CASE = "no_recorded_case"
 NODE_STATUS_TIMEOUT_MS = 15_000
@@ -38,9 +42,10 @@ EXPECTED_INPROC: tuple[tuple[str, str | int], ...] = (
     ("catalog_src_inproc_status_git_exit_failure", 503),
     ("catalog_src_inproc_status_git_not_started", 503),
     ("catalog_src_inproc_status_git_timeout", 504),
+    ("catalog_src_inproc_status_not_a_repository", "result"),
     ("catalog_src_inproc_remote_status_reply", "result"),
     ("catalog_src_inproc_remote_status_refusal", "result"),
-    ("catalog_src_inproc_remote_status_reply_lost", "result"),
+    ("catalog_src_inproc_remote_status_reply_lost_after_timeout", "result"),
     ("catalog_src_inproc_status_debounce_within_window", "result"),
 )
 EXPECTED_INPROC_IDS = tuple(case_id for case_id, _ in EXPECTED_INPROC)

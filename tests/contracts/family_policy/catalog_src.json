@@ -1,0 +1,14 @@
+{
+  "family": "catalog_src",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "source_control": [
+      {"method": "GET", "route": "/api/source-control/status"},
+      {"method": "GET", "route": "/api/source-control/branches"},
+      {"method": "POST", "route": "/api/source-control/branches/checkout"},
+      {"method": "GET", "route": "/api/source-control/branches/{branch_name:path}/commits"},
+      {"method": "GET", "route": "/api/source-control/diff"}
+    ]
+  }
+}

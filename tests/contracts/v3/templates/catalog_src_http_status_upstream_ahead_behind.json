@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_status_upstream_ahead_behind",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/source-control/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/status",
+    "query": {
+      "project_id": "966586c2-620b-5bc0-8483-8a532147988b"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_upstream",
+      "origin": {
+        "dir": "origins/catalog_src_http_status_upstream_ahead_behind",
+        "push": {
+          "trunk": "incoming",
+          "published": "incoming"
+        }
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/repo_path"
+  ]
+}
