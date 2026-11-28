@@ -7,7 +7,7 @@
 //! commit releases and writes nothing. A restart's last phase reopens admission through
 //! [`StopRequests::finish_generation`].
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value};
@@ -93,6 +93,7 @@ pub struct StopRequests {
 pub struct StopReservation {
     budget: StopBudget,
     control: StopControl,
+    committed: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -131,20 +132,30 @@ impl StopControl {
     /// Registers the attached generation's flag, replacing the last one. A stop already in
     /// progress sets it at once, so a generation that turns ready after `begin` writes no frame.
     pub fn attach(&self, flag: StopFlag) {
-        let _ = lock(&self.0.reserved).flag.replace(flag);
+        let mut reserved = lock(&self.0.reserved);
+        if reserved.started {
+            flag.set();
+        }
+        reserved.flag = Some(flag);
     }
 
     /// Reserves the stop at `t0` and sets the attached generation's flag. The loser gets
     /// `StopBusy` and changes nothing. Publishes nothing on `exit_intent`.
     pub fn begin(&self, t0: Instant) -> Result<StopReservation, BeginError> {
-        let _ = (
-            t0,
-            lock(&self.0.reserved).started,
-            &self.0.requests,
-            &self.0.stop_ids,
-            StopFlag::clear,
-        );
-        Err(BeginError::StopUnavailable)
+        let mut reserved = lock(&self.0.reserved);
+        if reserved.started {
+            return Err(BeginError::StopBusy);
+        }
+        reserved.started = true;
+        if let Some(flag) = &reserved.flag {
+            flag.set();
+        }
+        self.0.started.send_replace(true);
+        Ok(StopReservation {
+            budget: StopBudget::starting(t0),
+            control: self.clone(),
+            committed: false,
+        })
     }
 
     /// Some(budget) from a committed stop until its generation finishes.
@@ -166,15 +177,40 @@ impl StopReservation {
     /// Commits the stop: one synchronous send to the supervisor, then `exit_intent` reads
     /// `Some(budget)`. No file I/O. A supervisor that is gone hands the reservation back with
     /// `StopUnavailable`; dropping it releases the stop.
-    pub fn hand_off(self, request: StopRequest) -> Result<(), (BeginError, StopReservation)> {
-        let _ = request;
-        Err((BeginError::StopUnavailable, self))
+    pub fn hand_off(mut self, request: StopRequest) -> Result<(), (BeginError, StopReservation)> {
+        let inner = &self.control.0;
+        // Under the reservation lock, so a finish_generation never interleaves a commit.
+        let reserved = lock(&inner.reserved);
+        let stop_id = inner.stop_ids.fetch_add(1, Ordering::Relaxed) + 1;
+        let committed = CommittedStop {
+            request,
+            budget: self.budget,
+            stop_id,
+        };
+        if inner.requests.try_send(committed).is_err() {
+            drop(reserved);
+            return Err((BeginError::StopUnavailable, self));
+        }
+        inner.exit_intent.send_replace(Some(self.budget));
+        drop(reserved);
+        self.committed = true;
+        Ok(())
     }
 }
 
 impl Drop for StopReservation {
+    /// An unhanded reservation releases the stop and lifts the attached generation's fence.
     fn drop(&mut self) {
-        let _ = &self.control;
+        if self.committed {
+            return;
+        }
+        let inner = &self.control.0;
+        let mut reserved = lock(&inner.reserved);
+        reserved.started = false;
+        if let Some(flag) = &reserved.flag {
+            flag.clear();
+        }
+        inner.started.send_replace(false);
     }
 }
 
@@ -192,7 +228,13 @@ impl StopRequests {
     /// Ends a restarted generation's stop: `exit_intent` reads None, the reservation is
     /// released, and any request still queued is dropped. The old generation's flag stays set.
     pub fn finish_generation(&mut self) {
-        let _ = &self.control;
+        let inner = &self.control.0;
+        // One critical section: a stop that begins after the release is never drained here.
+        let mut reserved = lock(&inner.reserved);
+        while self.rx.try_recv().is_ok() {}
+        inner.exit_intent.send_replace(None);
+        reserved.started = false;
+        inner.started.send_replace(false);
     }
 
     /// The control these requests come from.

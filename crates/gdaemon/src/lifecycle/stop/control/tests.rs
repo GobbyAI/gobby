@@ -301,9 +301,10 @@ async fn retire_retry_sees_a_release_before_its_first_poll() {
 }
 
 #[test]
-fn next_stop_against_finish_generation_is_busy_or_fully_committed() {
-    // Stop A is committed and received; its restart's finish_generation races stop B's
-    // begin and hand_off. B is refused StopBusy, or B is queued, published and in progress:
+fn next_stop_against_finish_generation_is_fully_committed() {
+    // Stop A is committed and received; its restart's finish_generation races stop B, which
+    // retries begin until the release and then hands off at once. B's commit lands in any
+    // window finish_generation leaves open, so B must end queued, published and in progress:
     // finish_generation never clears a stop committed after it.
     for round in 0..200 {
         let (control, mut requests) = StopControl::new();
@@ -318,16 +319,21 @@ fn next_stop_against_finish_generation_is_busy_or_fully_committed() {
             let start = Arc::clone(&start);
             std::thread::spawn(move || {
                 start.wait();
-                match control.begin(Instant::now()) {
-                    Ok(reservation) => reservation.hand_off(restart()).map_err(|(error, _)| error),
-                    Err(error) => Err(error),
+                loop {
+                    match control.begin(Instant::now()) {
+                        Ok(reservation) => {
+                            break reservation.hand_off(restart()).map_err(|(error, _)| error);
+                        }
+                        Err(BeginError::StopBusy) => std::hint::spin_loop(),
+                        Err(error) => break Err(error),
+                    }
                 }
             })
         };
         start.wait();
         requests.finish_generation();
         match next.join().expect("stop B's thread finishes") {
-            Err(error) => assert_eq!(error, BeginError::StopBusy, "round {round}"),
+            Err(error) => panic!("round {round}: stop B commits after the release, got {error:?}"),
             Ok(()) => {
                 assert!(
                     requests.try_recv().is_some(),

@@ -343,9 +343,13 @@ fn classify(error: WorkerCallError, periodic: bool) -> (ExchangeError, bool) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Control {
     Run,
-    Drain,
+    /// Drain, with the in-flight request cut no later than the stop's cut when one is given.
+    Drain(Option<Instant>),
     LeaseLost,
 }
+
+/// How long `drain_by` waits for the task past its cut before it aborts it.
+const DRAIN_JOIN_SLACK: Duration = Duration::from_millis(250);
 
 /// How the in-flight request ended.
 enum Flight {
@@ -364,6 +368,8 @@ struct Core<C> {
     control: watch::Receiver<Control>,
     state: SharedState,
     retire: mpsc::UnboundedSender<Retire>,
+    /// The generation's stop fence, checked at each dispatch.
+    fence: StopFlag,
 }
 
 impl<C> Core<C> {
@@ -412,11 +418,14 @@ impl<C> Core<C> {
                     let mode = *self.control.borrow_and_update();
                     match mode {
                         Control::LeaseLost => return Flight::LeaseLost,
-                        Control::Drain => {
+                        Control::Drain(by) => {
                             if read(&self.state) == ExchangeState::Open {
                                 self.close_admission(ExchangeState::Draining);
                             }
                             cut = cut.min(Instant::now() + DRAIN_BOUND);
+                            if let Some(by) = by {
+                                cut = cut.min(by);
+                            }
                         }
                         Control::Run => {}
                     }
@@ -438,7 +447,7 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
         let mut clients_gone = false;
         loop {
             match self.core.observe() {
-                Control::Drain => {
+                Control::Drain(_) => {
                     self.core.close_admission(ExchangeState::Closed);
                     return ExchangeState::Closed;
                 }
@@ -471,6 +480,12 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
         } = self;
         let Item { request, reply } = item;
         let reply = reply.begin()?;
+        // A fenced generation writes no frame: each request dispatched after the stop's `begin`
+        // is answered `Closed`. Admission stays as it is, so an unhanded release serves again.
+        if core.fence.is_set() {
+            let _ = reply.send(Err(ExchangeError::Closed));
+            return None;
+        }
         // The budget check and the frame's write share this instant, with no await between.
         let dispatched_at = Instant::now();
         let periodic = matches!(request, Request::Periodic(_));
@@ -551,6 +566,17 @@ impl ExchangeDriver {
         session: WorkerSession,
         retire: mpsc::UnboundedSender<Retire>,
     ) -> (Self, ExchangeClient<C>) {
+        Self::spawn_fenced(channel, session, retire, StopFlag::new())
+    }
+
+    /// As [`ExchangeDriver::spawn`], over `fence`: once `fence` is set, the task writes no
+    /// further frame and answers each later request `Closed`.
+    pub fn spawn_fenced<C: WorkerChannel + Send + 'static>(
+        channel: C,
+        session: WorkerSession,
+        retire: mpsc::UnboundedSender<Retire>,
+        fence: StopFlag,
+    ) -> (Self, ExchangeClient<C>) {
         let generation = session.generation();
         let state: SharedState = Arc::new(Mutex::new(ExchangeState::Open));
         let (queue, requests) = mpsc::channel(QUEUE_DEPTH);
@@ -564,6 +590,7 @@ impl ExchangeDriver {
                 control: controls,
                 state: Arc::clone(&state),
                 retire: retire.clone(),
+                fence,
             },
         };
         let task = tokio::spawn(task.run());
@@ -584,18 +611,6 @@ impl ExchangeDriver {
         )
     }
 
-    /// As [`ExchangeDriver::spawn`], over `fence`: once `fence` is set, the task writes no
-    /// further frame and answers each later request `Closed`.
-    pub fn spawn_fenced<C: WorkerChannel + Send + 'static>(
-        channel: C,
-        session: WorkerSession,
-        retire: mpsc::UnboundedSender<Retire>,
-        fence: StopFlag,
-    ) -> (Self, ExchangeClient<C>) {
-        let _ = fence;
-        Self::spawn(channel, session, retire)
-    }
-
     /// The generation this driver serves.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -610,13 +625,7 @@ impl ExchangeDriver {
     /// to the earlier of its deadline and [`DRAIN_BOUND`], and joins the driver task. Returns
     /// the final state: `Closed`, or `Retired` when the in-flight request was cut.
     pub async fn drain(mut self) -> ExchangeState {
-        self.control.send_if_modified(|mode| {
-            let running = *mode == Control::Run;
-            if running {
-                *mode = Control::Drain;
-            }
-            running
-        });
+        self.begin_drain(None);
         let Some(task) = self.task.take() else {
             return self.state();
         };
@@ -630,9 +639,31 @@ impl ExchangeDriver {
     /// deadline and `cut`. The task is awaited until `cut + 250 ms`, then aborted and abandoned.
     /// Dropped while it awaits, it drops the control sender, which the task reads as lease loss,
     /// so no path detaches the task.
-    pub async fn drain_by(self, cut: Instant) -> ExchangeState {
-        let _ = cut;
-        self.drain().await
+    pub async fn drain_by(mut self, cut: Instant) -> ExchangeState {
+        self.begin_drain(Some(cut));
+        let Some(mut task) = self.task.take() else {
+            return self.state();
+        };
+        match tokio::time::timeout_at(cut + DRAIN_JOIN_SLACK, &mut task).await {
+            Ok(Ok(end)) => end,
+            Ok(Err(_)) => self.abandon(),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                self.abandon()
+            }
+        }
+    }
+
+    /// Moves a running driver to drain; a drain or lease loss already sent stays.
+    fn begin_drain(&self, by: Option<Instant>) {
+        self.control.send_if_modified(|mode| {
+            let running = *mode == Control::Run;
+            if running {
+                *mode = Control::Drain(by);
+            }
+            running
+        });
     }
 
     /// Retires the generation: answers every unbegun request `Closed`, aborts the in-flight

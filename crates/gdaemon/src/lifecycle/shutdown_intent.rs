@@ -216,13 +216,82 @@ impl Default for MarkerSlot {
 
 /// Opens `slot` for the committed stop `stop_id`. Blocking.
 pub fn open_slot(slot: &MarkerSlot, stop_id: u64) {
-    let _ = (slot.state(), stop_id);
+    *slot.lock() = SlotState::Open(stop_id);
 }
 
 /// Closes `slot`, so a writer still running publishes nothing. Blocking: it waits for a writer
 /// that is inside its renames.
 pub fn close_slot(slot: &MarkerSlot) {
-    let _ = slot.state();
+    *slot.lock() = SlotState::Closed;
+}
+
+const ACTIVE_MARKER: &str = "shutdown_intent_active.json";
+const SOURCE_MARKER: &str = "shutdown_source.json";
+
+/// One staged `.<name>.<uuid>.tmp` sibling. Dropped, it removes the temp; after its rename the
+/// removal finds nothing.
+struct Staged(PathBuf);
+
+impl Staged {
+    fn write(home: &Path, name: &str, bytes: &[u8]) -> io::Result<Self> {
+        use std::io::Write as _;
+        let path = home.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path)?;
+        let staged = Self(path);
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(staged)
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Python's `write_shutdown_intent` record, with gdaemon as the sender.
+fn marker_record(
+    source: &str,
+    intent: MarkerIntent,
+    details: Option<serde_json::Map<String, Value>>,
+) -> io::Result<Vec<u8>> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs_f64();
+    let mut details = details.unwrap_or_default();
+    let argv: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    details.insert("sender_argv".into(), argv.into());
+    #[cfg(unix)]
+    let ppid = Value::from(std::os::unix::process::parent_id());
+    #[cfg(not(unix))]
+    let ppid = Value::Null;
+    details.insert("sender_ppid".into(), ppid);
+    let cwd = std::env::current_dir()
+        .map(|cwd| Value::from(cwd.to_string_lossy().into_owned()))
+        .unwrap_or(Value::Null);
+    details.insert("sender_cwd".into(), cwd);
+    let intent = match intent {
+        MarkerIntent::Stop => "stop",
+        MarkerIntent::Restart => "restart",
+    };
+    let record = serde_json::json!({
+        "source": source,
+        "intent": intent,
+        "sender_pid": std::process::id(),
+        "timestamp": timestamp,
+        "details": details,
+    });
+    serde_json::to_vec(&record).map_err(io::Error::other)
 }
 
 /// Writes Python's two marker files for the stop `stop_id` while `slot` is open for it. Each
@@ -236,8 +305,26 @@ pub fn publish_intent(
     intent: MarkerIntent,
     details: Option<serde_json::Map<String, Value>>,
 ) -> io::Result<Published> {
-    let _ = (home, slot.state(), stop_id, source, intent, details);
-    Ok(Published::SlotClosed)
+    let bytes = marker_record(source, intent, details)?;
+    std::fs::create_dir_all(home)?;
+    let staged = [
+        (Staged::write(home, SOURCE_MARKER, &bytes)?, SOURCE_MARKER),
+        (Staged::write(home, ACTIVE_MARKER, &bytes)?, ACTIVE_MARKER),
+    ];
+    {
+        let state = slot.lock();
+        if *state != SlotState::Open(stop_id) {
+            return Ok(Published::SlotClosed);
+        }
+        // Python's order: the persistent source record, then the active marker.
+        for (temp, name) in &staged {
+            std::fs::rename(&temp.0, home.join(name))?;
+        }
+    }
+    drop(staged);
+    #[cfg(unix)]
+    std::fs::File::open(home)?.sync_all()?;
+    Ok(Published::Renamed)
 }
 
 #[cfg(test)]
