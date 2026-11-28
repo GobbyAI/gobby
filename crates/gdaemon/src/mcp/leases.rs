@@ -89,13 +89,18 @@ impl Leases {
     /// Records the lease of `server:tool` for caller session `session_id`. A failed write
     /// is logged at warn and counted; the caller's answer does not change.
     pub async fn record(&self, session_id: &str, server: &str, tool: &str) {
-        let _ = (&self.store, session_id, server, tool);
+        let entry = format!("{server}:{tool}");
+        if let Err(error) = self.store.append(session_id, &entry).await {
+            self.unrecorded.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!("schema lease {entry} not recorded for session {session_id}: {error}");
+        }
     }
 
     /// Counts the lease of `server:tool` as not recorded because its session went stale
     /// before the write, and logs it at warn.
     pub fn skip(&self, server: &str, tool: &str) {
-        let _ = (server, tool);
+        self.unrecorded.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!("schema lease {server}:{tool} not recorded: the session went stale");
     }
 
     /// How many leases were not recorded.

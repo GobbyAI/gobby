@@ -508,6 +508,12 @@ impl SessionTable {
         }
     }
 
+    /// The internal caller the table probes through, which every other gateway-originated
+    /// request to Python's `/mcp` uses too.
+    pub(crate) fn internal(&self) -> &Arc<dyn InternalCall> {
+        &self.internal
+    }
+
     /// The fence before the policy pass.
     pub fn check(&self, ticket: &Ticket) -> Result<(), Stale> {
         lock(&self.shared).fenced(ticket).map(drop)
@@ -587,7 +593,8 @@ impl SessionTable {
         lock(&self.shared).entries.remove(session_id);
     }
 
-    /// Counts a relayed request on `session_id`'s entry until the guard drops.
+    /// Counts a relayed request, or a native one with no effect to fence, on `session_id`'s
+    /// entry until the guard drops.
     pub fn request(&self, session_id: &str) -> Option<RequestGuard> {
         let held = self.count(session_id, Count::InFlight)?;
         Some(RequestGuard { _held: held })
@@ -725,10 +732,23 @@ fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The probe's `ping` in `session_id` with JSON-RPC id `id`, carrying the current
-/// request's protocol version when it has one. `None` when the session id is not a header
-/// value.
+/// The probe's `ping` in `session_id` with JSON-RPC id `id`.
 fn ping(inbound: &Parts, session_id: &str, id: &Value) -> Option<OutboundRequest> {
+    in_session(
+        inbound,
+        session_id,
+        &json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+    )
+}
+
+/// A gateway-originated POST of `message` to Python's `/mcp` in `session_id`, carrying the
+/// current request's protocol version when it has one. `None` when the session id is not
+/// a header value.
+pub(crate) fn in_session(
+    inbound: &Parts,
+    session_id: &str,
+    message: &Value,
+) -> Option<OutboundRequest> {
     let mut headers = HeaderMap::new();
     headers.insert(
         ACCEPT,
@@ -739,13 +759,12 @@ fn ping(inbound: &Parts, session_id: &str, id: &Value) -> Option<OutboundRequest
     if let Some(version) = inbound.headers.get(PROTOCOL_HEADER) {
         headers.insert(PROTOCOL_HEADER, version.clone());
     }
-    let body = json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
     Some(OutboundRequest {
         method: Method::POST,
         path: "/mcp".to_owned(),
         query: None,
         headers,
-        body: Body::from(body.to_string()),
+        body: Body::from(message.to_string()),
     })
 }
 
@@ -766,9 +785,21 @@ async fn judge_ping(response: Response<Body>, id: &Value) -> PingAnswer {
         StatusCode::OK => {}
         _ => return PingAnswer::Other,
     }
-    let Some(mut reader) = Correlator::new(response.headers(), id.clone(), PROBE_LIMIT) else {
-        return PingAnswer::Other;
-    };
+    match correlated(response, id, PROBE_LIMIT).await {
+        Some(message) if message.get("result").is_some() => PingAnswer::Result,
+        _ => PingAnswer::Other,
+    }
+}
+
+/// Reads `response`, JSON or server-sent events, up to `limit` bytes for the JSON-RPC
+/// response (result or error) whose id is `id`. `None` when it is not framed as either,
+/// ends, breaks or passes the limit first.
+pub(crate) async fn correlated(
+    response: Response<Body>,
+    id: &Value,
+    limit: usize,
+) -> Option<Value> {
+    let mut reader = Correlator::new(response.headers(), id.clone(), limit)?;
     let mut body = response.into_body();
     while !reader.done {
         let Some(Ok(frame)) = body.frame().await else {
@@ -778,14 +809,10 @@ async fn judge_ping(response: Response<Body>, id: &Value) -> PingAnswer {
             continue;
         };
         if let Some(message) = reader.feed(data) {
-            return if message.get("result").is_some() {
-                PingAnswer::Result
-            } else {
-                PingAnswer::Other
-            };
+            return Some(message);
         }
     }
-    PingAnswer::Other
+    None
 }
 
 /// Whether `message` is an `initialize` result: a result carrying a protocol version.

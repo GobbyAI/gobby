@@ -82,7 +82,9 @@ fn param(arguments: &Map<String, Value>, name: &str) -> Option<Param> {
     }
 }
 
-fn text_param(arguments: &Map<String, Value>, name: &str) -> Option<Option<String>> {
+/// Reads text parameter `name` as the SDK hands it to a meta-tool: `Some(None)` when it is
+/// absent, `None` when the SDK would refuse the value.
+pub(crate) fn text_param(arguments: &Map<String, Value>, name: &str) -> Option<Option<String>> {
     match param(arguments, name)? {
         Param::Absent => Some(None),
         Param::Text(text) => Some(Some(text)),

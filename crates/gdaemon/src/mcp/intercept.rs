@@ -8,12 +8,14 @@
 //!   credential;
 //! - its body is within the size limit and passes every SDK check, ending in one JSON-RPC
 //!   request;
-//! - that request is `tools/call` of the `call_tool` meta-tool;
-//! - the inner server:tool is compiled Native, and the caller session the call names
-//!   resolves;
+//! - that request is `tools/call` of the `call_tool`, `list_tools` or `get_tool_schema`
+//!   meta-tool;
+//! - the inner server:tool (for `list_tools`, the server) is compiled Native, and the
+//!   caller session the call names resolves;
 //! - the liveness probe of the session passes.
 //!
-//! The checks up to the caller session are reads; the probe is the first upstream effect. A
+//! The checks up to the caller session are reads; the probe is the first upstream effect.
+//! Discovery is then answered as [`super::discovery`] describes. A
 //! served call then runs Python's `/mcp` `call_tool` in order: the wrapper's refusal, the
 //! fence check, one policy pass under its deadline, the fence commit (a session that died
 //! since the probe gets the SDK's 404 once), the dispatch under the client guard, the
@@ -33,6 +35,7 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 
 use super::call_tool::{self, ClientGuard};
+use super::discovery;
 use super::dispatch::{
     CallContext, CanonicalCall, NoPostDispatch, PolicyError, PolicyOutcome, PostDispatch,
 };
@@ -174,12 +177,12 @@ pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Inter
 }
 
 /// One `/mcp` request whose header checks passed.
-struct Call<'a> {
-    policy: Option<&'a HostPolicy>,
-    tools: &'a Arc<NativeTools>,
-    table: &'a SessionTable,
-    parts: &'a Parts,
-    session: &'a str,
+pub(super) struct Call<'a> {
+    pub(super) policy: Option<&'a HostPolicy>,
+    pub(super) tools: &'a Arc<NativeTools>,
+    pub(super) table: &'a SessionTable,
+    pub(super) parts: &'a Parts,
+    pub(super) session: &'a str,
 }
 
 impl Call<'_> {
@@ -196,15 +199,27 @@ impl Call<'_> {
         }
         let id = message.get("id")?.clone();
         let params = message.get("params")?.as_object()?;
-        if params.get("name").and_then(Value::as_str) != Some("call_tool") {
-            return None;
-        }
         let parameters = match params.get("arguments") {
             None | Some(Value::Null) => Map::new(),
             Some(Value::Object(parameters)) => parameters.clone(),
             Some(_) => return None,
         };
-        let read = call_tool::read_wrapper(&parameters)?;
+        match params.get("name").and_then(Value::as_str)? {
+            "call_tool" => self.call_tool(&id, &parameters).await,
+            "list_tools" => discovery::list_tools(self, &id, &parameters).await,
+            "get_tool_schema" => discovery::get_tool_schema(self, &id, &parameters).await,
+            _ => None,
+        }
+    }
+
+    /// The native answer to `call_tool` request `id` with `parameters`, or `None` when it
+    /// relays.
+    async fn call_tool(
+        &self,
+        id: &Value,
+        parameters: &Map<String, Value>,
+    ) -> Option<Response<Body>> {
+        let read = call_tool::read_wrapper(parameters)?;
         let Dispatch::Native(policy) = self.tools.table().dispatch(&read.server, &read.tool) else {
             return None;
         };
@@ -218,7 +233,11 @@ impl Call<'_> {
             return None;
         };
         let answer = |(content, is_error): (Vec<Value>, bool)| {
-            Some(sse(&id, self.session, content, is_error))
+            Some(sse(
+                id,
+                self.session,
+                json!({"content": content, "isError": is_error}),
+            ))
         };
         let failure = |error: String| answer(call_tool::shape(call_tool::failure(error), None));
         let arguments = match read.arguments {
@@ -386,12 +405,12 @@ fn failed(server: &str, tool: &str, code: &str, error: String) -> Value {
 }
 
 /// The SDK's answer to `tools/call` request `id` in `session`: one server-sent event
-/// carrying the call's result.
-fn sse(id: &Value, session: &str, content: Vec<Value>, is_error: bool) -> Response<Body> {
+/// carrying the call's `result`.
+pub(super) fn sse(id: &Value, session: &str, result: Value) -> Response<Body> {
     let message = json!({
         "jsonrpc": "2.0",
         "id": id,
-        "result": {"content": content, "isError": is_error},
+        "result": result,
     });
     let mut response = Response::new(Body::from(format!(
         "event: message\r\ndata: {message}\r\n\r\n"

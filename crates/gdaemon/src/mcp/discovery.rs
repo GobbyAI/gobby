@@ -5,16 +5,303 @@
 //! A server whose every tool is Native is listed from the composed registry. A server with
 //! Native and other entries is listed from Python's own list, fetched through the internal
 //! caller, with each Native entry overlaid by name in Python's order and the Native tools
-//! Python does not list appended in registry order. A Native schema is answered from the
-//! registry, and its lease is recorded for the resolved caller session. Neither runs a
-//! policy pass, as in Python.
+//! Python does not list appended in registry order. When Python answers that it does not
+//! know the server, the Native entries answer alone; any other answer to the fetch relays
+//! the request whole. A Native schema is answered from the registry, and its lease is
+//! recorded for the resolved caller session after the fence commit; a session that went
+//! stale before the write keeps the answer and records nothing. Neither runs a policy pass,
+//! as in Python.
+//!
+//! A discovery call relays whole, before any probe, when its server (for `list_tools`) has
+//! no Native tool or its server:tool (for `get_tool_schema`) is not Native, when a
+//! parameter is one the SDK refuses, and when it names no caller session or one that does
+//! not resolve.
 
-use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Response, StatusCode};
+use gobby_core::mcp::RegisteredTool;
+use serde_json::{Map, Value, json};
+
+use super::call_tool::text_param;
+use super::dispatch::CallContext;
+use super::intercept::{Call, sse};
+use super::routing::Dispatch;
+use super::session::{ProbeOutcome, correlated, in_session};
+use super::surface::BODY_CAP;
+
+/// The longest brief Python's progressive discovery gives.
+const BRIEF_LIMIT: usize = 100;
+
+/// The prefix of every list fetch's JSON-RPC id.
+const FETCH_ID_PREFIX: &str = "gw-list-";
+
+/// How long a list fetch waits for Python's answer.
+const FETCH_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The number of the last list fetch, for its JSON-RPC id.
+static FETCHES: AtomicU64 = AtomicU64::new(0);
+
+/// The native answer to `list_tools` request `id` with `parameters`, or `None` when it
+/// relays.
+pub(super) async fn list_tools(
+    call: &Call<'_>,
+    id: &Value,
+    parameters: &Map<String, Value>,
+) -> Option<Response<Body>> {
+    let server = text_param(parameters, "server_name")??;
+    let native = native_tools(call, &server);
+    if native.is_empty() {
+        return None;
+    }
+    let all_native = native.len() == call.tools.registry().tools(&server).count();
+    caller(call, parameters).await?;
+    let ProbeOutcome::Proceed(_ticket) = call.table.probe(call.parts, call.session).await else {
+        return None;
+    };
+    // A native list has no effect to fence; it counts on its entry while it is answered,
+    // and its end is the entry's last request time.
+    let _request = call.table.request(call.session);
+    let tools = if all_native {
+        native.iter().map(|tool| entry(tool)).collect()
+    } else {
+        overlay(&fetch(call, parameters).await?, &server, &native)?
+    };
+    let count = tools.len();
+    Some(answer(
+        id,
+        call.session,
+        json!({"success": true, "tools": tools, "tool_count": count}),
+    ))
+}
+
+/// The native answer to `get_tool_schema` request `id` with `parameters`, or `None` when it
+/// relays. With no lease writer bound the lookup relays, so Python writes its lease.
+pub(super) async fn get_tool_schema(
+    call: &Call<'_>,
+    id: &Value,
+    parameters: &Map<String, Value>,
+) -> Option<Response<Body>> {
+    let server = text_param(parameters, "server_name")??;
+    let tool = text_param(parameters, "tool_name")??;
+    let Dispatch::Native(_) = call.tools.table().dispatch(&server, &tool) else {
+        return None;
+    };
+    let registered = call.tools.registry().tool(&server, &tool)?;
+    let leases = call.tools.leases()?;
+    let context = caller(call, parameters).await?;
+    let ProbeOutcome::Proceed(ticket) = call.table.probe(call.parts, call.session).await else {
+        return None;
+    };
+    let payload = json!({"success": true, "tool": schema(registered)});
+    match call.table.fence(&ticket).await {
+        Ok(_effect) => leases.record(&context.session_id, &server, &tool).await,
+        Err(_) => leases.skip(&server, &tool),
+    }
+    Some(answer(id, call.session, payload))
+}
 
 /// Python's progressive-discovery brief of an internal tool (`_generate_brief`): the tool's
 /// own brief cut to 100 characters, or the first sentence of its description followed by
 /// the required parameter names, cut to 100 characters.
 pub fn brief(description: &str, brief: Option<&str>, input_schema: &Value) -> String {
-    let _ = (description, brief, input_schema);
-    String::new()
+    if let Some(brief) = brief.filter(|brief| !brief.is_empty()) {
+        return cut(brief, BRIEF_LIMIT);
+    }
+    let description = if description.is_empty() {
+        "No description"
+    } else {
+        description
+    };
+    let sentence = match description.find('.') {
+        Some(end) => &description[..=end],
+        None => description,
+    };
+    let sentence = sentence.trim_matches(python_space);
+    let required: Vec<&str> = input_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if required.is_empty() {
+        return cut(sentence, BRIEF_LIMIT);
+    }
+    let names = required.join(", ");
+    let combined = format!("{sentence} Requires: {names}");
+    if combined.chars().count() <= BRIEF_LIMIT {
+        return combined;
+    }
+    let base = format!("{sentence} Requires: ");
+    if base.chars().count() >= BRIEF_LIMIT {
+        return cut(sentence, BRIEF_LIMIT);
+    }
+    format!("{}...", cut(&format!("{base}{names}"), BRIEF_LIMIT - 3))
+}
+
+/// The first `limit` characters of `text`, as a Python slice takes them.
+fn cut(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+/// Whether Python's `str.strip` strips `c`: Unicode whitespace and the four ASCII
+/// information separators.
+fn python_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// The registry tools of `server` that are compiled Native, in registry order.
+fn native_tools<'a>(call: &'a Call<'_>, server: &str) -> Vec<&'a RegisteredTool> {
+    let table = call.tools.table();
+    call.tools
+        .registry()
+        .tools(server)
+        .filter(|tool| matches!(table.dispatch(server, tool.name()), Dispatch::Native(_)))
+        .collect()
+}
+
+/// The context of the caller session the call names, under Python's caller-session rules.
+/// `None`, so the call relays, when it names none, names one the SDK refuses, or names one
+/// that does not resolve.
+async fn caller(call: &Call<'_>, parameters: &Map<String, Value>) -> Option<CallContext> {
+    let reference = text_param(parameters, "session_id")??;
+    if reference.is_empty() {
+        return None;
+    }
+    call.tools
+        .sessions()
+        .resolve(call.parts, &reference, None)
+        .await
+}
+
+/// A Native tool's entry in a list: its name and Python's brief of it.
+fn entry(tool: &RegisteredTool) -> Value {
+    json!({
+        "name": tool.name(),
+        "brief": brief(tool.description(), tool.brief(), tool.input_schema()),
+    })
+}
+
+/// A Native tool's schema as Python's internal registry gives it.
+fn schema(tool: &RegisteredTool) -> Value {
+    let mut described = json!({
+        "name": tool.name(),
+        "description": tool.description(),
+        "inputSchema": tool.input_schema(),
+    });
+    if let (Some(output), Value::Object(map)) = (tool.output_schema(), &mut described) {
+        map.insert("outputSchema".into(), output.clone());
+    }
+    described
+}
+
+/// Python's list `payload` of `server` with the `native` tools overlaid: Python's entries in
+/// its order with each Native one taking the registry's entry, then the Native tools Python
+/// did not list. When Python does not know the server, the Native tools alone. `None`, so
+/// the call relays, for any other payload.
+fn overlay(payload: &Value, server: &str, native: &[&RegisteredTool]) -> Option<Vec<Value>> {
+    if payload.get("success") != Some(&Value::Bool(true)) {
+        return not_found(payload, server).then(|| native.iter().map(|tool| entry(tool)).collect());
+    }
+    let mut listed = HashSet::new();
+    let mut tools: Vec<Value> = payload
+        .get("tools")?
+        .as_array()?
+        .iter()
+        .map(|item| {
+            let name = item.get("name").and_then(Value::as_str);
+            match native.iter().find(|tool| Some(tool.name()) == name) {
+                Some(tool) => {
+                    listed.insert(tool.name());
+                    entry(tool)
+                }
+                None => item.clone(),
+            }
+        })
+        .collect();
+    tools.extend(
+        native
+            .iter()
+            .filter(|tool| !listed.contains(tool.name()))
+            .map(|tool| entry(tool)),
+    );
+    Some(tools)
+}
+
+/// Whether `payload` is Python's `list_tools` answer for a server it does not know:
+/// exactly `success` false, no tools, and the not-found error for `server`, with or without
+/// its suggestion. A refusal, a discovery error or any other failure is not.
+fn not_found(payload: &Value, server: &str) -> bool {
+    let Some(map) = payload.as_object() else {
+        return false;
+    };
+    let empty = map
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    let Some(error) = map.get("error").and_then(Value::as_str) else {
+        return false;
+    };
+    let named = |prefix: String| {
+        error == prefix
+            || error
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_prefix(". Did you mean '"))
+                .is_some_and(|rest| rest.ends_with("'?"))
+    };
+    map.len() == 3
+        && empty
+        && (named(format!("Server '{server}' not found"))
+            || named(format!("Internal server '{server}' not found")))
+}
+
+/// Python's own `list_tools` answer to the call's `arguments`, fetched in the call's session
+/// through the internal caller on the current request's credentials: the payload of the
+/// correlated result. `None` for any other answer.
+async fn fetch(call: &Call<'_>, arguments: &Map<String, Value>) -> Option<Value> {
+    let number = FETCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    let id = Value::String(format!("{FETCH_ID_PREFIX}{number}"));
+    let message = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {"name": "list_tools", "arguments": arguments},
+    });
+    let outbound = in_session(call.parts, call.session, &message)?;
+    let answered = tokio::time::timeout(FETCH_DEADLINE, async {
+        let response = call
+            .table
+            .internal()
+            .forward(call.parts, outbound)
+            .await
+            .ok()?;
+        if response.status() != StatusCode::OK {
+            return None;
+        }
+        correlated(response, &id, BODY_CAP).await
+    })
+    .await
+    .ok()??;
+    let result = answered.get("result")?;
+    if !matches!(result.get("isError"), None | Some(Value::Bool(false))) {
+        return None;
+    }
+    result.get("structuredContent").cloned()
+}
+
+/// The SDK's answer carrying discovery `payload`: the payload as indented JSON text,
+/// `isError` false, and the payload again as `structuredContent`.
+fn answer(id: &Value, session: &str, payload: Value) -> Response<Body> {
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+    sse(
+        id,
+        session,
+        json!({
+            "content": [{"text": text, "type": "text"}],
+            "isError": false,
+            "structuredContent": payload,
+        }),
+    )
 }
