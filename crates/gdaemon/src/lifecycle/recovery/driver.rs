@@ -822,9 +822,46 @@ impl RecoveryDriver {
 
 /// Runs one periodic reconciliation pass over the worker's fenced runs.
 pub async fn reclassify_fenced_runs<C: WorkerChannel>(
-    _driver: &RecoveryDriver,
-    _channel: &mut C,
-    _session: &mut WorkerSession,
+    driver: &RecoveryDriver,
+    channel: &mut C,
+    session: &mut WorkerSession,
 ) -> Result<u64, WorkerCallError> {
-    Ok(0)
+    let fenced =
+        perform_recovery_invoke(channel, session, "recovery.fenced_run_ids", json!({})).await?;
+    let run_ids: Vec<String> = serde_json::from_value(fenced)
+        .map_err(|_| WorkerCallError::Protocol(ProtocolViolation::Malformed))?;
+    if run_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let drain = perform_recovery_invoke(
+        channel,
+        session,
+        "recovery.hook_inbox_drain",
+        json!({ "restart_horizon_ms": driver.current_horizon() }),
+    )
+    .await?;
+    let drain = decode_drain(&drain).map_err(WorkerCallError::Protocol)?;
+    let outcome = perform_recovery_invoke(
+        channel,
+        session,
+        "recovery.hook_barrier_classification",
+        classification_params(&drain),
+    )
+    .await?;
+    let outcome = decode_outcome(&outcome).map_err(WorkerCallError::Protocol)?;
+    if !outcome.settled {
+        return Ok(0);
+    }
+
+    let reconciled = perform_recovery_invoke(
+        channel,
+        session,
+        "recovery.agent_run_reconciliation",
+        json!({ "run_ids": run_ids, "excluded_run_ids": [] }),
+    )
+    .await?;
+    reconciled
+        .as_u64()
+        .ok_or(WorkerCallError::Protocol(ProtocolViolation::Malformed))
 }
