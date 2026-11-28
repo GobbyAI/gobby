@@ -381,6 +381,11 @@ impl RecoveryDriver {
         *self.round.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The resolved restart horizon of the running spawn.
+    pub fn current_horizon(&self) -> i64 {
+        self.current_horizon.load(Ordering::SeqCst)
+    }
+
     /// Counts a spawned child; the stored round is not touched.
     pub fn note_spawned(&self) {
         self.spawned.fetch_add(1, Ordering::SeqCst);
@@ -813,4 +818,13 @@ impl RecoveryDriver {
             },
         }
     }
+}
+
+/// Runs one periodic reconciliation pass over the worker's fenced runs.
+pub async fn reclassify_fenced_runs<C: WorkerChannel>(
+    _driver: &RecoveryDriver,
+    _channel: &mut C,
+    _session: &mut WorkerSession,
+) -> Result<u64, WorkerCallError> {
+    Ok(0)
 }

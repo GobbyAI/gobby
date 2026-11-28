@@ -27,7 +27,9 @@ use tracing_subscriber::Registry;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::carry::{decode_outcome, hold_params, queued_hold_params, session_params};
-use super::driver::{HorizonRule, OrderReport, RecoveryDriver, RecoveryRow, Round};
+use super::driver::{
+    HorizonRule, OrderReport, RecoveryDriver, RecoveryRow, Round, reclassify_fenced_runs,
+};
 use super::{RECOVERY_ORDER, SlotSpec};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::backend::SupervisorExit;
@@ -3069,4 +3071,140 @@ async fn every_start_steps_run_on_every_spawn() {
         [4, 4],
         "an every-start step runs on every spawn"
     );
+}
+
+const FENCED: &str = "recovery.fenced_run_ids";
+const RECONCILE: &str = "recovery.agent_run_reconciliation";
+const FENCED_IDS: [&str; 2] = ["run-1", "run-2"];
+
+async fn run_reclassification(
+    fx: &Fixture,
+    channel: &mut Observed,
+) -> Result<u64, WorkerCallError> {
+    let mut session = WorkerSession::new(GENERATION).expect("a nonzero generation");
+    reclassify_fenced_runs(&fx.driver, channel, &mut session).await
+}
+
+#[tokio::test]
+async fn reclassify_iteration_sends_the_spawns_horizon_then_the_agent_step() {
+    let fx = Fixture::compiled();
+    let mut startup = fx.channel(replies(&CLEAN_ORDER_OPS, []));
+    fx.run(&mut startup, respawn_round(2), &FakeRow::default())
+        .await
+        .expect("the respawn order succeeds");
+    let horizon = fx.driver.current_horizon();
+    assert_eq!(horizon, PHASES_MS);
+
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        clean(),
+        Answer::Result(json!(1)),
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert_eq!(
+        sent(&channel),
+        [
+            (FENCED.to_owned(), json!({})),
+            (DRAIN.to_owned(), json!({"restart_horizon_ms": horizon})),
+            (CLASSIFY.to_owned(), drain_params()),
+            (
+                RECONCILE.to_owned(),
+                json!({"run_ids": FENCED_IDS, "excluded_run_ids": []}),
+            ),
+        ]
+    );
+    assert_eq!(result.expect("the iteration succeeds"), 1);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_with_no_fenced_runs_drains_nothing() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([Answer::Result(json!([]))]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert_eq!(sent(&channel), [(FENCED.to_owned(), json!({}))]);
+    assert_eq!(result.expect("the iteration succeeds"), 0);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_on_an_unsettled_outcome_returns_zero() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        classified(false, true, &[]),
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert_eq!(ops(&channel), [FENCED, DRAIN, CLASSIFY]);
+    assert_eq!(result.expect("the iteration succeeds"), 0);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_on_a_settled_but_unsafe_outcome_sends_the_fenced_ids() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        classified(true, false, &[]),
+        Answer::Result(json!(2)),
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert_eq!(ops(&channel), [FENCED, DRAIN, CLASSIFY, RECONCILE]);
+    assert_eq!(
+        params(&channel, RECONCILE),
+        Some(json!({"run_ids": FENCED_IDS, "excluded_run_ids": []}))
+    );
+    assert_eq!(result.expect("the iteration succeeds"), 2);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_returns_an_op_failure_to_its_caller() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([Answer::Result(json!(FENCED_IDS)), Answer::OpFailed]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert!(
+        matches!(result, Err(WorkerCallError::OpFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(ops(&channel), [FENCED, DRAIN]);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_sends_no_wake_op_and_leaves_the_degraded_set() {
+    let fx = Fixture::compiled();
+    let mut startup = fx.channel(replies(
+        &incomplete_order(false),
+        [(CLASSIFY, lookup_failed()), (READY, ready(false))],
+    ));
+    fx.attempt(&mut startup, &FakeRow::default())
+        .await
+        .expect_err("a lookup failure leaves the barrier incomplete");
+    assert!(fx.ctx.degraded().contains(BARRIER_DEGRADED));
+    let degraded = fx.ctx.degraded().names();
+
+    for safe in [false, true] {
+        let mut channel = fx.channel([
+            Answer::Result(json!(FENCED_IDS)),
+            drain_reply(),
+            classified(true, safe, &[]),
+            Answer::Result(json!(2)),
+        ]);
+        run_reclassification(&fx, &mut channel)
+            .await
+            .expect("the iteration succeeds");
+        for op in [
+            HANDOFF,
+            WAKE,
+            "recovery.completion_subscriber_recovery",
+            "recovery.pipeline_recovery",
+        ] {
+            assert_eq!(params(&channel, op), None, "{op} with safe={safe}");
+        }
+        assert_eq!(fx.ctx.degraded().names(), degraded, "safe={safe}");
+    }
 }
