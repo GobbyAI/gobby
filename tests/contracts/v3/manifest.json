@@ -1528,7 +1528,8 @@
           "definition": {
             "name": "synthetic-checkout-agent",
             "description": "Synthetic agent for CLI definitions.",
-            "prompts": {"agent": "Inspect the synthetic checkout."}
+            "prompts": {"agent": "Inspect the synthetic checkout."},
+            "workflows": {"rule_selectors": {"include": [], "exclude": []}}
           }
         }]
       }

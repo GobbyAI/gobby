@@ -1,12 +1,18 @@
 """Coverage pins for the session and workspace CLI family."""
 
+import json
+import os
 import re
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
-from tests.contracts import pilot_family, pilot_scan
+from tests.contracts import cli_send_policy, pilot_family, pilot_scan
+from tests.contracts.cli_send_policy import CliSendRefusedError
+from tests.fixtures.hub_guard import harness_database_name
 
 pytestmark = pytest.mark.unit
 
@@ -16,7 +22,67 @@ SELECTOR = re.compile(
 )
 ROW_COUNT = 68
 KEY_PREFIX = "CLI gobby "
-DEFERRED_ROWS = {"CLI gobby sessions approve-dirty-paths"}
+HUB = "postgresql://gobby_test:gobby_test@127.0.0.1:60892"
+REFUSAL_ONLY = {
+    "agents kill",
+    "agents spawn",
+    "agents stop",
+    "clones create",
+    "clones delete",
+    "clones merge",
+    "clones spawn",
+    "clones sync",
+    "panes close",
+    "panes move",
+    "panes read",
+    "panes rename",
+    "panes send",
+    "panes split",
+    "panes swap",
+    "panes wait",
+    "sessions terminate-terminal",
+}
+DEFERRED_ROWS = {f"{KEY_PREFIX}{row} success path" for row in REFUSAL_ONLY} | {
+    "CLI gobby sessions approve-dirty-paths"
+}
+RESTORE_SUCCESS = "CLI gobby sessions restore success path"
+WRITE_EFFECTS = {
+    "agents cleanup": {"agent_runs"},
+    "agents kill": {"agent_runs"},
+    "agents spawn": {"agent_runs"},
+    "agents stop": {"agent_runs"},
+    "build-sweep": {"cli_files_write"},
+    "clones create": {"clones"},
+    "clones delete": {"clones"},
+    "clones merge": {"clones"},
+    "clones spawn": {"agent_runs"},
+    "clones sync": {"clones"},
+    "merge abort": {"merge_resolutions", "merge_conflicts"},
+    "merge apply": {"merge_resolutions", "merge_conflicts"},
+    "merge resolve": {"merge_conflicts"},
+    "merge start": {"merge_resolutions"},
+    "panes close": {"workspace_panes"},
+    "panes move": {"workspace_panes", "workspace_tabs"},
+    "panes rename": {"workspace_panes", "workspace_tabs"},
+    "panes send": {"workspace_panes"},
+    "panes split": {"workspace_panes", "workspace_tabs"},
+    "panes swap": {"workspace_panes", "workspace_tabs"},
+    "sessions backfill-context-windows": {"sessions"},
+    "sessions delete": {"sessions"},
+    "sessions renumber": {"sessions"},
+    "sessions restore": {"cli_files_write"},
+    "sessions summarize": {"sessions"},
+    "sessions terminate-terminal": {"terminals"},
+    "workspaces create": {"workspaces"},
+    "workspaces delete": {"workspaces"},
+    "workspaces rebalance-tab": {"workspace_tabs"},
+    "worktrees claim": {"worktrees"},
+    "worktrees cleanup": {"worktrees"},
+    "worktrees create": {"worktrees"},
+    "worktrees delete": {"worktrees"},
+    "worktrees release": {"worktrees"},
+    "worktrees sync": {"worktrees"},
+}
 
 
 def _recorded_by_row() -> dict[str, list[dict[str, Any]]]:
@@ -26,8 +92,22 @@ def _recorded_by_row() -> dict[str, list[dict[str, Any]]]:
     return by_row
 
 
+def _owned_rows() -> set[str]:
+    return {key for key in pilot_family.ledger_keys() if SELECTOR.match(key)}
+
+
+def _group_rows(rows: set[str]) -> set[str]:
+    return {key for key in rows if any(other.startswith(key + " ") for other in rows)}
+
+
+def _cannot_record() -> set[str]:
+    path = pilot_family.CONTRACTS_DIR / "family_policy" / f"{FAMILY}.json"
+    policy = json.loads(path.read_text(encoding="utf-8"))
+    return {entry["item"] for entry in policy["cannot_record"]}
+
+
 def test_v3_cases_cover_every_owned_cli_row() -> None:
-    owned = {key for key in pilot_family.ledger_keys() if SELECTOR.match(key)}
+    owned = _owned_rows()
     assert len(owned) == ROW_COUNT, f"V3 owns {len(owned)} CLI rows, expected {ROW_COUNT}"
     expected = owned - DEFERRED_ROWS
     recorded = set(_recorded_by_row())
@@ -38,12 +118,9 @@ def test_v3_cases_cover_every_owned_cli_row() -> None:
 
 
 def test_v3_groups_record_help_and_unknown_subcommands() -> None:
-    rows = [key for key in pilot_family.ledger_keys() if SELECTOR.match(key)]
     by_row = _recorded_by_row()
     missing = []
-    for key in rows:
-        if not any(other.startswith(key + " ") for other in rows):
-            continue
+    for key in sorted(_group_rows(_owned_rows())):
         words = key.removeprefix(KEY_PREFIX).split()
         cases = by_row.get(key, [])
         if not any(
@@ -57,6 +134,53 @@ def test_v3_groups_record_help_and_unknown_subcommands() -> None:
         ):
             missing.append(f"{key} unknown subcommand")
     assert not missing, f"V3 group answers missing: {missing}"
+
+
+def test_v3_leaves_record_an_exit_zero_verb_run() -> None:
+    rows = _owned_rows()
+    cannot_record = _cannot_record()
+    by_row = _recorded_by_row()
+    missing = []
+    for key in sorted(rows - _group_rows(rows)):
+        if key in cannot_record or f"{key} success path" in cannot_record:
+            continue
+        if not any(
+            case["response"]["exit"] == 0 and "--help" not in case["invocation"]["argv"]
+            for case in by_row.get(key, [])
+        ):
+            missing.append(key)
+    assert not missing, f"V3 leaves missing successful verb runs: {missing}"
+
+
+def test_v3_write_rows_declare_their_effects() -> None:
+    by_row = _recorded_by_row()
+    missing = []
+    for row, required in WRITE_EFFECTS.items():
+        declarations = [
+            {entry["table"] for entry in case.get("db_delta", [])}
+            | {entry["channel"] for entry in case.get("side_effects", [])}
+            for case in by_row.get(f"{KEY_PREFIX}{row}", [])
+        ]
+        if not any(required <= case_effects for case_effects in declarations):
+            missing.append(f"{row}: {sorted(required)}")
+    assert not missing, f"V3 write rows missing effect declarations: {missing}"
+
+
+def test_v3_cases_pass_the_cli_send_policy(tmp_path: Path) -> None:
+    cases = pilot_family.family_cases(FAMILY)
+    assert cases, "V3 has no cases to check against the CLI send policy"
+    root = tmp_path.resolve() / FAMILY
+    home, cwd = root / "home", root / "cwd"
+    for directory in (home / "files", cwd):
+        directory.mkdir(parents=True)
+    database_url = f"{HUB}/{harness_database_name(os.getpid(), uuid4().hex[:12])}"
+    refused = []
+    for case in cases:
+        try:
+            cli_send_policy.check_cli_send(case, home=home, cwd=cwd, database_url=database_url)
+        except CliSendRefusedError as error:
+            refused.append(f"{case['name']}: {error}")
+    assert not refused, f"V3 CLI send policy refusals: {refused}"
 
 
 def test_v3_session_restore_records_its_two_refusals() -> None:
@@ -84,6 +208,9 @@ def test_v3_files_pass_the_bundled_name_and_shape_checks() -> None:
     cases = pilot_family.family_cases(FAMILY)
     assert pilot_family.startup(FAMILY).get("synthetic_only") is True, (
         "V3 requires synthetic-only startup"
+    )
+    assert _cannot_record() == DEFERRED_ROWS | {RESTORE_SUCCESS}, (
+        "V3 family policy differs from the recorded deferral list"
     )
     assert not (findings := pilot_family.bundled_name_findings(cases, (FAMILY,))), findings
     assert not (findings := pilot_scan.scan_dirs(pilot_family.family_files(cases, (FAMILY,)))), (

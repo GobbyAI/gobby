@@ -10,6 +10,91 @@
       "item": "CLI gobby sessions restore success path",
       "reason": "The sealed CLI home needs the synthetic transcript archive fixture.",
       "owner": "REC-CLI engine and lane B"
+    },
+    {
+      "item": "CLI gobby agents kill success path",
+      "reason": "A successful kill signals an agent process. This family records terminal refusals only.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby agents spawn success path",
+      "reason": "A successful spawn launches an agent process. This family records spawn refusals only.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby agents stop success path",
+      "reason": "An active run would stop an agent process. This family records the unknown-run refusal.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby clones create success path",
+      "reason": "Python sends the legacy clone URL, which the daemon does not serve.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby clones delete success path",
+      "reason": "Python sends the legacy clone URL, which the daemon does not serve.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby clones merge success path",
+      "reason": "Python sends the legacy clone URL, which the daemon does not serve.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby clones spawn success path",
+      "reason": "A successful clone spawn launches an agent process. This family records spawn refusals only.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby clones sync success path",
+      "reason": "Python sends the legacy clone URL, which the daemon does not serve.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes close success path",
+      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes move success path",
+      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes read success path",
+      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes rename success path",
+      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes send success path",
+      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes split success path",
+      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes swap success path",
+      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby panes wait success path",
+      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby sessions terminate-terminal success path",
+      "reason": "A successful termination stops the target process. This family records the unknown-terminal refusal.",
+      "owner": "V3 native CLI"
     }
   ],
   "admits": []
