@@ -7,18 +7,19 @@
 //! native fatal error ends the order at once; an incomplete barrier ends the attempt only
 //! after every slot was processed.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::{
-    ActivationEntry, HookError, SpawnKind, StartFailure, run_before_spawn,
+    ActivationEntry, HookError, SpawnKind, StartFailure, run_before_spawn, run_recovery_complete,
 };
 use gobby_core::recovery_step::{
     BarrierOutcome, BarrierProvenance, DrainFields, RecoveryProgress, RecoverySlot, Registration,
-    StepInput, StepOutput, barrier_complete,
+    StepInput, StepOutput, StepTiming, barrier_complete,
 };
 use gobby_core::startup_step::StepOutcome;
 use serde_json::{Value, json};
@@ -62,6 +63,10 @@ pub struct RecoveryDriver {
     spawned: AtomicU64,
     /// The round `begin_round` captured before the spawn.
     round: Mutex<Round>,
+    /// The slots whose once-per-process step succeeded in this lease lifetime.
+    once_done: Mutex<HashSet<RecoverySlot>>,
+    /// Whether recovery completion ran in this lease lifetime.
+    completion_sent: AtomicBool,
     /// The resolved horizon of the spawn now running.
     current_horizon: AtomicI64,
     /// The lease lifetimes released in this process.
@@ -340,6 +345,8 @@ impl RecoveryDriver {
                 kind: SpawnKind::Respawn,
                 horizon: HorizonRule::PhaseEnd,
             }),
+            once_done: Mutex::new(HashSet::new()),
+            completion_sent: AtomicBool::new(false),
             current_horizon: AtomicI64::new(start_horizon_ms),
             lifetimes_released: AtomicU64::new(0),
         }
@@ -384,8 +391,45 @@ impl RecoveryDriver {
         row.pending();
     }
 
-    /// A supervisor lease lifetime ended with `exit`.
-    pub fn after_lifetime(&self, _exit: &anyhow::Result<SupervisorExit>) {}
+    /// A supervisor lease lifetime ended with `exit`. A standby or a lost lease releases the
+    /// lease, so the once-per-process successes and the recovery completion are forgotten, and
+    /// the next spawn drains from its own phase end.
+    pub fn after_lifetime(&self, exit: &anyhow::Result<SupervisorExit>) {
+        if matches!(
+            exit,
+            Ok(SupervisorExit::Standby | SupervisorExit::LeaseLost)
+        ) {
+            self.once_done
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            self.completion_sent.store(false, Ordering::SeqCst);
+            self.lifetimes_released.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the once-per-process step in `slot` already succeeded in this lease lifetime.
+    fn already_done(&self, slot: RecoverySlot) -> bool {
+        self.once_done
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&slot)
+    }
+
+    /// Remembers that the native step in `slot` succeeded, when it runs once per process. It is
+    /// called only where the step's output was its slot's required variant.
+    fn remember(&self, slot: RecoverySlot) {
+        let once = self
+            .native
+            .iter()
+            .any(|native| native.slot == slot && native.timing == StepTiming::OncePerProcess);
+        if once {
+            self.once_done
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(slot);
+        }
+    }
 
     /// Runs the stored round's pre-spawn steps and then each family's `before_spawn`, with
     /// no worker alive. A fatal error stops the pass and is returned for the supervisor to
@@ -418,8 +462,15 @@ impl RecoveryDriver {
                 self.progress.publish(round.n, slot);
                 continue;
             };
+            if self.already_done(slot) {
+                self.progress.succeed(round.n, slot);
+                continue;
+            }
             match registration.step.run(&self.ctx, input).await {
-                Ok(StepOutput::Done) => self.progress.succeed(round.n, slot),
+                Ok(StepOutput::Done) => {
+                    self.remember(slot);
+                    self.progress.succeed(round.n, slot);
+                }
                 Ok(_) => self.fail_slot(round.n, slot, WRONG_OUTPUT),
                 Err(HookError::Ordinary { message }) => {
                     self.ctx.degraded().mark(registration.family);
@@ -505,13 +556,17 @@ impl RecoveryDriver {
                     self.ready_slot(entry, channel, session, &mut order, row)
                         .await?;
                 }
+                _ if self.already_done(slot) => self.progress.succeed(order.n, slot),
                 _ => {
                     let params = order.carried_params(slot);
                     let ran = self
                         .run_slot(entry, channel, session, order.input(), params)
                         .await?;
                     match ran {
-                        Ran::Native(StepOutput::Done) => self.progress.succeed(order.n, slot),
+                        Ran::Native(StepOutput::Done) => {
+                            self.remember(slot);
+                            self.progress.succeed(order.n, slot);
+                        }
                         Ran::Python(value) => {
                             if reports_records(slot) {
                                 let op = entry.python_op.unwrap_or(slot.name());
@@ -687,6 +742,7 @@ impl RecoveryDriver {
                 if marked && order.failed.is_empty() {
                     row.ready();
                     self.progress.succeed(order.n, slot);
+                    self.complete_recovery(slot).await?;
                 } else {
                     self.progress.publish(order.n, slot);
                 }
@@ -696,6 +752,23 @@ impl RecoveryDriver {
             Ran::Native(_) => self.fail(order, slot, WRONG_OUTPUT),
             Ran::Failed(reason) => self.fail(order, slot, &reason),
         }
+        Ok(())
+    }
+
+    /// Runs each family's recovery completion on the first order of the lease lifetime that
+    /// marked the row ready. A fatal error is returned for the supervisor to act on, and the
+    /// completion is then still owed.
+    async fn complete_recovery(&self, slot: RecoverySlot) -> Result<(), WorkerStartError> {
+        if self.completion_sent.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        run_recovery_complete(&self.entries, &self.ctx)
+            .await
+            .map_err(|failure| WorkerStartError::Recovery {
+                step: slot.name(),
+                cause: RecoveryFailure::Fatal(failure),
+            })?;
+        self.completion_sent.store(true, Ordering::SeqCst);
         Ok(())
     }
 
