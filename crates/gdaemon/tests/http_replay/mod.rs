@@ -940,6 +940,37 @@ fn with_recorded_token(mut case: Value, pointer: &str) -> Value {
     case
 }
 
+/// `case` with a recorded `@pattern@` token where the placement `row` puts its rule: the string
+/// at a case-level pointer, a database delta's added row and changed column named by the
+/// pointer, or the field at the pointer of a side-effect capture. Without a recorded token a
+/// self-replay of such a case has nothing to expand.
+fn with_placed_token(mut case: Value, row: &Value) -> Value {
+    let pointer = row["pointer"].as_str().expect("pointer");
+    match row["at"].as_str() {
+        Some("db_delta") => {
+            case["db_delta"][0]["recorded"] = json!({
+                "added": [{"id": "probe-added", pointer: "added-@pattern@"}],
+                "removed": [],
+                "changed": [{
+                    "key": {"id": "probe-changed"},
+                    "column": pointer,
+                    "before": "before-@pattern@",
+                    "after": "after-@pattern@"
+                }]
+            });
+            case
+        }
+        Some("side_effect") => {
+            let (_, field) = pointer.rsplit_once('/').expect("a side-effect pointer");
+            let mut capture = json!({"channel": "probe_events"});
+            capture[field] = json!("payload-@pattern@");
+            case["side_effects"][0]["recorded"] = json!([capture]);
+            case
+        }
+        _ => with_recorded_token(case, pointer),
+    }
+}
+
 #[tokio::test]
 async fn a_pattern_rule_the_self_replay_cannot_expand_is_refused() {
     let vectors = read_value(&contracts_dir().join("pattern_normalizer_vectors.json"));
@@ -955,10 +986,7 @@ async fn a_pattern_rule_the_self_replay_cannot_expand_is_refused() {
                 .find(|rule| rule["id"] == row["rule"])
                 .map(|rule| rule["spec"].clone())
                 .expect("a placement names a declared rule");
-            let mut value = pilot_format_tests::placed_case(row, &spec);
-            if row["at"] == "response" {
-                value = with_recorded_token(value, row["pointer"].as_str().expect("pointer"));
-            }
+            let value = with_placed_token(pilot_format_tests::placed_case(row, &spec), row);
             let label = row["id"].as_str().expect("id").to_owned();
             let error = row["error"]
                 .as_str()
@@ -976,6 +1004,31 @@ async fn a_pattern_rule_the_self_replay_cannot_expand_is_refused() {
     assert!(
         kinds.contains("cli") && kinds.contains("ws"),
         "the refused placements include a cli and a ws row: {kinds:?}"
+    );
+    let branches: std::collections::BTreeMap<&str, bool> = vectors["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter(|row| row["expect"] == "fail")
+        .filter_map(|row| {
+            let at = row["at"].as_str().filter(|at| *at != "response")?;
+            let id = row["id"].as_str().expect("id");
+            let carries = refused
+                .iter()
+                .any(|(label, _, value)| label == id && value.to_string().contains(PATTERN_TOKEN));
+            Some((at, carries))
+        })
+        .fold(
+            std::collections::BTreeMap::new(),
+            |mut seen, (at, carries)| {
+                *seen.entry(at).or_insert(true) &= carries;
+                seen
+            },
+        );
+    assert_eq!(
+        branches,
+        std::collections::BTreeMap::from([("db_delta", true), ("side_effect", true)]),
+        "each refused db_delta and side_effect row carries a recorded token to expand"
     );
 
     let home = tempfile::tempdir().expect("home");
