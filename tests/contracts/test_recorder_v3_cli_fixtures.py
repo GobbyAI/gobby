@@ -609,20 +609,23 @@ def test_the_unpack_stop_path_reads_only_the_sealed_home_and_signals_nothing(
 ) -> None:
     """unpack's stop path, run in-process under the CLI child's own environment.
 
-    It reads the daemon pid file only from the sealed home, and under the sealed env's test
-    protection its daemon stop returns at its first step, before it stops the UI server, reads
-    any pid file or port, sends a signal, asks the service manager or sweeps for daemons. The
-    restart half is the hazard the archive cwd's pid-file refusal guards: once a live pid file
-    marks the daemon stopped, unpack spawns a detached daemon process, which no case timeout
-    reaps. This test passes on the product as it is; no real daemon process is started.
+    It reads the daemon pid file only from the sealed home. Under the sealed env's test
+    protection, with the isolated-home marker naming that home, its daemon stop asks the UI
+    server stop (which returns under test protection), reads only the sealed pid file, and
+    refuses a pid that does not hold the sealed home's daemon lock, so it sends no signal and
+    never asks the service manager or sweeps for daemons. The restart half is the hazard the
+    archive cwd's pid-file refusal guards: once a live pid file marks the daemon stopped, unpack
+    spawns a detached daemon process, which no case timeout reaps. This test passes on the
+    product as it is; no real daemon process is started.
     """
     sandbox = _sandbox(tmp_path)
     env = recorder_v3_cli.cli_env(sandbox)
     assert env["GOBBY_TEST_PROTECT"] == "1", "the CLI child runs without test protection"
-    assert E2E_ISOLATED_HOME_ENV not in env, "the CLI child's env marks an isolated e2e home"
-    for name in ("HOME", "GOBBY_HOME", "GOBBY_TEST_PROTECT"):
+    assert env.get(E2E_ISOLATED_HOME_ENV) == str(sandbox.home), (
+        "the CLI child's isolated-home marker does not name the sealed home"
+    )
+    for name in ("HOME", "GOBBY_HOME", "GOBBY_TEST_PROTECT", E2E_ISOLATED_HOME_ENV):
         monkeypatch.setenv(name, env[name])
-    monkeypatch.delenv(E2E_ISOLATED_HOME_ENV, raising=False)
     outside = tmp_path / "outside-home"
     outside.mkdir()
     child = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.DEVNULL)
@@ -662,9 +665,11 @@ def test_the_unpack_stop_path_reads_only_the_sealed_home_and_signals_nothing(
         assert not pack._daemon_is_running(), "unpack read a pid file outside the sealed home"
         (sandbox.home / "gobby.pid").write_text(f"{child.pid}\n")
         assert pack._daemon_is_running(), "unpack does not read the sealed home's pid file"
-        assert cli_utils.stop_daemon(quiet=True) is True
+        assert cli_utils.stop_daemon(quiet=True) is False, (
+            "the sealed daemon stop did not refuse a pid without the sealed daemon lock"
+        )
         assert signals == [], f"the sealed daemon stop sent the signals {signals}"
-        assert reached == [], f"the sealed daemon stop reached {reached}"
+        assert reached == ["stop_ui_server"], f"the sealed daemon stop reached {reached}"
         assert child.poll() is None, "the process the sealed pid file names was stopped"
         assert get_service_status()["installed"] is False, (
             "the service manager status is read from outside the sealed home"

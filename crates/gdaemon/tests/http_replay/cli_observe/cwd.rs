@@ -26,7 +26,8 @@ use sha2::{Digest, Sha256};
 
 pub(super) use super::super::cli_send_policy::CWD_FIXTURES_PATH;
 use super::super::cli_send_policy::{
-    ARCHIVE_KEY, PLAN_KEY, TRANSCRIPT_ARCHIVE_KEY, archive_variant_names, plan_variant_names,
+    AGED_BUILD_CACHE_KEY, ARCHIVE_KEY, PLAN_KEY, TRANSCRIPT_ARCHIVE_KEY, archive_variant_names,
+    plan_variant_names,
 };
 use super::super::corpus::Case;
 use super::archive::archive_bytes;
@@ -70,9 +71,55 @@ pub(super) fn stage_transcript_archive(home: &Path, invocation: &Value) -> Resul
         return Err("the transcript archive must stay in the sealed CLI home".to_owned());
     }
     let directory = home.join(directory);
+    let archive = directory.join(format!("{external_id}.jsonl.gz"));
+    if directory.is_symlink() || archive.is_symlink() {
+        return Err("the transcript archive must stay in the sealed CLI home".to_owned());
+    }
     std::fs::create_dir_all(&directory)
-        .and_then(|()| std::fs::write(directory.join(format!("{external_id}.jsonl.gz")), data))
+        .and_then(|()| std::fs::write(archive, data))
         .map_err(|error| format!("cannot stage the transcript archive: {error}"))
+}
+
+/// Stage an unowned build folder and set the same fixed age on its file and directory.
+pub(super) fn stage_aged_build_cache(home: &Path, invocation: &Value) -> Result<(), String> {
+    use std::fs::{File, FileTimes};
+    use std::path::Component;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let Some(variant) = invocation.get(AGED_BUILD_CACHE_KEY) else {
+        return Ok(());
+    };
+    let spec = fixture_spec(AGED_BUILD_CACHE_KEY)?;
+    let name = variant
+        .as_str()
+        .filter(|name| is_directory_name(name))
+        .ok_or_else(|| format!("invalid {AGED_BUILD_CACHE_KEY} variant {variant}"))?;
+    let variant = spec["variants"]
+        .get(name)
+        .ok_or_else(|| format!("invalid {AGED_BUILD_CACHE_KEY} variant {name:?}"))?;
+    let root = Path::new(spec_text(&spec, "dir")?);
+    let file = spec_text(variant, "file")?;
+    let text = spec_text(variant, "text")?;
+    if root.as_os_str().is_empty()
+        || !root
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        || !is_directory_name(file)
+    {
+        return Err("the build cache fixture must stay in the sealed CLI home".to_owned());
+    }
+    let mtime = spec["mtime"]
+        .as_u64()
+        .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
+        .ok_or_else(|| "the build cache fixture needs a valid epoch time".to_owned())?;
+    let folder = home.join(root).join(name);
+    let built = folder.join(file);
+    let times = FileTimes::new().set_accessed(mtime).set_modified(mtime);
+    std::fs::create_dir_all(&folder)
+        .and_then(|()| std::fs::write(&built, text))
+        .and_then(|()| File::open(&built)?.set_times(times))
+        .and_then(|()| File::open(&folder)?.set_times(times))
+        .map_err(|error| format!("cannot stage the build cache fixture: {error}"))
 }
 
 fn git_spec() -> Result<Value, String> {

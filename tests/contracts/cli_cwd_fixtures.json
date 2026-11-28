@@ -48,5 +48,15 @@
         "sha256": "8e361efd835af805a13e1383fc5ad6381bc9423762b5d6a2c8aca41118b68db6"
       }
     }
+  },
+  "aged_build_cache": {
+    "dir": "cache/sandbox/cargo-target",
+    "mtime": 946684800,
+    "variants": {
+      "cli-fixture-stale": {
+        "file": "build.txt",
+        "text": "synthetic build output\n"
+      }
+    }
   }
 }

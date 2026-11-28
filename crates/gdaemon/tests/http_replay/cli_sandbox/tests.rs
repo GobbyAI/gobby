@@ -178,18 +178,29 @@ fn every_sealed_case_home_shares_one_gdaemon_file_instead_of_its_own_copy() {
     );
 }
 
-/// The fixed synthetic machine id every sealed CLI home holds, as the Python sandbox's.
-const SANDBOX_MACHINE_ID: &str = "5a4db0c5-0000-4000-8000-00000000c11a";
+/// The machine the isolated daemon of a run runs as, pinned by the shared
+/// `tests/contracts/cli_machine_identity.json`, which the Python sandbox reads too
+/// (`tests/contracts/test_cli_machine_identity.py`).
+fn isolated_daemon_machine() -> String {
+    let file = read_value(&contracts_dir().join("cli_machine_identity.json"));
+    let machine = file["machine_id"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        !machine.is_empty(),
+        "the shared machine identity file pins no machine id"
+    );
+    machine
+}
 
 #[test]
-fn the_sealed_home_holds_the_fixed_synthetic_machine_id_the_cli_resolves() {
+fn the_sealed_cli_resolves_the_machine_its_isolated_daemon_runs_as() {
     // The id is compared inside the probe, because the run's text aliases rewrite any id the
     // probe prints.
+    let machine = isolated_daemon_machine();
     let python = checkout_root().join(".venv/bin/python");
     let body = format!(
         "id=$('{}' -c 'from gobby.utils.machine_id import get_machine_id; \
          print(get_machine_id())')\n\
-         if [ \"$id\" = '{SANDBOX_MACHINE_ID}' ]; then printf 'machine_id=fixed\\n'\n\
+         if [ \"$id\" = '{machine}' ]; then printf 'machine_id=daemon\\n'\n\
          else printf 'machine_id=other\\n'; fi\n",
         python.to_string_lossy()
     );
@@ -199,8 +210,8 @@ fn the_sealed_home_holds_the_fixed_synthetic_machine_id_the_cli_resolves() {
 
     assert_eq!(
         run.response["stdout"],
-        json!("machine_id=fixed\n"),
-        "the sealed home does not hold the fixed synthetic machine id the CLI resolves: {}",
+        json!("machine_id=daemon\n"),
+        "the sealed CLI does not run as its isolated daemon's machine {machine}: {}",
         run.response
     );
 }

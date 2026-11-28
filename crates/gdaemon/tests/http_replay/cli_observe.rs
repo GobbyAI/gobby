@@ -17,7 +17,7 @@
 //! The child runs in the CLI sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
 //! `PATH` whose external tools resolve to argv-capturing stubs, and the case's `timeout_s`, whose
 //! expiry kills the child's process group and comes back as a timed-out run. The home holds the
-//! checkout's own gdaemon at `.gobby/bin/gdaemon` and a fixed synthetic `machine_id`, and the
+//! checkout's own gdaemon at `.gobby/bin/gdaemon` and its isolated daemon's `machine_id`, and the
 //! checkout, its venv and the interpreter prefix are aliased in the run's output as
 //! `@root:checkout@`, `@root:venv@` and `@root:interpreter@`.
 //!
@@ -31,8 +31,10 @@
 //! that root, its home and cwd, an archive fixture's archive (`@root:archive@`), the daemon's
 //! port, and the ids, timestamps and SHAs they print aliased (`text_alias`), as the recorder
 //! aliases them, so the recording and the run compare equal. The child runs under
-//! `GOBBY_TEST_PROTECT=1` with no isolated-home marker, as the Python sandbox's child does, so the
-//! CLI's daemon stop never signals a process.
+//! `GOBBY_TEST_PROTECT=1` with the isolated-home marker `GOBBY_E2E_ISOLATED_HOME` naming the
+//! sealed home, the env the shared `tests/contracts/cli_child_env.json` pins for both sandboxes,
+//! so the CLI's daemon stop reads pid files only under that home, never sweeps for daemons or asks
+//! the service manager, and signals a pid only while it holds the sealed home's daemon lock.
 //!
 //! The child's provider calls go through a provider edge (`cli_sandbox`'s `edge`), as the Python
 //! sandbox's go through the run's: its proxy and trust-root variables name the edge, and loopback
@@ -52,6 +54,9 @@ mod cwd;
 #[cfg(test)]
 #[path = "cli_observe/cwd_tests.rs"]
 mod cwd_tests;
+#[cfg(test)]
+#[path = "cli_observe/env_tests.rs"]
+mod env_tests;
 
 use super::cli_sandbox::{
     CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
@@ -233,6 +238,8 @@ fn sealed(
     }
     cwd::stage_transcript_archive(&home, invocation)
         .map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    cwd::stage_aged_build_cache(&home, invocation)
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let path = stub_path(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The timeout notice names the case's raw argv, as the Python recorder's does.
     let raw_argv: Vec<String> = invocation["argv"]
@@ -264,6 +271,7 @@ fn sealed(
         .env("GOBBY_HOME", &home)
         .env("GOBBY_DAEMON_URL", url)
         .env("GOBBY_TEST_PROTECT", "1")
+        .env("GOBBY_E2E_ISOLATED_HOME", &home)
         .env("PATH", path);
     let closed;
     let routed = match edge {

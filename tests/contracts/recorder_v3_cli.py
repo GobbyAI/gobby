@@ -8,7 +8,10 @@ child gets an explicit stdin (the empty string when the case gives none), a per-
 whose expiry is a recorded failure rather than an exception, the case's cwd fixture
 (``recorder_v3_cli_fixtures``; the sandbox cwd by default), and an env built
 from nothing: no GOBBY_*, PG* or DATABASE_URL variable is inherited. The sandbox root never lies
-under the account's real home.
+under the account's real home. The child runs under GOBBY_TEST_PROTECT=1 with the isolated-home
+marker (E2E_ISOLATED_HOME_ENV) naming the sealed home, so the CLI's daemon stop takes its real
+path but reads pid files only under that home, never sweeps for daemons or asks the service
+manager, and signals a pid only while it holds the sealed home's daemon lock.
 
 The child's PATH leads with the sandbox's stub directory. Each external tool a CLI verb shells
 out to resolves there, to a stub that appends its argv to the sandbox's capture file; a case's
@@ -17,8 +20,9 @@ the response is, with the account uid of a launchctl per-user domain as ``@accou
 is refused when any of those tools resolves anywhere else. The one native binary the home holds
 is the checkout's own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
 binary resolver looks first, so a verb that opens the hub applies schema with the code under test.
-The home's machine_id file (mode 0600) holds a fixed synthetic id, so every case runs as one
-machine for which a family seed can register a project checkout.
+The home's machine_id file (mode 0600) holds the machine the isolated daemon of the run runs as,
+so the CLI and its daemon see one machine's rows, and a family seed registers a project checkout
+for that one machine.
 
 Output that names the checkout, its venv or the venv interpreter's base prefix is aliased as
 ``@root:checkout@``, ``@root:venv@`` and ``@root:interpreter@``, so a recording made in one
@@ -45,6 +49,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from gobby.utils.env import E2E_ISOLATED_HOME_ENV
 from tests.contracts.cli_send_policy import RESET_SERVICE_START_KEY, check_cli_send
 from tests.contracts.cli_text_aliases import (
     RunText,
@@ -57,7 +62,7 @@ from tests.contracts.comms.fake_edge import EDGE_DIR
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.contracts.recorder_v3_isolation import real_home as real_home
-from tests.contracts.recorder_v3_support import RecorderError
+from tests.contracts.recorder_v3_support import E2E_MACHINE_ID, RecorderError
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
 from tests.fixtures.hub_guard import HARNESS_DATABASE_PATTERN, HubGuardError, check_derived_url
@@ -90,8 +95,9 @@ CAPTURE_FILE_NAME = "external-argv.jsonl"
 ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
 # Where the CLI's native binary resolver looks first, under the sandbox home.
 MANAGED_BIN_DIR = Path(".gobby") / "bin"
-# The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too.
-SANDBOX_MACHINE_ID = "5a4db0c5-0000-4000-8000-00000000c11a"
+# The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too:
+# the isolated daemon's own machine, which cli_machine_identity.json pins for both sides.
+SANDBOX_MACHINE_ID = E2E_MACHINE_ID
 # The variables that route a CLI child through the run's provider edge, as the Rust sealed
 # observer's: the proxy and the loopback exemption in both spellings, and the trust root.
 EDGE_PROXY_VARIABLES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
@@ -476,6 +482,7 @@ def cli_env(sandbox: CliSandbox, *, edge: CliProviderEdge | None = None) -> dict
         "HOME": str(sandbox.home),
         "GOBBY_HOME": str(sandbox.home),
         "GOBBY_TEST_PROTECT": "1",
+        E2E_ISOLATED_HOME_ENV: str(sandbox.home),
         "GOBBY_DAEMON_URL": sandbox.daemon_url,
         "LANG": "C.UTF-8",
         "COLUMNS": "80",
@@ -574,6 +581,7 @@ def send_cli_case(
         arm_cli_files,
         open_case_cwd,
         reset_service_start,
+        stage_aged_build_cache,
         stage_transcript_archive,
     )
 
@@ -594,6 +602,7 @@ def send_cli_case(
     if invocation.get(RESET_SERVICE_START_KEY, False):
         reset_service_start(sandbox)
     stage_transcript_archive(sandbox, invocation)
+    stage_aged_build_cache(sandbox, invocation)
     arm_cli_files(cli_files, sandbox)
     run_roots = cli_run_text(sandbox, archive=archive_path(case, sandbox.cwd))
     for view in _OPEN_ARGV_CAPTURES.get(sandbox.root, ()):
