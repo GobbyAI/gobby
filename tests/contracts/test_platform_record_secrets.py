@@ -265,3 +265,33 @@ def test_a_template_recording_redacts_the_fields_it_is_given(
     assert not survives, "the minted key plaintext survives in the recorded template"
     registered = {entry.kind for entry in registry.entries()}
     assert "api_key" in registered, "the minted key is not in the run registry"
+
+
+def test_the_recorder_cli_family_run_passes_the_platform_response_secret_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A CLI re-recording of a platform family that mints a key or a cookie must redact it the way
+    # the replay path does, or the writer refuses the case.
+    given: list[Any] = []
+
+    class _Edge:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+    def capture(family: str, **kwargs: Any) -> None:
+        given.append((family, kwargs.get("cases"), kwargs.get("response_secret_fields")))
+
+    monkeypatch.setattr(recorder_v3.tempfile, "mkdtemp", lambda prefix: str(tmp_path / "run"))
+    monkeypatch.setattr(recorder_v3, "FakeEdge", _Edge)
+    monkeypatch.setattr(recorder_v3.pilot_replay, "record_family_to", capture)
+    code = recorder_v3.main(["--family", FAMILY, "--cases", KEY_CASE, "--out", str(tmp_path)])
+    expected = platform_response_secret_fields(pilot_policy.load_policy())
+    assert (code, given) == (0, [(FAMILY, [KEY_CASE], expected)]), (
+        f"the CLI family run answered {code} and called the family writer with {given}"
+    )
