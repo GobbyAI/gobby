@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_grant_presented_ok",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "grant",
+  "tags": [
+    "head:9f3a34471dd9ee4d4b2d3ff2bbe26fd7c571479d"
+  ],
+  "ledger_key": "HTTP GET /api/embeddings/doctor",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/doctor",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "endpoint": "https://api.openai.com/v1",
+      "model": "qwen3-embedding:0.6b-q8_0",
+      "dim": 1024
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

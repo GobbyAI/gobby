@@ -12,19 +12,27 @@ import json
 import os
 import re
 import secrets
+import sys
+import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
 
+if TYPE_CHECKING:
+    from tests.contracts.catalog.fakes.provider_http import LoopbackProvider
+
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
-SEED_KINDS = frozenset({"http", "sql", "project", "principal", "git", "team", "file", "symlink"})
+WAIT_HELD_SEED = "wait_held"
+SEED_KINDS = frozenset(
+    {"http", "sql", "project", "principal", "git", "team", "file", "symlink", WAIT_HELD_SEED}
+)
 PRINCIPAL_KINDS = frozenset({"session", "agent_run", "tool", "maintenance"})
 # Principal kinds whose seed also issues a login-capable managed execution through the product.
 MANAGED_PRINCIPAL_KINDS = frozenset({"tool", "maintenance"})
@@ -71,6 +79,34 @@ def _bound_machine(machine: str) -> Iterator[None]:
 
 class SeedError(ValueError):
     """A seed step is unknown or cannot be applied."""
+
+
+def wait_held(body: object, fakes: Mapping[str, LoopbackProvider]) -> None:
+    """Wait for the named fake to hold at least the requested number of replies."""
+    if not isinstance(body, Mapping) or set(body) != {"fake", "count", "timeout_seconds"}:
+        raise SeedError("wait_held needs fake, count and timeout_seconds")
+    name, count, timeout = body["fake"], body["count"], body["timeout_seconds"]
+    if not isinstance(name, str) or not name:
+        raise SeedError("wait_held fake must be a nonempty name")
+    if name not in fakes:
+        known = ", ".join(sorted(fakes)) or "(none)"
+        raise SeedError(f"wait_held: unknown loopback fake {name!r}; known fakes: {known}")
+    if type(count) is not int or count < 1:
+        raise SeedError("wait_held count must be a positive integer")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int | float)
+        or not 0 < timeout <= sys.float_info.max
+    ):
+        raise SeedError("wait_held timeout_seconds must be a positive finite number")
+
+    fake = fakes[name]
+    deadline = time.monotonic() + timeout
+    while (held := len(fake.pending())) < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SeedError(f"wait_held timed out: loopback fake {name!r} held {held} of {count}")
+        time.sleep(min(0.02, remaining))
 
 
 @dataclass(frozen=True)
@@ -166,7 +202,7 @@ def _apply_case_seeds(
         kind, body = ("git", step) if "git" in step else next(iter(step.items()))
         if kind not in SEED_KINDS:
             raise SeedError(f"{name}: unknown seed kind {kind!r}")
-        if kind in ("http", "sql"):
+        if kind in ("http", "sql", WAIT_HELD_SEED):
             continue
         if kind == "project" and isinstance(body, Mapping) and body.get("as"):
             alias = str(body["as"])

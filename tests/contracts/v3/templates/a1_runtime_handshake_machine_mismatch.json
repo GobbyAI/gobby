@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_handshake_machine_mismatch",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "ledger_key": "HTTP POST /api/runtime/handshake",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake",
+    "query": {},
+    "headers": {},
+    "body": {
+      "machine_id": "21000000-0000-4000-8000-0000000000ff",
+      "project_id": "0a2f8af6-b1d6-50f4-b80d-3092a39df93e"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "db_delta": [],
+  "mask": []
+}

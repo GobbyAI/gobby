@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_nonce_reused_refused",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "invalid:signed_reused_nonce",
+  "tags": [
+    "head:9f3a34471dd9ee4d4b2d3ff2bbe26fd7c571479d"
+  ],
+  "ledger_key": "HTTP GET /api/admin/cron/protected-runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/cron/protected-runs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-activator"
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "signed_request_rejected"
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

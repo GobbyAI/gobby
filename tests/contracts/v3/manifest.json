@@ -1217,7 +1217,62 @@
     "catalog_ai_providers_usage_agy_stale.json",
     "catalog_ai_providers_usage_no_reporter_persisted.json",
     "catalog_ai_providers_usage_no_reporter_empty.json",
-    "catalog_ai_providers_usage_transient_failure.json"
+    "catalog_ai_providers_usage_transient_failure.json",
+    "a1_config_build_root_ok.json",
+    "a1_config_effective_ok.json",
+    "a1_config_generation_activate_ok.json",
+    "a1_config_generation_missing_key.json",
+    "a1_config_mcp_get_config_schema.json",
+    "a1_config_mcp_get_config_values.json",
+    "a1_config_mcp_get_machine_id.json",
+    "a1_config_patch_conflict.json",
+    "a1_config_patch_invalid.json",
+    "a1_config_patch_ok.json",
+    "a1_config_prompt_delete_ok.json",
+    "a1_config_prompt_detail_ok.json",
+    "a1_config_prompt_put_ok.json",
+    "a1_config_prompts_list_ok.json",
+    "a1_config_schema_ok.json",
+    "a1_config_secret_create_ok.json",
+    "a1_config_secret_delete_ok.json",
+    "a1_config_secret_delete_referenced.json",
+    "a1_config_secrets_list_ok.json",
+    "a1_config_template_ok.json",
+    "a1_config_template_put_conflict.json",
+    "a1_config_template_put_ok.json",
+    "a1_config_tool_approvals_ok.json",
+    "a1_config_ui_settings_ok.json",
+    "a1_config_validation_preview_bad_config.json",
+    "a1_config_validation_preview_matched.json",
+    "a1_config_validation_preview_unmatched.json",
+    "a1_config_values_ok.json",
+    "a1_config_yaml11_bool.json",
+    "a1_config_yaml11_octal.json",
+    "a1_config_yaml11_sexagesimal.json",
+    "a1_publisher_empty_store_ok.json",
+    "a1_publisher_removed_key_dropped.json",
+    "a1_publisher_restart_key_ok.json",
+    "a1_publisher_stored_revision_ok.json",
+    "a1_publisher_stored_template_ok.json",
+    "a1_publisher_stored_value_ok.json",
+    "a1_runtime_challenge_backend_interactive.json",
+    "a1_runtime_challenge_credential_before_proof.json",
+    "a1_runtime_challenge_interactive.json",
+    "a1_runtime_challenge_managed_backend_ok.json",
+    "a1_runtime_challenge_managed_ok.json",
+    "a1_runtime_config_ok.json",
+    "a1_runtime_grant_presented_ok.json",
+    "a1_runtime_handshake_agent_run_ok.json",
+    "a1_runtime_handshake_machine_mismatch.json",
+    "a1_runtime_handshake_operator_ok.json",
+    "a1_runtime_handshake_renewal_expiry_notice.json",
+    "a1_runtime_handshake_renewal_ok.json",
+    "a1_runtime_handshake_tool_ok.json",
+    "a1_runtime_nonce_issue_ok.json",
+    "a1_runtime_nonce_reused_refused.json",
+    "a1_runtime_principal_issuance_ok.json",
+    "a1_runtime_principal_rotation_ok.json",
+    "a1_runtime_signed_protected_runs_ok.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1233,10 +1288,23 @@
     "closure_nodefault": {"parity": "proxy", "origin": "python"},
     "gateway": {"parity": "proxy", "origin": "python"},
     "callers": {"parity": "proxy", "origin": "python"},
-    "catalog_ai": {"parity": "proxy", "origin": "python"}
+    "catalog_ai": {"parity": "proxy", "origin": "python"},
+    "a1_config": {"parity": "proxy", "origin": "python"},
+    "a1_publisher": {"parity": "proxy", "origin": "python"},
+    "a1_runtime": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "catalog_ai"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "catalog_ai", "a1_config", "a1_runtime"],
   "startup": {
+    "a1_runtime": {
+      "definitions": {
+        "agents": [
+          {"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}},
+          {"name": "synthetic-caller", "definition": {"name": "synthetic-caller", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}},
+          {"name": "synthetic-activator", "definition": {"name": "synthetic-activator", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}}
+        ]
+      }
+    },
+    "a1_config": {"sql": ["a1_config_prompts.sql"]},
     "communications": {
       "config": {"communications.enabled": true},
       "channels": [
@@ -1576,6 +1644,14 @@
     }
   },
   "groups": {
+    "a1_publisher": {
+      "a1_publisher_empty_store_ok": {"sql": ["a1_publisher_empty_store_ok.sql"]},
+      "a1_publisher_removed_key_dropped": {"sql": ["a1_publisher_removed_key_dropped.sql"]},
+      "a1_publisher_restart_key_ok": {"sql": ["a1_publisher_restart_key_ok.sql"]},
+      "a1_publisher_stored_revision_ok": {"sql": ["a1_publisher_stored_revision_ok.sql"]},
+      "a1_publisher_stored_template_ok": {"sql": ["a1_publisher_stored_template_ok.sql"]},
+      "a1_publisher_stored_value_ok": {"sql": ["a1_publisher_stored_value_ok.sql"]}
+    },
     "tasks_http": {
       "configured_origins": {"keep_cors_origins": true},
       "open_children": {
