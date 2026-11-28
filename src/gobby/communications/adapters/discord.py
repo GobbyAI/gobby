@@ -176,7 +176,11 @@ class DiscordAdapter(BaseChannelAdapter):
         return getattr(close_frame, "code", None), getattr(close_frame, "reason", "")
 
     async def _handle_gateway_dispatch(
-        self, event_type: str | None, event_data: dict[str, Any]
+        self,
+        event_type: str | None,
+        event_data: dict[str, Any],
+        *,
+        sequence: int | None = None,
     ) -> None:
         """Handle Discord Gateway dispatch events."""
         if event_type == "READY":
@@ -188,8 +192,16 @@ class DiscordAdapter(BaseChannelAdapter):
             logger.info("Discord gateway: READY (session=%s)", self._session_id)
         elif event_type == "RESUMED":
             logger.info("Discord gateway: RESUMED successfully")
-        elif event_type == "MESSAGE_CREATE":
-            messages = self.parse_webhook(event_data, {})
+        elif event_type in {"MESSAGE_CREATE", "MESSAGE_REACTION_ADD"}:
+            if event_type == "MESSAGE_REACTION_ADD":
+                messages = self.parse_webhook({"t": event_type, "d": event_data}, {})
+                if self._session_id and sequence is not None:
+                    for message in messages:
+                        message.platform_message_id = (
+                            f"reaction-event:added:{self._session_id}:{sequence}"
+                        )
+            else:
+                messages = self.parse_webhook(event_data, {})
             if messages:
                 await self._handle_inbound_messages(messages)
 
@@ -228,8 +240,9 @@ class DiscordAdapter(BaseChannelAdapter):
                                 op = data.get("op")
 
                                 # Track sequence number from all dispatches
-                                if data.get("s") is not None:
-                                    self._sequence = data["s"]
+                                sequence = data.get("s")
+                                if sequence is not None:
+                                    self._sequence = sequence
 
                                 if op == 10:  # Hello — start heartbeating
                                     heartbeat_interval = data["d"]["heartbeat_interval"] / 1000.0
@@ -264,7 +277,7 @@ class DiscordAdapter(BaseChannelAdapter):
                                 elif op == 0:  # Dispatch
                                     event_type = data.get("t")
                                     await self._handle_gateway_dispatch(
-                                        event_type, data.get("d", {})
+                                        event_type, data.get("d", {}), sequence=sequence
                                     )
                                     if event_type in {"READY", "RESUMED"}:
                                         backoff = 1.0
@@ -325,7 +338,13 @@ class DiscordAdapter(BaseChannelAdapter):
             "op": 2,
             "d": {
                 "token": self._bot_token,
-                "intents": 37376,
+                "intents": (
+                    (1 << 9)  # GUILD_MESSAGES
+                    | (1 << 10)  # GUILD_MESSAGE_REACTIONS
+                    | (1 << 12)  # DIRECT_MESSAGES
+                    | (1 << 13)  # DIRECT_MESSAGE_REACTIONS
+                    | (1 << 15)  # MESSAGE_CONTENT
+                ),
                 "properties": {
                     "os": "linux",
                     "browser": "gobby",
