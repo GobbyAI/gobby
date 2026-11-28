@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_scanner_clean",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/skills/scan",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/scan",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "3a66119d-b78d-51f3-a162-5a2f0c6d2453"
+    },
+    "body": {
+      "content": "# Synthetic\n\nRead the synthetic note.\n"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": [
+    "/response/body/scan_duration_seconds"
+  ]
+}

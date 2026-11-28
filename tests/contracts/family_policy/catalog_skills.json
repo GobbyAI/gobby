@@ -1,6 +1,193 @@
 {
   "family": "catalog_skills",
-  "cannot_record": [],
+  "cannot_record": [
+    {
+      "item": "skills github explicit daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_explicit",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github implicit daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_implicit",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github full url daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_full_url",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github branch daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_branch",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github subpath daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_subpath",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github local precedence daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_local_precedence",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github binary companions daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_binary_companions",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills github clone failure daemon leg",
+      "reason": "The daemon startup allowlist cannot carry the URL rewrite and file-only Git protocol. The twin runs the same MCP handler against a local bare repository.",
+      "evidence_twin": "catalog_skills_inproc_github_clone_failure",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills zip valid daemon leg",
+      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
+      "evidence_twin": "catalog_skills_inproc_zip_valid",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills zip traversal daemon leg",
+      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
+      "evidence_twin": "catalog_skills_inproc_zip_traversal",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills zip absolute daemon leg",
+      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
+      "evidence_twin": "catalog_skills_inproc_zip_absolute",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills zip symlink daemon leg",
+      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
+      "evidence_twin": "catalog_skills_inproc_zip_symlink",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills zip malformed daemon leg",
+      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
+      "evidence_twin": "catalog_skills_inproc_zip_malformed",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills zip many members daemon leg",
+      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
+      "evidence_twin": "catalog_skills_inproc_zip_many_members",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills zip ratio daemon leg",
+      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
+      "evidence_twin": "catalog_skills_inproc_zip_ratio",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills zip failure cleanup daemon leg",
+      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
+      "evidence_twin": "catalog_skills_inproc_zip_failure_cleanup",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub collection search daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_collection_search_case",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub collection install daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_collection_install",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub topic search daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_topic_search",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub topic install daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_topic_install",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub plugins search daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_plugins_search",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub plugins install daemon leg",
+      "reason": "The TLS fake edge loads a fixed script registry with no replies for this provider. The twin runs the MCP tool with a synthetic HTTP transport.",
+      "evidence_twin": "catalog_skills_inproc_hub_plugins_install",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub market search daemon leg",
+      "reason": "The marketplace search needs an injected HTTP transport and synthetic key. Its install also clones GitHub, which needs the file-only Git environment. The twin supplies both locally.",
+      "evidence_twin": "catalog_skills_inproc_hub_market_search",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub market install daemon leg",
+      "reason": "The marketplace search needs an injected HTTP transport and synthetic key. Its install also clones GitHub, which needs the file-only Git environment. The twin supplies both locally.",
+      "evidence_twin": "catalog_skills_inproc_hub_market_install",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub market unreachable daemon leg",
+      "reason": "The marketplace search needs an injected HTTP transport and synthetic key. Its install also clones GitHub, which needs the file-only Git environment. The twin supplies both locally.",
+      "evidence_twin": "catalog_skills_inproc_hub_market_unreachable",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub stub install ok daemon leg",
+      "reason": "Recorder PATH stubs script stdout, stderr and status only. The in-process install records files and cleanup under the same temporary install path on both result branches.",
+      "evidence_twin": "catalog_skills_inproc_hub_stub_install_ok",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills hub stub install error daemon leg",
+      "reason": "Recorder PATH stubs script stdout, stderr and status only. The in-process install records files and cleanup under the same temporary install path on both result branches.",
+      "evidence_twin": "catalog_skills_inproc_hub_stub_install_error",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills scanner missing daemon leg",
+      "reason": "The recorder daemon has no scanner fault-injection seam. The twin scripts the failed scanner collaborator through the scan route.",
+      "evidence_twin": "catalog_skills_inproc_scanner_missing",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills scanner error daemon leg",
+      "reason": "The recorder daemon has no scanner fault-injection seam. The twin scripts the failed scanner collaborator through the scan route.",
+      "evidence_twin": "catalog_skills_inproc_scanner_error",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills scanner companion daemon leg",
+      "reason": "The scan endpoint accepts one body. The companion install needs a binary ZIP seed, which the recorder's text-only file seed cannot stage.",
+      "evidence_twin": "catalog_skills_inproc_scanner_companion",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills retention purge daemon leg",
+      "reason": "The maintenance loop has no ledger route and requires a fixed clock, injected sleep and startup delay. The twin records the surviving skills and files.",
+      "evidence_twin": "catalog_skills_inproc_retention_purge",
+      "owner": "Rust skills chunk"
+    }
+  ],
   "admits": [],
   "routes": {
     "skills": [

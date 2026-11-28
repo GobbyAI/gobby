@@ -1215,6 +1215,17 @@
     "catalog_skills_http_scan_agent_run.json",
     "catalog_skills_http_scan_cookie_foreign_origin.json",
     "catalog_skills_http_scan_preflight.json",
+    "catalog_skills_scanner_clean.json",
+    "catalog_skills_scanner_exfil_near.json",
+    "catalog_skills_scanner_exfil_hit.json",
+    "catalog_skills_scanner_execution_near.json",
+    "catalog_skills_scanner_execution_hit.json",
+    "catalog_skills_scanner_privilege_near.json",
+    "catalog_skills_scanner_privilege_hit.json",
+    "catalog_skills_scanner_injection_near.json",
+    "catalog_skills_scanner_injection_hit.json",
+    "catalog_skills_scanner_postgres_guard.json",
+    "catalog_skills_scanner_post_hit.json",
     "catalog_skills_http_hubs_list_none.json",
     "catalog_skills_http_hubs_list_invalid_bearer_garbage.json",
     "catalog_skills_http_hubs_list_invalid_cookie_unknown.json",
@@ -1421,6 +1432,8 @@
     "catalog_skills_mcp_restore_skill_ok.json",
     "catalog_skills_mcp_restore_skill_live_slot_conflict.json",
     "catalog_skills_mcp_search_hub_unknown_hub.json",
+    "catalog_skills_hub_stub_search_ok.json",
+    "catalog_skills_hub_stub_search_error.json",
     "catalog_skills_mcp_search_skills_keyword.json",
     "catalog_skills_mcp_search_skills_embedding_fallback.json",
     "catalog_skills_mcp_search_skills_invalid_mode.json",
@@ -2539,7 +2552,20 @@
     }
   },
   "groups": {
-    "catalog_skills": {"consumer_replay": {}, "node_stubs": {"stubs": [{"name": "node", "replies": [{"argv": ["--version"], "stdout": "v22.0.0\n", "stderr": "", "exit_code": 0}]}, {"name": "npm", "replies": [{"argv": null, "stdout": "", "stderr": "npm ERR! synthetic install failure\n", "exit_code": 1}]}]}},
+    "catalog_skills": {
+      "consumer_replay": {},
+      "node_stubs": {"stubs": [{"name": "node", "replies": [{"argv": ["--version"], "stdout": "v22.0.0\n", "stderr": "", "exit_code": 0}]}, {"name": "npm", "replies": [{"argv": null, "stdout": "", "stderr": "npm ERR! synthetic install failure\n", "exit_code": 1}]}]},
+      "hub_stubs": {
+        "stubs": [{
+          "name": "clawhub",
+          "replies": [
+            {"argv": ["--cli-version"], "stdout": "1.0.0\n"},
+            {"argv": ["search", "--limit", "5", "--", "synthetic"], "stdout": "synthetic-hub-guide  v1.2.3  Synthetic documentation\n"},
+            {"argv": ["search", "--limit", "5", "--", "synthetic-failure"], "stderr": "Synthetic hub unavailable\n", "exit_code": 1}
+          ]
+        }]
+      }
+    },
     "a1_publisher": {
       "a1_publisher_empty_store_ok": {"sql": ["a1_publisher_empty_store_ok.sql"]},
       "a1_publisher_removed_key_dropped": {"sql": ["a1_publisher_removed_key_dropped.sql"]},
