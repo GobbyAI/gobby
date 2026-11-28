@@ -18,9 +18,14 @@ isolated daemon resolves from its seeded run database spaces its session expiry 
 terminal host health pings beyond any run, so no pass idles or expires a seeded session and no
 host reconcile orphans a seeded terminal between its seed and its request, without moving the
 configuration revision a recorded case reads. Its schema step runs the stable copy of this
-checkout's gdaemon, which no other process's cargo run removes.
+checkout's gdaemon, which no other process's cargo run removes. The isolated daemon's start
+waits for its websocket under one named bound of at least a minute, so host load does not fail
+a start whose socket answers late. A start whose daemon exits before health on an address-in-use
+bind starts again from the top, in a fresh run database and run root on freshly picked ports, at
+most three starts in all, and any other early exit fails the start with its own error.
 
-No daemon starts here: a scripted transport stands in for the run's daemon, the family
+No daemon starts here: a scripted transport stands in for the run's daemon, a sleeping process
+stands in for the isolated daemon whose start waits are faked, the family
 driver runs on fakes that keep what they were given, and the resolved-configuration checks
 seed a test hub schema and resolve it as the runner does. Every comparison that touches a
 run-generated value is computed before its assert, so a failure prints labels and no value.
@@ -39,7 +44,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -68,6 +73,7 @@ from tests.contracts import (
     pilot_replay,
     pilot_send,
     pilot_writer,
+    recorder_daemon_v3,
     recorder_v3,
     recorder_v3_credentials,
     recorder_v3_isolation,
@@ -83,6 +89,7 @@ from tests.contracts.recorder_v3_redact import (
 )
 from tests.contracts.recorder_v3_seeds import Principal, SeededCase
 from tests.contracts.recorder_v3_support import RecorderError
+from tests.e2e import conftest as e2e
 from tests.fixtures import gdaemon_binary
 
 pytestmark = pytest.mark.unit
@@ -996,6 +1003,540 @@ def test_replay_groups_start_one_edge_for_every_group_daemon(
     assert lifecycle, "the replay groups do not start the edge once and stop it at close"
 
 
+class _GroupStartFailed(RuntimeError):
+    """The synthetic failure of a group daemon's start."""
+
+
+def test_a_failed_group_start_leaves_the_next_group_a_fresh_run_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roots: list[Path] = []
+    left_behind: list[list[str]] = []
+
+    class _Group:
+        def __init__(
+            self,
+            group: str,
+            family: str,
+            manifest: Mapping[str, Any],
+            run_root: Path,
+            **options: Any,
+        ) -> None:
+            left_behind.append(sorted(entry.name for entry in run_root.glob("**/*")))
+            roots.append(run_root)
+            if len(roots) == 1:
+                stub = run_root / recorder_v3_isolation.PATH_BIN_NAME / "synthetic-stub"
+                stub.parent.mkdir(parents=True)
+                stub.write_text("#!/bin/sh\nexit 0\n")
+                stub.chmod(0o755)
+                raise _GroupStartFailed("the synthetic group start failed")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(pilot_replay, "FakeEdge", _edge_factory([]))
+    monkeypatch.setattr(pilot_replay, "GroupDaemon", _Group)
+    monkeypatch.setattr(corpus_v3, "load_manifest", lambda directory: MANIFEST)
+    groups = pilot_replay.ReplayGroups((FAMILY,), scratch=tmp_path / "replay")
+    first, second = _probe_templates()
+    failed = False
+    try:
+        groups.daemon_for(first)
+    except _GroupStartFailed:
+        failed = True
+    try:
+        groups.daemon_for(second)
+    finally:
+        groups.close()
+    assert failed, "the first group's start did not fail as the fake scripted it"
+    started_twice = len(roots) == 2
+    assert started_twice, "the second group daemon was not started"
+    distinct = roots[0] != roots[1]
+    assert distinct, "the next group reuses the run root of the group whose start failed"
+    fresh = left_behind[1] == []
+    assert fresh, "the next group's run root holds what the failed start left behind"
+
+
+def test_a_path_bin_holding_a_foreign_entry_is_refused(tmp_path: Path) -> None:
+    run_root = tmp_path / "run"
+    home = run_root / recorder_v3_isolation.HOME_NAME
+    home.mkdir(parents=True)
+    recorder_v3_isolation.isolated_daemon_env(home)
+    stub = run_root / recorder_v3_isolation.PATH_BIN_NAME / "synthetic-stub"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o755)
+    refusal: str | None = None
+    try:
+        recorder_v3_isolation.isolated_daemon_env(home)
+    except recorder_v3_isolation.PathBinReusedError as error:
+        refusal = str(error)
+    refused = refusal is not None
+    assert refused, "a path-bin holding an entry the run did not link is accepted"
+    named = refusal is not None and "synthetic-stub" in refusal
+    assert named, "the path-bin refusal does not name the foreign entry"
+
+
+# The websocket readiness wait after HTTP health is one named bound that outlasts host load.
+
+MIN_WEBSOCKET_READY_SECONDS = 60.0
+WEBSOCKET_BOUND_SENTINEL = 123.0
+STAND_IN_COMMAND = [sys.executable, "-c", "import time; time.sleep(60)"]
+
+
+def _websocket_wait_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+    """Start the isolated daemon on a sleeping stand-in; return each websocket wait's bound."""
+    bounds: list[float | None] = []
+
+    def probe(port: int, home: Path, timeout: float | None = None) -> str | None:
+        bounds.append(timeout)
+        return None
+
+    monkeypatch.setattr(e2e, "native_daemon_command", lambda _env, _backend: STAND_IN_COMMAND)
+    monkeypatch.setattr(e2e, "wait_for_daemon_health", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e, "probe_daemon_websocket", probe)
+    monkeypatch.setattr(recorder_v3_isolation, "await_startup_notice", lambda *_a, **_k: None)
+    monkeypatch.setattr(recorder_v3_isolation, "await_restart_recovery", lambda *_a, **_k: None)
+    project = tmp_path / "project"
+    project.mkdir()
+    config = tmp_path / recorder_v3_isolation.HOME_NAME / "config.yaml"
+    env = {"PATH": os.pathsep.join(recorder_v3_isolation.SYSTEM_PATH_DIRS)}
+    with recorder_v3_isolation.start_isolated_daemon(project, (config, 1, 2), env=env):
+        pass
+    return bounds
+
+
+def test_the_websocket_readiness_wait_is_bounded_at_least_a_minute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bounds = _websocket_wait_bounds(tmp_path, monkeypatch)
+    long_enough = len(bounds) == 1 and (bounds[0] or 0.0) >= MIN_WEBSOCKET_READY_SECONDS
+    assert long_enough, (
+        f"the websocket readiness waits were bounded at {bounds} s, not one wait of at least "
+        f"{MIN_WEBSOCKET_READY_SECONDS:.0f} s"
+    )
+
+
+def test_the_websocket_readiness_wait_uses_the_named_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        recorder_v3_isolation, "WEBSOCKET_READY_TIMEOUT_SECONDS", WEBSOCKET_BOUND_SENTINEL
+    )
+    bounds = _websocket_wait_bounds(tmp_path, monkeypatch)
+    named = bounds == [WEBSOCKET_BOUND_SENTINEL]
+    assert named, (
+        f"the websocket readiness waits were bounded at {bounds} s, not the named "
+        f"WEBSOCKET_READY_TIMEOUT_SECONDS ({WEBSOCKET_BOUND_SENTINEL} s)"
+    )
+
+
+# A daemon whose picked port another process takes before the bind is started again from the
+# top, in a fresh run database and run root on freshly picked ports; any other early exit fails
+# the start as it is.
+
+ADDRESS_IN_USE_ERROR_LOG = (
+    "gdaemon serve: fd soft limit 1048576 -> 1048576\n"
+    "Error: failed to bind localhost:32783\n"
+    "\n"
+    "Caused by:\n"
+    "    Address already in use (os error 48)\n"
+)
+OTHER_EXIT_ERROR_LOG = (
+    "gdaemon serve: fd soft limit 1048576 -> 1048576\n"
+    "Error: the hub database refused the connection\n"
+)
+MAX_PORT_BIND_STARTS = 3
+SCRIPTED_EXIT_PORT = 32783
+FAILED_START_WRITE = "synthetic write of the start that lost its port"
+
+
+def _early_exit(port: int, error_log: str) -> e2e.DaemonHealthTimeoutError:
+    """The health wait's failure for a daemon that exited(1) with ``error_log`` before health."""
+    return e2e.DaemonHealthTimeoutError(
+        port=port,
+        elapsed_seconds=4.0,
+        reason="daemon process exited",
+        attempts=10,
+        connect_refused=10,
+        timed_out=0,
+        transport_errors=0,
+        last_status_code=None,
+        process_status="exited(1)",
+        log_tail="<daemon log is empty>",
+        error_log_tail=error_log,
+        mcp_log_tail="<mcp log is empty>",
+        backend_state=None,
+        thread_stack_tail="<unavailable>",
+        task_stack_tail="<unavailable>",
+        startup_timing_tail="<empty>",
+    )
+
+
+@dataclass
+class _ScriptedStart:
+    """A daemon start whose attempts exit with the scripted error logs in turn, then serve."""
+
+    exits: tuple[str, ...]
+    attempts: int = 0
+
+    def start(self) -> AbstractContextManager[str]:
+        @contextmanager
+        def started() -> Iterator[str]:
+            index = self.attempts
+            self.attempts += 1
+            if index < len(self.exits):
+                raise _early_exit(SCRIPTED_EXIT_PORT, self.exits[index])
+            yield f"served-{index}"
+
+        return started()
+
+
+def _start_through_the_retry(
+    start: _ScriptedStart,
+) -> tuple[str | None, e2e.DaemonHealthTimeoutError | None]:
+    """Start through the port retry; return what started or what failed."""
+    served: str | None = None
+    failure: e2e.DaemonHealthTimeoutError | None = None
+    try:
+        with recorder_daemon_v3.started_on_fresh_ports(start.start) as daemon:
+            served = daemon
+    except e2e.DaemonHealthTimeoutError as error:
+        failure = error
+    return served, failure
+
+
+def test_a_start_that_exits_on_an_address_in_use_bind_is_started_again() -> None:
+    start = _ScriptedStart(exits=(ADDRESS_IN_USE_ERROR_LOG,))
+    served, failure = _start_through_the_retry(start)
+    again = start.attempts == 2
+    assert again, f"the start ran {start.attempts} time(s), not once and then once again"
+    assert failure is None, "the address-in-use exit failed the start instead of a new start"
+    assert served == "served-1", "the retry did not yield the second start's daemon"
+
+
+def test_a_start_that_exits_with_any_other_error_is_not_started_again() -> None:
+    start = _ScriptedStart(exits=(OTHER_EXIT_ERROR_LOG,))
+    served, failure = _start_through_the_retry(start)
+    once = start.attempts == 1
+    assert once, f"the start ran {start.attempts} time(s), not once"
+    raised = failure is not None and failure.error_log_tail == OTHER_EXIT_ERROR_LOG
+    assert raised, "the other early exit did not fail the start with its own error"
+    assert served is None, "a start whose daemon exited yielded a daemon"
+
+
+def test_a_start_whose_ports_stay_taken_is_started_at_most_three_times() -> None:
+    start = _ScriptedStart(exits=(ADDRESS_IN_USE_ERROR_LOG,) * (MAX_PORT_BIND_STARTS + 1))
+    served, failure = _start_through_the_retry(start)
+    bounded = start.attempts == MAX_PORT_BIND_STARTS
+    assert bounded, f"the start ran {start.attempts} times, not {MAX_PORT_BIND_STARTS}"
+    raised = failure is not None and failure.error_log_tail == ADDRESS_IN_USE_ERROR_LOG
+    assert raised, "the last address-in-use exit did not fail the start"
+    assert served is None, "a start whose every attempt exited yielded a daemon"
+
+
+def test_a_retry_allowed_no_attempt_is_refused_before_any_start() -> None:
+    start = _ScriptedStart(exits=())
+    refusal: str | None = None
+    try:
+        with recorder_daemon_v3.started_on_fresh_ports(start.start, attempts=0):
+            pass
+    except ValueError as error:
+        refusal = str(error)
+    refused = refusal is not None and "at least one" in refusal
+    assert refused, f"a retry allowed no attempt was not refused as needing one: {refusal}"
+    assert start.attempts == 0, "a retry allowed no attempt still started the daemon"
+
+
+def _own_run_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start: _ScriptedStart
+) -> tuple[list[str], tuple[str, object] | None, e2e.DaemonHealthTimeoutError | None]:
+    """Start an own-run daemon on scripted starts; return the run events and the outcome."""
+    events: list[str] = []
+
+    @contextmanager
+    def counted_run(**_: Any) -> Iterator[Any]:
+        name = f"run-{sum(event.startswith('open') for event in events) + 1}"
+        events.append(f"open {name}")
+        try:
+            yield SimpleNamespace(
+                name=name, url=f"postgresql://synthetic/{name}", base_url="postgresql://synthetic"
+            )
+        finally:
+            events.append(f"drop {name}")
+
+    @contextmanager
+    def scripted_daemon(*, database_url: str, **_: Any) -> Iterator[str]:
+        events.append(f"start on {database_url.rsplit('/', 1)[-1]}")
+        with start.start() as daemon:
+            yield daemon
+
+    monkeypatch.setattr(recorder_v3, "open_run_database", counted_run)
+    monkeypatch.setattr(recorder_daemon_v3, "recorder_daemon", scripted_daemon)
+    # The scripted daemon never routes through the edge, so a counting stand-in serves.
+    edge: Any = _Edge(tmp_path / "edge")
+    started: tuple[str, object] | None = None
+    failure: e2e.DaemonHealthTimeoutError | None = None
+    try:
+        with recorder_daemon_v3.own_run_daemon(edge=edge) as (run, daemon):
+            started = (run.name, daemon)
+    except e2e.DaemonHealthTimeoutError as error:
+        failure = error
+    return events, started, failure
+
+
+def test_an_own_run_start_that_loses_its_port_starts_again_in_a_fresh_run_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = _ScriptedStart(exits=(ADDRESS_IN_USE_ERROR_LOG,))
+    events, started, failure = _own_run_start(tmp_path, monkeypatch, start)
+    expected = [
+        *("open run-1", "start on run-1", "drop run-1"),
+        *("open run-2", "start on run-2", "drop run-2"),
+    ]
+    assert events == expected, f"the own-run start ran as {events}"
+    assert failure is None, "the address-in-use exit failed the own-run start"
+    assert started == ("run-2", "served-1"), f"the own-run start yielded {started}"
+
+
+def test_an_own_run_start_with_another_early_exit_is_not_started_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = _ScriptedStart(exits=(OTHER_EXIT_ERROR_LOG,))
+    events, started, failure = _own_run_start(tmp_path, monkeypatch, start)
+    once = events == ["open run-1", "start on run-1", "drop run-1"]
+    assert once, f"the own-run start ran as {events}"
+    raised = failure is not None and failure.error_log_tail == OTHER_EXIT_ERROR_LOG
+    assert raised, "the other early exit did not fail the own-run start with its own error"
+    assert started is None, "an own-run start whose daemon exited yielded a daemon"
+
+
+def test_a_replay_group_start_that_loses_its_port_starts_again_in_its_own_run_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roots: list[Path] = []
+    left_behind: list[list[str]] = []
+    built: list[object] = []
+
+    class _Group:
+        def __init__(
+            self,
+            group: str,
+            family: str,
+            manifest: Mapping[str, Any],
+            run_root: Path,
+            **options: Any,
+        ) -> None:
+            left_behind.append(sorted(entry.name for entry in run_root.glob("**/*")))
+            roots.append(run_root)
+            if len(roots) == 1:
+                run_root.mkdir(parents=True)
+                (run_root / "synthetic-leftover").write_text("left by the failed start\n")
+                raise _early_exit(SCRIPTED_EXIT_PORT, ADDRESS_IN_USE_ERROR_LOG)
+            built.append(self)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(pilot_replay, "FakeEdge", _edge_factory([]))
+    monkeypatch.setattr(pilot_replay, "GroupDaemon", _Group)
+    monkeypatch.setattr(corpus_v3, "load_manifest", lambda directory: MANIFEST)
+    scratch = tmp_path / "replay"
+    groups = pilot_replay.ReplayGroups((FAMILY,), scratch=scratch)
+    daemon: object | None = None
+    failure: e2e.DaemonHealthTimeoutError | None = None
+    try:
+        daemon = groups.daemon_for(_probe_templates()[0])
+    except e2e.DaemonHealthTimeoutError as error:
+        failure = error
+    finally:
+        groups.close()
+    assert failure is None, "the address-in-use exit failed the replay group start"
+    own_roots = roots == [scratch / "group-0", scratch / "group-1"]
+    assert own_roots, f"the replay group start ran in {roots}, not group-0 and then group-1"
+    assert left_behind[1] == [], "the second start's run root holds the failed start's files"
+    assert built and daemon is built[0], "the replay groups did not keep the second start"
+
+
+def test_a_family_group_start_that_loses_its_port_records_in_a_fresh_run_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roots: list[Path] = []
+    databases: list[str] = []
+    recorded: list[str] = []
+    daemon = _RunDaemon(tmp_path / "home", "unused")
+
+    @contextmanager
+    def counted_database() -> Iterator[Any]:
+        databases.append("opened")
+        yield SimpleNamespace(name="gobby_harness_1_0123456789ab", url="", base_url="")
+
+    @contextmanager
+    def scripted_daemon(run: object, *, run_root: Path, **options: Any) -> Iterator[Any]:
+        roots.append(run_root)
+        if len(roots) == 1:
+            log = recorder_v3_isolation.daemon_write_log(run_root)
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(json.dumps(FAILED_START_WRITE) + "\n")
+            raise _early_exit(SCRIPTED_EXIT_PORT, ADDRESS_IN_USE_ERROR_LOG)
+        yield daemon
+
+    @contextmanager
+    def no_audit(home: Path, log: Path) -> Iterator[None]:
+        yield None
+
+    def fake_record(
+        run: object, daemon: object, template: Mapping[str, Any], **options: Any
+    ) -> Any:
+        recorded.append(str(template["name"]))
+        return dict(template)
+
+    monkeypatch.setattr(recorder_v3, "open_run_database", counted_database)
+    monkeypatch.setattr(recorder_v3_isolation, "isolated_recorder_daemon", scripted_daemon)
+    monkeypatch.setattr(recorder_v3_isolation, "observed_writes", no_audit)
+    monkeypatch.setattr(recorder_v3, "record_template", fake_record)
+    monkeypatch.setattr(pilot_replay, "_seed_registry", lambda registry, daemon, run: None)
+    monkeypatch.setattr(pilot_replay, "_recording_head", lambda: HEAD)
+    scratch = tmp_path / "scratch"
+    recording = pilot_replay.record_family(
+        FAMILY,
+        corpus_dir=_write_corpus(tmp_path / "corpus"),
+        scratch=scratch,
+        real_home=tmp_path / "home",
+        edge=_Edge(tmp_path / "edge"),
+    )
+    own_roots = roots == [scratch / f"group-{index}" for index in range(3)]
+    assert own_roots, f"the family recording started its group daemons in {roots}"
+    fresh_runs = len(databases) == 3
+    assert fresh_runs, f"the family recording opened {len(databases)} run databases, not 3"
+    assert recorded == [FIRST, SECOND], f"the family recording recorded {recorded}"
+    kept = FAILED_START_WRITE in recording.daemon_writes
+    assert kept, "the failed start's daemon writes are missing from the recording's audit"
+
+
+@dataclass
+class _PortLog:
+    """The port pairs the picker returned and the pairs each daemon start was given, in order."""
+
+    picks: list[tuple[int, int]] = field(default_factory=list)
+    launches: list[tuple[int, int]] = field(default_factory=list)
+
+
+def _launch_below_the_pick(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _PortLog:
+    """Run the isolated daemon's own start with every step below the port pick replaced.
+
+    The picker in place is wrapped, not replaced, so each pick it makes is recorded. The first
+    daemon start exits on an address-in-use bind of the ports it was given; later starts serve.
+    """
+    log = _PortLog()
+    pick = recorder_daemon_v3._free_port_pair
+
+    def recorded_pick() -> tuple[int, int]:
+        pair = pick()
+        log.picks.append(pair)
+        return pair
+
+    @contextmanager
+    def scripted_launch(root: Path, ports: tuple[Path, int, int], **options: Any) -> Iterator[Any]:
+        _config, http_port, ws_port = ports
+        log.launches.append((http_port, ws_port))
+        if len(log.launches) == 1:
+            raise _early_exit(http_port, ADDRESS_IN_USE_ERROR_LOG)
+        yield SimpleNamespace(http_url=f"http://127.0.0.1:{http_port}", ws_port=ws_port, pid=0)
+
+    class _UnusedDatabase:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        def close(self) -> None:
+            return None
+
+    def socket_dir() -> Path:
+        directory = tmp_path / f"sockets-{len(log.picks)}"
+        directory.mkdir(parents=True)
+        return directory
+
+    def nothing(*args: Any, **options: Any) -> None:
+        return None
+
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    monkeypatch.setattr(recorder_daemon_v3, "_free_port_pair", recorded_pick)
+    monkeypatch.setattr(recorder_daemon_v3, "start_isolated_daemon", scripted_launch)
+    monkeypatch.setattr(recorder_daemon_v3, "worktree_override_accepted", lambda base_url: True)
+    monkeypatch.setattr(recorder_daemon_v3, "PostgresHubDatabase", _UnusedDatabase)
+    monkeypatch.setattr(recorder_daemon_v3, "hash_password", lambda password: "synthetic-hash")
+    for step in (
+        "prebuild_native_bin",
+        "_apply_schema",
+        "_seed_rows",
+        "seed_runtime_config",
+        "ensure_local_api_key",
+        "read_managed_signing_key",
+        "apply_family_startup",
+    ):
+        monkeypatch.setattr(recorder_daemon_v3, step, nothing)
+    monkeypatch.setattr(recorder_daemon_v3, "provider_edge_variables", lambda edge: {})
+    monkeypatch.setattr(recorder_daemon_v3, "isolated_daemon_env", lambda home, **options: {})
+    monkeypatch.setattr(recorder_daemon_v3, "daemon_variables", lambda startup: {})
+    monkeypatch.setattr("tests.e2e.conftest.create_host_socket_dir", socket_dir)
+    monkeypatch.setattr("tests.e2e.conftest.build_e2e_project", nothing)
+    monkeypatch.setattr("tests.contracts.pilot_teardown.stop_run_hosts", nothing)
+    return log
+
+
+def _assert_the_second_start_got_a_fresh_pair(log: _PortLog) -> None:
+    started_twice = len(log.launches) == 2
+    assert started_twice, f"the daemon was started on {log.launches}, not twice"
+    picked_again = len(log.picks) == 2
+    assert picked_again, f"the picker returned {log.picks} for two starts, not two pairs"
+    fresh = log.launches == log.picks and log.picks[1] != log.picks[0]
+    assert fresh, (
+        f"the retried start was given {log.launches[1]} after the start on "
+        f"{log.launches[0]}, not the pair picked after it from {log.picks}"
+    )
+
+
+@contextmanager
+def _synthetic_run(**_: Any) -> Iterator[Any]:
+    yield SimpleNamespace(
+        name="gobby_harness_1_0123456789ab",
+        url="postgresql://synthetic/run",
+        base_url="postgresql://synthetic",
+    )
+
+
+def test_an_own_run_start_that_loses_its_port_starts_again_on_a_freshly_picked_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _launch_below_the_pick(monkeypatch, tmp_path)
+    monkeypatch.setattr(recorder_v3, "open_run_database", _synthetic_run)
+    # The scripted start never routes through the edge, so a counting stand-in serves.
+    edge: Any = _Edge(tmp_path / "edge")
+    with recorder_daemon_v3.own_run_daemon(edge=edge) as (_run, daemon):
+        served_port = daemon.ws_port
+    _assert_the_second_start_got_a_fresh_pair(log)
+    assert served_port == log.launches[1][1], "the own-run start did not yield the second start"
+
+
+def test_a_replay_group_start_that_loses_its_port_starts_again_on_a_freshly_picked_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _launch_below_the_pick(monkeypatch, tmp_path)
+    monkeypatch.setattr(recorder_v3, "open_run_database", _synthetic_run)
+    monkeypatch.setattr(pilot_replay, "FakeEdge", _edge_factory([]))
+    monkeypatch.setattr(pilot_replay, "_seed_registry", lambda registry, daemon, run: None)
+    monkeypatch.setattr(corpus_v3, "load_manifest", lambda directory: MANIFEST)
+    groups = pilot_replay.ReplayGroups((FAMILY,), scratch=tmp_path / "replay")
+    try:
+        daemon = groups.daemon_for(_probe_templates()[0])
+        served_port = daemon.daemon.ws_port if isinstance(daemon, pilot_replay.GroupDaemon) else 0
+    finally:
+        groups.close()
+    _assert_the_second_start_got_a_fresh_pair(log)
+    assert served_port == log.launches[1][1], "the replay group did not keep the second start"
+
+
 # A missing provider edge is refused before anything starts.
 
 EDGE_OMISSIONS = pytest.mark.parametrize(
@@ -1181,15 +1722,17 @@ def test_own_run_recording_takes_no_default_provider_edge() -> None:
     assert required, "a recording in its own run still defaults its provider edge"
 
 
-def test_own_run_recording_with_no_provider_edge_reaches_no_launcher(
+def test_own_run_recording_without_a_provider_edge_opens_no_run_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    databases: list[str] = []
     started: list[str] = []
     recorded: list[str] = []
     _counted_launcher(monkeypatch, started)
 
     @contextmanager
-    def fake_database() -> Iterator[Any]:
+    def counted_database() -> Iterator[Any]:
+        databases.append("opened")
         yield SimpleNamespace(name="gobby_harness_1_0123456789ab", url="", base_url="")
 
     def fake_record(
@@ -1198,7 +1741,7 @@ def test_own_run_recording_with_no_provider_edge_reaches_no_launcher(
         recorded.append(str(template["name"]))
         return dict(template)
 
-    monkeypatch.setattr(recorder_v3, "open_run_database", fake_database)
+    monkeypatch.setattr(recorder_v3, "open_run_database", counted_database)
     monkeypatch.setattr(recorder_v3, "record_template", fake_record)
     refusal: str | None = None
     try:
@@ -1208,8 +1751,11 @@ def test_own_run_recording_with_no_provider_edge_reaches_no_launcher(
     except Exception as error:
         refusal = _edge_refusal(error)
     assert refusal is not None, "a recording in its own run without a provider edge is not refused"
-    nothing = started == [] and recorded == []
-    assert nothing, "a refused recording in its own run started a daemon or recorded its case"
+    nothing = databases == [] and started == [] and recorded == []
+    assert nothing, (
+        "a refused recording in its own run opened a run database, started a daemon or recorded"
+        f" its case: databases={databases} started={started} recorded={recorded}"
+    )
 
 
 def _resolved_isolated_daemon_config(database: PostgresHubDatabase, tmp_path: Path) -> DaemonConfig:
