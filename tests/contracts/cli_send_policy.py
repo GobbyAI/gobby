@@ -5,8 +5,9 @@ case's argv (``@root:home@`` and ``@root:cwd@`` to the family sandbox's home and
 ``@run:database_url@`` to the run's own database URL), then refuses the case unless:
 
 - the invocation gives only the keys a cli invocation has (``argv``, ``stdin``, ``timeout_s``,
-  ``sandbox``, ``cwd``, ``archive`` and ``plan``), so a misspelled mode key never falls back to
-  the default mode;
+  ``sandbox``, ``cwd``, ``archive``, ``plan`` and ``reset_service_start``), so a misspelled mode
+  key never falls back to the default mode;
+- its ``reset_service_start``, when given, is a boolean;
 - its ``cwd``, when it gives one, names a fixture cli_cwd_fixtures.json lists;
 - its ``archive``, when it gives one, beside the ``archive`` cwd only, names an archive variant
   that file lists, and its ``plan``, beside the ``plan`` cwd only, names a plan variant it lists;

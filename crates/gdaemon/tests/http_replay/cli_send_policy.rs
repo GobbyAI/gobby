@@ -5,8 +5,9 @@
 //! the same rules in the same order, so a replay runs exactly the argv recording ran, and refuses
 //! what recording refuses:
 //!
-//! - the invocation gives only `argv`, `stdin`, `timeout_s`, `sandbox`, `cwd`, `archive` and
-//!   `plan`, a `cwd` that names a fixture `tests/contracts/cli_cwd_fixtures.json` lists, an
+//! - the invocation gives only `argv`, `stdin`, `timeout_s`, `sandbox`, `cwd`, `archive`,
+//!   `plan` and `reset_service_start`, a boolean `reset_service_start`, a `cwd` that names a
+//!   fixture `tests/contracts/cli_cwd_fixtures.json` lists, an
 //!   `archive` (beside the `archive` cwd only) that names an archive variant that file lists, a
 //!   `plan` (beside the `plan` cwd only) that names a plan variant that file lists, and a
 //!   `sandbox` mode that is a name the policy defines and, when the policy lists the case's ledger row, one that
