@@ -457,3 +457,43 @@ async fn a_new_generation_flag_is_unset_after_the_old_one_stopped() {
     );
     assert_eq!(new.ops.generation(), GENERATION + 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn fenced_invoke_lend_writes_at_most_its_admitted_frame() {
+    // One flag fences both the exchange task and the op client, as an attached generation's.
+    let worker = FakeWorker::answering([
+        Answer::Held(json!("admitted")),
+        Answer::Reply(json!("late")),
+    ]);
+    let (retire, _retires) = mpsc::unbounded_channel();
+    let session = WorkerSession::new(GENERATION).expect("the generation is nonzero");
+    let fence = StopFlag::new();
+    let (driver, client) =
+        ExchangeDriver::spawn_fenced(worker.clone(), session, retire.clone(), fence.clone());
+    let ops = WorkerOpClient::new(client, driver.generation(), fence.clone(), retire);
+    let admitted = spawn_invoke(&ops, "probe.admitted", FAR);
+    assert!(
+        turns_until(|| worker.ops().len() == 1).await,
+        "the admitted lend wrote its frame"
+    );
+    let queued = spawn_invoke(&ops, "probe.queued", FAR);
+    settle().await;
+    fence.set();
+    worker.release();
+    assert_eq!(
+        admitted.await.expect("the admitted caller finishes"),
+        Ok(json!("admitted")),
+        "the lend admitted before the fence completes its one frame"
+    );
+    assert_eq!(
+        queued.await.expect("the queued caller finishes"),
+        Err(OpError::Channel),
+        "the lend dispatched after the fence is refused"
+    );
+    settle().await;
+    assert_eq!(
+        worker.ops(),
+        vec!["probe.admitted"],
+        "the admitted lend wrote exactly one frame and the fenced one wrote none"
+    );
+}

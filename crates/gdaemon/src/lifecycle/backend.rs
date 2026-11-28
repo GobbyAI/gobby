@@ -3,7 +3,10 @@
 use super::{
     pid_file::PidFileClaim,
     shutdown_intent::{ExitReadHold, Intent, IntentMarker},
-    stop::budget,
+    stop::{
+        budget,
+        control::{StopControl, StopRequests},
+    },
     worker_handshake::{GenerationSource, RUNNER_DEFAULT, RunnerMode},
 };
 use crate::family_start::{Disposition, disposition};
@@ -33,6 +36,7 @@ mod handshake;
 mod monitor;
 mod periodic;
 mod spawn;
+mod stop;
 
 pub(crate) use child::BackendChild;
 use child::lock_reporting;
@@ -52,6 +56,7 @@ use tokio::process::Command;
 
 pub use gobby_core::family::BackendStatus;
 pub use monitor::{HEARTBEAT_LOCK_LIMIT, LeaseScoped};
+pub use stop::MarkerPublish;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupervisorExit {
@@ -153,6 +158,10 @@ pub struct BackendSupervisor {
     recovery: Option<Arc<RecoveryDriver>>,
     /// The lease's periodic and exchange drivers and the current-client watch.
     lease_work: periodic::LeaseWork,
+    /// The one stop reservation the admin rows and the signals share.
+    stop: StopControl,
+    /// The committed stops, received by the supervise loop alone.
+    stop_requests: tokio::sync::Mutex<StopRequests>,
 }
 
 impl BackendSupervisor {
@@ -177,6 +186,7 @@ impl BackendSupervisor {
     ) -> Self {
         let (state, _) = watch::channel(BackendStatus::Standby);
         let (wait, _) = watch::channel(None);
+        let (stop, stop_requests) = StopControl::new();
         Self {
             lease,
             loss: None,
@@ -191,6 +201,8 @@ impl BackendSupervisor {
             gate: None,
             recovery: None,
             lease_work: periodic::LeaseWork::new(),
+            stop,
+            stop_requests: tokio::sync::Mutex::new(stop_requests),
         }
     }
 
@@ -205,6 +217,11 @@ impl BackendSupervisor {
     pub fn with_recovery(mut self, driver: Arc<RecoveryDriver>) -> Self {
         self.recovery = Some(driver);
         self
+    }
+
+    /// The stop control the admin rows and the signal path reserve and commit stops through.
+    pub fn stop_control(&self) -> StopControl {
+        self.stop.clone()
     }
 
     /// The runner mode the worker handshake runs for.
@@ -437,6 +454,8 @@ impl BackendSupervisor {
             IntentMarker::new(&self.config.home).with_hold(self.exit_read_hold.clone());
         let mut retires = (self.lease_work.retires.try_lock())
             .context("another supervise loop holds the Retire channel")?;
+        let mut requests = (self.stop_requests.try_lock())
+            .context("another supervise loop holds the stop requests")?;
         let mut crashes = 0u32;
         loop {
             tokio::select! { biased;
@@ -549,6 +568,10 @@ impl BackendSupervisor {
             let mut announced: Option<(Intent, Instant)> = None;
             let (status, reaped): (ExitStatus, bool) = loop {
                 tokio::select! { biased;
+                    // A committed stop runs its driver to the end inside this arm (Rust mode).
+                    Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
+                        return self.stop_worker(stop, &mut backend, &mut markers, pulse).await;
+                    }
                     _ = shutdown_signal(shutdown) => {
                         return self.drain_for_shutdown(&mut backend, &mut markers, pulse).await;
                     }

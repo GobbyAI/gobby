@@ -206,6 +206,12 @@ impl MarkerSlot {
     pub fn state(&self) -> SlotState {
         *self.lock()
     }
+
+    /// Holds the publish lock, as a writer inside its renames does, until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.lock()
+    }
 }
 
 impl Default for MarkerSlot {

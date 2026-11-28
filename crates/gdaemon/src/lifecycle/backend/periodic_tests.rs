@@ -1642,3 +1642,7 @@ async fn the_worker_ops_handle_follows_each_generation_with_a_fresh_stop_flag() 
         "after the lease work ends the handle serves nothing"
     );
 }
+
+// The stop driver's tests run the same fixture worker with its SIGTERM handler added.
+#[path = "stop_tests/mod.rs"]
+mod stop_tests;

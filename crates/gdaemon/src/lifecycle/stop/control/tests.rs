@@ -351,3 +351,34 @@ fn next_stop_against_finish_generation_is_fully_committed() {
         }
     }
 }
+
+#[test]
+fn hand_off_and_finish_generation_serialize() {
+    // A held reservation's commit races a finish_generation. Either the commit lands first and
+    // the finish clears it (nothing queued, exit_intent None), or the finish lands first and the
+    // commit stands (queued, exit_intent Some). Never one without the other.
+    for round in 0..500 {
+        let (control, mut requests) = StopControl::new();
+        let reservation = reserve(&control);
+        let start = Arc::new(Barrier::new(2));
+        let commit = {
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                reservation.hand_off(restart()).is_ok()
+            })
+        };
+        start.wait();
+        requests.finish_generation();
+        assert!(
+            commit.join().expect("the committing thread finishes"),
+            "round {round}: the commit reaches the live receiver"
+        );
+        let queued = requests.try_recv().is_some();
+        let published = control.exit_intent().borrow().is_some();
+        assert_eq!(
+            queued, published,
+            "round {round}: a queued stop and a published exit_intent go together"
+        );
+    }
+}
