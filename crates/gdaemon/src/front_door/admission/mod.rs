@@ -36,7 +36,7 @@ use browser::class_b_candidate;
 use cookie::{bearer_token, class_a_candidate, verify_cookie};
 use grant_route::match_grant_route;
 use local::{
-    BreakGlassRequest, break_glass_admits, presents_session_selector,
+    BreakGlassRequest, break_glass_admits, presents_machine_bearer, presents_session_selector,
     session_requires_bound_credential,
 };
 
@@ -190,9 +190,15 @@ async fn credential(
     }
     let key = request.extensions.get::<ResolvedKey>();
     let break_glass = presents_break_glass(state, request);
-    // Neither a key nor break-glass names a session, so a session selector beside either
-    // is refused before any other credential is read.
-    if (key.is_some() || break_glass) && presents_session_selector(request.headers) {
+    // Neither a key, break-glass nor the machine key presented as a bearer that
+    // authentication did not resolve names a session, so a session selector beside any of
+    // them is refused before any other credential is read. The bootstrap file is read
+    // only when a selector is present and neither of the others decided.
+    if presents_session_selector(request.headers)
+        && (key.is_some()
+            || break_glass
+            || presents_machine_bearer(&state.auth.bootstrap_path, request.headers).await)
+    {
         return Some(Admission::Rejected(session_requires_bound_credential()));
     }
     let legacy = legacy(state, request, key, break_glass).await;

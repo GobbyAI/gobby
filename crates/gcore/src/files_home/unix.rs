@@ -529,7 +529,10 @@ impl FilesHome {
         let mut directory = self.held.root.try_clone()?;
         for name in rel.components() {
             let name = sys::c_name(name.as_bytes())?;
-            directory = match sys::open_or_create_directory(directory.as_raw_fd(), &name) {
+            let created = sys::open_or_create_directory_with(directory.as_raw_fd(), &name, || {
+                pause!(&self.hooks, BeforeCreate);
+            });
+            directory = match created {
                 Ok(next) => next,
                 Err(error) => return Err(refuse_component(directory.as_raw_fd(), &name, error)),
             };

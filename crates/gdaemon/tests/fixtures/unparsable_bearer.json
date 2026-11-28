@@ -1,5 +1,5 @@
 {
-  "command": "DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test uv run --no-sync python -I <ws>/tools/capture_unparsable_bearer.py crates/gdaemon/tests/fixtures/unparsable_bearer.json",
+  "command": "DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test uv run --no-sync python -I scripts/port/capture_unparsable_bearer.py crates/gdaemon/tests/fixtures/unparsable_bearer.json",
   "rows": [
     {
       "authorization": "Bearer not-a-token",
@@ -32,6 +32,16 @@
       "status": 401
     },
     {
+      "authorization": "Bearer not-a-token",
+      "body": "{\"error\":\"Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.\",\"code\":\"invalid_token\"}",
+      "content_type": "application/json",
+      "method": "POST",
+      "path": "/mcp",
+      "reached": false,
+      "role": "mcp",
+      "status": 401
+    },
+    {
       "authorization": "Bearer",
       "body": "{\"reached\":true}",
       "content_type": "application/json",
@@ -62,6 +72,16 @@
       "status": 401
     },
     {
+      "authorization": "Bearer",
+      "body": "{\"error\":\"Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.\",\"code\":\"missing_auth\"}",
+      "content_type": "application/json",
+      "method": "POST",
+      "path": "/mcp",
+      "reached": false,
+      "role": "mcp",
+      "status": 401
+    },
+    {
       "authorization": "Bearer not a token",
       "body": "{\"reached\":true}",
       "content_type": "application/json",
@@ -89,6 +109,16 @@
       "path": "/api/mcp/bridge/tool-timeouts",
       "reached": false,
       "role": "native",
+      "status": 401
+    },
+    {
+      "authorization": "Bearer not a token",
+      "body": "{\"error\":\"Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.\",\"code\":\"invalid_token\"}",
+      "content_type": "application/json",
+      "method": "POST",
+      "path": "/mcp",
+      "reached": false,
+      "role": "mcp",
       "status": 401
     },
     {
@@ -122,6 +152,16 @@
       "status": 401
     },
     {
+      "authorization": "Bearer caf\u00e9",
+      "body": "{\"error\":\"Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.\",\"code\":\"invalid_token\"}",
+      "content_type": "application/json",
+      "method": "POST",
+      "path": "/mcp",
+      "reached": false,
+      "role": "mcp",
+      "status": 401
+    },
+    {
       "authorization": "Bearer\u00a0not-a-token",
       "body": "{\"reached\":true}",
       "content_type": "application/json",
@@ -149,6 +189,16 @@
       "path": "/api/mcp/bridge/tool-timeouts",
       "reached": false,
       "role": "native",
+      "status": 401
+    },
+    {
+      "authorization": "Bearer\u00a0not-a-token",
+      "body": "{\"error\":\"Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.\",\"code\":\"invalid_token\"}",
+      "content_type": "application/json",
+      "method": "POST",
+      "path": "/mcp",
+      "reached": false,
+      "role": "mcp",
       "status": 401
     },
     {
@@ -182,6 +232,16 @@
       "status": 401
     },
     {
+      "authorization": "Bearer\tnot-a-token",
+      "body": "{\"error\":\"Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.\",\"code\":\"invalid_token\"}",
+      "content_type": "application/json",
+      "method": "POST",
+      "path": "/mcp",
+      "reached": false,
+      "role": "mcp",
+      "status": 401
+    },
+    {
       "authorization": "Bearer gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hQ",
       "body": "{\"reached\":true}",
       "content_type": "application/json",
@@ -209,6 +269,16 @@
       "path": "/api/mcp/bridge/tool-timeouts",
       "reached": false,
       "role": "native",
+      "status": 401
+    },
+    {
+      "authorization": "Bearer gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hQ",
+      "body": "{\"error\":\"Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.\",\"code\":\"invalid_token\"}",
+      "content_type": "application/json",
+      "method": "POST",
+      "path": "/mcp",
+      "reached": false,
+      "role": "mcp",
       "status": 401
     },
     {

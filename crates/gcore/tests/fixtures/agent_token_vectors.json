@@ -1008,6 +1008,25 @@
   },
   {
    "classify": {
+    "claims": {
+     "agent_run_id": "run-0001",
+     "exp": 1800003600,
+     "iat": 1800000000,
+     "kind": "agent_run",
+     "machine_id": "machine-0001",
+     "managed_execution_id": null,
+     "project_id": "proj-0001",
+     "session_id": "sess-\u007f-0001"
+    }
+   },
+   "key": "signing",
+   "name": "payload_escaped_del_session_id",
+   "now": 1800000010,
+   "token": "gobby-agent-v1.eyJhZ2VudF9ydW5faWQiOiJydW4tMDAwMSIsImV4cCI6MTgwMDAwMzYwMCwiaWF0IjoxODAwMDAwMDAwLCJraW5kIjoiYWdlbnRfcnVuIiwibWFjaGluZV9pZCI6Im1hY2hpbmUtMDAwMSIsInByb2plY3RfaWQiOiJwcm9qLTAwMDEiLCJzZXNzaW9uX2lkIjoic2Vzcy1cdTAwN2YtMDAwMSJ9.0nbwvp3ToYL5j3xY1BSb2FQVznQE-9xyU05PvMH0q3E",
+   "verify_expired": null
+  },
+  {
+   "classify": {
     "refusal": "capability_invalid"
    },
    "key": "signing",
@@ -1344,7 +1363,7 @@
  "generated_by": {
   "command": "uv run --no-sync python -I <ws>/tools/mint_agent_token_vectors.py crates/gcore/tests/fixtures/agent_token_vectors.json",
   "script": "mint_agent_token_vectors.py",
-  "sha256": "a939285430793034d0af4180a66b2174a0480e1d221bffb3af85a34b80ee1767"
+  "sha256": "cc4e74f755bb5e71936595e14e67021d408e75df6390fc1564e4740e1907f3cd"
  },
  "other_key_hex": "65666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081828384",
  "signing_key_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",

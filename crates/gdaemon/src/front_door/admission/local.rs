@@ -8,19 +8,25 @@
 //! on the socket, never a forwarding header.
 //!
 //! A request that carries any of the four session selector headers beside a resolved API
-//! key (the machine key included) or break-glass is refused with 403
-//! `session_requires_bound_credential`, because neither credential names a session.
+//! key (the machine key included), break-glass, or a bearer token that is exactly the
+//! machine key is refused with 403 `session_requires_bound_credential`, because none of
+//! them names a session.
 
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode};
 use gobby_core::admission::Refusal;
+use gobby_core::bootstrap::parse_hub_database_bootstrap;
 use gobby_core::session_credential::SESSION_SELECTOR_HEADERS;
 
 use super::browser::constant_time_eq;
-use super::cookie::{latin1, py_strip};
+use super::cookie::{bearer_token, latin1, py_strip};
+
+/// The deadline on reading the bootstrap file for the machine key.
+const MACHINE_KEY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The credential file's name in the Gobby home (`utils/break_glass.py`).
 const BREAK_GLASS_FILENAME: &str = "break_glass";
@@ -105,6 +111,34 @@ pub fn presents_session_selector(headers: &HeaderMap) -> bool {
     SESSION_SELECTOR_HEADERS
         .iter()
         .any(|name| headers.contains_key(*name))
+}
+
+/// Whether the bearer token, split as Python's `authorization.split(maxsplit=1)` splits
+/// it, is exactly the machine key: the `api_key` of the bootstrap file at `bootstrap`,
+/// read again for every request, as Python's `read_local_api_token` reads it fresh. A file
+/// that cannot be read or parsed, or that holds no key, matches no bearer. The file is
+/// parsed with gcore's bootstrap parser, which validates the whole mapping where Python
+/// reads only `api_key`, so a file gcore refuses fails closed here.
+pub async fn presents_machine_bearer(bootstrap: &Path, headers: &HeaderMap) -> bool {
+    let Some(Some(token)) = bearer_token(headers) else {
+        return false;
+    };
+    let Some(machine_key) = read_machine_key(bootstrap).await else {
+        return false;
+    };
+    constant_time_eq(token.as_bytes(), machine_key.as_bytes())
+}
+
+/// The stripped, nonempty `api_key` of the bootstrap file, or `None` on any failure.
+async fn read_machine_key(bootstrap: &Path) -> Option<String> {
+    let contents = tokio::time::timeout(
+        MACHINE_KEY_READ_TIMEOUT,
+        tokio::fs::read_to_string(bootstrap),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    parse_hub_database_bootstrap(&contents).ok()??.api_key
 }
 
 /// The refusal for a session selector beside a credential that names no session.

@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_sessions_x_variables_get_session_ended",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/variables/get",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/f3c7262d-24ef-52bd-a7e2-f271bea0b328/variables/get",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic_var"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "run_inactive"
+    }
+  },
+  "mask": []
+}

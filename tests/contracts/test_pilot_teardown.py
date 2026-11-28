@@ -184,6 +184,7 @@ def test_isolated_daemon_is_stopped_by_the_harness_teardown(
     monkeypatch.setattr(e2e, "wait_for_daemon_health", lambda *_a, **_k: None)
     monkeypatch.setattr(e2e, "probe_daemon_websocket", lambda *_a, **_k: None)
     monkeypatch.setattr(recorder_v3_isolation, "await_startup_notice", lambda *_a, **_k: None)
+    monkeypatch.setattr(recorder_v3_isolation, "await_restart_recovery", lambda *_a, **_k: None)
     monkeypatch.setattr(pilot_teardown, "stop_daemon_tree", spy("harness"))
     monkeypatch.setattr(e2e, "terminate_process_tree", spy("shared"))
     project = tmp_path / "project"
@@ -259,6 +260,68 @@ def test_a_denied_signal_falls_through_to_the_group_kill(
         escaped = False
     assert not escaped, "a denied signal escaped the stop"
     assert killed == [(UNREAL_PID, signal.SIGKILL)], "the denied root's group was not killed"
+
+
+class _UnkillableRoot:
+    """A synthetic root that takes every signal and kill and still runs."""
+
+    def __init__(self, *, enumerable: bool) -> None:
+        self.pid = UNREAL_PID
+        self.enumerable = enumerable
+
+    def children(self, recursive: bool = False) -> list[psutil.Process]:
+        if not self.enumerable:
+            raise psutil.AccessDenied(self.pid)
+        return []
+
+    def send_signal(self, sig: int) -> None:
+        return None
+
+    def kill(self) -> None:
+        return None
+
+    def wait(self, timeout: float | None = None) -> None:
+        raise psutil.TimeoutExpired(timeout or 0.0, self.pid)
+
+    def is_running(self) -> bool:
+        return True
+
+    def status(self) -> str:
+        return str(psutil.STATUS_RUNNING)
+
+
+@pytest.mark.parametrize("enumerable", [True, False], ids=["listed_children", "hidden_children"])
+def test_a_process_that_survives_the_kill_fails_the_stop(
+    monkeypatch: pytest.MonkeyPatch, enumerable: bool
+) -> None:
+    root = _UnkillableRoot(enumerable=enumerable)
+    killed: list[tuple[int, int]] = []
+
+    def process(_pid: int) -> _UnkillableRoot:
+        return root
+
+    def killpg(pgid: int, sig: int) -> None:
+        killed.append((pgid, sig))
+
+    def wait_procs(
+        procs: list[object], timeout: float | None = None
+    ) -> tuple[list[object], list[object]]:
+        return [], list(procs)
+
+    monkeypatch.setattr(psutil, "Process", process)
+    monkeypatch.setattr(psutil, "wait_procs", wait_procs)
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(pilot_teardown, "KILL_SETTLE_SECONDS", 0.1)
+    raised: RuntimeError | None = None
+    try:
+        pilot_teardown.stop_daemon_tree(UNREAL_PID, timeout=0.1)
+    except RuntimeError as error:
+        raised = error
+    assert raised is not None, "the stop returned although a process of the tree survived the kill"
+    assert str(UNREAL_PID) in str(raised), f"the survivor is not named: {raised}"
+    assert "survived the kill" in str(raised), f"the stop raised another error: {raised}"
+    expected_group_kills = [] if enumerable else [(UNREAL_PID, signal.SIGKILL)]
+    assert killed == expected_group_kills, f"the stop sent group kills {killed}"
 
 
 class _FakeClock:

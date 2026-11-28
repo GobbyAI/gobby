@@ -728,6 +728,76 @@ fn a_symlinked_directory_component_is_refused_for_reads_writes_and_ensure_dir() 
     );
 }
 
+/// `ensure_dir` with `plant` run on the first missing component after its open found no entry
+/// and before its `mkdirat`, as a concurrent caller would.
+fn ensure_dir_raced(
+    root: &Path,
+    raw: &str,
+    plant: impl FnOnce() + Send + 'static,
+) -> Result<(), FilesHomeError> {
+    let mut plant = Some(plant);
+    let hook = once_at(Point::BeforeCreate, move || {
+        if let Some(plant) = plant.take() {
+            plant();
+        }
+        Action::Proceed
+    });
+    FilesHome::hold_hooked(root, hook).and_then(|home| home.ensure_dir(&rel(raw)))
+}
+
+/// A directory another caller creates between `ensure_dir`'s failed open and its `mkdirat` is
+/// opened and the walk continues below it, while a symlink or a regular file planted in that
+/// window is still refused by the reopen and nothing is created through the symlink.
+#[test]
+fn ensure_dir_opens_a_directory_a_concurrent_caller_created_and_refuses_a_planted_link_or_file() {
+    let (_temp, base) = scratch();
+    let root = private_root(&base);
+    let outside = dir_with_mode(&base.join("outside"), 0o700);
+
+    let raced_dir = root.join("raced");
+    let made = ensure_dir_raced(&root, "raced/deeper", move || {
+        fs::create_dir(&raced_dir)
+            .unwrap_or_else(|error| panic!("plant {}: {error}", raced_dir.display()));
+    });
+    let link = root.join("linked");
+    let link_target = outside.clone();
+    let linked = ensure_dir_raced(&root, "linked/deeper", move || {
+        let _ = std::os::unix::fs::symlink(&link_target, &link);
+    });
+    let file = root.join("filed");
+    let filed = ensure_dir_raced(&root, "filed/deeper", move || {
+        let _ = fs::write(&file, OLD_BYTES);
+    });
+    let outcomes = (made, linked, filed);
+
+    assert!(
+        matches!(
+            &outcomes,
+            (
+                Ok(()),
+                Err(FilesHomeError::Symlink),
+                Err(FilesHomeError::Io(error))
+            ) if error.raw_os_error() == Some(libc::ENOTDIR)
+        ),
+        "the raced directory is opened, the planted symlink is refused and the planted file \
+         is refused as not a directory: {outcomes:?}"
+    );
+    assert_eq!(
+        mode_of(&root.join("raced/deeper")),
+        Some(0o700),
+        "the walk continued below the raced directory"
+    );
+    assert!(
+        names(&outside).is_empty(),
+        "nothing is created through the planted symlink"
+    );
+    assert_eq!(
+        bytes_at(&root.join("filed")),
+        Some(OLD_BYTES.to_vec()),
+        "the planted file is left as it was"
+    );
+}
+
 /// A FIFO, a socket and a directory are refused as not regular, and the FIFO open never blocks.
 #[test]
 fn a_fifo_socket_or_directory_is_refused_without_blocking() {

@@ -549,8 +549,13 @@ def _seed_e2e_runtime_state(
     project_dir: Path,
     *,
     terminal_host_socket_dir: Path | None = None,
+    extra_values: Mapping[str, object] | None = None,
 ) -> None:
-    """Seed installed detection manifests, runtime config and the synthetic E2E project."""
+    """Seed installed detection manifests, runtime config and the synthetic E2E project.
+
+    ``extra_values`` are further config rows written in the same patch, so the configuration
+    revision the daemon starts at does not change.
+    """
     from gobby.agents.detection.registry import sync_bundled_detection_manifests
     from gobby.storage.config_mutations import ConfigMutations, ConfigPatch
 
@@ -574,6 +579,7 @@ def _seed_e2e_runtime_state(
     }
     if terminal_host_socket_dir is not None:
         values["terminal_host.socket_dir"] = str(terminal_host_socket_dir)
+    values.update(extra_values or {})
     mutations.patch_internal(
         expected_revision=mutations.repository.current_revision(),
         patch=ConfigPatch(values=values),

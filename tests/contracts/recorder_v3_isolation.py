@@ -21,14 +21,16 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from psycopg import sql
 
 from tests.contracts import pilot_teardown
+from tests.contracts.pilot_lifeline import daemon_lifeline
 from tests.fixtures.build_timeout import outside_test_timeout
 
 if TYPE_CHECKING:
@@ -57,17 +59,39 @@ ROLE_PATTERN = re.compile(
 # The operator-handshake class: the role class the recorder's own runtime grant mint issues.
 GRANT_MINT_ROLE_CLASS = "gobby_ix_"
 GRANT_CREDENTIAL_KINDS = frozenset({"grant", "grant_for"})
+# The agent-run handshake class: a grant_for credential mints through its principal's handshake.
+AGENT_RUN_HANDSHAKE_ROLE_CLASS = "gobby_agent_"
+PRINCIPAL_GRANT_KIND = "grant_for"
 PROVENANCE_TABLES = ("principal_bindings", "principal_audit_events", "orphan_revocation_retries")
 AUDIT_PATH_MARKER = ": ~/.gobby/"
 # The daemon's startup notice outcomes (sessions/daemon_notices.py); one of them ends startup.
 STARTUP_NOTICE_LOGGED = re.compile(r"Daemon notice (sent|failed|exceeded)|Skipping daemon notice")
 STARTUP_NOTICE_TIMEOUT_SECONDS = 60.0
 STARTUP_NOTICE_POLL_SECONDS = 0.1
+# The bound on the websocket readiness wait that follows the daemon's HTTP health. The probe
+# returns as soon as the socket answers, so a long bound costs nothing when the daemon is ready
+# and keeps a heavily loaded host from failing a start whose socket answers late.
+WEBSOCKET_READY_TIMEOUT_SECONDS = 60.0
 _PATH_END = re.compile(r"[\s:\"',\[\]]")
 
 
 class RemovalRefusedError(ValueError):
     """A removal target does not lie strictly under the run root."""
+
+
+class ProviderEdgeMissingError(RuntimeError):
+    """A recording or a recorder daemon was asked to start without a provider edge."""
+
+
+def require_provider_edge[Edge](edge: Edge | None, what: str) -> Edge:
+    """Refuse ``what`` when it was given no provider edge; no default edge is made up.
+
+    A daemon without an edge would send its outbound HTTPS to the public internet. The given
+    edge is returned, so a caller holds it as present from here on.
+    """
+    if edge is None:
+        raise ProviderEdgeMissingError(f"{what} needs a provider edge and none was given")
+    return edge
 
 
 class RoleProvenanceError(RuntimeError):
@@ -80,6 +104,10 @@ class RoleProvenanceError(RuntimeError):
 
 class NativeBuildError(RuntimeError):
     """The checkout's native members could not be built."""
+
+
+class PathBinReusedError(RuntimeError):
+    """The run's PATH directory already holds an entry this run did not link there."""
 
 
 def real_home() -> Path:
@@ -99,13 +127,28 @@ def launcher_backend_command(config_path: Path) -> list[str]:
 
 
 def _path_bin(run_root: Path) -> Path:
-    """The run's own PATH directory: links to git, printf and this interpreter as python3."""
+    """The run's own PATH directory: links to git, printf and this interpreter as python3.
+
+    An existing directory is reused only when every entry in it is one of these links; anything
+    else was left by another start, and the directory is refused rather than silently shared.
+    """
     directory = run_root / PATH_BIN_NAME
     directory.mkdir(parents=True, exist_ok=True)
     targets = {
         name: shutil.which(name, path=os.pathsep.join(SYSTEM_PATH_DIRS)) for name in PATH_TOOLS
     }
     targets["python3"] = sys.executable
+    foreign = sorted(
+        entry.name
+        for entry in directory.iterdir()
+        if not (
+            targets.get(entry.name)
+            and entry.is_symlink()
+            and os.readlink(entry) == targets[entry.name]
+        )
+    )
+    if foreign:
+        raise PathBinReusedError(f"{directory} already holds {', '.join(foreign)}")
     for name, target in targets.items():
         link = directory / name
         if target and not link.is_symlink():
@@ -295,11 +338,90 @@ def await_startup_notice(
         time.sleep(STARTUP_NOTICE_POLL_SECONDS)
 
 
+# Restart recovery runs as a background task the startup notice does not wait for
+# (runner_lifecycle_subsystems.py init_subsystems); its cron scheduler start closes every
+# pending and running cron_runs row of this machine as interrupted. GET /api/health, the
+# public liveness route (servers/routes/admin/_health.py, router prefix /api), sets
+# restart_recovery_pending in every Python build, and the native front door passes that
+# body through. GET /api/admin/startup-progress is not used: gdaemon answers it natively.
+RESTART_RECOVERY_ROUTE = "/api/health"
+RESTART_RECOVERY_KEY = "restart_recovery_pending"
+RESTART_RECOVERY_TIMEOUT_SECONDS = 120.0
+RESTART_RECOVERY_POLL_SECONDS = 0.1
+
+
+class RestartRecoveryPendingError(RuntimeError):
+    """The daemon still reported restart recovery pending when the readiness deadline passed."""
+
+
+def await_restart_recovery(
+    http_port: int,
+    *,
+    process: subprocess.Popen[bytes] | None = None,
+    timeout: float = RESTART_RECOVERY_TIMEOUT_SECONDS,
+) -> None:
+    """Wait until the daemon's health route reports restart recovery finished.
+
+    Only ``restart_recovery_pending: false`` in a 200 answer counts as finished; an absent key,
+    a non-200 answer or an unreachable daemon keeps the wait going until ``timeout``, which
+    raises ``RestartRecoveryPendingError`` naming the last pending state observed.
+    """
+    url = f"http://127.0.0.1:{http_port}{RESTART_RECOVERY_ROUTE}"
+    deadline = time.monotonic() + timeout
+    state = "unreachable"
+    with httpx.Client(verify=False, trust_env=False) as client:
+        while True:
+            state = _restart_recovery_state(client, url, deadline)
+            if state == "false":
+                return
+            if process is not None and process.poll() is not None:
+                raise RuntimeError(
+                    f"the daemon exited while {RESTART_RECOVERY_KEY} was {state} on {url}"
+                )
+            if time.monotonic() >= deadline:
+                raise RestartRecoveryPendingError(
+                    f"{RESTART_RECOVERY_KEY} was still {state} on {url} after {timeout:.0f}s"
+                )
+            time.sleep(RESTART_RECOVERY_POLL_SECONDS)
+
+
+def _restart_recovery_state(client: httpx.Client, url: str, deadline: float) -> str:
+    """One health probe's recovery state: ``false``, ``true``, ``absent`` or why it had none."""
+    probe_timeout = max(0.05, min(5.0, deadline - time.monotonic()))
+    try:
+        response = client.get(url, timeout=probe_timeout)
+    except httpx.HTTPError as error:
+        return f"unreachable ({type(error).__name__})"
+    if response.status_code != 200:
+        return f"unknown (HTTP {response.status_code})"
+    try:
+        body = response.json()
+    except ValueError:
+        return "unknown (a non-JSON answer)"
+    if not isinstance(body, dict) or RESTART_RECOVERY_KEY not in body:
+        return "absent"
+    value = body[RESTART_RECOVERY_KEY]
+    if value is False:
+        return "false"
+    if value is True:
+        return "true"
+    return f"unknown ({value!r})"
+
+
 @contextmanager
 def start_isolated_daemon(
-    project_dir: Path, config: tuple[Path, int, int], *, env: Mapping[str, str]
+    project_dir: Path,
+    config: tuple[Path, int, int],
+    *,
+    env: Mapping[str, str],
+    host_socket_dir: Path | None = None,
 ) -> Iterator[e2e.DaemonInstance | None]:
-    """Start one daemon with exactly ``env`` and stop its process tree on exit."""
+    """Start one daemon with exactly ``env`` and stop its process tree on exit.
+
+    A watchdog holds the daemon from its spawn until the teardown is done, so the daemon, and
+    the terminal hosts serving ``host_socket_dir``, stop even when this process is killed. A
+    teardown that fails hands the run to the watchdog, whose report goes to the error log.
+    """
     from tests.e2e import conftest as e2e
 
     config_path, http_port, ws_port = config
@@ -309,7 +431,8 @@ def start_isolated_daemon(
     (log_file.parent / "startup-timings.jsonl").touch()
     child = dict(env)
     command = e2e.native_daemon_command(child, launcher_backend_command(config_path))
-    with log_file.open("w") as log_stream, error_log_file.open("w") as error_stream:
+    # The watchdog appends its report to the error log, so the daemon's stream appends too.
+    with log_file.open("w") as log_stream, error_log_file.open("a") as error_stream:
         process = subprocess.Popen(
             command,
             stdout=log_stream,
@@ -318,7 +441,16 @@ def start_isolated_daemon(
             env=child,
             **popen_options(),
         )
+    lifeline = ExitStack()
     try:
+        lifeline.enter_context(
+            daemon_lifeline(
+                process.pid,
+                run_root=project_dir,
+                socket_dir=host_socket_dir,
+                report=error_log_file,
+            )
+        )
         instance = e2e.DaemonInstance(
             process=process,
             pid=process.pid,
@@ -334,14 +466,18 @@ def start_isolated_daemon(
             env=child,
         )
         e2e.wait_for_daemon_health(http_port, log_file=log_file, process=process)
-        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=10.0)
+        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=WEBSOCKET_READY_TIMEOUT_SECONDS)
         if failure is not None:
             raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
         await_startup_notice(log_file, process=process)
+        await_restart_recovery(http_port, process=process)
         yield instance
     finally:
-        if process.poll() is None:
-            pilot_teardown.stop_daemon_tree(process.pid)
+        with lifeline:
+            if process.poll() is None:
+                pilot_teardown.stop_daemon_tree(process.pid)
+            if host_socket_dir is not None:
+                pilot_teardown.stop_run_hosts(host_socket_dir, project_dir)
 
 
 @contextmanager
@@ -357,9 +493,12 @@ def isolated_recorder_daemon(
     """A recorder daemon on ``run`` with its home under ``run_root``, started by the launcher.
 
     ``audit_root`` aims the daemon's write audit; by default it watches the real ``~/.gobby``.
+    ``edge`` is the provider edge the daemon's outbound HTTPS goes through; without one the
+    daemon is refused before it starts.
     """
     from tests.contracts.recorder_daemon_v3 import isolated_daemon
 
+    require_provider_edge(edge, "a recorder daemon")
     with isolated_daemon(
         run.url,
         run.base_url,
@@ -537,11 +676,12 @@ class RoleIssuerError(RuntimeError):
 
 
 def role_issuer_block() -> dict[str, list[str]]:
-    """The send policy's role issuer block: each role class prefix and the cases that issue it."""
-    from tests.contracts.pilot_policy import load_policy
+    """The role issuer block: each role class prefix and the cases that issue it, the union of
+    the send policy's block and every family policy file's block."""
+    from tests.contracts.pilot_policy import load_family_policies, load_policy, role_issuers
 
-    block: dict[str, list[str]] = load_policy()["role_issuers"]
-    return block
+    policy = load_policy()
+    return role_issuers(policy, load_family_policies(policy=policy))
 
 
 def check_role_issuers(
@@ -555,20 +695,26 @@ def check_role_issuers(
 
     ``issuers`` maps a role class prefix to the cases that issue it (the policy's
     ``role_issuers`` block by default). ``case`` is the case as sent: when it or one of its seed
-    steps presents a grant credential, the class its grant mint issues is allowed. A case
-    outside the block may issue only allowed classes; a listed case must issue its listed class
-    and nothing outside the listed and allowed classes. Returns the classes issued. A refusal
-    names the case and the classes, never a role name.
+    steps presents a grant credential, the class its grant mint issues is allowed, and for a
+    grant_for credential also the class its principal's own handshake issues. A case outside
+    the block may issue only allowed classes; a listed case must issue its listed class and
+    nothing outside the listed and allowed classes. Returns the classes issued. A refusal names
+    the case and the classes, never a role name.
     """
     if issuers is None:
         issuers = role_issuer_block()
     listed = {name: prefix for prefix, names in issuers.items() for name in names}
-    prefixes = tuple(dict.fromkeys((*issuers, GRANT_MINT_ROLE_CLASS)))
+    prefixes = tuple(
+        dict.fromkeys((*issuers, GRANT_MINT_ROLE_CLASS, AGENT_RUN_HANDSHAKE_ROLE_CLASS))
+    )
     names = list(issued)
     classes = tuple(
         sorted({next((p for p in prefixes if n.startswith(p)), "unclassified") for n in names})
     )
-    allowed = {GRANT_MINT_ROLE_CLASS} if case is not None and presents_grant(case) else set()
+    kinds = grant_kinds(case) if case is not None else set()
+    allowed = {GRANT_MINT_ROLE_CLASS} if kinds else set()
+    if PRINCIPAL_GRANT_KIND in kinds:
+        allowed.add(AGENT_RUN_HANDSHAKE_ROLE_CLASS)
     expected = listed.get(case_name)
     if expected is None:
         if set(classes) - allowed:
@@ -583,17 +729,20 @@ def check_role_issuers(
     return classes
 
 
-def presents_grant(case: Mapping[str, Any]) -> bool:
-    """Whether ``case`` or one of its http seed steps sends a grant or grant_for credential."""
+def grant_kinds(case: Mapping[str, Any]) -> set[str]:
+    """The grant credential kinds ``case`` and its http seed steps send."""
     credentials = [case.get("credential")]
     for step in case.get("seed", []) or []:
         http = step.get("http") if isinstance(step, Mapping) else None
         if isinstance(http, Mapping):
             credentials.append(http.get("credential"))
-    return any(
-        isinstance(credential, str) and credential.partition(":")[0] in GRANT_CREDENTIAL_KINDS
-        for credential in credentials
-    )
+    kinds = {str(c).partition(":")[0] for c in credentials if isinstance(c, str)}
+    return kinds & GRANT_CREDENTIAL_KINDS
+
+
+def presents_grant(case: Mapping[str, Any]) -> bool:
+    """Whether ``case`` or one of its http seed steps sends a grant or grant_for credential."""
+    return bool(grant_kinds(case))
 
 
 @contextmanager

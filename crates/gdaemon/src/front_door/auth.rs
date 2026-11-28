@@ -129,11 +129,14 @@ impl AuthState {
     /// Resolves the request's API key and stamps the identity and proof headers, after
     /// removing any a client sent.
     ///
-    /// Only a visible-ASCII bearer with a space before a parsable API key is resolved. Any
-    /// other value Python reads as a bearer (an agent token, the scheme alone, a credential
-    /// that does not parse as an API key, one after a tab or other whitespace, or one with a
-    /// byte outside visible ASCII) goes on with no identity and no proof, so Python, or
-    /// native admission, answers it as Python does.
+    /// A value is resolved only when `to_str` accepts it (visible ASCII, spaces and tabs),
+    /// the text before its first space is `bearer` in any case, and the rest, with leading
+    /// and trailing spaces and tabs trimmed, parses as an API key. So a key after more than
+    /// one space, or followed by a trailing tab, is resolved too. Any other value Python
+    /// reads as a bearer (an agent token, the scheme alone, a credential that does not
+    /// parse as an API key, one whose scheme is followed by a tab or another whitespace
+    /// character instead of a space, or one with a byte outside visible ASCII) goes on with
+    /// no identity and no proof, so Python, or native admission, answers it as Python does.
     ///
     /// A class B candidate skips bearer resolution: Python reads the class B cookie before
     /// it looks at Authorization, so only the stamped headers are stripped, and
@@ -151,8 +154,6 @@ impl AuthState {
         let Some(authorization) = headers.get("authorization") else {
             return Ok(());
         };
-        // Python names the bearer scheme by splitting the latin-1 value on any whitespace.
-        let python_bearer = bearer_token(headers).is_some();
         let Some((scheme, bearer)) = authorization
             .to_str()
             .ok()
@@ -160,7 +161,9 @@ impl AuthState {
         else {
             // A value outside visible ASCII, or one with no space: a bearer (the scheme
             // alone, or a token after a tab) is Python's to answer; anything else is refused.
-            return if python_bearer {
+            // Python names the bearer scheme by splitting the latin-1 value on any
+            // whitespace.
+            return if bearer_token(headers).is_some() {
                 Ok(())
             } else {
                 Err(missing_auth())

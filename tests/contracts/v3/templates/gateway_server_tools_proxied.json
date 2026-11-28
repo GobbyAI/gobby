@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "gateway_server_tools_proxied",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "scope:startup-registry"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/{server_name}/tools",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/corpus-stdio/tools",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "mask": []
+}

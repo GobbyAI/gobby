@@ -16,8 +16,11 @@ use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
-use super::corpus_pilot::{check_pilot_keys, is_known_credential, is_seed_step, target_of};
-use super::normalize::parse_unordered;
+use super::corpus_pilot::{
+    check_pilot_keys, check_seed_capture, check_seed_expect, is_known_credential, is_seed_step,
+    target_of,
+};
+use super::normalize::{PATTERN, parse_pattern, parse_unordered};
 
 /// The schema versions the loader accepts: v2 files as they are, and v3 files.
 pub const ACCEPTED_SCHEMAS: [u64; 2] = [2, 3];
@@ -49,6 +52,11 @@ const CHANNELS: [&str; 4] = [
     "provider_edge",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
+/// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
+/// strings the self-replay writes a pattern rule's sample back into.
+const PATTERN_KINDS: [&str; 2] = ["http", "mcp"];
+const PATTERN_PLACEMENT: &str =
+    "a pattern rule belongs on a response string of an http or mcp case";
 const PARITY_VALUES: [&str; 2] = ["proxy", "native"];
 const ORIGIN_VALUES: [&str; 2] = ["python", "gdaemon"];
 
@@ -295,9 +303,18 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         if !steps.iter().all(is_seed_step) {
             return Err(shape(case, "each seed step is one http or sql object"));
         }
+        let mut bound = std::collections::BTreeSet::new();
+        for step in steps {
+            check_seed_expect(step).map_err(|detail| shape(case, detail))?;
+            check_seed_capture(step, &mut bound).map_err(|detail| shape(case, detail))?;
+        }
     }
     if let Some(normalizers) = value.get("normalizers") {
-        check_normalizers(normalizers, case, false, true)?;
+        let pattern_kind = value
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| PATTERN_KINDS.contains(&kind));
+        check_normalizers(normalizers, case, false, true, pattern_kind)?;
         check_pointer_keys(normalizers, case)?;
     }
     for entry in entries(value, case, "db_delta")? {
@@ -340,7 +357,7 @@ fn check_db_delta(case: &str, entry: &Value) -> Result<(), CorpusError> {
         ));
     }
     if let Some(normalizers) = object.get("normalizers") {
-        check_normalizers(normalizers, case, true, false)?;
+        check_normalizers(normalizers, case, true, false, false)?;
     }
     let order = match object.get("order") {
         None => return Err(shape(case, format!("db_delta {table} order is required"))),
@@ -387,26 +404,30 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
         ));
     }
     if let Some(normalizers) = object.and_then(|map| map.get("normalizers")) {
-        check_normalizers(normalizers, case, false, false)?;
+        check_normalizers(normalizers, case, false, false, false)?;
         check_pointer_keys(normalizers, case)?;
     }
     Ok(())
 }
 
 /// A normalizer map (Python `_check_normalizers`): each value names a field normalizer, or is
-/// `{"name", "after"}` where `after` is legal only on a `db_delta` normalizer and only for timestamps.
-/// A case's own map (`allow_unordered`) may also declare a response collection
+/// `{"name", "after"}` where `after` is legal only on a `db_delta` normalizer and only for
+/// timestamps. A case's own map (`allow_unordered`) may also declare a response collection
 /// `{"name": "unordered", "key": <field>}`, which the comparison sorts by that field.
+/// A pattern rule stands only where `allow_pattern` says so: the case-level map of an http or
+/// mcp case, under a pointer that is `/response` or starts with `/response/`, never a `db_delta`
+/// column or a side-effect pointer.
 fn check_normalizers(
     normalizers: &Value,
     case: &str,
     allow_after: bool,
     allow_unordered: bool,
+    allow_pattern: bool,
 ) -> Result<(), CorpusError> {
     let map = normalizers
         .as_object()
         .ok_or_else(|| shape(case, "normalizers must be an object"))?;
-    for spec in map.values() {
+    for (pointer, spec) in map {
         if allow_unordered && let Some(key) = parse_unordered(spec) {
             key.map_err(|_| {
                 shape(
@@ -416,7 +437,10 @@ fn check_normalizers(
             })?;
             continue;
         }
-        let (_, after) = normalizer_spec(spec, case)?;
+        let (name, after) = normalizer_spec(spec, case)?;
+        if name == PATTERN && !(allow_pattern && under_response(pointer).is_some()) {
+            return Err(shape(case, PATTERN_PLACEMENT));
+        }
         if after.is_some() && !allow_after {
             return Err(shape(
                 case,
@@ -427,8 +451,21 @@ fn check_normalizers(
     Ok(())
 }
 
+/// The part of a case-level pointer below the recorded response: `""` for `/response` itself and
+/// `/rest` for `/response/rest`. A pointer that only shares the text prefix (`/responses`) is not
+/// under the response, so it yields `None`.
+pub fn under_response(pointer: &str) -> Option<&str> {
+    pointer
+        .strip_prefix("/response")
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// One normalizer spec: its field normalizer name and its `after` column, if any.
 fn normalizer_spec(spec: &Value, case: &str) -> Result<(String, Option<String>), CorpusError> {
+    if let Some(pattern) = parse_pattern(spec) {
+        pattern.map_err(|error| shape(case, error.to_string()))?;
+        return Ok((PATTERN.to_owned(), None));
+    }
     let (name, after) = match spec {
         Value::String(name) => (name.clone(), None),
         Value::Object(map)
@@ -636,7 +673,12 @@ enum KeyParts<'a> {
     },
 }
 
-/// Parses a ledger key of `kind`: `HTTP <METHOD> <template>`, `MCP <server>:<tool>` or
+/// The ledger's method for a route served under every method: its key admits any request method
+/// (Python `ANY_METHOD`).
+const ANY_METHOD: &str = "*";
+
+/// Parses a ledger key of `kind`: `HTTP <METHOD> <template>` (the method may be `*`),
+/// `MCP <server>:<tool>` or
 /// `MCP HTTP|stdio <server>:<tool>`, `WS message <type>` and `CLI gobby <verb>`. A keyed MCP name
 /// other than `gobby` is refused (Python `_check_ledger_key`).
 fn parse_key<'a>(case: &str, kind: Kind, key: &'a str) -> Result<KeyParts<'a>, CorpusError> {
@@ -653,7 +695,8 @@ fn parse_key<'a>(case: &str, kind: Kind, key: &'a str) -> Result<KeyParts<'a>, C
                 .strip_prefix("HTTP ")
                 .and_then(|rest| rest.split_once(' '))
                 .ok_or_else(&bad)?;
-            let method_ok = !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase());
+            let method_ok = method == ANY_METHOD
+                || (!method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase()));
             if !method_ok || !template.starts_with('/') || !plain(template) {
                 return Err(bad());
             }
@@ -715,7 +758,7 @@ fn check_ledger_key(
             let requested = request
                 .and_then(|request| request["method"].as_str())
                 .unwrap_or_default();
-            if method != requested {
+            if method != ANY_METHOD && method != requested {
                 return Err(shape(
                     case,
                     format!(

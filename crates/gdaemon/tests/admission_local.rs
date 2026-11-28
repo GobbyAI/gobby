@@ -423,13 +423,20 @@ fn door(
     families: &[&'static dyn RouteFamily<FrontDoorState>],
     configure: impl FnOnce(FrontDoorState) -> FrontDoorState,
 ) -> FrontDoor {
+    door_at(backend, bearers, PathBuf::new(), families, configure)
+}
+
+/// `door`, reading the machine key from the bootstrap file at `bootstrap`.
+fn door_at(
+    backend: SocketAddr,
+    bearers: &Bearers,
+    bootstrap: PathBuf,
+    families: &[&'static dyn RouteFamily<FrontDoorState>],
+    configure: impl FnOnce(FrontDoorState) -> FrontDoorState,
+) -> FrontDoor {
     let auth = Arc::new(
-        AuthState::new(
-            "boot-secret".into(),
-            Some(bearers.resolver()),
-            Default::default(),
-        )
-        .expect("auth state"),
+        AuthState::new("boot-secret".into(), Some(bearers.resolver()), bootstrap)
+            .expect("auth state"),
     );
     let state = configure(FrontDoorState::new(backend, BackendState::Down, auth));
     let table = RouteTable::new(families, &BTreeMap::new(), &state);
@@ -692,6 +699,183 @@ async fn every_selector_beside_a_key_the_machine_key_or_break_glass_is_refused_4
     ));
     assert_eq!(observed, expected);
     assert!(take_forwarded(&seen).is_empty(), "every request is claimed");
+}
+
+/// `request`, with `authorization` sent as its exact bytes.
+fn request_with_authorization(
+    path: &str,
+    authorization: &[u8],
+    pairs: &[(&str, &str)],
+) -> Request<Body> {
+    let mut request = request(Method::GET, path, pairs);
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_bytes(authorization).expect("a fixture authorization"),
+    );
+    request
+}
+
+/// A bootstrap file whose contents the test rewrites between requests.
+struct Bootstrap {
+    dir: tempfile::TempDir,
+}
+
+impl Bootstrap {
+    fn new(contents: &str) -> Self {
+        let bootstrap = Self {
+            dir: tempfile::tempdir().expect("a temporary gobby home"),
+        };
+        bootstrap.write(contents);
+        bootstrap
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.path().join("bootstrap.yaml")
+    }
+
+    fn write(&self, contents: &str) {
+        std::fs::write(self.path(), contents).expect("write the bootstrap file");
+    }
+
+    fn remove(&self) {
+        std::fs::remove_file(self.path()).expect("remove the bootstrap file");
+    }
+}
+
+#[tokio::test]
+async fn a_selector_beside_the_machine_key_in_a_bearer_authenticate_does_not_resolve_is_refused_403()
+ {
+    let (backend, seen) = recording_backend().await;
+    let bearers = Bearers::new();
+    let family = Recorder::leak("local_machine_bearer", &["/api/local"], &[ITEM]);
+    let machine = bearers.machine.trim_start_matches("Bearer ").to_owned();
+    let bootstrap = Bootstrap::new(&format!("api_key: {machine}\n"));
+    let door = door_at(backend, &bearers, bootstrap.path(), &[family], |state| {
+        state
+    });
+    let tab = format!("Bearer\t{machine}").into_bytes();
+    let mut no_break_space = b"Bearer\xa0".to_vec();
+    no_break_space.extend_from_slice(machine.as_bytes());
+    let trailing_tab = format!("Bearer\t{machine}\t").into_bytes();
+    let other_key = format!("Bearer\t{}", api_key_format::generate()).into_bytes();
+    let session = [SELECTORS[0]];
+    let run = [SELECTORS[1]];
+    let refusal = json!({"error": SELECTOR_MESSAGE, "code": "session_requires_bound_credential"});
+    let invalid = json!({"error": admission::LOGIN_GUIDANCE, "code": "invalid_token"});
+    type Row<'a> = (&'a str, &'a str, &'a [u8], &'a [(&'a str, &'a str)]);
+    let rows: [Row<'_>; 6] = [
+        ("the machine key after a tab", ITEM, &tab, &session),
+        (
+            "the machine key after a no-break space",
+            ITEM,
+            &no_break_space,
+            &run,
+        ),
+        (
+            "the machine key and a trailing tab is not the machine key",
+            ITEM,
+            &trailing_tab,
+            &session,
+        ),
+        ("another key after a tab", ITEM, &other_key, &session),
+        ("the machine key after a tab, no selector", ITEM, &tab, &[]),
+        (
+            "a path no family claims is forwarded",
+            "/api/elsewhere",
+            &tab,
+            &session,
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (label, path, authorization, pairs) in rows {
+        let answer = body_from(
+            &door,
+            request_with_authorization(path, authorization, pairs),
+        )
+        .await;
+        observed.push((label, answer, family.take_served(), take_forwarded(&seen)));
+    }
+    // The bootstrap file is read again for every request, and a key it cannot give
+    // never matches.
+    let mut fresh = Vec::new();
+    for (label, change) in [
+        (
+            "another machine key",
+            Some(format!("api_key: {}\n", api_key_format::generate())),
+        ),
+        ("no api_key", Some("bind_host: 127.0.0.1\n".to_owned())),
+        ("invalid YAML", Some("api_key: [unclosed\n".to_owned())),
+        ("no bootstrap file", None),
+        (
+            "the machine key again",
+            Some(format!("api_key: {machine}\n")),
+        ),
+    ] {
+        match change {
+            Some(contents) => bootstrap.write(&contents),
+            None => bootstrap.remove(),
+        }
+        let answer = body_from(&door, request_with_authorization(ITEM, &tab, &session)).await;
+        fresh.push((label, answer, family.take_served()));
+    }
+    let no_handler: Vec<String> = Vec::new();
+    let no_backend: Vec<String> = Vec::new();
+    assert_eq!(
+        observed,
+        vec![
+            (
+                "the machine key after a tab",
+                (403, refusal.clone()),
+                no_handler.clone(),
+                no_backend.clone(),
+            ),
+            (
+                "the machine key after a no-break space",
+                (403, refusal.clone()),
+                no_handler.clone(),
+                no_backend.clone(),
+            ),
+            (
+                "the machine key and a trailing tab is not the machine key",
+                (401, invalid.clone()),
+                no_handler.clone(),
+                no_backend.clone(),
+            ),
+            (
+                "another key after a tab",
+                (401, invalid.clone()),
+                no_handler.clone(),
+                no_backend.clone(),
+            ),
+            (
+                "the machine key after a tab, no selector",
+                (401, invalid.clone()),
+                no_handler.clone(),
+                no_backend.clone(),
+            ),
+            (
+                "a path no family claims is forwarded",
+                (200, Value::String(BACKEND.into())),
+                no_handler.clone(),
+                vec!["/api/elsewhere".to_owned()],
+            ),
+        ]
+    );
+    assert_eq!(
+        fresh,
+        vec![
+            (
+                "another machine key",
+                (401, invalid.clone()),
+                no_handler.clone()
+            ),
+            ("no api_key", (401, invalid.clone()), no_handler.clone()),
+            ("invalid YAML", (401, invalid.clone()), no_handler.clone()),
+            ("no bootstrap file", (401, invalid), no_handler.clone()),
+            ("the machine key again", (403, refusal), no_handler),
+        ]
+    );
+    assert!(take_forwarded(&seen).is_empty());
 }
 
 #[tokio::test]

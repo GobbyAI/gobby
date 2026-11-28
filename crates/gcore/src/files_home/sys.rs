@@ -226,11 +226,28 @@ pub(crate) fn list_directory(directory: &OwnedFd) -> io::Result<Vec<String>> {
 }
 
 /// Opens `name` below `parent` as a directory without following a symlink, creating it 0700
-/// first when it is absent.
+/// first when it is absent. Its one caller is the personal marker, which builds with `postgres`.
+#[cfg(feature = "postgres")]
 pub(crate) fn open_or_create_directory(parent: RawFd, name: &CStr) -> io::Result<OwnedFd> {
+    open_or_create_directory_with(parent, name, || {})
+}
+
+/// `open_or_create_directory`, calling `before_create` after the open finds no entry and before
+/// the `mkdirat`, the window in which a concurrent caller may create the same name. A `mkdirat`
+/// that finds the name taken falls through to the same reopen, so a directory that caller
+/// created is opened while a symlink or non-directory planted there is still refused.
+pub(crate) fn open_or_create_directory_with(
+    parent: RawFd,
+    name: &CStr,
+    before_create: impl FnOnce(),
+) -> io::Result<OwnedFd> {
     match open_at(parent, name, DIRECTORY_FLAGS, 0) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            mkdir_at(parent, name)?;
+            before_create();
+            match mkdir_at(parent, name) {
+                Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
+            }
             open_at(parent, name, DIRECTORY_FLAGS, 0)
         }
         opened => opened,
