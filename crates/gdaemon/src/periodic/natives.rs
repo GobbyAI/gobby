@@ -12,11 +12,14 @@ pub struct NativeEntry {
     pub step: &'static str,
     pub group: &'static str,
     pub family: Option<&'static str>,
-    pub construct: fn() -> io::Result<Arc<dyn NativeStep>>,
+    /// Builds the step over the daemon's own database URL.
+    pub construct: fn(&str) -> io::Result<Arc<dyn NativeStep>>,
 }
 
-fn sweep_step() -> io::Result<Arc<dyn NativeStep>> {
-    Ok(Arc::new(SweepStep::new(SweepLauncher::production()?)))
+fn sweep_step(database_url: &str) -> io::Result<Arc<dyn NativeStep>> {
+    Ok(Arc::new(SweepStep::new(SweepLauncher::production(
+        database_url,
+    )?)))
 }
 
 /// Every native step, in the order they bind.

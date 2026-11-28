@@ -258,6 +258,9 @@ def test_op_table_at_this_head() -> None:
         "recovery.completion_subscriber_recovery",
         "recovery.agent_lifecycle_monitor",
         "recovery.pipeline_recovery",
+        "periodic.schedule",
+        "periodic.start",
+        "periodic.poll",
         # One start op per entry of the compiled worker start list.
         "services.start.message_processor",
         "services.start.owner_loop_bindings",

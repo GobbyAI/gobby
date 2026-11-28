@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "about": "Corpus cases for the family groups whose iterations change hub tables. Each case opens two fresh migrated schemas with the same seed, records the original loop on one retained instance in the first and replays the group through the worker facade in the second, observed live. A case's effects are the recorded change counts per iteration and table. The OAuth keepalive and code-index groups change no watched table here; their direct tests count the loop callees per iteration instead.",
+  "module": "families",
+  "groups": {
+    "model-metadata-refresh": {
+      "watches": [
+        {"table": "model_metadata", "key": ["model"], "columns": ["model", "context_length"], "order": "set"}
+      ],
+      "cases": [
+        {
+          "name": "two-iterations",
+          "about": "Each iteration replaces the cache with the fetched models, then audits coverage once.",
+          "iterations": 2,
+          "seed": [],
+          "fetches": [
+            [{"id": "synthetic-model-a", "context_length": 1000}, {"id": "synthetic-model-b", "context_length": 2000}],
+            [{"id": "synthetic-model-a", "context_length": 1500}, {"id": "synthetic-model-c", "context_length": 3000}]
+          ],
+          "auditor": "counting",
+          "effects": [
+            {"model_metadata": 2},
+            {"model_metadata": 3}
+          ],
+          "audits": 2,
+          "control": null
+        },
+        {
+          "name": "no-models-keeps-the-cache",
+          "about": "The fetch returns no models, so the iteration ends with the cached rows kept and no audit. The control replays one iteration that fetches a model.",
+          "iterations": 1,
+          "seed": [{"model": "synthetic-cached-model", "context_length": 500}],
+          "fetches": [[]],
+          "auditor": "counting",
+          "effects": [
+            {"model_metadata": 0}
+          ],
+          "audits": 0,
+          "control": {
+            "fetches": [[{"id": "synthetic-model-a", "context_length": 1000}]],
+            "effects": {"model_metadata": 2}
+          }
+        },
+        {
+          "name": "write-failure-keeps-the-cache",
+          "about": "The replacement write fails (a NUL byte is refused by the text column), so the transaction rolls back, the cached rows are kept and no audit runs. The control replays one iteration with a writable model.",
+          "iterations": 1,
+          "seed": [{"model": "synthetic-cached-model", "context_length": 500}],
+          "fetches": [[{"id": "synthetic-model-\u0000", "context_length": 1000}]],
+          "auditor": "counting",
+          "effects": [
+            {"model_metadata": 0}
+          ],
+          "audits": 0,
+          "control": {
+            "fetches": [[{"id": "synthetic-model-a", "context_length": 1000}]],
+            "effects": {"model_metadata": 2}
+          }
+        },
+        {
+          "name": "coverage-auditor-missing",
+          "about": "With no coverage auditor the cache is still replaced.",
+          "iterations": 1,
+          "seed": [],
+          "fetches": [[{"id": "synthetic-model-a", "context_length": 1000}]],
+          "auditor": null,
+          "effects": [
+            {"model_metadata": 1}
+          ],
+          "audits": 0,
+          "control": null
+        },
+        {
+          "name": "coverage-audit-failure",
+          "about": "The coverage audit raises after the cache was replaced; the failure is caught and the next iteration runs.",
+          "iterations": 2,
+          "seed": [],
+          "fetches": [
+            [{"id": "synthetic-model-a", "context_length": 1000}],
+            [{"id": "synthetic-model-b", "context_length": 2000}]
+          ],
+          "auditor": "failing",
+          "effects": [
+            {"model_metadata": 1},
+            {"model_metadata": 2}
+          ],
+          "audits": 2,
+          "control": null
+        }
+      ]
+    },
+    "provider-capability-refresh": {
+      "watches": [
+        {"table": "provider_capability_refresh_state", "key": ["provider", "source_key"], "columns": ["provider", "source_key", "state", "attempts", "last_error"], "order": "set"}
+      ],
+      "cases": [
+        {
+          "name": "two-iterations-source-failure",
+          "about": "Each iteration runs every collector once; the synthetic source fails, so the first iteration records an error row and the second counts a second attempt on it.",
+          "iterations": 2,
+          "effects": [
+            {"provider_capability_refresh_state": 1},
+            {"provider_capability_refresh_state": 1}
+          ],
+          "collects": 2
+        }
+      ]
+    }
+  }
+}

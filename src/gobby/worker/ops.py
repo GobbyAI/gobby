@@ -1,7 +1,7 @@
 """Allow-listed domain-invocation op table.
 
 Each served op has one ``DomainOp(...)`` entry in ``_REGISTRATIONS``, among them the
-recovery ops of ``gobby.worker.recovery``.
+recovery ops of ``gobby.worker.recovery`` and the periodic ops.
 
 Caller ownership. A worker op binds no caller and no daemon-owned
 execution. ``require_machine_owned`` returns at once because no caller scope is bound
@@ -23,7 +23,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Bool, Int, Optional, Spec, StrArray
+from gobby.worker.decode import Bool, Int, Optional, Spec, Str, StrArray
 
 
 class OpRegistrationError(Exception):
@@ -233,6 +233,21 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="recovery.pipeline_recovery",
         func="gobby.worker.recovery:pipeline_recovery",
         params={"barrier_complete": Bool(), "held_session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="periodic.schedule",
+        func="gobby.worker.periodic.runtime:periodic_schedule",
+        params={"generation": Int(), "bound_natives": StrArray()},
+    ),
+    DomainOp(
+        name="periodic.start",
+        func="gobby.worker.periodic.runtime:periodic_start",
+        params={"group": Str(), "attempt": Str(), "segment": Int(), "deadline_ms": Optional(Int())},
+    ),
+    DomainOp(
+        name="periodic.poll",
+        func="gobby.worker.periodic.runtime:periodic_poll",
+        params={"group": Str(), "attempt": Str(), "segment": Int()},
     ),
 )
 

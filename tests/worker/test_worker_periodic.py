@@ -78,6 +78,8 @@ class Effects:
         self.captures = 0
         self.seen: list[object] = []
         self.cancelled = asyncio.Event()
+        # What ``stopping`` read when a held step was cancelled, once per cancellation.
+        self.stopping_at_cancel: list[bool] = []
 
 
 def step(
@@ -99,6 +101,7 @@ def step(
             try:
                 await hold.wait()
             except asyncio.CancelledError:
+                effects.stopping_at_cancel.append(context.stopping())
                 effects.cancelled.set()
                 raise
         if clock is not None:
@@ -388,6 +391,26 @@ async def test_segment_over_its_budget_times_out_and_skips_the_rest(
         "timed_out": True,
     }
     assert effects.calls == ["a1"]
+    assert effects.stopping_at_cancel == [False]
+
+
+async def test_a_segment_cancelled_by_close_is_a_stop_not_a_timeout(
+    runners: list[AttemptRunner],
+) -> None:
+    effects, clock, never = Effects(), FakeClock(), asyncio.Event()
+    runner = build(runners, [group(effects, ALPHA, [step(effects, "a1", hold=never)])], clock)
+    runner.schedule([])
+    first = attempt(ALPHA, 1)
+
+    started = await runner.start(ALPHA, first, 0, 120_000)
+    async with asyncio.timeout(CANCEL_BOUND_SECONDS):
+        await runner.close()
+
+    assert started == {"status": "started", "start_wait_ms": 0}
+    assert effects.calls == ["a1"]
+    assert effects.stopping_at_cancel == [True]
+    # Closed mid-run, the segment retains no finished reply, timed out or otherwise.
+    assert runner.poll(ALPHA, first, 0) == {"status": "running"}
 
 
 async def test_stale_attempt_is_refused(runners: list[AttemptRunner]) -> None:
@@ -403,6 +426,48 @@ async def test_stale_attempt_is_refused(runners: list[AttemptRunner]) -> None:
     assert await runner.start(ALPHA, old_generation, 0, None) == refused("stale_attempt")
     assert runner.poll(ALPHA, attempt(ALPHA, 1), 0) == refused("stale_attempt")
     assert effects.calls == ["a1"]
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        f"{GENERATION}:{ALPHA}:²",
+        f"٧:{ALPHA}:1",
+        f"{GENERATION}:{ALPHA}:١",
+        f"{GENERATION}:{ALPHA}:01",
+        f"{GENERATION}:{ALPHA}:+1",
+        f"{GENERATION}:{ALPHA}:",
+        f"{'9' * 5000}:{ALPHA}:1",
+        f"{GENERATION}:{ALPHA}:{'9' * 5000}",
+        f"{GENERATION}:{ALPHA}:{'1' * 21}",
+    ],
+)
+async def test_a_malformed_attempt_id_is_refused(
+    runners: list[AttemptRunner], malformed: str
+) -> None:
+    """Only ``<ASCII decimal>:<group>:<ASCII decimal>`` with no leading zero and at most 20
+    digits in each number is an attempt."""
+    effects, clock = Effects(), FakeClock()
+    runner = build(runners, [group(effects, ALPHA, [step(effects, "a1")])], clock)
+    runner.schedule([])
+
+    assert await runner.start(ALPHA, malformed, 0, None) == refused("stale_attempt")
+    assert runner.poll(ALPHA, malformed, 0) == refused("stale_attempt")
+    assert effects.calls == []
+
+
+async def test_a_first_attempt_at_seq_zero_starts_and_polls(
+    runners: list[AttemptRunner],
+) -> None:
+    effects, clock = Effects(), FakeClock()
+    runner = build(runners, [group(effects, ALPHA, [step(effects, "a1")])], clock)
+    runner.schedule([])
+    zeroth = attempt(ALPHA, 0)
+
+    assert await runner.start(ALPHA, zeroth, 0, None) == {"status": "started", "start_wait_ms": 0}
+    assert await settle(runner, ALPHA, zeroth, 0) == finished(0)
+    assert effects.calls == ["a1"]
+    assert effects.captures == 1
 
 
 async def test_out_of_order_start_is_refused(runners: list[AttemptRunner]) -> None:

@@ -39,6 +39,7 @@ use tokio::{
 #[cfg(unix)]
 mod handshake;
 mod monitor;
+mod periodic;
 mod spawn;
 
 use handshake::HandshakeStep;
@@ -147,6 +148,8 @@ pub struct BackendSupervisor {
     /// The worker start list: the compiled order unless `with_service_list` replaced it. Only a
     /// Rust-mode supervisor reaches it, through `service_list`.
     services: &'static [StartEntry],
+    /// The lease's periodic and exchange drivers and the current-client watch.
+    lease_work: periodic::LeaseWork,
 }
 
 impl BackendSupervisor {
@@ -184,6 +187,7 @@ impl BackendSupervisor {
             spawns: true,
             recovery: None,
             services: SERVICE_START_ORDER,
+            lease_work: periodic::LeaseWork::new(),
         }
     }
 
@@ -304,10 +308,12 @@ impl BackendSupervisor {
             }
             let loss = guard.loss();
             scoped.admit()?;
+            self.start_lease_work()?;
             drop(guard);
             self.loss = Some(loss);
         } else {
             scoped.admit()?;
+            self.start_lease_work()?;
         }
         let result = {
             let mut pulse = Pulse::new(self);
@@ -315,6 +321,7 @@ impl BackendSupervisor {
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
             let exit = result.as_ref().ok().copied();
             pulse.through(exit, scoped.end(exit)).await;
+            pulse.through(exit, self.end_lease_work(exit)).await;
             // No heartbeat is left in flight past this point, on any exit.
             if let Err(error) = pulse.settle().await {
                 tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");
@@ -380,6 +387,8 @@ impl BackendSupervisor {
         }
         let mut markers =
             IntentMarker::new(&self.config.home).with_hold(self.exit_read_hold.clone());
+        let mut retires = (self.lease_work.retires.try_lock())
+            .context("another supervise loop holds the Retire channel")?;
         let mut crashes = 0u32;
         loop {
             tokio::select! { biased;
@@ -448,7 +457,7 @@ impl BackendSupervisor {
             // A Rust-mode child answers its handshake before the wait loop supervises it.
             if let Some(attachment) = backend.worker.as_mut() {
                 match self.await_handshake(attachment, shutdown, pulse).await {
-                    HandshakeStep::Ready => {}
+                    HandshakeStep::Ready => self.attach_generation(backend.worker.take()),
                     HandshakeStep::Shutdown => {
                         return self
                             .drain_for_shutdown(&mut backend, &mut markers, pulse)
@@ -499,6 +508,8 @@ impl BackendSupervisor {
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                            // The link is retired before the worker is drained.
+                            self.end_generation();
                             backend.drain(self.config.drain_timeout).await?;
                             self.state.send_replace(BackendStatus::Stopped);
                             return Ok(SupervisorExit::LeaseLost);
@@ -518,6 +529,15 @@ impl BackendSupervisor {
                             break (pulse.through(None, drain).await?, true);
                         }
                     }
+                    // A Retire for the attached generation replaces its worker as a crash; a
+                    // stale one, naming a replaced generation, changes nothing.
+                    Some(retire) = retires.recv() => {
+                        if self.retire_is_current(retire) {
+                            self.end_generation();
+                            backend.kill_group()?;
+                            break (pulse.through(None, backend.child.wait()).await?, false);
+                        }
+                    }
                     _ = reports.tick() => {
                         self.report_wait(
                             pid,
@@ -533,6 +553,8 @@ impl BackendSupervisor {
             if let Some(driver) = self.recovery_driver() {
                 driver.note_child_exited(&**shared());
             }
+            // No caller reaches the dead worker's generation through any backoff.
+            self.end_generation();
             if !reaped {
                 // The leader may exit while descendants retain sockets or stderr.
                 // Retain process-group ownership through reaping, including exit 78.
