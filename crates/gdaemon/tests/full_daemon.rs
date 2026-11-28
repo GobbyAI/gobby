@@ -815,8 +815,9 @@ fn start_sweeps_dead_pid_database() {
     let dead = child.id();
     child.wait().expect("reap the child");
     let planted = format!("gobby_harness_{dead}_0123456789ab");
+    // Any concurrent harness start on the shared hub may sweep the planted database before this
+    // start does, so only its absence after start is asserted.
     create_database(&admin, &planted).expect("plant a dead pid's database");
-    assert!(database_exists(&admin, &planted).expect("probe"));
     let daemon = start_daemon().expect("the full daemon starts");
     daemon.teardown().expect("teardown");
     assert!(
