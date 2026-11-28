@@ -354,7 +354,7 @@ class SlackAdapter(BaseChannelAdapter):
                 item = event.get("item", {})
                 external_username = event.get("username") or event.get("user_name") or user
 
-                if item.get("type") == "message":
+                if item.get("type") == "message" and user != self._bot_user_id:
                     channel = item.get("channel")
                     ts = item.get("ts")
 

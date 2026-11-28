@@ -61,6 +61,7 @@ class DiscordAdapter(BaseChannelAdapter):
         self._client: httpx.AsyncClient | None = None
         self._gateway_task: asyncio.Task[Any] | None = None
         self._bot_token: str = ""
+        self._bot_user_id: str | None = None
         self._gateway_url: str = DiscordAdapter._DEFAULT_GATEWAY_URL
         # Gateway session state for RESUME
         self._session_id: str | None = None
@@ -185,6 +186,8 @@ class DiscordAdapter(BaseChannelAdapter):
         """Handle Discord Gateway dispatch events."""
         if event_type == "READY":
             self._session_id = event_data.get("session_id")
+            user = event_data.get("user")
+            self._bot_user_id = user.get("id") if isinstance(user, dict) else None
             resume_url = event_data.get("resume_gateway_url")
             self._resume_gateway_url = (
                 self._gateway_url_with_query(resume_url) if resume_url else None
@@ -194,6 +197,8 @@ class DiscordAdapter(BaseChannelAdapter):
             logger.info("Discord gateway: RESUMED successfully")
         elif event_type in {"MESSAGE_CREATE", "MESSAGE_REACTION_ADD"}:
             if event_type == "MESSAGE_REACTION_ADD":
+                if self._bot_user_id and event_data.get("user_id") == self._bot_user_id:
+                    return
                 messages = self.parse_webhook({"t": event_type, "d": event_data}, {})
                 if self._session_id and sequence is not None:
                     for message in messages:
@@ -201,6 +206,11 @@ class DiscordAdapter(BaseChannelAdapter):
                             f"reaction-event:added:{self._session_id}:{sequence}"
                         )
             else:
+                author = event_data.get("author") or {}
+                if author.get("bot") is True or (
+                    self._bot_user_id and author.get("id") == self._bot_user_id
+                ):
+                    return
                 messages = self.parse_webhook(event_data, {})
             if messages:
                 await self._handle_inbound_messages(messages)
