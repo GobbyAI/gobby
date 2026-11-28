@@ -3,10 +3,11 @@
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from gobby.app_context import ServiceContainer
@@ -669,7 +670,7 @@ class FakeHookManager:
     """Fake hook manager for testing stop signal endpoints."""
 
     def __init__(self) -> None:
-        self._stop_registry = FakeStopRegistry()
+        self._stop_registry: FakeStopRegistry | None = FakeStopRegistry()
         self.event_handlers = MagicMock()
 
     def shutdown(self) -> None:
@@ -709,7 +710,7 @@ class TestStopSignalEndpoints:
         """Create test client with stop registry."""
         with TestClient(server_with_stop_registry.app) as client:
             # Re-apply FakeHookManager after lifespan initialization
-            client.app.state.hook_manager = FakeHookManager()
+            cast(FastAPI, client.app).state.hook_manager = FakeHookManager()
             yield client
 
     def test_post_stop_signal(self, stop_client: TestClient) -> None:
@@ -794,7 +795,7 @@ class TestStopSignalEndpoints:
 
     def test_stop_signal_without_hook_manager(self, client: TestClient) -> None:
         """Test stop signal endpoints when hook manager not available."""
-        del client.app.state.hook_manager
+        del cast(FastAPI, client.app).state.hook_manager
         response = client.post("/api/sessions/test-session/stop")
         assert response.status_code == 503
         assert "Hook manager not available" in response.json()["detail"]
@@ -817,7 +818,7 @@ class TestStopSignalEndpoints:
             # Overwrite after lifespan
             mock_hm = FakeHookManager()
             mock_hm._stop_registry = None
-            client.app.state.hook_manager = mock_hm
+            cast(FastAPI, client.app).state.hook_manager = mock_hm
 
             response = client.post("/api/sessions/test-session/stop")
 
