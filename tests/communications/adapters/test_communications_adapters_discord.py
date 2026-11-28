@@ -776,10 +776,11 @@ def test_parse_webhook_reaction_added(adapter: DiscordAdapter) -> None:
     msg = messages[0]
     assert msg.content_type == "reaction"
     assert msg.content == "thumbsup"
-    assert msg.platform_message_id == "msg_456"
+    assert msg.platform_message_id == "reaction:added:channel_123:msg_456:user_789:thumbsup"
     assert msg.identity_id == "user_789"
     assert msg.channel_id == ""
     assert msg.metadata_json["platform_channel_id"] == "channel_123"
+    assert msg.metadata_json["reaction_target_message_id"] == "msg_456"
 
 
 def test_parse_webhook_extracts_thread_id(adapter: DiscordAdapter) -> None:

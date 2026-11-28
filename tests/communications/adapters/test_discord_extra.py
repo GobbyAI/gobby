@@ -105,9 +105,10 @@ class TestDiscordExtras:
         assert msg.content_type == "reaction"
         assert msg.content == "👍"
         assert msg.identity_id == "user1"
-        assert msg.platform_message_id == "msg1"
+        assert msg.platform_message_id == "reaction:added:chan1:msg1:user1:👍"
         assert msg.channel_id == ""
         assert msg.metadata_json["platform_channel_id"] == "chan1"
+        assert msg.metadata_json["reaction_target_message_id"] == "msg1"
 
     def test_parse_webhook_missing_data(self, adapter):
         """Test payload structures with varying structures."""

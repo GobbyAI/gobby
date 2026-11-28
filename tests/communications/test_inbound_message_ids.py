@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
@@ -13,12 +13,18 @@ from gobby.communications.adapters import email
 from gobby.communications.adapters.base import BaseChannelAdapter
 from gobby.communications.adapters.discord import DiscordAdapter
 from gobby.communications.adapters.email import EmailAdapter
+from gobby.communications.adapters.gobby_chat import GobbyChatAdapter
 from gobby.communications.adapters.slack import SlackAdapter
 from gobby.communications.adapters.sms import SMSAdapter
 from gobby.communications.adapters.teams import TeamsAdapter
+from gobby.communications.adapters.telegram import TelegramAdapter
+from gobby.communications.manager import CommunicationsManager
 from gobby.communications.models import ChannelConfig, CommsMessage
+from gobby.config.communications import CommunicationsConfig
 from gobby.storage.communications import LocalCommunicationsStore
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.secrets import SecretStore
+from gobby.storage.sessions import SessionManager
 
 pytestmark = pytest.mark.integration
 
@@ -85,38 +91,10 @@ def _assert_stored(
             id="slack-message",
         ),
         pytest.param(
-            SlackAdapter,
-            {
-                "type": "event_callback",
-                "event": {
-                    "type": "reaction_added",
-                    "user": "U123",
-                    "reaction": "thumbsup",
-                    "item": {"type": "message", "channel": "C123", "ts": "1700000001.000200"},
-                },
-            },
-            "1700000001.000200",
-            id="slack-reaction",
-        ),
-        pytest.param(
             DiscordAdapter,
             {"id": "123456", "content": "hello", "channel_id": "42", "author": {"id": "1"}},
             "123456",
             id="discord-message",
-        ),
-        pytest.param(
-            DiscordAdapter,
-            {
-                "t": "MESSAGE_REACTION_ADD",
-                "d": {
-                    "message_id": "123456",
-                    "channel_id": "42",
-                    "user_id": "1",
-                    "emoji": {"name": "thumbsup"},
-                },
-            },
-            "123456",
-            id="discord-reaction",
         ),
         pytest.param(
             TeamsAdapter,
@@ -172,3 +150,150 @@ async def test_email_message_gets_storage_id(
     assert first.content == "Hello"
     assert first.identity_id == "sender@example.com"
     _assert_stored(storage_channel, (first, duplicate), "<mail-1@example.com>")
+
+
+@pytest.mark.parametrize(
+    ("adapter_type", "message_payload", "reaction_payload"),
+    [
+        pytest.param(
+            SlackAdapter,
+            {
+                "type": "event_callback",
+                "event": {
+                    "type": "message",
+                    "text": "hello",
+                    "channel": "C123",
+                    "user": "U123",
+                    "ts": "1700000001.000200",
+                },
+            },
+            {
+                "type": "event_callback",
+                "event": {
+                    "type": "reaction_added",
+                    "user": "U456",
+                    "reaction": "thumbsup",
+                    "item": {"type": "message", "channel": "C123", "ts": "1700000001.000200"},
+                },
+            },
+            id="slack",
+        ),
+        pytest.param(
+            DiscordAdapter,
+            {"id": "123456", "content": "hello", "channel_id": "42", "author": {"id": "1"}},
+            {
+                "t": "MESSAGE_REACTION_ADD",
+                "d": {
+                    "message_id": "123456",
+                    "channel_id": "42",
+                    "user_id": "2",
+                    "emoji": {"name": "👍"},
+                },
+            },
+            id="discord",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_reaction_is_stored_separately_from_its_target(
+    storage_channel: tuple[LocalCommunicationsStore, str],
+    temp_db: HubDatabase,
+    adapter_type: type[BaseChannelAdapter],
+    message_payload: dict[str, Any],
+    reaction_payload: dict[str, Any],
+) -> None:
+    store, channel_id = storage_channel
+    channel = store.get_channel(channel_id)
+    assert channel is not None
+    manager = CommunicationsManager(
+        CommunicationsConfig(), store, Mock(spec=SecretStore), SessionManager(temp_db)
+    )
+    manager._channel_by_name[channel.name] = channel
+    adapter = adapter_type()
+
+    (message,) = await manager.handle_inbound_messages(
+        channel.name, adapter.parse_webhook(message_payload, {})
+    )
+    (reaction,) = await manager.handle_inbound_messages(
+        channel.name, adapter.parse_webhook(reaction_payload, {})
+    )
+    rows = store.list_messages(channel_id=channel_id)
+    assert len(rows) == 2, "The reaction was deduplicated against its target message"
+    assert {row.id for row in rows} == {message.id, reaction.id}
+    assert UUID(reaction.id).version == 4
+    assert reaction.content_type == "reaction"
+    assert reaction.platform_message_id != message.platform_message_id
+    assert reaction.metadata_json["reaction_target_message_id"] == message.platform_message_id
+
+    (duplicate,) = await manager.handle_inbound_messages(
+        channel.name, adapter.parse_webhook(reaction_payload, {})
+    )
+    assert duplicate.id == reaction.id
+    assert len(store.list_messages(channel_id=channel_id)) == 2
+
+
+@pytest.mark.parametrize(
+    ("payload", "platform_id"),
+    [
+        pytest.param(
+            {
+                "update_id": 51,
+                "message": {
+                    "message_id": 42,
+                    "chat": {"id": 21, "type": "private"},
+                    "from": {"id": 21},
+                    "text": "hello",
+                },
+            },
+            "42",
+            id="message",
+        ),
+        pytest.param(
+            {
+                "update_id": 52,
+                "message_reaction": {
+                    "chat": {"id": 21, "type": "private"},
+                    "message_id": 42,
+                    "user": {"id": 21},
+                    "old_reaction": [],
+                    "new_reaction": [{"type": "emoji", "emoji": "👍"}],
+                },
+            },
+            "reaction:52:42",
+            id="reaction",
+        ),
+        pytest.param(
+            {
+                "update_id": 53,
+                "message_reaction_count": {
+                    "chat": {"id": 21, "type": "private"},
+                    "message_id": 42,
+                    "reactions": [{"type": {"type": "emoji", "emoji": "👍"}, "total_count": 1}],
+                },
+            },
+            "reaction-count:53:42",
+            id="reaction-count",
+        ),
+    ],
+)
+def test_telegram_message_gets_storage_id(
+    storage_channel: tuple[LocalCommunicationsStore, str],
+    payload: dict[str, Any],
+    platform_id: str,
+) -> None:
+    adapter = TelegramAdapter()
+    (first,) = adapter.parse_webhook(payload, {})
+    (duplicate,) = adapter.parse_webhook(payload, {})
+    _assert_stored(storage_channel, (first, duplicate), platform_id)
+
+
+def test_chat_keeps_client_id_separate_from_storage_id(
+    storage_channel: tuple[LocalCommunicationsStore, str],
+) -> None:
+    adapter = GobbyChatAdapter()
+    payload = {"content": "hello", "user_id": "user-1", "message_id": "client-message-1"}
+    first = adapter.parse_inbound(payload)
+    duplicate = adapter.parse_inbound(payload)
+    assert first is not None
+    assert duplicate is not None
+    _assert_stored(storage_channel, (first, duplicate), "client-message-1")
