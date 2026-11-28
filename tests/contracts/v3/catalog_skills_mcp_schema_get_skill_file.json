@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_schema_get_skill_file",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "get_skill_file",
+      "project_id": "1f45c5b3-874c-5687-9b20-6f1f951b1e9e"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_skill_file\",\n    \"description\": \"Get one exact skill file using a brief projection by default. Follow next_cursor until null.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"path\": {\n          \"type\": \"string\"\n        },\n        \"name\": {\n          \"type\": \"string\"\n        },\n        \"skill_id\": {\n          \"type\": \"string\"\n        },\n        \"cursor\": {\n          \"type\": \"string\"\n        },\n        \"brief\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_skill_file",
+          "description": "Get one exact skill file using a brief projection by default. Follow next_cursor until null.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "skill_id": {
+                "type": "string"
+              },
+              "cursor": {
+                "type": "string"
+              },
+              "brief": {
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

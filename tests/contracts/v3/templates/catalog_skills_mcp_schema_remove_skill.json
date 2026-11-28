@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_schema_remove_skill",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "remove_skill",
+      "project_id": "64a6c7f3-117e-579d-9559-a823c3d81831"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

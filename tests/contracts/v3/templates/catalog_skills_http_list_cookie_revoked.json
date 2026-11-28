@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_list_cookie_revoked",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "ledger_key": "HTTP GET /api/skills",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills",
+    "query": {
+      "project_id": "916faba9-3757-5fb5-924d-67c69f562e2f",
+      "category": "syn-c-8843b61b10"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "916faba9-3757-5fb5-924d-67c69f562e2f"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_list_cookie_revoked.sql"
+    }
+  ],
+  "mask": []
+}

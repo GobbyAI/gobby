@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_create_duplicate_name",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP POST /api/skills",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "0e043460-d799-53c8-b0b8-2968de75d4f5"
+    },
+    "body": {
+      "name": "syn-a-b12f434f25",
+      "description": "Synthetic skill created by a corpus case.",
+      "content": "# S\n\nOne.\n",
+      "project_id": "0e043460-d799-53c8-b0b8-2968de75d4f5"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_create_duplicate_name.sql"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Skill 'syn-a-b12f434f25' (source=project) already exists in project 0e043460-d799-53c8-b0b8-2968de75d4f5"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_materialize_skill_scripts_node_floor_not_met",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:materialize_skill_scripts",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "materialize_skill_scripts",
+    "arguments": {
+      "name": "syn-a-58e6393796"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_materialize_skill_scripts_node_floor_not_met.sql"
+    }
+  ],
+  "group": "node_stubs",
+  "mask": [
+    "/response/result/scripts_dir",
+    "/response/result/environment"
+  ]
+}

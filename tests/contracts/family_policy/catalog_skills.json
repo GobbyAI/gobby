@@ -1,0 +1,47 @@
+{
+  "family": "catalog_skills",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "skills": [
+      {"method": "GET", "route": "/api/skills"},
+      {"method": "POST", "route": "/api/skills"},
+      {"method": "GET", "route": "/api/skills/search"},
+      {"method": "GET", "route": "/api/skills/stats"},
+      {"method": "POST", "route": "/api/skills/restore-defaults"},
+      {"method": "POST", "route": "/api/skills/import"},
+      {"method": "POST", "route": "/api/skills/scan"},
+      {"method": "GET", "route": "/api/skills/hubs"},
+      {"method": "GET", "route": "/api/skills/hubs/search"},
+      {"method": "POST", "route": "/api/skills/hubs/install"},
+      {"method": "GET", "route": "/api/skills/{skill_id}"},
+      {"method": "PUT", "route": "/api/skills/{skill_id}"},
+      {"method": "DELETE", "route": "/api/skills/{skill_id}"},
+      {"method": "POST", "route": "/api/skills/{skill_id}/move-to-project"},
+      {"method": "POST", "route": "/api/skills/{skill_id}/move-to-installed"},
+      {"method": "POST", "route": "/api/skills/{skill_id}/restore"},
+      {"method": "GET", "route": "/api/skills/{skill_id}/export"},
+      {"method": "GET", "route": "/api/skills/{skill_id}/files"},
+      {"method": "GET", "route": "/api/skills/{skill_id}/files/{file_path:path}"},
+      {"method": "PUT", "route": "/api/skills/{skill_id}/files/{file_path:path}"}
+    ]
+  },
+  "tools": {
+    "gobby-skills": [
+      {"server": "gobby-skills", "tool": "get_skill"},
+      {"server": "gobby-skills", "tool": "get_skill_file"},
+      {"server": "gobby-skills", "tool": "get_skill_files"},
+      {"server": "gobby-skills", "tool": "install_skill"},
+      {"server": "gobby-skills", "tool": "list_hubs"},
+      {"server": "gobby-skills", "tool": "list_skills"},
+      {"server": "gobby-skills", "tool": "materialize_skill_scripts"},
+      {"server": "gobby-skills", "tool": "move_skill_to_installed"},
+      {"server": "gobby-skills", "tool": "move_skill_to_project"},
+      {"server": "gobby-skills", "tool": "remove_skill"},
+      {"server": "gobby-skills", "tool": "restore_skill"},
+      {"server": "gobby-skills", "tool": "search_hub"},
+      {"server": "gobby-skills", "tool": "search_skills"},
+      {"server": "gobby-skills", "tool": "update_skill"}
+    ]
+  }
+}

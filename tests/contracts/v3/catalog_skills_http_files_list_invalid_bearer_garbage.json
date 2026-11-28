@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_files_list_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/21158341-9f99-5734-909d-8eec12bed46a/files",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "0a79e3b2-2e4c-51cb-b9bc-bc7c4ad76291"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_files_list_invalid_bearer_garbage.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

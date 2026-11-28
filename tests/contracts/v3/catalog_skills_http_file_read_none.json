@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_read_none",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/cb292752-3f46-5866-a765-33c1c6c1f63f/files/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "83ecbfc3-7d1a-5eff-9c6d-89a30bda710e"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_read_none.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,81 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_file_write_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP PUT /api/skills/{skill_id}/files/{file_path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/skills/4e3844d8-4730-54aa-979a-6ae0decac43a/files/guide.md",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "651b2568-1d33-5a74-9c83-826e4a8ac861"
+    },
+    "body": {
+      "content": "# Guide\n\nRewritten.\n"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_file_write_invalid_bearer_garbage.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required",
+      "code": "missing_auth"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skill_files",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "skill_id",
+        "path",
+        "file_type",
+        "content_hash",
+        "size_bytes"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

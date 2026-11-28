@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_move_skill_to_project_ok_case",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:move_skill_to_project",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "move_skill_to_project",
+    "arguments": {
+      "skill_id": "c0f95838-9937-5cc9-acfe-c4e2c5b456a8",
+      "target_project_id": "414dc0af-4e15-588f-9922-2f0d17cfdd7a"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_move_skill_to_project_ok_case.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "description",
+        "content",
+        "version",
+        "license",
+        "compatibility",
+        "allowed_tools",
+        "metadata",
+        "source_type",
+        "enabled",
+        "always_apply",
+        "injection_format",
+        "project_id",
+        "source"
+      ],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "skill_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      }
+    }
+  ],
+  "mask": []
+}

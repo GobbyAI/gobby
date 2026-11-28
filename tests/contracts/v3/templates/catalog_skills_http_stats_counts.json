@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_stats_counts",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/skills/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/stats",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "eecb057f-2953-5b70-805f-7e956b9ef343"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_stats_counts.sql"
+    }
+  ],
+  "daemon": "own",
+  "mask": []
+}

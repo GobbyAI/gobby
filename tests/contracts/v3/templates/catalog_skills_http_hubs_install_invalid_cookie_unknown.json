@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_hubs_install_invalid_cookie_unknown",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "invalid:cookie_unknown",
+  "ledger_key": "HTTP POST /api/skills/hubs/install",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/hubs/install",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "5ad4d7c5-6cdd-501b-ad56-694c63ceb001"
+    },
+    "body": {
+      "hub_name": "synthetic-absent-hub",
+      "slug": "synthetic-slug"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

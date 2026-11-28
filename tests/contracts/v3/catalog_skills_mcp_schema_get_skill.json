@@ -1,0 +1,79 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_schema_get_skill",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "get_skill",
+      "project_id": "ed85c226-cb6a-5d99-9701-f29ff01f4642"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_skill\",\n    \"description\": \"Get exact skill instructions using a brief projection by default. Follow next_cursor until null before treating the skill as loaded. names=[...] loads several skills and skill:references/<path>.md references in one call, in order; levels maps a leveled skill to its level. Each batch page lists in page.completed the identities whose final bytes it delivered.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"name\": {\n          \"type\": \"string\"\n        },\n        \"skill_id\": {\n          \"type\": \"string\"\n        },\n        \"session_id\": {\n          \"type\": \"string\"\n        },\n        \"level\": {\n          \"type\": \"string\"\n        },\n        \"cursor\": {\n          \"type\": \"string\"\n        },\n        \"brief\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        },\n        \"names\": {\n          \"type\": \"array\"\n        },\n        \"levels\": {\n          \"type\": \"object\"\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_skill",
+          "description": "Get exact skill instructions using a brief projection by default. Follow next_cursor until null before treating the skill as loaded. names=[...] loads several skills and skill:references/<path>.md references in one call, in order; levels maps a leveled skill to its level. Each batch page lists in page.completed the identities whose final bytes it delivered.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "skill_id": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "level": {
+                "type": "string"
+              },
+              "cursor": {
+                "type": "string"
+              },
+              "brief": {
+                "type": "boolean",
+                "default": true
+              },
+              "names": {
+                "type": "array"
+              },
+              "levels": {
+                "type": "object"
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

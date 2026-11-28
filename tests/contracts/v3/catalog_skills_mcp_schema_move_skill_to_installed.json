@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_schema_move_skill_to_installed",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "move_skill_to_installed",
+      "project_id": "0d644762-b00f-5527-8369-d43a564f17f7"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"move_skill_to_installed\",\n    \"description\": \"Move a project-scoped skill back to installed scope.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"skill_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"skill_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "move_skill_to_installed",
+          "description": "Move a project-scoped skill back to installed scope.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "skill_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "skill_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

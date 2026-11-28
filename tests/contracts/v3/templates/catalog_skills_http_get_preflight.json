@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_get_preflight",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/skills/{skill_id}",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/skills/c1473e30-29fe-542d-9813-c395bcb3f2e9",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "81d70829-8dd2-5ae0-8dfb-d1a78ea14da3",
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "GET"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_get_preflight.sql"
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

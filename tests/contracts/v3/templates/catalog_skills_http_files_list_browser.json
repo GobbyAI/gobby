@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_files_list_browser",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/files",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/f1a5adae-4af6-58d6-97c5-00f06ac1d116/files",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "a47b350f-442a-5a6c-a733-968a9c765a45"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_files_list_browser.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_search_skills_keyword",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "daemon": "own",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "MCP gobby-skills:search_skills",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "search_skills",
+    "arguments": {
+      "query": "lantern"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_search_skills_keyword.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "count": 1,
+      "results": [
+        {
+          "skill_id": "168cfcfa-413b-5979-9b12-99cb516938da",
+          "skill_name": "syn-hit-0c02486f6f",
+          "description": "Synthetic lantern skill for a corpus case.",
+          "category": null,
+          "tags": [],
+          "score": 1.0
+        }
+      ]
+    }
+  },
+  "mask": []
+}

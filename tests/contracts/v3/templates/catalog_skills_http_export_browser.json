@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_export_browser",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}/export",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/e830a9a9-6d6d-5ccd-b13d-ad29ec1df7f8/export",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "8fdadc2f-9a5a-51fd-a662-7053a8bbbe95"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_export_browser.sql"
+    }
+  ],
+  "mask": []
+}

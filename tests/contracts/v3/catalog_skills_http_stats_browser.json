@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_stats_browser",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "browser:caller",
+  "daemon": "own",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP GET /api/skills/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/stats",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "163dce6a-ecc3-5f8e-9e56-a5b94258db80"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_http_stats_browser.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "total": 0,
+      "enabled": 0,
+      "disabled": 0,
+      "bundled": 0,
+      "from_hubs": 0,
+      "templates": 0,
+      "installed_count": 0,
+      "by_category": {},
+      "by_source_type": {}
+    }
+  },
+  "mask": []
+}

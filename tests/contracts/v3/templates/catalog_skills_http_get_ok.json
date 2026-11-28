@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_get_ok",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/skills/{skill_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/90889d0f-1c23-5f1b-a61d-81b0aee7a8a2",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "344c9959-bffa-5178-80cb-740bdf6a7641"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_get_ok.sql"
+    }
+  ],
+  "mask": []
+}

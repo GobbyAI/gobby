@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_restore_defaults_ok",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:b61c8a9439927c36620a190bb29e431d0b5772f0"
+  ],
+  "ledger_key": "HTTP POST /api/skills/restore-defaults",
+  "request": {
+    "method": "POST",
+    "path": "/api/skills/restore-defaults",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "87696ac9-7117-589e-b3a7-952b29a2c527"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "synced": "@mask@",
+      "updated": "@mask@",
+      "skipped": "@mask@",
+      "orphaned": "@mask@",
+      "purged_project_overrides": "@mask@",
+      "errors": "@mask@",
+      "warnings": "@mask@",
+      "requirements_updated": "@mask@"
+    }
+  },
+  "mask": [
+    "/response/body/synced",
+    "/response/body/updated",
+    "/response/body/skipped",
+    "/response/body/orphaned",
+    "/response/body/purged_project_overrides",
+    "/response/body/errors",
+    "/response/body/warnings",
+    "/response/body/requirements_updated"
+  ]
+}
