@@ -107,6 +107,14 @@ impl BackendSupervisor {
         self
     }
 
+    /// The supervisor whose blocking slot close waits `delay` before it takes the lock, as a
+    /// blocking pool slow to schedule it would.
+    #[cfg(test)]
+    pub(crate) fn with_slot_close_delay(mut self, delay: Duration) -> Self {
+        self.slot_close_delay = Some(delay);
+        self
+    }
+
     /// The supervisor whose stops wait `wait` for the worker after SIGTERM, in place of
     /// `budget::WORKER_WAIT`, so a test can run the deadline in real time. It replaces the stop
     /// control, so it comes before any `stop_control` call.
@@ -361,7 +369,15 @@ impl BackendSupervisor {
     /// the close missed its bound, with the writer still inside its renames.
     async fn close_marker_slot(&self, stop_id: u64, pulse: &mut Pulse<'_>) -> bool {
         let slot = Arc::clone(self.stop.marker_slot());
-        let close = tokio::task::spawn_blocking(move || close_slot(&slot, stop_id));
+        #[cfg(test)]
+        let delay = self.slot_close_delay;
+        let close = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
+            close_slot(&slot, stop_id);
+        });
         if pulse
             .through(None, timeout(SLOT_CLOSE, close))
             .await

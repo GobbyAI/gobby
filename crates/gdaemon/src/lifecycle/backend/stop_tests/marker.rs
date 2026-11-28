@@ -503,6 +503,55 @@ async fn failed_sigterm_still_closes_the_slot_on_a_late_writer() {
     );
 }
 
+/// A blocking pool that schedules the slot close late must not leave the slot open: with no
+/// writer inside its renames, the close needs no scheduling at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slot_closes_on_a_failed_sigterm_however_late_the_blocking_pool_runs() {
+    let lines = logs();
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path().to_path_buf();
+    let publish = TestPublish::new(Write::GateFirst);
+    let mut supervisor = stop_supervisor(&home, &free_script())
+        .with_marker_publish(publish.clone())
+        .with_failing_sigterm(libc::EPERM)
+        .with_slot_close_delay(Duration::from_secs(5));
+    let control = supervisor.stop_control();
+    let ops = supervisor.worker_ops();
+    let life = Lifetime::new();
+    let (exit, (ended, after)) = life
+        .run(&mut supervisor, async {
+            assert!(attached(&ops, &home).await, "generation 1 attached");
+            commit(&control, http_stop());
+            let ended = wait_until(DRAIN_BOUND, || life.exited()).await;
+            (ended, marker_files(&home))
+        })
+        .await;
+    // Released while the delayed close is still asleep, so only a close that ran already stops it.
+    let late = release_late_writer(&home, &publish, &after).await;
+    assert!(ended, "the failed SIGTERM ended the lifetime");
+    assert!(
+        exit.is_err(),
+        "the SIGTERM failure is the lifetime's error: {exit:?}"
+    );
+    assert!(late.entered, "the write was held before staging");
+    assert_eq!(
+        late.outcomes,
+        [Ok(Published::SlotClosed)],
+        "the writer released after the failed stop found the slot closed"
+    );
+    assert!(late.unchanged, "nothing was published after the stop ended");
+    assert!(
+        late.temps.is_empty(),
+        "no staged temp remains: {:?}",
+        late.temps
+    );
+    assert_eq!(
+        lines.warned("stop marker pending"),
+        Vec::<String>::new(),
+        "a free lock closes at once, so the close never reports a stall"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writer_stalled_in_rename_never_respawns() {
     let tempdir = tempfile::tempdir().expect("a temporary home");

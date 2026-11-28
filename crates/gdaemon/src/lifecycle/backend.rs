@@ -168,6 +168,9 @@ pub struct BackendSupervisor {
     /// A test's injected W2 SIGTERM failure, as this errno; production sets none.
     #[cfg(test)]
     sigterm_error: Option<i32>,
+    /// A test's delay before the blocking slot close reaches the lock; production sets none.
+    #[cfg(test)]
+    slot_close_delay: Option<Duration>,
 }
 
 impl BackendSupervisor {
@@ -212,6 +215,8 @@ impl BackendSupervisor {
             marker_publish: Arc::new(stop::FsMarkerPublish),
             #[cfg(test)]
             sigterm_error: None,
+            #[cfg(test)]
+            slot_close_delay: None,
         }
     }
 
