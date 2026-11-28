@@ -7,7 +7,7 @@
 //! native fatal error ends the order at once; an incomplete barrier ends the attempt only
 //! after every slot was processed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,7 +30,7 @@ use super::carry::{
     classify, decode_drain, decode_outcome, decode_ready, decode_records, hold_params,
     queued_hold_params, session_params,
 };
-use super::cron::{CRON_RECONCILE_MALFORMED, CRON_RECONCILE_OP, decode_cron_output};
+use super::cron::{CRON_RECONCILE_MALFORMED, CRON_RECONCILE_OP, HeldRun, decode_cron_output};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
@@ -67,6 +67,8 @@ pub struct RecoveryDriver {
     current_horizon: AtomicI64,
     /// The lease lifetimes released in this process.
     lifetimes_released: AtomicU64,
+    /// The runs a slot's step held instead of settling, by slot, with the spawn that held them.
+    held: Mutex<(u64, BTreeMap<RecoverySlot, Vec<String>>)>,
 }
 
 /// One spawn's number, kind and restart horizon, captured before the spawn.
@@ -355,6 +357,7 @@ impl RecoveryDriver {
             }),
             current_horizon: AtomicI64::new(start_horizon_ms),
             lifetimes_released: AtomicU64::new(0),
+            held: Mutex::new((0, BTreeMap::new())),
         }
     }
 
@@ -395,6 +398,25 @@ impl RecoveryDriver {
             return BTreeSet::new();
         }
         reached.succeeded.into_iter().collect()
+    }
+
+    /// The runs each slot of the stored round's spawn held instead of settling, as status
+    /// lines; empty when no slot of that spawn held a run.
+    pub fn held(&self) -> BTreeMap<RecoverySlot, Vec<String>> {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.0 != self.round().n {
+            return BTreeMap::new();
+        }
+        held.1.clone()
+    }
+
+    /// Records the runs `slot` held in spawn `n`, replacing what an earlier spawn recorded.
+    fn record_held(&self, n: u64, slot: RecoverySlot, lines: Vec<String>) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.0 != n {
+            *held = (n, BTreeMap::new());
+        }
+        held.1.insert(slot, lines);
     }
 
     /// Counts a spawned child; the stored round is not touched.
@@ -740,6 +762,8 @@ impl RecoveryDriver {
                             held.candidates
                         );
                     }
+                    let lines = output.held.iter().map(HeldRun::status_line).collect();
+                    self.record_held(order.n, slot, lines);
                     self.progress.succeed(order.n, slot);
                 }
                 Err(violation) => {

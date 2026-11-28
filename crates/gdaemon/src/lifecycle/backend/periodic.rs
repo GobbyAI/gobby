@@ -171,7 +171,7 @@ impl BackendSupervisor {
 
     /// The `Ready` arm: moves the generation's link and session into a new exchange driver,
     /// publishes its client, and attaches the generation to the periodic driver with this
-    /// spawn's succeeded recovery slots. A child that serves no worker attaches nothing.
+    /// spawn's succeeded recovery slots and the runs they held. A child that serves no worker attaches nothing.
     pub(super) fn attach_generation(&self, worker: Option<WorkerAttachment>) {
         let Some(WorkerAttachment { link, session, .. }) = worker else {
             return;
@@ -183,14 +183,15 @@ impl BackendSupervisor {
         drop(lock(&self.lease_work.attached).replace(exchange));
         self.lease_work.exchange.send_replace(Some(client.clone()));
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
-            let succeeded = self
+            let (succeeded, held) = self
                 .recovery_driver()
-                .map(|recovery| recovery.succeeded())
+                .map(|recovery| (recovery.succeeded(), recovery.held()))
                 .unwrap_or_default();
             driver.attach(Attachment {
                 generation,
                 port: Arc::new(client),
                 succeeded,
+                held,
             });
         }
     }

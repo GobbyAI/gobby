@@ -4,11 +4,11 @@
 //! with a withheld warning and `withheld:CronScheduler` on the cron groups' statuses. A
 //! decodable reply succeeds the slot, a failed op fails it, and an undecodable reply fails it
 //! with a crash-class call error that replaces the worker, whose replacement calls the op again.
+//! A run the op held shows on the cron groups' statuses for that spawn only.
 //!
 //! Every script is derived from the compiled order: each slot's request is its Python op, and
 //! the cron slot's request is the cron startup reconcile op.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,6 +49,8 @@ const COMPLETION: &str = "recovery.completion_subscriber_recovery";
 const MALFORMED: &str = "cron_reconcile_malformed";
 /// The status the cron groups carry when their slot did not succeed.
 const WITHHELD_STATUS: &str = "withheld:CronScheduler";
+/// The status line of the run `cron_output` holds: its id, reason and candidate ids.
+const HELD_STATUS: &str = "run-held:probe:agent-a";
 /// How long a test waits for the periodic driver's admission to reach `periodic.schedule`.
 const ADMISSION_BOUND: Duration = Duration::from_secs(5);
 
@@ -259,9 +261,18 @@ impl WorkerPort for ScheduleProbe {
     }
 }
 
-/// The `withheld` status of each cron group once a generation with `succeeded` is admitted by
-/// a Rust-mode periodic driver over the compiled step table's cron groups.
-async fn cron_group_statuses(succeeded: BTreeSet<RecoverySlot>) -> Vec<(String, Option<String>)> {
+/// One cron group's status fields that the cron slot decides.
+#[derive(Debug, PartialEq, Eq)]
+struct GroupSeen {
+    group: String,
+    withheld: Option<String>,
+    held: Vec<String>,
+}
+
+/// The `withheld` and `held` status of each cron group once a generation with the driver's
+/// succeeded slots and held runs is admitted by a Rust-mode periodic driver over the compiled
+/// step table's cron groups.
+async fn cron_group_statuses(driver: &RecoveryDriver) -> Vec<GroupSeen> {
     let groups: Vec<_> = steps::groups()
         .into_iter()
         .filter(|spec| spec.group.starts_with("cron-"))
@@ -278,7 +289,8 @@ async fn cron_group_statuses(succeeded: BTreeSet<RecoverySlot>) -> Vec<(String, 
     handle.attach(Attachment {
         generation: GENERATION,
         port: Arc::new(ScheduleProbe(scheduled)),
-        succeeded,
+        succeeded: driver.succeeded(),
+        held: driver.held(),
     });
     let generation = tokio::time::timeout(ADMISSION_BOUND, schedules.recv()).await;
     handle.drain().await;
@@ -291,7 +303,11 @@ async fn cron_group_statuses(succeeded: BTreeSet<RecoverySlot>) -> Vec<(String, 
         .statuses()
         .groups
         .into_iter()
-        .map(|status| (status.group, status.withheld))
+        .map(|status| GroupSeen {
+            group: status.group,
+            withheld: status.withheld,
+            held: status.held,
+        })
         .collect()
 }
 
@@ -323,10 +339,58 @@ async fn a_complete_order_calls_the_cron_reconcile_op_once_with_no_params_and_su
         "a decodable reply succeeds the cron slot: {reached:?}"
     );
     assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
-    let statuses = cron_group_statuses(fx.driver.succeeded()).await;
+    let statuses = cron_group_statuses(&fx.driver).await;
     assert!(
-        statuses.iter().all(|(_, withheld)| withheld.is_none()),
+        statuses.iter().all(|status| status.withheld.is_none()),
         "no cron group is withheld once the slot succeeded: {statuses:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_run_the_cron_reconcile_held_shows_on_every_cron_group_status() {
+    let fx = Fixture::new();
+    let requests = order_requests(&[]);
+    let (result, _, _) = fx.attempt(replies(&requests, Vec::new())).await;
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+    let statuses = cron_group_statuses(&fx.driver).await;
+    assert!(!statuses.is_empty(), "the cron groups have statuses");
+    for status in &statuses {
+        assert_eq!(
+            status.held,
+            [HELD_STATUS],
+            "{}: the held run of the op's output",
+            status.group
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_later_spawn_whose_cron_slot_is_withheld_shows_no_earlier_held_run() {
+    let fx = Fixture::new();
+    let complete = order_requests(&[]);
+    let (result, _, _) = fx.attempt(replies(&complete, Vec::new())).await;
+    assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
+    assert!(
+        cron_group_statuses(&fx.driver)
+            .await
+            .iter()
+            .all(|status| status.held == [HELD_STATUS]),
+        "the first spawn's hold is shown"
+    );
+    let requests = order_requests(&[CLASSIFY, WAKE, COMPLETION, CRON]);
+    let (_, channel, _) = fx
+        .attempt(replies(&requests, vec![(DRAIN, Answer::OpFailed)]))
+        .await;
+    assert_eq!(
+        cron_frames(&channel),
+        0,
+        "the later spawn withholds the cron slot"
+    );
+    let statuses = cron_group_statuses(&fx.driver).await;
+    assert!(!statuses.is_empty(), "the cron groups have statuses");
+    assert!(
+        statuses.iter().all(|status| status.held.is_empty()),
+        "{statuses:?}"
     );
 }
 
@@ -354,7 +418,7 @@ struct CronSlotSeen {
     in_failed: bool,
     order_complete: bool,
     warned_withheld: bool,
-    group_statuses: Vec<(String, Option<String>)>,
+    group_statuses: Vec<GroupSeen>,
     control_cron_frames: usize,
     control_succeeded: bool,
 }
@@ -372,7 +436,11 @@ impl CronSlotSeen {
             group_statuses: steps::groups()
                 .into_iter()
                 .filter(|spec| spec.group.starts_with("cron-"))
-                .map(|spec| (spec.group.to_owned(), Some(WITHHELD_STATUS.to_owned())))
+                .map(|spec| GroupSeen {
+                    group: spec.group.to_owned(),
+                    withheld: Some(WITHHELD_STATUS.to_owned()),
+                    held: Vec::new(),
+                })
                 .collect(),
             control_cron_frames: 1,
             control_succeeded: true,
@@ -395,7 +463,7 @@ async fn cron_slot_seen_and_sent(
     let requests = order_requests(left_out);
     let (_, channel, warnings) = fx.attempt(replies(&requests, overrides)).await;
     let reached = fx.reached();
-    let group_statuses = cron_group_statuses(fx.driver.succeeded()).await;
+    let group_statuses = cron_group_statuses(&fx.driver).await;
 
     let control = Fixture::new();
     let complete = order_requests(&[]);

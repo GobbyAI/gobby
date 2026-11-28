@@ -10,11 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 
-from gobby.scheduler.manual_gate import (
-    RETRY_AFTER_SECONDS,
-    CronReconciliationPending,
-    refuse_unless_reconciled,
-)
 from gobby.scheduler.scheduler import CronRunRejected
 from gobby.storage.cron import SystemRowProtected
 from gobby.storage.cron_display import effective_cron_display_name
@@ -296,6 +291,13 @@ def create_cron_router(server: "HTTPServer") -> APIRouter:
     @router.post("/jobs/{job_id}/run", response_model=None)
     async def run_job_now(job_id: str) -> dict[str, Any]:
         """Trigger immediate execution of a cron job."""
+        # At call time, so a process that never runs a manual job loads no worker module.
+        from gobby.worker.periodic.cron import (
+            RETRY_AFTER_SECONDS,
+            CronReconciliationPending,
+            refuse_unless_reconciled,
+        )
+
         try:
             scheduler = server.services.cron_scheduler
             if scheduler is not None:

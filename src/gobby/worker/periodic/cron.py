@@ -20,11 +20,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from gobby.config.cron import CronConfig
-from gobby.scheduler.manual_gate import CronReconciliationPending
-from gobby.scheduler.scheduler import CronScheduler
+from gobby.scheduler.scheduler import CronRunRejected, CronRunRejectionCode, CronScheduler
 from gobby.storage.agents import ACTIVE_AGENT_RUN_STATUSES
 from gobby.storage.hub.protocol import CronRunAdmission, HubDatabase
 from gobby.worker.gate import current_owner, in_worker
@@ -45,6 +44,27 @@ AMBIGUOUS = "ambiguous"
 # Whether this worker process admits manual cron runs. Closed until this generation's cron
 # startup reconcile commits.
 _RECONCILED = False
+
+RECONCILIATION_PENDING = "cron_reconciliation_pending"
+# How long a refused manual run is told to wait before it retries.
+RETRY_AFTER_SECONDS = 5
+
+
+class CronReconciliationPending(CronRunRejected):
+    """A manual cron run refused in a worker process before its cron startup reconcile.
+
+    It is retryable: the reconcile runs once in each worker generation's recovery order.
+    """
+
+    def __init__(self) -> None:
+        # The scheduler's refusal codes are a closed Literal of its own refusals, and the
+        # scheduler module stays unedited because it hosts the cron loop bodies the groups run.
+        # This code is the worker's, so the cast widens that set on purpose. Callers tell this
+        # refusal apart by its type, which they catch before CronRunRejected, never by its code.
+        super().__init__(
+            cast(CronRunRejectionCode, RECONCILIATION_PENDING),
+            "Manual cron runs wait for this worker's cron startup reconciliation",
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +93,10 @@ def manual_admission_open() -> bool:
 
 def refuse_unless_reconciled() -> None:
     """Refuse a manual cron run in a worker process whose cron startup reconcile has not
-    committed. It reads and writes nothing, so a refusal never waits on the database."""
+    committed. It reads and writes nothing, so a refusal never waits on the database.
+
+    The HTTP route and the MCP tool call it first, before ``CronScheduler.run_now``. A process
+    that serves no worker channel is never refused."""
     if in_worker() and not _RECONCILED:
         raise CronReconciliationPending()
 

@@ -19,7 +19,6 @@ import logging
 from typing import TYPE_CHECKING, Any, Literal
 
 from gobby.mcp_proxy.tools.internal import InternalToolRegistry
-from gobby.scheduler.manual_gate import CronReconciliationPending, refuse_unless_reconciled
 from gobby.scheduler.scheduler import CronRunRejected
 from gobby.utils.session_context import get_request_principal
 
@@ -330,6 +329,9 @@ def create_cron_registry(
         """
         if await _restricted_caller():
             return _agent_forbidden()
+        # At call time, so a process that never runs a manual job loads no worker module.
+        from gobby.worker.periodic.cron import CronReconciliationPending, refuse_unless_reconciled
+
         try:
             if cron_scheduler is not None:
                 try:

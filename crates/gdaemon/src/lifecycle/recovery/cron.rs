@@ -25,6 +25,19 @@ pub struct HeldRun {
     pub candidates: Vec<String>,
 }
 
+impl HeldRun {
+    /// The hold as the gated groups' statuses show it: `<run id>:<reason>:<candidate ids>`,
+    /// the candidates comma-separated as in the held row's error.
+    pub fn status_line(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.cron_run_id,
+            self.reason,
+            self.candidates.join(",")
+        )
+    }
+}
+
 /// What one cron startup reconcile did.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct CronReconcileOutput {
