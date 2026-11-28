@@ -233,6 +233,68 @@ async fn marker_before_retire_sigterm_is_seen_by_the_worker() {
     );
 }
 
+/// The marker W5 applies is the one the late-marker check judges: a marker that lands after the
+/// reap, while the exit read is held, still gets its warn line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn marker_written_at_the_exit_read_is_the_one_warned_about() {
+    let lines = logs();
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path().to_path_buf();
+    let (held, receiver) = watch::channel(true);
+    let parked = Arc::new(tokio::sync::Notify::new());
+    let mut supervisor = stop_supervisor(&home, &json!({ "periodic_groups": [FREE_A, FREE_B] }));
+    supervisor.hold_exit_reads(crate::lifecycle::shutdown_intent::ExitReadHold {
+        held: receiver,
+        parked: Arc::clone(&parked),
+    });
+    let retire = supervisor.retire_sender();
+    let ops = supervisor.worker_ops();
+    let life = Lifetime::new();
+    let (exit, read_parked) = life
+        .run(&mut supervisor, async {
+            assert!(attached(&ops, &home).await, "generation 1 attached");
+            let parked_read = parked.notified();
+            tokio::pin!(parked_read);
+            parked_read.as_mut().enable();
+            retire_first(&retire);
+            let read_parked = tokio::time::timeout(DRAIN_BOUND, parked_read).await.is_ok();
+            // The reap is done and W5's read is held: this marker is the one W5 consumes. It is
+            // stamped just after the worker's SIGTERM, before the exit path's own clock reading.
+            let termed = sigterm_ms(&home, 1).expect("the Retire's SIGTERM was recorded");
+            let record = json!({
+                "source": "cli_restart",
+                "intent": "restart",
+                "timestamp": termed as f64 / 1000.0 + 0.001,
+                "details": { "drain_terminals": true },
+            });
+            std::fs::write(
+                home.join(ACTIVE),
+                serde_json::to_vec(&record).expect("the record encodes"),
+            )
+            .expect("the CLI's marker is written");
+            held.send_replace(false);
+            life.wait(DRAIN_BOUND, || false).await;
+            read_parked
+        })
+        .await;
+    assert!(read_parked, "the Retire's exit read reached the hold");
+    assert_eq!(
+        sigterm_of(&home, 1).map(|record| record["marker"]["source"].clone()),
+        Some(json!("external_sigterm")),
+        "Python's reader found no marker at the Retire's SIGTERM"
+    );
+    assert_eq!(
+        exit.as_ref().ok(),
+        Some(&SupervisorExit::RestartTerminals),
+        "W5 applied the marker written at its read: {exit:?}"
+    );
+    let warned = lines.warned(LATE_MARKER);
+    assert!(
+        warned.len() == 1 && warned[0].contains("cli_restart"),
+        "the marker W5 applied got the one warn line: {warned:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn marker_after_retire_sigterm_is_unseen_by_the_worker() {
     let lines = logs();
