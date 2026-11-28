@@ -9,6 +9,7 @@ it imports the runner modules only inside the functions that need them.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import logging
 import weakref
@@ -29,6 +30,8 @@ logger = logging.getLogger(__name__)
 SHUTDOWN_ENTRY: Final = "worker stop: shutdown entry"
 # How long the stop waits for the frame in flight before it abandons that frame's reply.
 FRAME_WAIT_SECONDS: Final = 1.0
+# How often the stop checks the runner's shutdown flag, as run_daemon's wait loop does.
+REQUEST_POLL_SECONDS: Final = 0.5
 
 
 @dataclass
@@ -98,12 +101,15 @@ async def settle_stop(runner: object) -> None:
     """Settle the stop task when the serve loop ends.
 
     A requested stop runs to its end; an unrequested one is cancelled, because the channel it
-    would close is already gone.
+    would close is already gone. A request is the event or the runner's shutdown flag, which an
+    HTTP stop sets before the stop's poll sees it.
     """
     state = _state(runner)
     task = state.task
     if task is None or task.done():
         return
+    if getattr(runner, "_shutdown_requested", False):
+        state.event.set()
     if not state.event.is_set():
         task.cancel()
     await asyncio.wait({task})
@@ -112,7 +118,7 @@ async def settle_stop(runner: object) -> None:
 async def _stop_when_requested(
     runner: Any, state: _StopState, frame_lock: asyncio.Lock, close_channel: Callable[[], None]
 ) -> None:
-    await state.event.wait()
+    await _stop_requested(runner, state)
     state.stopping = True
     try:
         await asyncio.wait_for(frame_lock.acquire(), FRAME_WAIT_SECONDS)
@@ -131,6 +137,21 @@ async def _stop_when_requested(
         logger.exception("worker stop: the shutdown sequence raised")
     finally:
         close_channel()
+
+
+async def _stop_requested(runner: Any, state: _StopState) -> None:
+    """Return once SIGTERM sets the event or a request sets ``runner._shutdown_requested``.
+
+    An HTTP stop only calls ``runner.request_shutdown``, as in Python mode, where run_daemon polls
+    the flag. The stop polls it at the same interval, and sets the event when the flag is seen,
+    so worker ops racing the event see that request too.
+    """
+    while not state.event.is_set():
+        if getattr(runner, "_shutdown_requested", False):
+            state.event.set()
+            return
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(state.event.wait(), REQUEST_POLL_SECONDS)
 
 
 async def _not_served() -> None:
