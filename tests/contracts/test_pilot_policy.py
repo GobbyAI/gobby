@@ -915,8 +915,11 @@ def test_harness_holds_no_literal_of_the_class_b_browser_cookie_prefix() -> None
     assert not holders, f"harness files spelling the class B browser cookie prefix: {holders}"
 
 
-# A family file's issued token: the bearer a provider presents on its webhook route, minted by a
-# recipe from the run's own key set. Every family, route, host, claim and key id is synthetic, the
+# A family file's issued token: the bearer a provider presents on its webhook route. The send
+# policy is handed no run key, so it admits a bearer by its declared shape (the declaration's key
+# id, issuer and audience) on the declaration's route for the declaring family only; that the
+# bearer is minted from the run's own key set is pinned with the recipe in
+# test_pilot_issued_recipe.py. Every family, route, host, claim and key id is synthetic, the
 # key-set host sits under the reserved ``.test`` suffix, and every request below is a built
 # ``httpx.Request`` handed to check_send, so nothing opens a socket.
 ISSUED_FAMILY = "synthetic_issuer_alpha"
@@ -1006,7 +1009,7 @@ def _issued_refusal(
     return None
 
 
-def test_a_recipe_minted_bearer_is_admitted_only_on_its_declared_route_for_its_family(
+def test_a_declared_bearer_is_admitted_only_on_its_declared_route_for_its_family(
     tmp_path: Path,
 ) -> None:
     run_root, _operator = _run_root(tmp_path)

@@ -52,6 +52,7 @@ CREDENTIAL_KINDS = frozenset(
         "managed",
         "signed",
         "grant_for",
+        "issued",
     }
 )
 INVALID_FORMS = frozenset(
@@ -572,6 +573,9 @@ def credential_headers(
         return _bearer(context.operator)
     if kind in MINTED_KEY_KINDS:
         return _bearer(_minted_key(context, parsed.label or ""))
+    if kind == "issued":
+        # Not minted yet: the kind parses and sends nothing until its recipe lands.
+        return {}
     principal = _principal(context, parsed)
     # A bound credential names its caller project, as the hook and CLI clients send it: an
     # identity-binding route refuses a token whose caller project or session is not named.
