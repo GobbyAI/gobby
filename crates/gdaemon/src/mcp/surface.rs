@@ -11,9 +11,11 @@
 //! upgrade on to the fallback's splice, so an upgrade answers as it does without the mount.
 //! On a request that is not an upgrade the front door answers a refused or unauthenticated
 //! admission before the surface runs, so the surface sees only admitted requests. It gives
-//! one answer of its own: the MCP SDK's 413 for a `/mcp` body above 4 MiB, for an API key or
-//! a class A cookie, whose refusals the front door adjudicates. Every other request is
-//! relayed whole through the proxy, as the fallback relays it.
+//! two answers of its own: the MCP SDK's 413 for a `/mcp` body above 4 MiB, for an API key
+//! or a class A cookie, whose refusals the front door adjudicates, and the answer to a
+//! `call_tool` that meets every interception condition of the family context's
+//! [`NativeRuntime`] (see [`super::intercept`]). Every other request is relayed whole
+//! through the proxy, as the fallback relays it.
 //!
 //! When the family context holds a [`NativeRuntime`] with a [`SessionTable`], every `/mcp`
 //! relay also keeps that table: an
@@ -42,6 +44,7 @@ use http_body_util::{BodyExt, Limited, StreamBody};
 use hyper::body::Frame;
 use serde_json::Value;
 
+use super::intercept::{Interception, intercept};
 use super::runtime::NativeRuntime;
 use super::session::{
     DeleteAnswer, DeleteToken, OwnerKey, PendingInitialize, SESSION_HEADER, SessionTable,
@@ -155,8 +158,9 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
 
 /// Answers one claimed request that is not an upgrade: the cancel route and every caller
 /// the front door does not adjudicate are relayed, and an API key or class A cookie gets
-/// the size check before its relay. With a session table in the family context, a `/mcp`
-/// relay also keeps that table (see [`relay`]).
+/// the size check before its relay. A `/mcp` request that meets every interception
+/// condition is served natively (see [`intercept`]). With a session table in the family
+/// context, a `/mcp` relay also keeps that table (see [`relay`]).
 async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
     if request_path::of(&request) != MCP_PATH {
         return proxy::forward(state, request).await;
@@ -170,6 +174,13 @@ async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body>
         request
     };
     let runtime = state.context.extension::<NativeRuntime>();
+    let request = match runtime.as_deref() {
+        Some(runtime) => match intercept(runtime, request).await {
+            Interception::Native(response) => return response,
+            Interception::Relay(request) => request,
+        },
+        None => request,
+    };
     match runtime.as_deref().and_then(NativeRuntime::sessions) {
         Some(table) => relay(state, table, request).await,
         None => proxy::forward(state, request).await,
@@ -355,7 +366,7 @@ async fn within_cap(request: Request<Body>) -> Result<Request<Body>, Response<Bo
 }
 
 /// A body read up to [`BODY_CAP`].
-enum Read {
+pub(super) enum Read {
     /// The whole body and its trailers.
     Whole {
         bytes: Bytes,
@@ -368,7 +379,7 @@ enum Read {
     Broken(Body),
 }
 
-async fn read_capped(body: Body) -> Read {
+pub(super) async fn read_capped(body: Body) -> Read {
     match Limited::new(body, BODY_CAP).collect().await {
         Ok(collected) => {
             let trailers = collected.trailers().cloned();
@@ -389,7 +400,7 @@ async fn read_capped(body: Body) -> Read {
 
 /// A body of `bytes` and `trailers` sent on as a stream, so its framing stays as it
 /// arrived.
-fn resend(bytes: Bytes, trailers: Option<HeaderMap>) -> Body {
+pub(super) fn resend(bytes: Bytes, trailers: Option<HeaderMap>) -> Body {
     let mut frames = vec![Ok::<_, axum::Error>(Frame::data(bytes))];
     if let Some(trailers) = trailers {
         frames.push(Ok(Frame::trailers(trailers)));
@@ -425,7 +436,7 @@ fn declared_length(headers: &HeaderMap) -> Option<Declared> {
 
 /// The SDK's 413: the status and its text body, with no content type. The front door adds
 /// its CORS decoration, as for every answer it makes.
-fn too_large() -> Response<Body> {
+pub(super) fn too_large() -> Response<Body> {
     let mut response = Response::new(Body::from(TOO_LARGE));
     *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
     response

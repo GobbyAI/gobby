@@ -111,7 +111,7 @@ pub async fn start(
     NativeRuntime {
         host_policy,
         sessions,
-        tools: None,
+        tools: ctx.extension::<NativeTools>(),
         cleanup,
     }
 }
