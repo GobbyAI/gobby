@@ -1,10 +1,12 @@
 """Seeds and snapshots for the recovery crash-point corpus.
 
-``seed`` writes one case's rows (agent runs with their terminals and tasks, sessions,
-inter-session messages, pending interactions, coordination waits, completion subscribers,
-feedback review runs, memory dream runs, worktree records and pipeline executions), inbox
-envelopes and processing markers into an
-isolated run database and temporary home, writes ``<home>/recovery-park.json``, and for the Rust
+``seed`` writes one case's rows (agent runs with their terminals and tasks, sessions with any
+staged handoff, inter-session messages, pending interactions, coordination waits, completion
+subscribers, feedback review runs, memory dream runs, worktree records and pipeline executions),
+inbox envelopes and processing markers into an
+isolated run database and temporary home, writes ``<home>/recovery-park.json`` and the fakes every
+worker start installs (the probe, the real panes a session or run seeded with ``pane: true``
+gets, and the agent CLI they run) to ``<home>/recovery-fakes.json``, and for the Rust
 leg routes the startup-progress row native in ``<home>/bootstrap.yaml``. It prints
 ``{"tables": [...], "seeded": <snapshot>, "session_ids": {<label>: <id>}, "run_ids": {<label>:
 <id>}}``. ``snapshot`` prints the same snapshot of the case's tables and the inbox. Rows are
@@ -29,14 +31,23 @@ PROJECT_ID = "00000000-0000-0000-0000-000000000e2e"
 # Each seeded identity is derived from the case name and its label, so it is fixed per case.
 ID_NAMESPACE = uuid.UUID("5f1d2c9e-6a43-4b8e-9c41-0b6a6e7f3d21")
 PARK_FILE = "recovery-park.json"
+PANES_FILE = "recovery-panes.jsonl"
+# The probe and the panes, which every worker start reads: the test removes only the park file
+# before it relaunches a killed daemon.
+FAKES_FILE = "recovery-fakes.json"
 ENVELOPES_FILE = "recovery-envelopes.json"
 INBOX = Path("hooks") / "inbox"
 PARENT_LABEL = "parent"
 LIVE_WAKE_VARIABLE = "live_wake_sent_at"
 STAGED_HANDOFF_VARIABLE = "set_handoff_pending"
+HANDOFF_GATE_VARIABLE = "context_compact_handoff_result"
+# The owner a dead daemon's dispatch claim names: never the live daemon's.
+DEAD_DISPATCH_OWNER = "r3-dead-dispatch-owner"
 NOTICE_TYPE = "daemon_notice"
 # A stop kill parks the stop where the test kills it; before any SIGTERM nothing is parked.
 BEFORE_SIGTERM = "before_sigterm"
+# A real pane's command: it reads no input and stays running until the host stops it.
+PANE_COMMAND = ["/bin/sleep", "86400"]
 
 
 def _seeded_id(case: dict[str, Any], label: str) -> str:
@@ -100,7 +111,7 @@ def _seed_runs(db: Any, case: dict[str, Any], now: datetime) -> dict[str, str]:
             manager.complete(run_id)
         if run["status"] == "queued":
             db.execute("UPDATE agent_runs SET status = 'queued' WHERE id = %s", (run_id,))
-        if run["terminal"] is not None:
+        if run["terminal"] is not None and run["terminal"].get("pane") is not True:
             _seed_run_terminal(db, case, run, machine_id)
         aged = now - timedelta(minutes=run["age_minutes"])
         db.execute(
@@ -237,6 +248,8 @@ def _seed_sessions(db: Any, case: dict[str, Any], now: datetime) -> dict[str, st
             "UPDATE sessions SET status = %s, updated_at = %s, last_activity = %s WHERE id = %s",
             (spec["status"], aged, aged, session.id),
         )
+        if spec.get("handoff") is not None:
+            _seed_staged_handoff(db, case, spec, session.id, now)
         if spec["run"] is not None:
             run_id = _seeded_id(case, spec["run"])
             db.execute("UPDATE sessions SET agent_run_id = %s WHERE id = %s", (run_id, session.id))
@@ -246,6 +259,39 @@ def _seed_sessions(db: Any, case: dict[str, Any], now: datetime) -> dict[str, st
             )
         ids[spec["label"]] = session.id
     return ids
+
+
+def _seed_staged_handoff(
+    db: Any, case: dict[str, Any], spec: dict[str, Any], session_id: str, now: datetime
+) -> None:
+    """Stage a compact handoff whose dispatch a dead daemon claimed: the marker names another
+    owner and the claim time, and the dispatch gate is armed for delivery."""
+    from gobby.workflows.state_manager import SessionVariableManager
+
+    attempt_id = _seeded_id(case, f"{spec['label']}/attempt")
+    started = now - timedelta(minutes=spec["handoff"]["claimed_minutes_ago"])
+    variables = SessionVariableManager(db)
+    variables.set_variable(
+        session_id,
+        STAGED_HANDOFF_VARIABLE,
+        {
+            "attempt_id": attempt_id,
+            "handoff_record_id": _seeded_id(case, f"{spec['label']}/handoff"),
+            "clear_session": False,
+            "dispatch_started_at": started.isoformat(),
+            "dispatch_owner": DEAD_DISPATCH_OWNER,
+        },
+    )
+    variables.set_variable(
+        session_id,
+        HANDOFF_GATE_VARIABLE,
+        {
+            "handoff_staged": True,
+            "delivery_pending": True,
+            "attempt_id": attempt_id,
+            "clear_session": False,
+        },
+    )
 
 
 def _seed_messages(db: Any, case: dict[str, Any], session_ids: dict[str, str]) -> None:
@@ -440,10 +486,18 @@ def _session_row(db: Any, case: dict[str, Any], label: str) -> dict[str, Any] | 
         """,
         (_external_id(case, label),),
     )
+    if row is not None and isinstance(row["variables"], str):
+        # The hub returns this jsonb column as text.
+        row = {**row, "variables": json.loads(row["variables"])}
     return row
 
 
 def _session_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
+    staged = {
+        spec["label"]
+        for spec in case["seed"].get("sessions", [])
+        if spec.get("handoff") is not None
+    }
     rows: list[dict[str, Any]] = []
     for label in sorted(_session_labels(case)):
         row = _session_row(db, case, label)
@@ -451,15 +505,24 @@ def _session_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
             rows.append({"label": label, "present": False})
             continue
         variables = row["variables"] or {}
-        rows.append(
-            {
-                "label": label,
-                "present": True,
-                "status": row["status"],
-                "handoff_staged": isinstance(variables.get(STAGED_HANDOFF_VARIABLE), dict),
-            }
-        )
+        marker = variables.get(STAGED_HANDOFF_VARIABLE)
+        entry = {
+            "label": label,
+            "present": True,
+            "status": row["status"],
+            "handoff_staged": isinstance(marker, dict),
+        }
+        if label in staged:
+            # Whose dispatch claim the staged marker holds: the dead daemon's seeded one, or a
+            # later claim.
+            owner = marker.get("dispatch_owner") if isinstance(marker, dict) else None
+            entry["handoff_claim"] = None if not isinstance(marker, dict) else _claim_kind(owner)
+        rows.append(entry)
     return rows
+
+
+def _claim_kind(owner: object) -> str:
+    return "dead" if owner == DEAD_DISPATCH_OWNER else "other"
 
 
 def _message_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
@@ -597,19 +660,40 @@ def _coordination_wait_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any
 
 
 def _terminal_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
-    """Each seeded run terminal's state, by run label."""
+    """Each seeded run terminal's state, by run label, then each session pane's states."""
     rows: list[dict[str, Any]] = []
     for run in sorted(case["seed"]["runs"], key=lambda run: run["label"]):
         if run["terminal"] is None:
             continue
-        row = db.fetchone(
-            "SELECT state FROM terminals WHERE id = %s",
-            (_seeded_id(case, f"{run['label']}/terminal"),),
-        )
+        if run["terminal"].get("pane") is True:
+            # A pane's id is minted when the worker opens it; the run points at it.
+            row = db.fetchone(
+                """
+                SELECT t.state FROM terminals t JOIN agent_runs r ON r.terminal_id = t.id
+                WHERE r.id = %s
+                """,
+                (_seeded_id(case, run["label"]),),
+            )
+        else:
+            row = db.fetchone(
+                "SELECT state FROM terminals WHERE id = %s",
+                (_seeded_id(case, f"{run['label']}/terminal"),),
+            )
         entry: dict[str, Any] = {"run": run["label"], "present": row is not None}
         if row is not None:
             entry["state"] = row["state"]
         rows.append(entry)
+    for spec in sorted(case["seed"].get("sessions", []), key=lambda spec: spec["label"]):
+        if spec.get("pane") is not True:
+            continue
+        found = db.fetchall(
+            """
+            SELECT t.state FROM terminals t JOIN sessions s ON s.id = t.session_id
+            WHERE s.external_id = %s
+            """,
+            (_external_id(case, spec["label"]),),
+        )
+        rows.append({"session": spec["label"], "states": sorted(row["state"] for row in found)})
     return rows
 
 
@@ -635,6 +719,34 @@ def _session_inbox_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return rows
+
+
+def _has_panes(case: dict[str, Any]) -> bool:
+    sessions = case["seed"].get("sessions", [])
+    runs = case["seed"]["runs"]
+    return any(spec.get("pane") is True for spec in sessions) or any(
+        (run["terminal"] or {}).get("pane") is True for run in runs
+    )
+
+
+def _pane_log(home: Path) -> list[dict[str, Any]]:
+    """Each worker start's pane record, in order: what it found of the pane's session or run
+    before the recovery order ran, whether it opened the pane or found its row, the row's state
+    then, and any spawn error."""
+    try:
+        lines = (home / PANES_FILE).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    entries = [json.loads(line) for line in lines if line.strip()]
+    return [
+        {
+            "subject": entry["subject"],
+            "opened": entry["opened"],
+            "state": entry["state"],
+            "error": entry.get("error"),
+        }
+        for entry in entries
+    ]
 
 
 def snapshot(db: Any, home: Path, case: dict[str, Any]) -> dict[str, Any]:
@@ -669,11 +781,39 @@ def snapshot(db: Any, home: Path, case: dict[str, Any]) -> dict[str, Any]:
         tables["terminals"] = _terminal_rows(db, case)
     if "session_inbox" in case["tables"]:
         tables["session_inbox"] = _session_inbox_rows(db, case)
+    if "live_wake" in case["tables"]:
+        tables["live_wake"] = _live_wake_labels(db, case)
     taken: dict[str, Any] = {"tables": tables, "inbox": _inbox(home)}
+    if _has_panes(case):
+        taken["panes"] = _pane_log(home)
     if case.get("transport") == "record":
         taken["live_wake"] = _live_wake_labels(db, case)
         taken["subscribers"] = _subscriber_labels(db, case)
     return taken
+
+
+def _panes(case: dict[str, Any], session_ids: dict[str, str]) -> list[dict[str, Any]]:
+    """The real panes the worker opens on its started host: one per session or run seeded with
+    ``pane: true``, each running a long-lived command."""
+    panes: list[dict[str, Any]] = [
+        {"session_id": session_ids[spec["label"]], "run_id": None}
+        for spec in case["seed"].get("sessions", [])
+        if spec.get("pane") is True
+    ]
+    panes += [
+        {"session_id": None, "run_id": _seeded_id(case, run["label"])}
+        for run in case["seed"]["runs"]
+        if (run["terminal"] or {}).get("pane") is True
+    ]
+    return [
+        {
+            **pane,
+            "project_id": PROJECT_ID,
+            "command": PANE_COMMAND,
+            "dead_dispatch_owner": DEAD_DISPATCH_OWNER,
+        }
+        for pane in panes
+    ]
 
 
 def _park_directive(case: dict[str, Any]) -> dict[str, Any]:
@@ -691,10 +831,23 @@ def _park_directive(case: dict[str, Any]) -> dict[str, Any]:
         park["run_id"] = _seeded_id(case, point["run"])
     if point["kind"] in {"raise", "fail_run_lookup"}:
         park["once"] = point.get("once") is True
-    for key in ("probe", "transport", "drain"):
+    for key in ("transport", "drain"):
         if case.get(key) is not None:
             park[key] = case[key]
     return park
+
+
+def _fakes(case: dict[str, Any], session_ids: dict[str, str]) -> dict[str, Any]:
+    """The fakes every worker start installs, the relaunch after a kill included."""
+    fakes: dict[str, Any] = {}
+    if case.get("probe") is not None:
+        fakes["probe"] = case["probe"]
+    panes = _panes(case, session_ids)
+    if panes:
+        fakes["panes"] = panes
+        if case.get("agent_cli") is not None:
+            fakes["agent_cli"] = case["agent_cli"]
+    return fakes
 
 
 def seed(db: Any, home: Path, case: dict[str, Any], leg: str) -> dict[str, Any]:
@@ -711,6 +864,7 @@ def seed(db: Any, home: Path, case: dict[str, Any], leg: str) -> dict[str, Any]:
     _seed_pipelines(db, case, now)
     _seed_envelopes(home, case, now, session_ids)
     (home / PARK_FILE).write_text(json.dumps(_park_directive(case)), encoding="utf-8")
+    (home / FAKES_FILE).write_text(json.dumps(_fakes(case, session_ids)), encoding="utf-8")
     if leg == "rust":
         _native_row(home)
     return {

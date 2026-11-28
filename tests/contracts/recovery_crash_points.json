@@ -785,6 +785,91 @@
       }
     },
     {
+      "name": "sessions-stale-with-terminal-idled",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [
+        "terminal_host"
+      ],
+      "point": {
+        "kind": "kill",
+        "step": "restart_session_reconciliation"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "stale",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null,
+            "pane": true
+          }
+        ],
+        "messages": [],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions",
+        "terminals"
+      ],
+      "probe": "idle_empty",
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "stale",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": false
+            }
+          ],
+          "terminals": [
+            {
+              "session": "stale",
+              "states": [
+                "live"
+              ]
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "panes": [
+          {
+            "subject": {
+              "session_status": "active",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
+        "restart_recovery_pending": false
+      }
+    },
+    {
       "name": "handoff-nothing-staged-kill-before-resume",
       "cp": 2,
       "legs": [
@@ -881,6 +966,96 @@
           "processed": {},
           "quarantined": {}
         },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "handoff-dead-dispatch-redelivered",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [
+        "hook_manager",
+        "terminal_host"
+      ],
+      "point": {
+        "kind": "kill",
+        "step": "dead_handoff_resume"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "staged",
+            "status": "idle",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null,
+            "pane": true,
+            "handoff": {
+              "claimed_minutes_ago": 5
+            }
+          }
+        ],
+        "messages": [],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions",
+        "terminals"
+      ],
+      "agent_cli": "claude",
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "staged",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": true,
+              "handoff_claim": "other"
+            }
+          ],
+          "terminals": [
+            {
+              "session": "staged",
+              "states": [
+                "live"
+              ]
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "panes": [
+          {
+            "subject": {
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": "dead"
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": "dead"
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
         "restart_recovery_pending": false
       }
     },
@@ -1011,6 +1186,110 @@
           "processed": {},
           "quarantined": {}
         },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "wake-undelivered-replayed",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [
+        "terminal_host"
+      ],
+      "point": {
+        "kind": "kill",
+        "step": "wake_replay_open"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "recipient",
+            "status": "idle",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null,
+            "pane": true
+          }
+        ],
+        "messages": [
+          {
+            "label": "wake",
+            "to": "recipient",
+            "wake_requested": true,
+            "delivered": false
+          }
+        ],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions",
+        "inter_session_messages",
+        "terminals",
+        "live_wake"
+      ],
+      "agent_cli": "claude",
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "recipient",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": false
+            }
+          ],
+          "inter_session_messages": [
+            {
+              "label": "wake",
+              "present": true,
+              "delivered": false
+            }
+          ],
+          "terminals": [
+            {
+              "session": "recipient",
+              "states": [
+                "live"
+              ]
+            }
+          ],
+          "live_wake": [
+            "recipient"
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "panes": [
+          {
+            "subject": {
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
         "restart_recovery_pending": false
       }
     },

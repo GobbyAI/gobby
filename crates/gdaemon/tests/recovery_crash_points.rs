@@ -83,29 +83,7 @@ struct OwnedLater {
 ///   (`src/gobby/runner_lifecycle_reconcile.py:229-238`).
 /// - A completion wake finds no live pane, so it is not delivered and the subscriber row stays
 ///   (`src/gobby/runner_lifecycle_agents.py:118-137`).
-/// - The wake replay only dispatches a live wake and never writes `delivered_at`
-///   (`src/gobby/events/wake_recovery.py:128-141`).
-/// - A seeded terminal reads an unknown composer from Python's composer ledger, so the session
-///   step does not idle it, and a redelivered handoff settles only on a live pane.
-const OWNED_LATER: [OwnedLater; 5] = [
-    OwnedLater {
-        case: "sessions-stale-with-terminal-idled",
-        checkpoint: 2,
-        slot: "restart_session_reconciliation",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "handoff-dead-dispatch-redelivered",
-        checkpoint: 2,
-        slot: "dead_handoff_resume",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "wake-undelivered-replayed",
-        checkpoint: 2,
-        slot: "wake_replay_open",
-        owner: "R5",
-    },
+const OWNED_LATER: [OwnedLater; 2] = [
     OwnedLater {
         case: "agent-run-with-terminal-refreshed",
         checkpoint: 3,
