@@ -22,12 +22,14 @@
     {
       "file": {
         "path": "tests/test_synthetic_orchard.py",
+        "mtime": "2026-01-01T00:00:00Z",
         "text": "def test_synthetic_orchard() -> None:\n    fruit_count = len(['apple', 'pear'])\n    assert fruit_count == 2\n"
       }
     },
     {
       "file": {
         "path": "synthetic-suppressions.json",
+        "mtime": "2026-01-01T00:00:00Z",
         "text": "{\"schema_version\":1,\"site_count\":0,\"sites\":[]}\n"
       }
     }
