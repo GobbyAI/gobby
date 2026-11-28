@@ -23,6 +23,7 @@ import pytest
 from gobby.agents.constants import GOBBY_AGENT_API_TOKEN, IDENTITY_ENV_VARS
 from gobby.runner import main, run_gobby
 from gobby.runner_init import StartRefusal
+from gobby.runtime_grants.lease_view import RuntimeLeaseView
 from gobby.storage.schema_contract import expected_schema_identity
 from gobby.worker.channel import (
     WORKER_CHANNEL_FD_ENV,
@@ -321,11 +322,20 @@ async def test_run_gobby_passes_config_path_and_verbose(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     served: list[tuple[WorkerBoot, Path | None, bool]] = []
+    leases: list[RuntimeLeaseView | None] = []
 
     async def recording_serve(
-        boot: WorkerBoot, *, config_path: Path | None = None, verbose: bool = False
+        boot: WorkerBoot,
+        *,
+        config_path: Path | None = None,
+        verbose: bool = False,
+        lease: RuntimeLeaseView | None = None,
     ) -> None:
         served.append((boot, config_path, verbose))
+        leases.append(lease)
+
+    # The worker binds a view of gdaemon's lease before serving; no database is read here.
+    monkeypatch.setattr(RuntimeLeaseView, "bind", lambda _self: None)
 
     # run_gobby reads this temporary bootstrap before its worker branch, never the real one.
     config_path = tmp_path / "bootstrap.yaml"
@@ -340,6 +350,8 @@ async def test_run_gobby_passes_config_path_and_verbose(
     await run_gobby(config_path=config_path, verbose=True, worker=boot)
 
     assert served == [(boot, config_path, True)]
+    assert len(leases) == 1 and isinstance(leases[0], RuntimeLeaseView)
+    assert leases[0].database_url == "postgresql://localhost/gobby"
 
 
 def _recording_integers(values: list[int]) -> Callable[[str], int]:
