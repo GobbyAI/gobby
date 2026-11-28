@@ -98,8 +98,8 @@ HTTP_BEHAVIOUR = {
     "files_list": ("ok", "unknown"),
     # The traversal reads and writes are in-process cases (test_catalog_inproc_skills.py): the
     # corpus send policy refuses dot segments and encoded slashes in a sent path.
-    "file_read": ("ok", "missing", "binary"),
-    "file_write": ("ok", "over_limit"),
+    "file_read": ("ok", "nested_ok", "missing", "binary"),
+    "file_write": ("ok", "nested_ok", "over_limit"),
 }
 # Every route is refused without a credential and with a garbage bearer.
 REFUSALS = ("none", "invalid_bearer_garbage")
@@ -177,45 +177,6 @@ CURSOR = {
     ("get_skill_files", "next_after_path"): None,
     ("get_skill_files", "bad_after_path"): "after_path",
 }
-# The cursor cases deferred until the recorder can mint a delivery cursor for a recorded page:
-# each needs a cursor taken from an earlier answer or forged from one.
-DEFERRED_CURSOR = frozenset(
-    {
-        *(
-            ("get_skill", case)
-            for case in (
-                "cursor_continuation",
-                "cursor_final_page",
-                "cursor_keeps_view",
-                "cursor_unicode_boundary",
-                "cursor_sessionless",
-                "cursor_stale",
-                "cursor_tampered_offset",
-                "cursor_offset_at_end",
-                "cursor_negative_offset",
-                "cursor_bool_offset",
-                "cursor_bad_version",
-                "cursor_unknown_key",
-                "cursor_missing_key",
-                "cursor_wrong_kind",
-                "cursor_bad_hash",
-                "cursor_bad_view",
-                "cursor_empty_skill_id",
-                "cursor_skill_with_path",
-            )
-        ),
-        *(
-            ("get_skill_file", case)
-            for case in (
-                "cursor_continuation",
-                "cursor_forged_path",
-                "cursor_skipped_prefix",
-                "cursor_wrong_kind",
-                "cursor_file_without_path",
-            )
-        ),
-    }
-)
 LIST_TOOLS_ROW = "MCP HTTP gobby:list_tools"
 SCHEMA_ROW = "MCP HTTP gobby:get_tool_schema"
 
@@ -242,23 +203,14 @@ def _named() -> dict[str, str]:
     named |= {f"{FAMILY}_mcp_schema_{tool}": SCHEMA_ROW for tool in MCP_TOOLS}
     for tool, cases in MCP_BEHAVIOUR.items():
         named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for case in cases}
-    named |= {
-        f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool]
-        for tool, case in CURSOR
-        if (tool, case) not in DEFERRED_CURSOR
-    }
+    named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for tool, case in CURSOR}
     return {_case_id(name): row for name, row in named.items()}
 
 
 NAMED = _named()
 CURSOR_ARGUMENTS = {
-    _case_id(f"{FAMILY}_mcp_{tool}_{case}"): sent
-    for (tool, case), sent in CURSOR.items()
-    if (tool, case) not in DEFERRED_CURSOR
+    _case_id(f"{FAMILY}_mcp_{tool}_{case}"): sent for (tool, case), sent in CURSOR.items()
 }
-DEFERRED_CASES = tuple(
-    sorted(_case_id(f"{FAMILY}_mcp_{tool}_{case}") for tool, case in DEFERRED_CURSOR)
-)
 
 
 def _arguments(case: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -301,13 +253,6 @@ def test_cursor_case_sends_its_paging_argument(name: str) -> None:
         assert not {"cursor", "after_path"} & set(arguments), f"{name} sends a paging argument"
     else:
         assert sent in arguments, f"{name} sends no {sent}"
-
-
-@pytest.mark.parametrize("name", DEFERRED_CASES)
-def test_deferred_cursor_case_is_not_recorded(name: str) -> None:
-    assert name not in CASES, (
-        f"{name} is recorded: move it from DEFERRED_CURSOR into the named cases"
-    )
 
 
 def test_every_row_in_scope_has_a_recorded_case() -> None:
