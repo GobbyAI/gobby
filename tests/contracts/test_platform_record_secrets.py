@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -287,9 +288,9 @@ def test_the_recorder_cli_family_run_passes_the_platform_response_secret_fields(
     def capture(family: str, **kwargs: Any) -> None:
         given.append((family, kwargs.get("cases"), kwargs.get("response_secret_fields")))
 
-    monkeypatch.setattr(recorder_v3.tempfile, "mkdtemp", lambda prefix: str(tmp_path / "run"))
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix: str(tmp_path / "run"))
     monkeypatch.setattr(recorder_v3, "FakeEdge", _Edge)
-    monkeypatch.setattr(recorder_v3.pilot_replay, "record_family_to", capture)
+    monkeypatch.setattr(pilot_replay, "record_family_to", capture)
     code = recorder_v3.main(["--family", FAMILY, "--cases", KEY_CASE, "--out", str(tmp_path)])
     expected = platform_response_secret_fields(pilot_policy.load_policy())
     assert (code, given) == (0, [(FAMILY, [KEY_CASE], expected)]), (
