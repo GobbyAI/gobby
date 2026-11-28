@@ -1096,6 +1096,37 @@ def test_a_path_bin_holding_a_foreign_entry_is_refused(tmp_path: Path) -> None:
     assert named, "the path-bin refusal does not name the foreign entry"
 
 
+def test_a_path_bin_keeps_this_starts_declared_stub(tmp_path: Path) -> None:
+    home = tmp_path / recorder_v3_isolation.HOME_NAME
+    path_bin = tmp_path / recorder_v3_isolation.PATH_BIN_NAME
+    path_bin.mkdir()
+    stub = path_bin / "synthetic-stub"
+    script = "#!/bin/sh\nexit 0\n"
+    stub.write_text(script)
+    stub.chmod(0o755)
+
+    env = recorder_v3_isolation.isolated_daemon_env(
+        home, path_bin_entries=(stub.name, "not-created")
+    )
+
+    assert env["PATH"].split(os.pathsep)[0] == str(path_bin)
+    assert stub.read_text() == script
+    assert os.access(stub, os.X_OK)
+
+
+def test_a_declared_path_bin_entry_cannot_shadow_a_linked_tool(tmp_path: Path) -> None:
+    path_bin = tmp_path / recorder_v3_isolation.PATH_BIN_NAME
+    path_bin.mkdir()
+    shadow = path_bin / "python3"
+    shadow.write_text("#!/bin/sh\nexit 0\n")
+    shadow.chmod(0o755)
+
+    with pytest.raises(recorder_v3_isolation.PathBinReusedError, match="already holds python3"):
+        recorder_v3_isolation.isolated_daemon_env(
+            tmp_path / recorder_v3_isolation.HOME_NAME, path_bin_entries=(shadow.name,)
+        )
+
+
 # The websocket readiness wait after HTTP health is one named bound that outlasts host load.
 
 MIN_WEBSOCKET_READY_SECONDS = 60.0
