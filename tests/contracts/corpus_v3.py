@@ -33,6 +33,7 @@ from tests.contracts.http_corpus import (
     is_known_credential,
 )
 from tests.contracts.normalizers_v3 import FIELD_NORMALIZERS, NormalizationError, pattern_of
+from tests.contracts.pilot_policy import route_matches
 from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
@@ -107,7 +108,6 @@ DEFINITION_KINDS = ("rules", "agents", "pipelines")
 STARTUP_CHANNEL_KEYS = frozenset({"id", "channel_type", "name", "enabled", "config"})
 SECRET_REFERENCE = "$secret:"
 _SECRET_NAME = re.compile(r"[a-z][a-z0-9_]*")
-_ROUTE_PARAMETER = re.compile(r"\{[^{}/]+\}")
 _UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # Keys appear in this order; absent keys are omitted.
 V3_KEY_ORDER = (
@@ -578,21 +578,8 @@ def _check_ledger_key(case: Mapping[str, Any], kind: str, file_name: str) -> dic
 
 
 def _path_matches_template(path: str, template: str) -> bool:
-    """A request path matches a route template segment by segment.
-
-    A literal segment must be equal, and a ``{parameter}`` segment matches exactly one non-empty
-    path segment, so a request to another route of the same method gets no coverage credit.
-    """
-    segments, pattern = path.split("/"), template.split("/")
-    if len(segments) != len(pattern):
-        return False
-    for segment, expected in zip(segments, pattern, strict=True):
-        if _ROUTE_PARAMETER.fullmatch(expected):
-            if not segment:
-                return False
-        elif segment != expected:
-            return False
-    return True
+    """Match a ledger route using the send policy, including slash-valued path converters."""
+    return route_matches(template, path)
 
 
 def _check_invocation(
