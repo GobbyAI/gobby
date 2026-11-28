@@ -71,9 +71,19 @@ ARCHIVE_VARIANTS = frozenset(_CWD_DOCUMENT[ARCHIVE_CWD]["variants"])
 PLAN_KEY = "plan"
 PLAN_CWD = "plan"
 PLAN_VARIANTS = frozenset(_CWD_DOCUMENT[PLAN_CWD]["variants"])
+RESET_SERVICE_START_KEY = "reset_service_start"
 # The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
 INVOCATION_KEYS = frozenset(
-    {"argv", "stdin", "timeout_s", MODE_KEY, CWD_KEY, ARCHIVE_KEY, PLAN_KEY}
+    {
+        "argv",
+        "stdin",
+        "timeout_s",
+        MODE_KEY,
+        CWD_KEY,
+        ARCHIVE_KEY,
+        PLAN_KEY,
+        RESET_SERVICE_START_KEY,
+    }
 )
 # Each fixture variant key, the one cwd fixture it goes with, and the variants that file lists.
 _VARIANT_KEYS = (
@@ -346,6 +356,8 @@ def check_cli_send(
     unknown = sorted(str(key) for key in invocation if key not in INVOCATION_KEYS)
     if unknown:
         refuse(f"gives the invocation keys {unknown}, which a cli invocation does not have")
+    if not isinstance(invocation.get(RESET_SERVICE_START_KEY, False), bool):
+        refuse(f"{RESET_SERVICE_START_KEY} must be a boolean")
     if CWD_KEY in invocation and not _is_name(invocation[CWD_KEY], CWD_FIXTURES):
         refuse(
             f"names the cwd {invocation[CWD_KEY]!r}, which is not a cwd fixture "

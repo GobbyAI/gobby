@@ -70,8 +70,9 @@ const CWD_KEY: &str = "cwd";
 pub(super) const ARCHIVE_KEY: &str = "archive";
 /// The plan file variant a `plan` cwd case runs beside, one the shared fixture file lists.
 pub(super) const PLAN_KEY: &str = "plan";
+pub(super) const RESET_SERVICE_START_KEY: &str = "reset_service_start";
 /// The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
-const INVOCATION_KEYS: [&str; 7] = [
+const INVOCATION_KEYS: [&str; 8] = [
     "argv",
     "stdin",
     "timeout_s",
@@ -79,6 +80,7 @@ const INVOCATION_KEYS: [&str; 7] = [
     CWD_KEY,
     ARCHIVE_KEY,
     PLAN_KEY,
+    RESET_SERVICE_START_KEY,
 ];
 /// The cwd fixture an `archive` variant goes with.
 const ARCHIVE_CWD: &str = "archive";
@@ -732,6 +734,12 @@ fn check_case(case: &Value, roots: &SendRoots<'_>, policy: &CliPolicy) -> Result
         return Err(format!(
             "gives the invocation keys {unknown:?}, which a cli invocation does not have"
         ));
+    }
+    if invocation
+        .get(RESET_SERVICE_START_KEY)
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Err(format!("{RESET_SERVICE_START_KEY} must be a boolean"));
     }
     if let Some(cwd) = invocation.get(CWD_KEY) {
         let fixtures = cwd_fixture_names()?;

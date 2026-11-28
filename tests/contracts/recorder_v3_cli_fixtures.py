@@ -73,6 +73,15 @@ DAEMON_PID_FILE = "gobby.pid"
 _STORED_BLOCK_MAX = 0xFFFF
 
 
+def reset_service_start(sandbox: CliSandbox) -> None:
+    """Clear the reservation and its nonce left by a stubbed service manager."""
+    home = sandbox.home
+    if home != sandbox.root / "home" or home.resolve() != home:
+        raise CliSandboxError("the service reservation reset requires the sealed CLI home")
+    for suffix in (".lock", ".service-nonce"):
+        (home / f"{DAEMON_PID_FILE}{suffix}").unlink(missing_ok=True)
+
+
 def _git_spec() -> dict[str, Any]:
     spec: dict[str, Any] = json.loads(FIXTURES_FILE.read_text(encoding="utf-8"))["git"]
     return spec
