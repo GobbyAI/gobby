@@ -78,6 +78,8 @@ class Principal:
     run_id: str | None = None
     # The project the principal's session belongs to: the case project unless a seed names another.
     project_id: str | None = None
+    # The managed execution a tool or maintenance principal's seed issued, which its token names.
+    execution_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -86,7 +88,8 @@ class SeededCase:
 
     ``projects`` holds the further projects a case seeds under an alias (``{"as": <alias>}``).
     ``secret_value`` is the value the case's ``@secret_value@`` placeholders send, generated
-    for the run and registered before anything is sent.
+    for the run and registered before anything is sent. ``run_payloads`` holds, by principal
+    label, the run-token payload the case's ``@run_payload:<label>@`` placeholders send.
     """
 
     project_id: str | None = None
@@ -94,6 +97,7 @@ class SeededCase:
     principals: Mapping[str, Principal] = field(default_factory=dict)
     projects: Mapping[str, str] = field(default_factory=dict)
     secret_value: str | None = field(default=None, repr=False)
+    run_payloads: Mapping[str, str] = field(default_factory=dict, repr=False)
 
 
 def case_project_id(case_name: str) -> str:
