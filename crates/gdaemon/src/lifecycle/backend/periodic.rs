@@ -16,7 +16,7 @@ use super::{BackendSupervisor, SupervisorExit};
 use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
 use crate::lifecycle::worker_handshake::RunnerMode;
-use crate::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
+use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 use crate::periodic::natives::NATIVE_STEPS;
 use crate::periodic::{self, AdmissionDeps, Attachment, DriverHandle, Registry, steps};
 
@@ -181,6 +181,13 @@ impl BackendSupervisor {
         // A replaced generation's driver retires as it drops.
         drop(lock(&self.lease_work.attached).replace(exchange));
         self.lease_work.exchange.send_replace(Some(client.clone()));
+        // Each generation gets its own stop flag, so a stopped predecessor never refuses it.
+        self.lease_work.ops.send_replace(Some(WorkerOpClient::new(
+            client.clone(),
+            generation,
+            StopFlag::new(),
+            self.lease_work.retire.clone(),
+        )));
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
             let succeeded = self
                 .recovery_driver()
@@ -209,6 +216,7 @@ impl BackendSupervisor {
             return;
         };
         self.lease_work.exchange.send_replace(None);
+        self.lease_work.ops.send_replace(None);
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
             driver.detach(exchange.generation());
         }
@@ -227,6 +235,7 @@ impl BackendSupervisor {
         let exchange = lock(&self.lease_work.attached).take();
         let driver = lock(&self.lease_work.driver).take();
         self.lease_work.exchange.send_replace(None);
+        self.lease_work.ops.send_replace(None);
         // The two ends run together, so the whole end keeps the one bound.
         if exit == Some(SupervisorExit::LeaseLost) {
             tokio::join!(
