@@ -16,10 +16,12 @@ from collections.abc import Iterator
 import pytest
 
 from tests.contracts import pilot_family, pilot_policy, pilot_replay
+from tests.contracts.catalog import corpus
 
 FAMILY = "catalog_src"
 FAMILIES = (FAMILY,)
 CASES = {str(case["name"]): case for case in pilot_family.family_cases(*FAMILIES)}
+IN_PROCESS_CASES = {str(case["id"]): case for case in corpus.load_family(FAMILY)}
 POLICY = pilot_policy.load_policy()
 # The one parameter while no case is recorded, so the replay test fails rather than skipping.
 NO_CASE = "no_recorded_case"
@@ -219,11 +221,14 @@ EXPECTED_MERGE_GAPS = (
     ("merge_resolve", "llm_service_unavailable"),
     ("merge_resolve", "parallel_resolve"),
     ("merge_resolve", "resolver_error"),
+    ("merge_apply", "managers_missing"),
     ("merge_apply", "head_lookup_after_commit_failed"),
     ("merge_apply", "malformed_conflict_never_reports_git_auto"),
+    ("merge_abort", "managers_missing"),
     ("merge_abort", "git_abort_failed"),
     ("analyze_merge_landscape", "worktree_manager_missing"),
     ("analyze_merge_landscape", "git_manager_missing"),
+    ("predict_conflicts", "conflicting_pair"),
     ("predict_conflicts", "worktree_manager_missing"),
     ("predict_conflicts", "git_manager_missing"),
     ("cherry_pick_into_worktree", "worktree_manager_missing"),
@@ -248,8 +253,13 @@ def test_merge_gap_has_in_process_evidence(tool: str, outcome: str) -> None:
     assert len(matches) == 1, f"{name} needs one cannot_record row"
     row = matches[0]
     assert row["reason"]
-    assert row["evidence"].startswith("catalog_src_inproc_")
+    evidence = row["evidence"]
+    assert evidence.startswith("catalog_src_inproc_")
+    assert evidence in IN_PROCESS_CASES, f"{name} needs a runnable in-process twin"
     assert row["owner"] == "Rust SRC chunk"
+    if outcome == "llm_service_unavailable":
+        expected = IN_PROCESS_CASES[evidence]["expect"]["result"]
+        assert expected["failure_reason"] == "llm_service_unavailable"
 
 
 @pytest.mark.parametrize(("name", "tool"), EXPECTED_MERGE)
