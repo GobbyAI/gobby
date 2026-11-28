@@ -5,8 +5,8 @@
 //! Rust checks the manifest shape around each entry: `groups` maps declared families to objects
 //! of named groups, `startup` appears only in schema 3 and is keyed by declared families, and
 //! every group or startup entry is an object with only the startup keys. Inside an entry it
-//! checks the config block only. The secrets, channels, definitions, MCP servers, git histories
-//! and SQL seed checks live in the Python loader alone.
+//! checks the config block and harness startup keys. The secrets, channels, definitions, MCP
+//! servers, git histories and SQL seed checks live in the Python loader alone.
 //!
 //! A startup config value is a scalar, or a list on a key the config registry types as a list
 //! (`crates/gcore/assets/config/runtime_config_contract.json`, which the registry generates).
@@ -26,7 +26,7 @@ type ListFields = BTreeMap<String, Map<String, Value>>;
 
 /// The keys a group or startup entry may carry (Python `STARTUP_KEYS`). The shared vectors pin
 /// one admitted entry with every key, and the Python test checks that entry against its own set.
-const STARTUP_KEYS: [&str; 10] = [
+const STARTUP_KEYS: [&str; 13] = [
     "config",
     "channels",
     "secrets",
@@ -37,6 +37,9 @@ const STARTUP_KEYS: [&str; 10] = [
     "sql",
     "keep_cors_origins",
     "synthetic_only",
+    "stubs",
+    "qdrant",
+    "loopback_fakes",
 ];
 
 /// Checks the groups and startup blocks of `manifest`, returning the refusal detail.
@@ -98,6 +101,7 @@ fn check_entry(entry: &Value, family: &str) -> Result<(), String> {
     {
         return Err(format!("startup '{family}' has unknown key '{unknown}'"));
     }
+    check_harness(entry).map_err(|detail| format!("startup '{family}': {detail}"))?;
     let Some(config) = entry.get("config") else {
         return Ok(());
     };
@@ -124,6 +128,186 @@ fn check_entry(entry: &Value, family: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn check_harness(entry: &Map<String, Value>) -> Result<(), String> {
+    if let Some(stubs) = entry.get("stubs") {
+        check_stubs(stubs)?;
+    }
+    if let Some(qdrant) = entry.get("qdrant") {
+        if !qdrant.as_object().is_some_and(Map::is_empty) {
+            return Err("qdrant must be an empty object".into());
+        }
+        if entry
+            .get("config")
+            .and_then(Value::as_object)
+            .is_some_and(|config| config.contains_key("databases.qdrant.url"))
+        {
+            return Err(
+                "a qdrant entry's config names no databases.qdrant.url: the harness sets it".into(),
+            );
+        }
+    }
+    if let Some(fakes) = entry.get("loopback_fakes") {
+        check_fakes(fakes)?;
+    }
+    Ok(())
+}
+
+fn check_stubs(stubs: &Value) -> Result<(), String> {
+    let stubs = stubs.as_array().ok_or("stubs must be a list")?;
+    for stub in stubs {
+        let stub = object_with_keys(stub, &["name", "replies"])
+            .filter(|stub| stub.len() == 2)
+            .ok_or("a stub names exactly name and replies")?;
+        let name = stub["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or("a stub name is a non-empty string")?;
+        let replies = stub["replies"]
+            .as_array()
+            .filter(|replies| !replies.is_empty())
+            .ok_or_else(|| format!("stub {name} needs a non-empty replies list"))?;
+        for reply in replies {
+            check_stub_reply(reply).map_err(|detail| format!("stub {name}: {detail}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_stub_reply(reply: &Value) -> Result<(), &'static str> {
+    let reply = object_with_keys(reply, &["argv", "exit_code", "stderr", "stdout"])
+        .ok_or("a stub reply names only ['argv', 'exit_code', 'stderr', 'stdout']")?;
+    if let Some(argv) = reply.get("argv")
+        && !argv.is_null()
+        && !argv
+            .as_array()
+            .is_some_and(|args| args.iter().all(Value::is_string))
+    {
+        return Err("a stub reply argv is a list of strings or null");
+    }
+    if !["stdout", "stderr"]
+        .iter()
+        .all(|key| reply.get(*key).is_none_or(Value::is_string))
+    {
+        return Err("a stub reply stdout and stderr are strings");
+    }
+    if !reply.get("exit_code").is_none_or(json_integer) {
+        return Err("a stub reply exit_code is an integer");
+    }
+    Ok(())
+}
+
+fn check_fakes(fakes: &Value) -> Result<(), String> {
+    let fakes = fakes
+        .as_object()
+        .ok_or("loopback_fakes must be an object keyed by fake name")?;
+    for (name, fake) in fakes {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err(format!(
+                "loopback fake name {} is not a plain name",
+                python_string_repr(name)
+            ));
+        }
+        let fake = object_with_keys(fake, &["port", "replies"])
+            .filter(|fake| fake.contains_key("replies"))
+            .ok_or_else(|| {
+                format!("loopback fake {name} names replies and an optional port only")
+            })?;
+        if !fake.get("port").is_none_or(|port| {
+            port.as_u64()
+                .is_some_and(|port| u16::try_from(port).is_ok())
+        }) {
+            return Err(format!(
+                "loopback fake {name} port is an integer port number"
+            ));
+        }
+        let replies = fake["replies"]
+            .as_array()
+            .ok_or_else(|| format!("loopback fake {name} replies must be a list"))?;
+        for reply in replies {
+            check_fake_reply(reply).map_err(|detail| format!("loopback fake {name}: {detail}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_fake_reply(reply: &Value) -> Result<(), &'static str> {
+    let reply = object_with_keys(
+        reply,
+        &["body", "headers", "hold", "method", "path", "status"],
+    )
+    .ok_or("a fake reply names only ['body', 'headers', 'hold', 'method', 'path', 'status']")?;
+    let path = reply
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|_| reply.get("method").is_some_and(Value::is_string))
+        .ok_or("a fake reply names its method and path as strings")?;
+    if !path.starts_with('/') {
+        return Err("a fake reply path starts with /");
+    }
+    if !reply.get("status").is_none_or(json_integer) {
+        return Err("a fake reply status is an integer");
+    }
+    if !reply.get("hold").is_none_or(Value::is_boolean) {
+        return Err("a fake reply hold is a boolean");
+    }
+    if !reply.get("headers").is_none_or(|headers| {
+        headers
+            .as_object()
+            .is_some_and(|headers| headers.values().all(Value::is_string))
+    }) {
+        return Err("a fake reply headers map strings to strings");
+    }
+    Ok(())
+}
+
+fn object_with_keys<'a>(value: &'a Value, allowed: &[&str]) -> Option<&'a Map<String, Value>> {
+    value
+        .as_object()
+        .filter(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
+}
+
+fn json_integer(value: &Value) -> bool {
+    value.is_i64() || value.is_u64()
+}
+
+fn python_string_repr(value: &str) -> String {
+    static PRINTABLE: OnceLock<Option<fancy_regex::Regex>> = OnceLock::new();
+    let printable = PRINTABLE.get_or_init(|| fancy_regex::Regex::new(r"^[^\p{C}\p{Z}]$").ok());
+    let quote = if value.contains('\'') && !value.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let is_printable = |c: char| {
+        c == ' '
+            || printable
+                .as_ref()
+                .is_some_and(|re| matches!(re.is_match(c.encode_utf8(&mut [0; 4])), Ok(true)))
+    };
+    let mut result = String::from(quote);
+    for character in value.chars() {
+        match character {
+            '\t' => result.push_str("\\t"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            c if c == quote || c == '\\' => {
+                result.push('\\');
+                result.push(c);
+            }
+            c if is_printable(c) => result.push(c),
+            c if u32::from(c) <= 0xff => result.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c if u32::from(c) <= 0xffff => result.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => result.push_str(&format!("\\U{:08x}", u32::from(c))),
+        }
+    }
+    result.push(quote);
+    result
 }
 
 /// A startup config value: a scalar, a list of strings, or a list on a fielded list key.
