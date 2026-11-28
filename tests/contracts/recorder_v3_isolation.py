@@ -68,6 +68,10 @@ AUDIT_PATH_MARKER = ": ~/.gobby/"
 STARTUP_NOTICE_LOGGED = re.compile(r"Daemon notice (sent|failed|exceeded)|Skipping daemon notice")
 STARTUP_NOTICE_TIMEOUT_SECONDS = 60.0
 STARTUP_NOTICE_POLL_SECONDS = 0.1
+# The bound on the websocket readiness wait that follows the daemon's HTTP health. The probe
+# returns as soon as the socket answers, so a long bound costs nothing when the daemon is ready
+# and keeps a heavily loaded host from failing a start whose socket answers late.
+WEBSOCKET_READY_TIMEOUT_SECONDS = 60.0
 _PATH_END = re.compile(r"[\s:\"',\[\]]")
 
 
@@ -102,6 +106,10 @@ class NativeBuildError(RuntimeError):
     """The checkout's native members could not be built."""
 
 
+class PathBinReusedError(RuntimeError):
+    """The run's PATH directory already holds an entry this run did not link there."""
+
+
 def real_home() -> Path:
     """The account's home directory, read from the password database, never from ``HOME``."""
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -118,14 +126,37 @@ def launcher_backend_command(config_path: Path) -> list[str]:
     return [sys.executable, str(bootstrap), "gobby.runner", "--config", str(config_path)]
 
 
-def _path_bin(run_root: Path) -> Path:
-    """The run's own PATH directory: links to git, printf and this interpreter as python3."""
+def _path_bin(run_root: Path, own_entries: Sequence[str] = ()) -> Path:
+    """The run's own PATH directory: links to git, printf and this interpreter as python3.
+
+    An existing directory may also hold regular files declared by this start. Any other entry
+    is refused rather than silently shared, and declared files cannot shadow the tool links.
+    """
     directory = run_root / PATH_BIN_NAME
     directory.mkdir(parents=True, exist_ok=True)
     targets = {
         name: shutil.which(name, path=os.pathsep.join(SYSTEM_PATH_DIRS)) for name in PATH_TOOLS
     }
     targets["python3"] = sys.executable
+    foreign = sorted(
+        entry.name
+        for entry in directory.iterdir()
+        if not (
+            (
+                targets.get(entry.name)
+                and entry.is_symlink()
+                and os.readlink(entry) == targets[entry.name]
+            )
+            or (
+                entry.name in own_entries
+                and entry.name not in targets
+                and not entry.is_symlink()
+                and entry.is_file()
+            )
+        )
+    )
+    if foreign:
+        raise PathBinReusedError(f"{directory} already holds {', '.join(foreign)}")
     for name, target in targets.items():
         link = directory / name
         if target and not link.is_symlink():
@@ -152,6 +183,7 @@ def isolated_daemon_env(
     base_url: str | None = None,
     edge_variables: Mapping[str, str] | None = None,
     audit_root: Path | None = None,
+    path_bin_entries: Sequence[str] = (),
 ) -> dict[str, str]:
     """The daemon's whole child environment for the run whose home is ``run_home``."""
     from tests.fixtures.e2e_run_cleanup import RUN_ID_ENV
@@ -161,7 +193,7 @@ def isolated_daemon_env(
     run_root = run_home.parent
     owner_pid, owner_created = _owner_pair()
     env = {
-        "PATH": os.pathsep.join([str(_path_bin(run_root)), *SYSTEM_PATH_DIRS]),
+        "PATH": os.pathsep.join([str(_path_bin(run_root, path_bin_entries)), *SYSTEM_PATH_DIRS]),
         "LANG": os.environ.get("LANG") or "en_US.UTF-8",
         "TMPDIR": _tmpdir(),
         "GOBBY_TEST_PROTECT": "1",
@@ -443,7 +475,7 @@ def start_isolated_daemon(
             env=child,
         )
         e2e.wait_for_daemon_health(http_port, log_file=log_file, process=process)
-        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=10.0)
+        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=WEBSOCKET_READY_TIMEOUT_SECONDS)
         if failure is not None:
             raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
         await_startup_notice(log_file, process=process)

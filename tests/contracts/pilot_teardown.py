@@ -4,7 +4,8 @@ The native front door signals its backend group itself and keeps the backend run
 through its grace, so the stop signals the root only, waits for the runner to exit (gone or a
 zombie), and then hard-kills the root and any recorded descendant still alive. A process that
 the caller cannot enumerate (macOS sandboxing) is signalled, waited for, and its process group
-killed, since harness daemons start in their own session.
+killed, since harness daemons start in their own session. A process still running after its
+kill fails the stop, so no caller mistakes a surviving daemon for a stopped one.
 """
 
 from __future__ import annotations
@@ -21,10 +22,15 @@ from gobby.terminals.host_protocol import read_pidfile, write_pidfile
 DEFAULT_TIMEOUT_SECONDS = 20.0
 POLL_SECONDS = 0.05
 REAP_SECONDS = 1.0
+# How long a killed process may stay mid-exit before the stop calls it a survivor.
+KILL_SETTLE_SECONDS = 10.0
 
 
 def stop_daemon_tree(pid: int, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> None:
-    """Stop the process tree rooted at ``pid`` within about ``timeout`` seconds."""
+    """Stop the process tree rooted at ``pid`` within about ``timeout`` seconds.
+
+    A process of the tree still running after the kill raises, naming it.
+    """
     try:
         root = psutil.Process(pid)
     except psutil.NoSuchProcess:
@@ -55,7 +61,23 @@ def stop_daemon_tree(pid: int, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> N
             process.kill()
         except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError):
             pass
-    psutil.wait_procs(stragglers, timeout=REAP_SECONDS)
+    _gone_now, alive = psutil.wait_procs(stragglers, timeout=REAP_SECONDS)
+    if survivors := _kill_survivors(alive):
+        raise RuntimeError(f"processes {survivors} of daemon tree {pid} survived the kill")
+
+
+def _kill_survivors(processes: list[psutil.Process]) -> list[int]:
+    """The pids of the killed ``processes`` still running once ``KILL_SETTLE_SECONDS`` pass.
+
+    A kill is delivered asynchronously, so a loaded host can leave a killed process mid-exit
+    past the reap; a zombie has exited and only waits for its parent, so it survived nothing.
+    """
+    deadline = time.monotonic() + KILL_SETTLE_SECONDS
+    while True:
+        living = [process for process in processes if not _exited(process)]
+        if not living or time.monotonic() >= deadline:
+            return sorted(process.pid for process in living)
+        time.sleep(POLL_SECONDS)
 
 
 def _gone(process: psutil.Process) -> bool:
@@ -77,7 +99,8 @@ def _exited(process: psutil.Process) -> bool:
 def _stop_group(root: psutil.Process, *, timeout: float) -> None:
     """Signal the root, wait for it up to ``timeout``, then kill what is left of its group.
 
-    A denied signal skips the wait: the group kill still runs.
+    A denied signal skips the wait: the group kill still runs. A root still running after the
+    group kill raises.
     """
     try:
         root.send_signal(signal.SIGTERM)
@@ -90,8 +113,13 @@ def _stop_group(root: psutil.Process, *, timeout: float) -> None:
         pass
     try:
         root.wait(timeout=REAP_SECONDS)
-    except (psutil.NoSuchProcess, psutil.TimeoutExpired):
+    except psutil.NoSuchProcess:
         pass
+    except psutil.TimeoutExpired:
+        if _kill_survivors([root]):
+            raise RuntimeError(
+                f"daemon root {root.pid} survived the kill of its process group"
+            ) from None
 
 
 def stop_run_hosts(

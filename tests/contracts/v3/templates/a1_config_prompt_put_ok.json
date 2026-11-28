@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_prompt_put_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/config/prompts/{path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/prompts/synthetic/corpus/new",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "Synthetic prompt."
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": [],
+  "daemon": "own"
+}

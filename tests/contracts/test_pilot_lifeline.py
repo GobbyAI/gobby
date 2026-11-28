@@ -86,6 +86,29 @@ def test_an_unstopped_host_is_reported_by_the_watchdog(
     assert "synthetic host survived its drain" in capsys.readouterr().err, "nothing reported"
 
 
+def test_a_surviving_daemon_tree_is_reported_and_the_hosts_still_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run_root, socket_dir = tmp_path / "run", tmp_path / "sockets"
+    run_root.mkdir()
+    hosts_stopped: list[Path] = []
+
+    def surviving_tree(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("synthetic daemon process survived the kill")
+
+    def stop_hosts(directory: Path, *_args: object, **_kwargs: object) -> None:
+        hosts_stopped.append(directory)
+
+    monkeypatch.setattr(pilot_lifeline, "_same_process", lambda _pid, _created: True)
+    monkeypatch.setattr(pilot_teardown, "stop_daemon_tree", surviving_tree)
+    monkeypatch.setattr(pilot_teardown, "stop_run_hosts", stop_hosts)
+    pilot_lifeline.stop_orphaned_run(os.getpid(), 0.0, run_root, socket_dir)
+    assert "synthetic daemon process survived the kill" in capsys.readouterr().err, (
+        "the watchdog did not report the daemon tree that survived its stop"
+    )
+    assert hosts_stopped == [socket_dir], "the run's hosts were not stopped after the failure"
+
+
 def _watchdog_never_ready(_watchdog: subprocess.Popen[bytes]) -> None:
     raise pilot_lifeline.LifelineError("synthetic watchdog not ready")
 

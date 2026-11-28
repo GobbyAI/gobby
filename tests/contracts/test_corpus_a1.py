@@ -15,16 +15,17 @@ import secrets
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import pytest
 
 from gobby.workflows.agent_models import AgentDefinitionBody
 from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_writer
+from tests.contracts.recorder_v3_case import SECRET_VALUE_BYTES
 from tests.contracts.recorder_v3_isolation import presents_grant, role_issuer_block
 from tests.contracts.recorder_v3_redact import (
     SecretRegistry,
     capture_response_secrets,
+    dsn_password,
     placeholder,
 )
 
@@ -39,8 +40,11 @@ GLOBAL_CONFIG_STATE = "global config store and config revision"
 PUBLISHER_STATE = "publisher start state"
 SECRET_CASE = "a1_config_secret_create_ok"
 SECRET_TEMPLATE_VALUE = "@secret_value@"
-SECRET_KIND = "secret_value"
+# A hex run at least as long as the run-generated secret value: the value or a copy holding it.
+RUN_SECRET_SHAPE = re.compile(rf"[0-9a-f]{{{2 * SECRET_VALUE_BYTES},}}")
 HANDSHAKE_PREFIX = "a1_runtime_handshake_"
+# A backend case is named <prefix>backend_<rest>, and its front-door twin <prefix><rest>.
+BACKEND_MARKER = "backend_"
 PRINCIPAL_TABLE = "principal_bindings"
 # The owner kind of the principal the recorder's own grant mint issues: its operator handshake
 # is an interactive principal.
@@ -196,9 +200,9 @@ def _grant_secret_problems(response: Any) -> list[str]:
         if _carries_secret(value := _pointer(response, pointer)) and not _is_placeholder(value)
     ]
     dsn = _pointer(response, DSN_POINTER)
-    if _carries_secret(dsn) and not (
-        isinstance(dsn, str) and _is_placeholder(urlsplit(dsn).password)
-    ):
+    # The daemon writes the capability DSN in libpq keyword form, so the password is read by the
+    # harness's own DSN parser, which also reads the URL form.
+    if _carries_secret(dsn) and not _is_placeholder(dsn_password(dsn)):
         problems.append(f"{DSN_POINTER} holds no placeholder as its password component")
     problems.extend(
         f"the leaf {leaf} is not exactly one placeholder"
@@ -332,6 +336,25 @@ def test_a1_cases_pinned() -> None:
     assert every is not None and set(files) <= set(every), "A1 cases are not in the full pin"
 
 
+def test_a1_backend_cases_have_named_front_door_twins() -> None:
+    cases = {str(case["name"]): case for case in _cases("a1_runtime")}
+    backend = [name for name, case in cases.items() if case.get("target") == "backend"]
+    assert backend, "the a1_runtime family has no backend case"
+    wrong: list[str] = []
+    for name in backend:
+        prefix, marker, rest = name.partition(BACKEND_MARKER)
+        twin = cases.get(prefix + rest) if marker and rest else None
+        if twin is None or twin.get("target", "front_door") == "backend":
+            wrong.append(f"{name}: no front-door twin named {prefix + rest}")
+        elif (twin.get("request"), twin.get("ledger_key"), twin.get("credential")) != (
+            cases[name].get("request"),
+            cases[name].get("ledger_key"),
+            cases[name].get("credential"),
+        ):
+            wrong.append(f"{name}: its twin sends another request")
+    assert not wrong, f"backend cases without a named front-door twin: {wrong}"
+
+
 def test_a1_bundled_name_scan() -> None:
     cases = _cases()
     assert pilot_family.bundled_definition_names(), "no bundled definition name was found"
@@ -364,7 +387,9 @@ def test_role_issuer_block_unites_the_pilot_and_family_blocks(
         f"the role issuer block holds no family file's issuer: classes {sorted(block)}"
     )
     pilot = _policy()["role_issuers"]
-    missing = sorted(n for prefix, names in pilot.items() for n in names if n not in block[prefix])
+    missing = sorted(
+        n for prefix, names in pilot.items() for n in names if n not in block.get(prefix, [])
+    )
     assert not missing, f"the role issuer block lost pilot issuers: {missing}"
 
 
@@ -437,13 +462,26 @@ def test_sentinel_handshake_grant_redacted() -> None:
     assert refusals, "the writer accepts a confined value copied into an unlisted field"
 
 
+def _run_value_files(paths: list[Path]) -> list[str]:
+    """Names of the files that hold a hex run of the run-generated secret value's length.
+
+    The value is generated at send time and never stored, so its shape stands in for it. A
+    failure names files, never the matched text.
+    """
+    return sorted(path.name for path in paths if RUN_SECRET_SHAPE.search(path.read_text()))
+
+
 def test_sentinel_secret_create_template_holds_placeholder() -> None:
     cases = {str(c["name"]): c for c in _cases("a1_config")}
     assert SECRET_CASE in cases, f"the case {SECRET_CASE} is not recorded"
     template = pilot_family.V3_DIR / "templates" / f"{SECRET_CASE}.json"
     assert template.is_file(), f"the template of {SECRET_CASE} is absent"
     assert SECRET_TEMPLATE_VALUE in template.read_text(), "the template holds no secret placeholder"
+    # The recorded request keeps the template placeholder: replay resolves it to send the create.
     text = (pilot_family.V3_DIR / f"{SECRET_CASE}.json").read_text()
-    assert placeholder(SECRET_KIND) in text, "the recorded case holds no redacted secret value"
-    hits = pilot_scan.scan_dirs(pilot_family.family_files([cases[SECRET_CASE]], ("a1_config",)))
+    assert SECRET_TEMPLATE_VALUE in text, "the recorded case holds no secret placeholder"
+    files = pilot_family.family_files([cases[SECRET_CASE]], ("a1_config",))
+    leaking = _run_value_files(files)
+    assert not leaking, f"secret-create files that hold a run-generated secret value: {leaking}"
+    hits = pilot_scan.scan_dirs(files)
     assert not hits, f"the secret-create files hold refused shapes: {hits}"

@@ -34,7 +34,7 @@ pub const V3_KEY_ORDER: [&str; 22] = [
 ];
 
 /// The field normalizers a pointer may name (Python `FIELD_NORMALIZERS`).
-pub const FIELD_NORMALIZERS: [&str; 8] = [
+pub const FIELD_NORMALIZERS: [&str; 9] = [
     "uuid_ordinal",
     "monotonic",
     "timestamp",
@@ -43,6 +43,7 @@ pub const FIELD_NORMALIZERS: [&str; 8] = [
     "ts_rank",
     "seq_rank",
     "alias",
+    "run_home",
 ];
 
 /// The normalizers that take an `after` bound (Python `AFTER_NORMALIZERS`).
@@ -52,7 +53,7 @@ pub const AFTER_NORMALIZERS: [&str; 2] = ["timestamp", "ts_rank"];
 pub const BARE_CREDENTIALS: [&str; 4] = ["none", "operator", "grant", "break_glass"];
 
 /// The `<kind>` of a `<kind>:<label>` credential.
-pub const CREDENTIAL_KINDS: [&str; 14] = [
+pub const CREDENTIAL_KINDS: [&str; 15] = [
     "cookie",
     "cookie_revoked",
     "browser",
@@ -62,6 +63,7 @@ pub const CREDENTIAL_KINDS: [&str; 14] = [
     "session_unbound",
     "agent_run",
     "agent_run_unbound",
+    "agent_run_expired",
     "maintenance",
     "tool",
     "managed",

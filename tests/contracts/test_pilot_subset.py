@@ -304,6 +304,32 @@ def test_run_without_a_family_skips_shared_family_templates(
     assert recorded == ["pilot_single_x"], "a shared-family template was recorded on its own"
 
 
+def test_run_without_a_family_gives_an_own_case_the_startup_named_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    startups: dict[str, Any] = {}
+
+    def fake(template: Mapping[str, Any], **kwargs: Any) -> dict[str, Any]:
+        startups[str(template["name"])] = kwargs.get("startup")
+        return dict(template)
+
+    monkeypatch.setattr(recorder_v3, "FakeEdge", _FakeEdge)
+    monkeypatch.setattr(recorder_v3, "record_in_own_run", fake)
+    single = _template("pilot_single_x", family=UNSHARED)
+    corpus = _write_corpus(tmp_path / "corpus", (*TEMPLATES, single))
+    added = {"sql": ["pilot_single_x.sql"]}
+    manifest = {
+        **json.loads((corpus / "manifest.json").read_text()),
+        "groups": {UNSHARED: {"pilot_single_x": added}},
+    }
+    monkeypatch.setattr(corpus_v3, "load_manifest", lambda directory: manifest)
+    argv = ["--templates", str(corpus / "templates"), "--out", str(tmp_path / "out")]
+    assert recorder_v3.main(argv) == 0
+    assert startups == {"pilot_single_x": added}, (
+        f"the own run does not apply the startup named after its case: {startups}"
+    )
+
+
 EXPECTED_PIN = '''"""Case files of the pilot_subset family in manifest order, written by the recorder's --pins."""
 
 PILOT_SUBSET: tuple[str, ...] = (

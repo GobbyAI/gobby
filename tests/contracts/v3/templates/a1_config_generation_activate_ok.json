@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_generation_activate_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/config/generation-endpoints/{endpoint_name}/activate",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/generation-endpoints/corpus/activate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "protocol": "openai-compatible",
+      "wire_api": "chat-completions",
+      "api_base": "https://generation.corpus.test/v1",
+      "model": "corpus-model",
+      "tool_chat": false
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "generation.corpus.test"
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/probe_diagnostics/vision"
+  ]
+}

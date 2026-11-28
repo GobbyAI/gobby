@@ -446,6 +446,38 @@ async def test_send_wake_target_gate_refusal_types_nothing(
     assert runtime.write_log == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "gated"),
+    [
+        pytest.param("send_wake", {}, True, id="wake-keeps-the-composer-gate"),
+        pytest.param("send_keys", {"keys": "resume\n"}, False, id="keys-skip-the-composer-gate"),
+    ],
+)
+async def test_only_a_wake_asks_the_target_check_for_an_idle_composer(
+    temp_db: HubDatabase,
+    sample_project: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arguments: dict[str, str],
+    gated: bool,
+) -> None:
+    tool, _runtime, _store, _coordinator, _target = _registered_send_keys(
+        temp_db, sample_project["id"], tool_name=tool_name
+    )
+    asked: list[object] = []
+
+    async def record(*_args: object, **kwargs: object) -> None:
+        asked.append(kwargs.get("composer_gate"))
+
+    monkeypatch.setattr(_terminal_send_keys, "send_keys_target_refusal", record)
+    with patch("gobby.utils.session_context.get_current_session_id", return_value=CALLER_REF):
+        result = await tool(session_id=TARGET_REF, **arguments)
+
+    assert result["success"] is True
+    assert asked == [gated]
+
+
 _ADMISSION_CASES = [
     pytest.param(_HOLDER, _FENCED, False, id="holder-lacks-listed-sender"),
     pytest.param(

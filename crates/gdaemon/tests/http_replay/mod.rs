@@ -24,6 +24,9 @@ mod large_body;
 mod normalize;
 #[cfg(test)]
 mod pilot_format_tests;
+mod secret_places;
+#[cfg(test)]
+mod secret_places_tests;
 mod side_effects;
 mod soak;
 mod summary;
@@ -34,7 +37,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use backend::{Backends, Leg, WsHop, start_listener_task, start_ws_hop};
-use compare::{comparison_document, first_difference, normalized_document};
+use compare::{first_difference, normalized_document, recorded_document};
 use corpus::{
     Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects, under_response,
 };
@@ -63,8 +66,11 @@ pub enum Replay {
     NativeExtension { waiver: String },
 }
 
-/// A replay that cannot give an outcome.
-#[derive(Debug)]
+/// The step that restores a checkout's `gobby` entry point and its interpreter.
+const SYNC_HINT: &str = "run `uv sync --frozen`";
+
+/// A replay that cannot give an outcome. Its Debug form is written out so that a missing entry
+/// point carries [`SYNC_HINT`] where the replay loops print it with `{:?}` or `expect`.
 pub enum DriverError {
     Corpus(CorpusError),
     Normalize(NormalizeError),
@@ -92,9 +98,29 @@ impl std::fmt::Display for DriverError {
             Self::Shape(detail) => write!(f, "shape: {detail}"),
             Self::MissingCli { case, path } => write!(
                 f,
-                "cli: {case} needs {}, which does not exist; run `uv sync --frozen`",
+                "cli: {case} needs {}, which does not exist; {SYNC_HINT}",
                 path.display()
             ),
+        }
+    }
+}
+
+impl std::fmt::Debug for DriverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Corpus(error) => f.debug_tuple("Corpus").field(error).finish(),
+            Self::Normalize(error) => f.debug_tuple("Normalize").field(error).finish(),
+            Self::Delta(error) => f.debug_tuple("Delta").field(error).finish(),
+            Self::Differential(error) => f.debug_tuple("Differential").field(error).finish(),
+            Self::Waiver(detail) => f.debug_tuple("Waiver").field(detail).finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(error).finish(),
+            Self::Shape(detail) => f.debug_tuple("Shape").field(detail).finish(),
+            Self::MissingCli { case, path } => f
+                .debug_struct("MissingCli")
+                .field("case", case)
+                .field("path", path)
+                .field("hint", &SYNC_HINT)
+                .finish(),
         }
     }
 }
@@ -283,7 +309,7 @@ fn masked_recording(
     side_effects: &[Value],
     window: &Window,
 ) -> Result<Value, DriverError> {
-    let document = comparison_document(response, db_delta, side_effects);
+    let document = recorded_document(case, response, db_delta, side_effects);
     normalize_document(&document, &case.mask, &[], window).map_err(DriverError::Normalize)
 }
 
@@ -564,9 +590,10 @@ fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, D
     })
 }
 
-/// The absent path that keeps `binary` from running: `binary` itself, or the absolute interpreter
-/// its `#!` line names (a venv entry point whose interpreter is gone). `None` when neither is
-/// found absent; a not-found spawn then names `binary`.
+/// The absent path that keeps `binary` from running: `binary` itself, or the interpreter its `#!`
+/// line names (a venv entry point whose interpreter is gone). A bare-name interpreter is checked
+/// against the working directory, where the kernel resolves it. `None` when neither is found
+/// absent; a not-found spawn then names `binary`.
 fn missing_entry_point(binary: &Path) -> Option<PathBuf> {
     if !binary.exists() {
         return Some(binary.to_path_buf());
@@ -578,7 +605,7 @@ fn missing_entry_point(binary: &Path) -> Option<PathBuf> {
         .strip_prefix(b"#!")?;
     let interpreter = String::from_utf8_lossy(line);
     let interpreter = Path::new(interpreter.split_whitespace().next()?);
-    (interpreter.is_absolute() && !interpreter.exists()).then(|| interpreter.to_path_buf())
+    (!interpreter.exists()).then(|| interpreter.to_path_buf())
 }
 
 /// The observed `db_delta` of a self-replay: each entry's recorded rows, rebuilt as the before and
@@ -806,23 +833,6 @@ async fn v2_proxy_driver_replay() {
             .await
             .expect("observe");
         let replay = classify(case, &no_waivers(), &observed, &open_window()).expect("classify");
-        if case.name == "runtime_handshake_challenge" {
-            // Known gap (report item): the handshake is gdaemon-authored with no Python counterpart,
-            // and the proxy-mode front door answers it natively instead of the recorded answer. Its
-            // waiver (`runtime.handshake.native-extension`) lives in docs/contracts/parity-waivers.json,
-            // which this driver reads but does not own, so the gap is pinned here until that waiver
-            // is registered and the case is classified as a native extension.
-            assert_eq!(
-                replay,
-                Replay::Diff {
-                    pointer: "/response/status".to_owned()
-                },
-                "{} (proxy mode, known gap)",
-                case.name
-            );
-            assert_ne!(observed.response["status"], json!(200), "{}", case.name);
-            continue;
-        }
         assert_eq!(replay, Replay::Match, "{} (proxy mode)", case.name);
     }
 }
@@ -940,6 +950,37 @@ fn with_recorded_token(mut case: Value, pointer: &str) -> Value {
     case
 }
 
+/// `case` with a recorded `@pattern@` token where the placement `row` puts its rule: the string
+/// at a case-level pointer, a database delta's added row and changed column named by the
+/// pointer, or the field at the pointer of a side-effect capture. Without a recorded token a
+/// self-replay of such a case has nothing to expand.
+fn with_placed_token(mut case: Value, row: &Value) -> Value {
+    let pointer = row["pointer"].as_str().expect("pointer");
+    match row["at"].as_str() {
+        Some("db_delta") => {
+            case["db_delta"][0]["recorded"] = json!({
+                "added": [{"id": "probe-added", pointer: "added-@pattern@"}],
+                "removed": [],
+                "changed": [{
+                    "key": {"id": "probe-changed"},
+                    "column": pointer,
+                    "before": "before-@pattern@",
+                    "after": "after-@pattern@"
+                }]
+            });
+            case
+        }
+        Some("side_effect") => {
+            let (_, field) = pointer.rsplit_once('/').expect("a side-effect pointer");
+            let mut capture = json!({"channel": "probe_events"});
+            capture[field] = json!("payload-@pattern@");
+            case["side_effects"][0]["recorded"] = json!([capture]);
+            case
+        }
+        _ => with_recorded_token(case, pointer),
+    }
+}
+
 #[tokio::test]
 async fn a_pattern_rule_the_self_replay_cannot_expand_is_refused() {
     let vectors = read_value(&contracts_dir().join("pattern_normalizer_vectors.json"));
@@ -955,10 +996,7 @@ async fn a_pattern_rule_the_self_replay_cannot_expand_is_refused() {
                 .find(|rule| rule["id"] == row["rule"])
                 .map(|rule| rule["spec"].clone())
                 .expect("a placement names a declared rule");
-            let mut value = pilot_format_tests::placed_case(row, &spec);
-            if row["at"] == "response" {
-                value = with_recorded_token(value, row["pointer"].as_str().expect("pointer"));
-            }
+            let value = with_placed_token(pilot_format_tests::placed_case(row, &spec), row);
             let label = row["id"].as_str().expect("id").to_owned();
             let error = row["error"]
                 .as_str()
@@ -976,6 +1014,31 @@ async fn a_pattern_rule_the_self_replay_cannot_expand_is_refused() {
     assert!(
         kinds.contains("cli") && kinds.contains("ws"),
         "the refused placements include a cli and a ws row: {kinds:?}"
+    );
+    let branches: std::collections::BTreeMap<&str, bool> = vectors["placements"]
+        .as_array()
+        .expect("placements")
+        .iter()
+        .filter(|row| row["expect"] == "fail")
+        .filter_map(|row| {
+            let at = row["at"].as_str().filter(|at| *at != "response")?;
+            let id = row["id"].as_str().expect("id");
+            let carries = refused
+                .iter()
+                .any(|(label, _, value)| label == id && value.to_string().contains(PATTERN_TOKEN));
+            Some((at, carries))
+        })
+        .fold(
+            std::collections::BTreeMap::new(),
+            |mut seen, (at, carries)| {
+                *seen.entry(at).or_insert(true) &= carries;
+                seen
+            },
+        );
+    assert_eq!(
+        branches,
+        std::collections::BTreeMap::from([("db_delta", true), ("side_effect", true)]),
+        "each refused db_delta and side_effect row carries a recorded token to expand"
     );
 
     let home = tempfile::tempdir().expect("home");

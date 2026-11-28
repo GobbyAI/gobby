@@ -16,11 +16,11 @@ import socket
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -43,6 +43,9 @@ from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
 from tests.fixtures.hub_guard import guard_worktree_override
 from tests.fixtures.postgres import TEST_USER_EMAIL, TEST_USER_ID, TEST_USER_NAME
 
+if TYPE_CHECKING:
+    from tests.contracts.recorder_v3 import RunDatabase
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # The fixed row id of the startup Slack channel, written before the daemon starts.
 CORPUS_SLACK_CHANNEL_ID = "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001"
@@ -50,6 +53,10 @@ SCHEMA_APPLY_TIMEOUT_SECONDS = 300
 LIVE_CHANNEL_CAP_SECONDS = 60.0
 POLL_INTERVAL_SECONDS = 0.5
 PROXY_NO_PROXY = "127.0.0.1,localhost,::1"
+# Starts of one daemon, each in a fresh run, when its picked ports are taken before it binds them.
+PORT_BIND_ATTEMPTS = 3
+# The daemon's error log text for a bind on a port another process holds.
+ADDRESS_IN_USE = "Address already in use"
 # One day between session expiry passes, longer than any recording or replay on one daemon:
 # only the start's own pass runs, so no pass idles or expires a seeded session mid-run.
 SESSION_EXPIRY_INTERVAL_MINUTES = 24 * 60
@@ -111,6 +118,45 @@ def _free_port_pair() -> tuple[int, int]:
             continue
         ports.append(port)
     return ports[0], ports[1]
+
+
+def first_start_on_fresh_ports[Started](
+    start: Callable[[], Started], *, attempts: int = PORT_BIND_ATTEMPTS
+) -> Started:
+    """Call ``start`` until a start keeps its ports, at most ``attempts`` times; return it.
+
+    Another process can take a picked port before the daemon binds it. A start whose daemon
+    exits before health with an address-in-use bind error in its error log is made again from
+    the top: ``start`` prepares its own run database and run root and picks its ports each
+    call. Any other failure, and the last attempt's, is raised as is.
+    """
+    if attempts < 1:
+        raise ValueError(f"a daemon start needs at least one attempt, not {attempts}")
+    for _ in range(attempts - 1):
+        try:
+            return start()
+        except e2e.DaemonHealthTimeoutError as error:
+            if not _lost_a_picked_port(error):
+                raise
+    return start()
+
+
+@contextmanager
+def started_on_fresh_ports[Started](
+    start: Callable[[], AbstractContextManager[Started]],
+    *,
+    attempts: int = PORT_BIND_ATTEMPTS,
+) -> Iterator[Started]:
+    """Enter ``start()`` through ``first_start_on_fresh_ports`` and yield what it starts."""
+    with ExitStack() as stack:
+        yield first_start_on_fresh_ports(lambda: stack.enter_context(start()), attempts=attempts)
+
+
+def _lost_a_picked_port(error: e2e.DaemonHealthTimeoutError) -> bool:
+    """Whether the daemon exited before health because a picked port was already bound."""
+    tail = error.error_log_tail
+    exited = error.process_status.startswith("exited")
+    return exited and "failed to bind" in tail and ADDRESS_IN_USE in tail
 
 
 def _write_home(home: Path, *, database_url: str, http_port: int, ws_port: int) -> Path:
@@ -273,6 +319,34 @@ def recorder_daemon(
         yield daemon
 
 
+@contextmanager
+def own_run_daemon(
+    *, startup: Mapping[str, Any] | None = None, edge: FakeEdge | None = None
+) -> Iterator[tuple[RunDatabase, RecorderDaemon]]:
+    """A run database of its own and a recorder daemon started on it, both closed on exit.
+
+    A start that loses a picked port is made again in a fresh run database, whose daemon has a
+    fresh temporary run root and freshly picked ports. A missing provider edge is refused before
+    any run database opens.
+    """
+    from tests.contracts import recorder_v3
+
+    require_provider_edge(edge, "a recorder daemon in its own run")
+
+    @contextmanager
+    def own_run() -> Iterator[tuple[RunDatabase, RecorderDaemon]]:
+        with (
+            recorder_v3.open_run_database() as run,
+            recorder_daemon(
+                base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
+            ) as daemon,
+        ):
+            yield run, daemon
+
+    with started_on_fresh_ports(own_run) as started:
+        yield started
+
+
 def provider_edge_variables(edge: FakeEdge) -> dict[str, str]:
     """The child-map variables that route the daemon's HTTPS through the edge.
 
@@ -336,6 +410,7 @@ def isolated_daemon(
     *,
     run_root: Path | None = None,
     audit_root: Path | None = None,
+    path_bin_entries: Sequence[str] = (),
 ) -> Iterator[RecorderDaemon]:
     """Start one daemon through the recorder's own launcher, with an explicit child map.
 
@@ -387,6 +462,7 @@ def isolated_daemon(
             base_url=base_url,
             edge_variables=provider_edge_variables(present_edge),
             audit_root=audit_root,
+            path_bin_entries=path_bin_entries,
         )
         env.update(daemon_variables(startup))
         with start_isolated_daemon(

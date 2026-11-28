@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -27,10 +28,12 @@ from tests.contracts.recorder_v3_redact import (
     SecretRegistry,
     capture_grant_files,
     capture_response_secrets,
+    registry_places,
 )
 
 if TYPE_CHECKING:
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
+    from tests.contracts.recorder_v3 import RunDatabase
     from tests.contracts.recorder_v3_support import ProviderEdgeLog
 
 MCP_LOG_NAME = "mcp.log"
@@ -165,20 +168,33 @@ def select_plan(
 def group_startup(group: str, family: str, manifest: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """The startup a group's daemon applies: the family startup plus the group's additions.
 
-    A group's definitions are added to the family's, kind by kind; any other key it names
-    replaces the family's value.
+    A group's definitions are added to the family's, kind by kind. An own daemon looks up
+    its case name in the family's groups and appends any case SQL after the family SQL.
+    Other keys named by the group replace the family's values.
     """
     startup: Mapping[str, Any] | None = manifest.get("startup", {}).get(family)
-    if "/" in group and not group.startswith(OWN_PREFIX):
-        named = manifest.get("groups", {}).get(family, {}).get(group.split("/", 1)[1], {})
-        merged: dict[str, Any] = {**(startup or {}), **dict(named)}
-        if "definitions" in named:
-            base = dict((startup or {}).get("definitions") or {})
-            for kind, items in (named.get("definitions") or {}).items():
-                base[kind] = [*(base.get(kind) or []), *items]
-            merged["definitions"] = base
-        return merged or None
-    return startup
+    own = group.startswith(OWN_PREFIX)
+    name = group.removeprefix(OWN_PREFIX) if own else group.partition("/")[2]
+    if not name:
+        return startup
+    named = manifest.get("groups", {}).get(family, {}).get(name, {})
+    if own and not named:
+        return startup
+    merged: dict[str, Any] = {**(startup or {}), **dict(named)}
+    if own and "sql" in named:
+        from tests.contracts.recorder_v3_startup import StartupError
+
+        family_sql = (startup or {}).get("sql") or []
+        case_sql = named["sql"] or []
+        if not isinstance(family_sql, list) or not isinstance(case_sql, list):
+            raise StartupError("the sql startup key lists .sql file names")
+        merged["sql"] = [*family_sql, *case_sql]
+    if "definitions" in named:
+        base = dict((startup or {}).get("definitions") or {})
+        for kind, items in (named.get("definitions") or {}).items():
+            base[kind] = [*(base.get(kind) or []), *items]
+        merged["definitions"] = base
+    return merged or None
 
 
 def after_tool_raise_marker(
@@ -231,6 +247,11 @@ def _route(case: Mapping[str, Any]) -> str:
 
 def _grant_file_leaves() -> list[str]:
     return [str(leaf) for leaf in pilot_policy.load_policy()["GRANT_FILE_SECRET_LEAVES"]]
+
+
+def _confined_fields() -> list[Mapping[str, Any]]:
+    fields: list[Mapping[str, Any]] = pilot_policy.load_policy()["CONFINED_FIELDS"]
+    return fields
 
 
 def collect_redact_normalize(
@@ -287,11 +308,15 @@ def collect_redact_normalize(
     capture_grant_files(daemon.registry, daemon.run_home, leaves=_grant_file_leaves())
     # The sender expanded the case's large-body placeholders; every exact echo becomes one again.
     raw = pilot_large_body.contract(raw, pilot_large_body.sizes(case))
-    capture_response_secrets(
-        daemon.registry, raw, route=_route(case), fields=response_secret_fields or ()
-    )
-    redacted = daemon.registry.redact(raw)
-    return Collected(response=_normalize_response(case, redacted, window), tags=tags, window=window)
+    # The raw answer is not yet name redacted: declared fields are captured from their values, a
+    # listed confined place is written as its placeholder, and name redaction then leaves every
+    # place the registry wrote.
+    route, fields, confined = _route(case), response_secret_fields or (), _confined_fields()
+    capture_response_secrets(daemon.registry, raw, route=route, fields=fields)
+    redacted = daemon.registry.redact(daemon.registry.redact_confined(raw, confined))
+    keep = registry_places(redacted, route=route, fields=fields, confined=confined)
+    response = _normalize_response(case, redacted, window, keep)
+    return Collected(response=response, tags=tags, window=window)
 
 
 def _differing_pointers(left: Any, right: Any, prefix: str = "") -> list[str]:
@@ -414,6 +439,30 @@ def _daemon_write_lines(run_root: Path) -> list[str]:
     return [str(json.loads(line)) for line in log.read_text().splitlines() if line.strip()]
 
 
+@contextmanager
+def _group_run(
+    scratch: Path,
+    run_roots: list[Path],
+    startup: Mapping[str, Any] | None,
+    edge: ProviderEdgeLog | None,
+) -> Iterator[tuple[RunDatabase, RecorderDaemon]]:
+    """One start of a family group's daemon: a fresh run database and the next run root.
+
+    Every start, a retried one too, appends its root to ``run_roots`` before it prepares
+    anything, so no two starts share a root and every root's write audit is read afterwards.
+    """
+    from tests.contracts import recorder_v3, recorder_v3_isolation
+
+    run_root = scratch / f"group-{len(run_roots)}"
+    run_roots.append(run_root)
+    with recorder_v3.open_run_database() as run:
+        with recorder_v3_isolation.isolated_recorder_daemon(
+            run, run_root=run_root, startup=startup, edge=edge
+        ) as daemon:
+            assert daemon is not None
+            yield run, daemon
+
+
 def record_family(
     family: str,
     *,
@@ -436,6 +485,7 @@ def record_family(
     worktree places under it, is not counted.
     """
     from tests.contracts import pilot_policy, recorder_v3, recorder_v3_isolation
+    from tests.contracts.recorder_daemon_v3 import started_on_fresh_ports
 
     recorder_v3_isolation.require_provider_edge(edge, "a family recording")
     hooks = hooks or RecordHooks()
@@ -451,42 +501,38 @@ def record_family(
     recorded: list[RecordedCase] = []
     in_process: list[str] = []
     daemon_writes: list[str] = []
+    run_roots: list[Path] = []
     for index, (group, names) in enumerate(plan.groups.items()):
-        run_root = scratch / f"group-{index}"
         audit_log = scratch / f"group-{index}-in-process.log"
+        startup = group_startup(group, family, manifest)
+        start = partial(_group_run, scratch, run_roots, startup, edge)
         with recorder_v3_isolation.observed_writes(home, audit_log) as audit:
-            with recorder_v3.open_run_database() as run:
-                with recorder_v3_isolation.isolated_recorder_daemon(
-                    run,
-                    run_root=run_root,
-                    startup=group_startup(group, family, manifest),
-                    edge=edge,
-                ) as daemon:
-                    assert daemon is not None
-                    registry = SecretRegistry()
-                    _seed_registry(registry, daemon, run)
-                    check_started_inventory(group_startup(group, family, manifest), run)
-                    if hooks.on_started is not None:
-                        hooks.on_started(daemon, registry)
-                    for name in names:
-                        case = recorder_v3.record_template(
-                            run,
-                            daemon,
-                            templates[name],
-                            operator=daemon.operator_headers(),
-                            scratch=scratch,
-                            edge=edge,
-                            registry=registry,
-                            role_issuers=issuers,
-                            after_pass_observation=policy["after_pass_observation"],
-                            response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
-                        )
-                        entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
-                        recorded.append(entry)
-                        if hooks.on_case is not None:
-                            hooks.on_case(entry, daemon)
+            with started_on_fresh_ports(start) as (run, daemon):
+                registry = SecretRegistry()
+                _seed_registry(registry, daemon, run)
+                check_started_inventory(startup, run)
+                if hooks.on_started is not None:
+                    hooks.on_started(daemon, registry)
+                for name in names:
+                    case = recorder_v3.record_template(
+                        run,
+                        daemon,
+                        templates[name],
+                        operator=daemon.operator_headers(),
+                        scratch=scratch,
+                        edge=edge,
+                        registry=registry,
+                        role_issuers=issuers,
+                        after_pass_observation=policy["after_pass_observation"],
+                        response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
+                    )
+                    entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
+                    recorded.append(entry)
+                    if hooks.on_case is not None:
+                        hooks.on_case(entry, daemon)
             if audit is not None:
                 in_process.extend(audit.writes)
+    for run_root in run_roots:
         daemon_writes.extend(_daemon_write_lines(run_root))
     watched = home / ".gobby"
     by_order = {name: position for position, name in enumerate(templates)}
@@ -672,6 +718,8 @@ class ReplayGroups:
         self.scratch = scratch
         self._daemons: dict[str, GroupDaemon] = {}
         self._edge: FakeEdge | None = None
+        # Advanced before every start, so a start that raises never hands its root to the next.
+        self._start_attempts = 0
 
     def _started_edge(self) -> FakeEdge:
         if self._edge is None:
@@ -681,6 +729,7 @@ class ReplayGroups:
     def daemon_for(self, case: Mapping[str, Any]) -> CaseDaemon:
         """The running daemon of the case's group, started on first use."""
         from tests.contracts import corpus_v3
+        from tests.contracts.recorder_daemon_v3 import first_start_on_fresh_ports
 
         family = str(case.get("family", ""))
         if family not in self.families:
@@ -689,18 +738,37 @@ class ReplayGroups:
         group = group_key(case, manifest)
         daemon = self._daemons.get(group)
         if daemon is None:
-            run_root = self.scratch / f"group-{len(self._daemons)}"
-            daemon = GroupDaemon(group, family, manifest, run_root, edge=self._started_edge())
+
+            def start() -> GroupDaemon:
+                run_root = self.scratch / f"group-{self._start_attempts}"
+                self._start_attempts += 1
+                return GroupDaemon(group, family, manifest, run_root, edge=self._started_edge())
+
+            # A start that loses a picked port is made again in the next run root.
+            daemon = first_start_on_fresh_ports(start)
             self._daemons[group] = daemon
         return daemon
 
     def close(self) -> None:
         """Stop every group daemon this cache started, then the provider edge."""
+        from concurrent.futures import ThreadPoolExecutor
+
         daemons, self._daemons = list(self._daemons.values()), {}
         edge, self._edge = self._edge, None
+        first_error: BaseException | None = None
         try:
-            for daemon in daemons:
-                daemon.close()
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                closes = [pool.submit(daemon.close) for daemon in daemons]
+                for close in closes:
+                    error = close.exception()
+                    if first_error is None:
+                        first_error = error
         finally:
             if edge is not None:
-                edge.stop()
+                try:
+                    edge.stop()
+                except BaseException:
+                    if first_error is None:
+                        raise
+        if first_error is not None:
+            raise first_error
