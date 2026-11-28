@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+    "head:0ea8394baaa9416e35e4848a3272a14ec3ab1b1c"
   ],
   "ledger_key": "MCP gobby-sessions:terminate_terminal",
   "invocation": {
@@ -31,8 +31,8 @@
   ],
   "response": {
     "success": false,
-    "error": "Terminal termination is only available to a session or the local operator",
-    "error_code": "forbidden"
+    "error": "Terminal or session '0b5f0000-0000-4000-8000-00000000e404' not found",
+    "error_code": "not_found"
   },
   "mask": []
 }

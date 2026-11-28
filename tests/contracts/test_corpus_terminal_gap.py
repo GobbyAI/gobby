@@ -69,7 +69,7 @@ _MCP_CASES: dict[str, tuple[str, bool, str | None]] = {
     "terminate_unknown": (TERMINATE, False, "not_found"),
     "terminate_exited": (TERMINATE, False, "not_live"),
     "terminate_seeded_live": (TERMINATE, True, None),
-    "terminate_session_unknown": (TERMINATE, False, "forbidden"),
+    "terminate_session_unknown": (TERMINATE, False, "not_found"),
     "terminate_missing_reference": (TERMINATE, False, "INVALID_ARGUMENTS"),
 }
 MCP_CASES = {f"{PREFIX}{name}": expected for name, expected in _MCP_CASES.items()}
@@ -241,10 +241,12 @@ def test_kill_settles_the_seeded_live_row_exited() -> None:
     assert changed == [("state", "live", "exited")], f"the kill changed the row {changed}"
 
 
-def test_terminate_refuses_a_session_principal() -> None:
+def test_terminate_by_a_session_principal_without_rules_reaches_the_lookup() -> None:
+    # The handler no longer refuses a session principal; a rule does, and this caller selects
+    # none, so its terminate reaches the reference lookup.
     case = _by_name().get(f"{PREFIX}terminate_session_unknown") or {}
     error = str((case.get("response") or {}).get("error"))
-    assert error == "Terminal termination is only available to a session or the local operator", (
+    assert error == "Terminal or session '0b5f0000-0000-4000-8000-00000000e404' not found", (
         f"a session principal's terminate answers {error}"
     )
 
