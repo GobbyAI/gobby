@@ -19,6 +19,15 @@ the file counts every worker the supervisor spawns. It reads ``<home>/recovery-p
   subscriber-removal acknowledgements to ``<home>/recovery-acks.jsonl`` before calling the
   originals.
 
+- ``drain`` records the stop: each run of the installed signal handlers' shutdown callback, the
+  shutdown sequence's entry with the runner's intent, and the process's clean exit, as
+  ``{"pid", "event": "signal" | "shutdown" | "exit"}`` lines in ``<home>/recovery-drain.jsonl``,
+  and every frame the worker's serve loop reads, as ``{"pid", "command", "op", "stopping"}`` lines
+  in ``<home>/recovery-frames.jsonl``. Its ``park`` names one drain point (``step``), a ``mode``
+  (``block`` sleeps on the calling thread, ``yield`` on the event loop) and ``release``: the first
+  call there writes ``<home>/recovery-parked`` and waits, until ``<home>/recovery-release`` exists
+  when ``release`` is set and otherwise until the process ends; then it calls the original.
+
 In every case ``gobby.worker.recovery._set_restart_recovery_ready`` is wrapped to write
 ``<home>/recovery-ready.json`` with the ``failed_steps`` it was called with. Under
 ``transport: record`` it also appends, per pid, the sessions that hold a live-wake variable and
@@ -28,6 +37,7 @@ the completion subscriber rows at that moment to ``<home>/recovery-ready.jsonl``
 from __future__ import annotations
 
 import asyncio
+import atexit
 import functools
 import importlib
 import inspect
@@ -65,6 +75,26 @@ SUBSCRIBER_ACK = (
     "PipelineCompletionSubscriberMixin.remove_completion_subscribers",
 )
 LIVE_WAKE_VARIABLE = "live_wake_sent_at"
+DRAIN_LOG = "recovery-drain.jsonl"
+FRAMES = "recovery-frames.jsonl"
+RELEASE = "recovery-release"
+SHUTDOWN = "gobby.runner_lifecycle_shutdown"
+FRAME_TARGET = ("gobby.worker.channel", "_Serving.serve_frame")
+SIGNAL_TARGET = ("gobby.runner_maintenance.lifecycle", "setup_signal_handlers")
+SHUTDOWN_TARGET = (SHUTDOWN, "shutdown_daemon_services")
+# The drain points a ``drain`` park can name, each the call that opens it.
+DRAIN_TARGETS: dict[str, tuple[str, str]] = {
+    "handshake": ("gobby.worker.facade", "WorkerFacade._handshake"),
+    "initialize_phase": ("gobby.runner_init", "init_startup_content"),
+    "owner_loop_bindings": ("gobby.worker.services", "start_owner_loop_bindings"),
+    "start_op": ("gobby.worker.services", "start_web_chat_runtime"),
+    "hold_notice": ("gobby.sessions.daemon_notices", "send_hold_notice_if_restarting"),
+    "stop_hook_grace": (SHUTDOWN, "_await_critical_stop_hook_grace_window"),
+    # The first await after the HTTP admission close.
+    "admission_closed": ("gobby.servers.http", "HTTPServer._cleanup_pending_interactions"),
+    "terminal_delivery_finalizers": (SHUTDOWN, "_run_terminal_delivery_finalizers"),
+}
+DRAIN_MODES = ("block", "yield")
 # The Python leg's readiness is an inline assignment, so its park sits after the last call
 # before it; the Rust leg's readiness op calls the helper.
 TARGETS: dict[str, tuple[tuple[str, str, bool], ...]] = {
@@ -309,6 +339,134 @@ def _subscriber_ack(home: Path) -> Callable[[Any], Any]:
     return wrap
 
 
+def _drain_event(home: Path, event: str, **detail: Any) -> None:
+    _append(home, DRAIN_LOG, {"pid": os.getpid(), "event": event, **detail})
+
+
+def _released(home: Path, release: bool) -> bool:
+    return release and (home / RELEASE).exists()
+
+
+def _drain_park(home: Path, mode: str, release: bool) -> Callable[[Any], Any]:
+    """Park the first call: ``block`` sleeps on the calling thread, ``yield`` on the event loop.
+
+    With ``release`` the parked call goes on to the original once ``recovery-release`` exists;
+    without it, it parks until the process ends. Later calls run the original at once.
+    """
+    first = [True]
+
+    def take() -> bool:
+        if not first[0]:
+            return False
+        first[0] = False
+        _signal(home, PARKED)
+        return True
+
+    def wrap(original: Any) -> Any:
+        if inspect.iscoroutinefunction(original):
+
+            @functools.wraps(original)
+            async def parked_async(*args: Any, **kwargs: Any) -> Any:
+                if take():
+                    while not _released(home, release):
+                        if mode == "block":
+                            time.sleep(0.1)
+                        else:
+                            await asyncio.sleep(0.1)
+                return await original(*args, **kwargs)
+
+            return parked_async
+        if mode != "block":
+            raise RuntimeError(f"a synchronous drain point parks only in block mode, not {mode!r}")
+
+        @functools.wraps(original)
+        def parked(*args: Any, **kwargs: Any) -> Any:
+            if take():
+                while not _released(home, release):
+                    time.sleep(0.1)
+            return original(*args, **kwargs)
+
+        return parked
+
+    return wrap
+
+
+def _record_frames(home: Path) -> Callable[[Any], Any]:
+    """Append each frame the serve loop reads: its command, its op, and whether the stop began."""
+
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        async def recorded(serving: Any, handle: Any, request: bytes) -> None:
+            try:
+                envelope = json.loads(request.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                envelope = None
+            envelope = envelope if isinstance(envelope, dict) else {}
+            body = envelope.get("body")
+            record = {
+                "pid": os.getpid(),
+                "command": envelope.get("command"),
+                "op": body.get("op") if isinstance(body, dict) else None,
+                "stopping": serving._stopping(),
+            }
+            _append(home, FRAMES, record)
+            await original(serving, handle, request)
+
+        return recorded
+
+    return wrap
+
+
+def _record_signal(home: Path) -> Callable[[Any], Any]:
+    """Record each run of the installed handlers' shutdown callback as a ``signal`` event."""
+
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        def installed(shutdown_callback: Callable[[], None], *args: Any, **kwargs: Any) -> Any:
+            def signalled() -> None:
+                _drain_event(home, "signal")
+                shutdown_callback()
+
+            return original(signalled, *args, **kwargs)
+
+        return installed
+
+    return wrap
+
+
+def _record_shutdown(home: Path) -> Callable[[Any], Any]:
+    """Record the shutdown sequence's entry, with the runner's intent, as a ``shutdown`` event."""
+
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        async def entered(runner: Any, *args: Any, **kwargs: Any) -> Any:
+            intent = getattr(runner, "_shutdown_intent", None)
+            _drain_event(home, "shutdown", intent=getattr(intent, "value", intent))
+            return await original(runner, *args, **kwargs)
+
+        return entered
+
+    return wrap
+
+
+def install_drain(home: Path, drain: dict[str, Any]) -> None:
+    """Record the stop's signal, shutdown entry, clean exit and frames; park one drain point."""
+    atexit.register(_drain_event, home, "exit")
+    replace(*FRAME_TARGET, _record_frames(home))
+    replace(*SIGNAL_TARGET, _record_signal(home))
+    replace(*SHUTDOWN_TARGET, _record_shutdown(home))
+    park = drain.get("park")
+    if park is None:
+        return
+    step = park["step"]
+    if step not in DRAIN_TARGETS:
+        raise RuntimeError(f"no drain park target for {step!r}")
+    mode = park.get("mode", "block")
+    if mode not in DRAIN_MODES:
+        raise RuntimeError(f"unknown drain park mode {mode!r}")
+    replace(*DRAIN_TARGETS[step], _drain_park(home, mode, park.get("release") is True))
+
+
 def replace(module_name: str, qualified_name: str, make: Callable[[Any], Any]) -> None:
     """Replace a target in the three places the runner can reach it from."""
     owner: Any = importlib.import_module(module_name)
@@ -351,6 +509,9 @@ def install(home: Path) -> None:
         raise RuntimeError(f"unknown recovery park probe {probe!r}")
     if probe == "idle_empty":
         replace(*PROBE_TARGET, _idle_empty_probe)
+    drain = directive.get("drain")
+    if drain is not None:
+        install_drain(home, drain)
     step = directive.get("step")
     if not step:
         return

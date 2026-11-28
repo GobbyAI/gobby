@@ -1,7 +1,9 @@
 //! The recovery crash-point corpus (`tests/contracts/recovery_crash_points.json`):
 //! each case seeds a temporary home and run database, starts the full daemon with the park
 //! bootstrap, parks, raises or kills at one recovery slot, relaunches after a kill, waits for the
-//! end of the order, and snapshots the seeded tables, the inbox and the startup-progress row.
+//! end of the order, and snapshots the seeded tables, the inbox and the startup-progress row. A
+//! stop-kill case lets the order end first, then kills before a stop or where the stop parked in
+//! Python's shutdown sequence, and relaunches.
 //!
 //! The Python leg is the real gdaemon at its default, whose backend is the full runner; its end
 //! state is recorded by the ignored `record_recovery_crash_points`. The Rust leg serves the
@@ -51,6 +53,10 @@ const POLL: Duration = Duration::from_millis(100);
 /// The slots whose outcome the later slots consume.
 const BARRIER_SLOTS: [&str; 2] = ["hook_inbox_drain", "hook_barrier_classification"];
 const READY_SLOT: &str = "recovery_ready";
+/// A case killed around a stop once the order has ended: before any SIGTERM, or after gdaemon's
+/// SIGTERM where the worker parked in Python's shutdown sequence.
+const STOP_KILL: &str = "stop_kill";
+const BEFORE_SIGTERM: &str = "before_sigterm";
 /// Each need and the later port chunk that owns it.
 const NEED_OWNERS: [(&str, &str); 4] = [
     ("hook_route", "R5"),
@@ -530,6 +536,29 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     let mut failures = Vec::new();
     let mut launches = 1;
 
+    // A stop kill: the order ends, then the worker is killed before a stop, or gdaemon is asked
+    // to stop and the worker is killed where it parked in Python's shutdown sequence.
+    if kind == STOP_KILL {
+        if !wait_until(RECOVERY_WAIT, || row_pending(&daemon) == Some(false)) {
+            return Err(format!(
+                "the order ended before the stop: the row did not report \
+                 restart_recovery_pending false within {RECOVERY_WAIT:?}{}",
+                boots_note(&home, launches)
+            ));
+        }
+        if step != BEFORE_SIGTERM {
+            daemon
+                .request_stop()
+                .map_err(|error| format!("request_stop: {error}"))?;
+            if !wait_until(RECOVERY_WAIT, || home.join(PARKED).exists()) {
+                return Err(format!(
+                    "the stop parked at {step}: no {PARKED} within {RECOVERY_WAIT:?}{}",
+                    boots_note(&home, launches)
+                ));
+            }
+        }
+    }
+
     // Step 2: the park, the raise or the lookup failure happened, unless the order ran past it.
     let signal = match kind {
         "kill" | "park" => Some(PARKED),
@@ -559,7 +588,7 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         }
     }
     // Step 3: kill, clear the directive and the signals, relaunch.
-    if kind == "kill" {
+    if kind == "kill" || kind == STOP_KILL {
         daemon
             .kill_hard()
             .map_err(|error| format!("kill_hard: {error}"))?;
@@ -1018,6 +1047,43 @@ fn later_chunk_cases_are_owned_and_not_in_the_corpus() {
         CHECKPOINT_3_CASES,
         "checkpoint 3 is {recorded} recorded plus {owned} owned later"
     );
+}
+
+/// The stop points a stop-kill case is killed at: before any SIGTERM, after Python's HTTP admission
+/// close, and inside the terminal delivery finalizers.
+const STOP_POINTS: [&str; 3] = [
+    BEFORE_SIGTERM,
+    "admission_closed",
+    "terminal_delivery_finalizers",
+];
+
+/// Every stop point has a stop-kill case, and each such case runs on both legs with empty needs,
+/// so the Rust leg replays the end state the full runner recorded.
+#[test]
+fn every_stop_point_has_a_stop_kill_case_on_both_legs() {
+    let cases = cases();
+    let stop_kills: Vec<&Value> = cases
+        .iter()
+        .filter(|case| point_kind(case) == STOP_KILL)
+        .collect();
+    for point in STOP_POINTS {
+        assert!(
+            stop_kills.iter().any(|case| point_step(case) == point),
+            "a stop-kill case is killed at {point}"
+        );
+    }
+    for case in stop_kills {
+        let label = name(case);
+        assert!(
+            STOP_POINTS.contains(&point_step(case)),
+            "{label} is killed at a known stop point: {}",
+            point_step(case)
+        );
+        assert!(
+            has_leg(case, Leg::Python) && has_leg(case, Leg::Rust) && needs_nothing(case),
+            "{label} runs on both legs with empty needs"
+        );
+    }
 }
 
 /// The drain and the classification each have a Rust-only case that raises there.
