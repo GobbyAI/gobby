@@ -38,7 +38,17 @@ CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_e
 # the first.
 HOME_CAPTURE_ROOTS = ("files", "backups", "runtime")
 FIELD_NORMALIZERS = frozenset(
-    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
+    {
+        "uuid_ordinal",
+        "monotonic",
+        "timestamp",
+        "bytes",
+        "none",
+        "ts_rank",
+        "seq_rank",
+        "alias",
+        "run_home",
+    }
 )
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})

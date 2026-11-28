@@ -30,6 +30,8 @@ Normalizers (names are exact):
   among every ``seq_rank`` value of the unit. Any other value fails as "is not a number".
 - ``alias``: a string that is not a UUID becomes ``@alias:<n>@``, ``n`` its first-appearance index
   in unit order (one counter per unit, separate from ``uuid_ordinal``). A UUID fails.
+- ``run_home``: each isolated replay home prefix in a string becomes ``@run@``. The path suffix
+  and surrounding text stay as written. Values other than strings fail.
 - ``pattern``, declared ``{"name": "pattern", "pattern": "<regex>", "sample": "<text>"}``: every
   match of the regex inside a string value becomes ``@pattern@``, and the rest of the string is
   kept as it is. A value that is not a string fails, and so does a string the regex does not
@@ -63,7 +65,17 @@ from typing import Any
 from uuid import UUID
 
 FIELD_NORMALIZERS = frozenset(
-    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
+    {
+        "uuid_ordinal",
+        "monotonic",
+        "timestamp",
+        "bytes",
+        "none",
+        "ts_rank",
+        "seq_rank",
+        "alias",
+        "run_home",
+    }
 )
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 RANKED = frozenset({"ts_rank", "seq_rank"})
@@ -73,6 +85,12 @@ PATTERN = "pattern"
 PATTERN_TOKEN = "@pattern@"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _INTEGER_TEXT = re.compile(r"-?[0-9]+")
+# Both replay harnesses give their isolated homes a distinct path component.
+_RUN_HOME_PATH = re.compile(
+    r"""(?<![^\s="'`<>()\[\]{},;:|])/(?:[^/\s="'`<>()\[\]{},;:|]+/)*?"""
+    r"(?:\.gobby-home|gobby-full-daemon-[A-Za-z0-9]+/home)"
+    r"""(?=$|[/\s="'`<>()\[\]{},;:|])"""
+)
 
 
 class NormalizationError(ValueError):
@@ -327,6 +345,10 @@ def _replacement(
         if _UUID.fullmatch(value.lower()):
             raise NormalizationError(f"alias refuses a UUID at {where}")
         return value
+    if name == "run_home":
+        if not isinstance(value, str):
+            raise NormalizationError(f"run_home needs a string at {where}")
+        return _RUN_HOME_PATH.sub("@run@", value)
     return value
 
 
