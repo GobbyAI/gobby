@@ -844,6 +844,155 @@ fn a_body_fitting_several_shapes_reads_as_the_sdk_reads_it() {
     assert_eq!(observed, expected);
 }
 
+/// The edges of the SDK's lax integer, each probed through the SDK's message adapter: a
+/// request carrying an error member reads as a response when its code is a lax integer,
+/// and as the request when it is not. Underscores may run freely inside leading zeros and
+/// stand alone elsewhere, a fraction is one or more zeros, digits are ASCII, a numeric
+/// string holds at most 4300 digits after its leading zeros counting a minus sign, and a
+/// float code reads only when it is whole and inside the signed 64-bit range.
+#[test]
+fn an_error_code_reads_as_the_sdks_lax_integer_reads_it() {
+    let text = |code: &str| Value::String(code.to_owned()).to_string();
+    let integer = Ok(Message::Response);
+    let not_integer = Ok(Message::Request {
+        id: json!(1),
+        method: "x".to_owned(),
+    });
+    let rows: Vec<Row<String, Result<Message, SdkAnswer>>> = vec![
+        (
+            "underscores in leading zeros",
+            text("0__1"),
+            integer.clone(),
+        ),
+        ("underscored zeros only", text("0__0"), integer.clone()),
+        (
+            "leading zeros then single underscores",
+            text("0__1_2"),
+            integer.clone(),
+        ),
+        (
+            "an underscored code with a fraction",
+            text("1_0.00"),
+            integer.clone(),
+        ),
+        (
+            "an underscored zero with a fraction",
+            text("0_0.0"),
+            integer.clone(),
+        ),
+        (
+            "a signed zero-padded fraction",
+            text("-0_1.00"),
+            integer.clone(),
+        ),
+        ("a plus-signed fraction", text("+1.0"), integer.clone()),
+        ("no-break space padding", text("\u{a0}7"), integer.clone()),
+        (
+            "a code beyond 64 bits",
+            text("99999999999999999999"),
+            integer.clone(),
+        ),
+        ("4300 digits", text(&"1".repeat(4300)), integer.clone()),
+        (
+            "4300 digits after a plus",
+            text(&format!("+{}", "1".repeat(4300))),
+            integer.clone(),
+        ),
+        (
+            "4299 digits after a minus",
+            text(&format!("-{}", "1".repeat(4299))),
+            integer.clone(),
+        ),
+        (
+            "4299 digits after a minus and leading zeros",
+            text(&format!("-{}{}", "0".repeat(100), "1".repeat(4299))),
+            integer.clone(),
+        ),
+        (
+            "a trailing underscore after zeros",
+            text("0_"),
+            not_integer.clone(),
+        ),
+        (
+            "a trailing underscore after zero groups",
+            text("0_0_"),
+            not_integer.clone(),
+        ),
+        (
+            "an underscore before the point",
+            text("0_.0"),
+            not_integer.clone(),
+        ),
+        (
+            "a double underscore past the zeros",
+            text("0__1__2"),
+            not_integer.clone(),
+        ),
+        ("a double underscore", text("1__0"), not_integer.clone()),
+        ("a leading underscore", text("_1"), not_integer.clone()),
+        ("a trailing underscore", text("1_"), not_integer.clone()),
+        (
+            "an underscore after the sign",
+            text("-_1"),
+            not_integer.clone(),
+        ),
+        (
+            "a point after an underscore",
+            text("1_.0"),
+            not_integer.clone(),
+        ),
+        ("a zero ending in a point", text("0."), not_integer.clone()),
+        ("a bare fraction", text(".0"), not_integer.clone()),
+        (
+            "an underscored fraction",
+            text("1.0_0"),
+            not_integer.clone(),
+        ),
+        ("two points", text("1.0.0"), not_integer.clone()),
+        (
+            "a space before the point",
+            text("1 .0"),
+            not_integer.clone(),
+        ),
+        ("a space after the sign", text("- 1"), not_integer.clone()),
+        ("two signs", text("+-1"), not_integer.clone()),
+        ("a fullwidth digit", text("\u{ff11}"), not_integer.clone()),
+        ("4301 digits", text(&"1".repeat(4301)), not_integer.clone()),
+        (
+            "4300 digits after a minus",
+            text(&format!("-{}", "1".repeat(4300))),
+            not_integer.clone(),
+        ),
+        (
+            "a whole float inside 64 bits",
+            "9.2e18".to_owned(),
+            integer.clone(),
+        ),
+        (
+            "an integer beyond 64 bits",
+            "18446744073709551616".to_owned(),
+            integer.clone(),
+        ),
+        (
+            "a whole float past the signed 64-bit range",
+            "9.3e18".to_owned(),
+            not_integer.clone(),
+        ),
+        (
+            "a float of 2^63",
+            "9223372036854775808.0".to_owned(),
+            not_integer.clone(),
+        ),
+    ];
+    let (observed, expected) = table(rows, |code| {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"x","error":{{"code":{code},"message":"m"}}}}"#
+        );
+        message(body.as_bytes()).map_err(fixed)
+    });
+    assert_eq!(observed, expected);
+}
+
 #[test]
 fn the_session_id_check_needs_the_header() {
     let observed = vec![

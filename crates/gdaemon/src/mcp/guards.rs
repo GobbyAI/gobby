@@ -16,7 +16,10 @@
 //!   `host:` prefix;
 //! - the body is parsed by serde_json, which refuses a few texts the SDK's parser accepts
 //!   (`NaN` and `Infinity` tokens, nesting past its depth limit), and reads an integer
-//!   beyond 64 bits as a float, so such an id is not a request id here.
+//!   beyond 64 bits as a float, so such an id is not a request id here;
+//! - for the same reason an error code that is a whole float at or above 2^64, or at or
+//!   below -2^63, reads as an integer, where the SDK refuses one written as a float, so the
+//!   message reads as a response, which is never served natively.
 //!
 //! Nothing here logs: a refused Host or Origin value is never written anywhere.
 
@@ -179,8 +182,11 @@ pub struct Exposure {
 impl Exposure {
     /// The exposure the active configuration values name, with the defaults for absent keys.
     /// A mode of the wrong kind or an unknown mode reads as off, which admits no further
-    /// host. A port of the wrong kind, zero or above 65535 reads as 443 and keeps the mode,
-    /// so a tailnet or funnel mode still admits the node name, without a port.
+    /// host. The port is read as Python's configuration coerces it, by the same lax integer
+    /// the SDK reads an error code with: an integer, a boolean, a whole float or a numeric
+    /// string. A port that configuration refuses (another kind, a fraction, zero, above
+    /// 65535) reads as 443 and keeps the mode, so a tailnet or funnel mode still admits the
+    /// node name, without a port.
     pub fn from_values(values: &Map<String, Value>) -> Self {
         let mode = match values.get("mcp_exposure.mode").and_then(Value::as_str) {
             Some("tailnet") => ExposureMode::Tailnet,
@@ -189,8 +195,11 @@ impl Exposure {
         };
         let port = values
             .get("mcp_exposure.port")
-            .and_then(Value::as_u64)
-            .and_then(|port| u16::try_from(port).ok())
+            .and_then(lax_integer)
+            .and_then(|port| match port {
+                LaxInteger::Fits(port) => u16::try_from(port).ok(),
+                LaxInteger::Beyond => None,
+            })
             .filter(|port| *port != 0)
             .unwrap_or(HTTPS_PORT);
         Self { mode, port }
@@ -401,27 +410,105 @@ fn request_id(value: &Value) -> bool {
     }
 }
 
-/// An error code the SDK's lax integer accepts: an integer, a boolean, a float with no
-/// fraction, or a string of digits. Any doubt reads as accepted, which makes the message a
-/// response, and a response is never served natively.
-fn lax_integer(value: &Value) -> bool {
+/// An integer the SDK's lax integer reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaxInteger {
+    /// One that fits in 64 signed bits.
+    Fits(i64),
+    /// One beyond 64 signed bits.
+    Beyond,
+}
+
+/// The most characters the SDK's lax integer reads in a numeric string: the digits after
+/// any leading zeros, plus one for a minus sign.
+const LAX_INTEGER_LENGTH: usize = 4300;
+
+/// 2^63 as a float: the first float above the signed 64-bit range.
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+
+/// The SDK's lax integer reading of a value, or `None` when it refuses the value.
+///
+/// A boolean reads as 0 or 1. A float reads when it is whole and strictly inside the signed
+/// 64-bit range. serde_json holds a JSON integer beyond 64 bits as a float too, and the SDK
+/// reads that integer, so a whole float at or above 2^64, or at or below -2^63, reads as an
+/// integer beyond them. No JSON integer becomes a float from 2^63 up to 2^64, so a float
+/// there was written as one, and the SDK refuses it. A string reads as [`lax_integer_text`]
+/// reads it.
+fn lax_integer(value: &Value) -> Option<LaxInteger> {
     match value {
-        Value::Bool(_) => true,
+        Value::Bool(flag) => Some(LaxInteger::Fits(i64::from(*flag))),
         Value::Number(number) => {
-            number.is_i64()
-                || number.is_u64()
-                || number
-                    .as_f64()
-                    .is_some_and(|float| float.is_finite() && float.fract() == 0.0)
+            if let Some(integer) = number.as_i64() {
+                return Some(LaxInteger::Fits(integer));
+            }
+            if number.is_u64() {
+                return Some(LaxInteger::Beyond);
+            }
+            let float = number.as_f64()?;
+            if !float.is_finite() || float.fract() != 0.0 {
+                None
+            } else if float > -TWO_POW_63 && float < TWO_POW_63 {
+                // Whole and strictly inside the signed 64-bit range, so the cast is exact.
+                Some(LaxInteger::Fits(float as i64))
+            } else if float <= -TWO_POW_63 || float >= 2.0 * TWO_POW_63 {
+                Some(LaxInteger::Beyond)
+            } else {
+                None
+            }
         }
-        Value::String(text) => {
-            let trimmed = text.trim();
-            let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-            digits.chars().any(char::is_numeric)
-                && digits.chars().all(|c| c.is_numeric() || c == '_')
-        }
-        _ => false,
+        Value::String(text) => lax_integer_text(text),
+        _ => None,
     }
+}
+
+/// The SDK's lax integer reading of a numeric string, or `None` when it refuses the string.
+///
+/// The string is trimmed of whitespace and may carry one `+` or `-` sign. Its digits are
+/// ASCII only, and it starts and ends with one. After a leading zero any run of zeros and
+/// underscores is skipped; past that point an underscore stands alone between two digits. A
+/// fraction is a `.` and at least one zero, with nothing after them. The digits after any
+/// leading zeros, plus one for a minus sign, number at most [`LAX_INTEGER_LENGTH`].
+fn lax_integer_text(text: &str) -> Option<LaxInteger> {
+    let text = text.trim();
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let whole = match unsigned.split_once('.') {
+        None => unsigned,
+        Some((whole, fraction))
+            if !fraction.is_empty() && fraction.bytes().all(|byte| byte == b'0') =>
+        {
+            whole
+        }
+        Some(_) => return None,
+    };
+    let bytes = whole.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_digit)
+        || !bytes.last().is_some_and(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let significant = whole.trim_start_matches(['0', '_']);
+    let groups_are_digits = significant
+        .split('_')
+        .all(|group| !group.is_empty() && group.bytes().all(|byte| byte.is_ascii_digit()));
+    if !significant.is_empty() && !groups_are_digits {
+        return None;
+    }
+    let digits: String = significant.chars().filter(|c| *c != '_').collect();
+    if usize::from(negative) + digits.len().max(1) > LAX_INTEGER_LENGTH {
+        return None;
+    }
+    if digits.is_empty() {
+        return Some(LaxInteger::Fits(0));
+    }
+    let signed = if negative {
+        format!("-{digits}")
+    } else {
+        digits
+    };
+    Some(signed.parse().map_or(LaxInteger::Beyond, LaxInteger::Fits))
 }
 
 /// The SDK's error member: an object with an integer code and a string message.
@@ -429,7 +516,8 @@ fn error_member(value: Option<&Value>) -> bool {
     let Some(Value::Object(error)) = value else {
         return false;
     };
-    error.get("code").is_some_and(lax_integer) && error.get("message").is_some_and(Value::is_string)
+    error.get("code").and_then(lax_integer).is_some()
+        && error.get("message").is_some_and(Value::is_string)
 }
 
 /// The SDK's reading of one JSON-RPC message. When the body fits more than one shape the
