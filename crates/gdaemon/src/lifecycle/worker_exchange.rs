@@ -438,6 +438,12 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
                 biased;
                 _ = self.core.control.changed() => continue,
                 item = self.core.queue.recv(), if !clients_gone => match item {
+                    // A send that held its permit through the stop's drain lands afterwards; it
+                    // answers `Closed` as it drops and writes nothing.
+                    Some(item) if read(&self.core.state) != ExchangeState::Open => {
+                        drop(item);
+                        continue;
+                    }
                     Some(item) => item,
                     None => {
                         clients_gone = true;

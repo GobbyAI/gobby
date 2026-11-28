@@ -564,6 +564,59 @@ async fn drain_answers_queued_requests_closed_with_no_frame_and_no_effect() {
     assert!(closed(&rig.client), "after drain the client answers Closed");
 }
 
+/// A request whose send held its queue permit while the stop drained the queue lands in the
+/// buffer afterwards. The task is built directly so that item is already buffered while the
+/// state reads `Stopping`, which is exactly what the task sees once the late send completes.
+#[tokio::test(start_paused = true)]
+async fn an_item_that_lands_after_the_stop_is_answered_closed_and_never_written() {
+    let worker = FakeWorker::new(GENERATION);
+    let (retire, _retires) = mpsc::unbounded_channel();
+    let (queue, requests) = mpsc::channel(QUEUE_DEPTH);
+    let (control, controls) = watch::channel(Control::Run);
+    let state: SharedState = Arc::new(Mutex::new(ExchangeState::Stopping));
+    let (reply, outcome) = oneshot::channel();
+    queue
+        .try_send(Item {
+            request: poll("7:alpha:1"),
+            reply: Reply(Some(reply)),
+        })
+        .unwrap_or_else(|_| panic!("the late item is buffered"));
+    let task = Task {
+        channel: worker.clone(),
+        session: WorkerSession::new(GENERATION).expect("the generation is nonzero"),
+        core: Core {
+            generation: GENERATION,
+            queue: requests,
+            control: controls,
+            state: Arc::clone(&state),
+            retire,
+        },
+    };
+    let task = tokio::spawn(task.run());
+
+    let answered = timeout(SETTLE, outcome)
+        .await
+        .expect("the late item is answered")
+        .expect("the late item's reply is sent");
+    assert_eq!(
+        answered.err(),
+        Some(ExchangeError::Closed),
+        "an item received while the worker is stopping is answered Closed"
+    );
+    assert!(
+        worker.ops().is_empty(),
+        "no frame reaches the stopping worker: {:?}",
+        worker.ops()
+    );
+    control.send_replace(Control::Drain);
+    let end = timeout(SETTLE, task)
+        .await
+        .expect("the drain ends the task")
+        .expect("the task joins");
+    assert_eq!(end, ExchangeState::Closed, "the drain still ends it Closed");
+    drop(queue);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stopping_worker_gets_no_new_frame_and_keeps_its_link_until_the_drain() {
     let worker = FakeWorker::new(GENERATION);
