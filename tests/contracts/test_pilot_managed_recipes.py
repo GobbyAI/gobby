@@ -29,6 +29,7 @@ from tests.contracts import (
     recorder_v3_credentials,
     recorder_v3_seeds,
 )
+from tests.contracts.pilot_policy import DECLARED_CLASS
 from tests.contracts.recorder_daemon_v3 import _apply_schema
 from tests.contracts.recorder_v3_credentials import (
     AUTHORIZATION,
@@ -179,6 +180,7 @@ def test_the_expired_run_recipe_mints_an_expired_agent_token_for_the_live_run(
         "the expired token does not name the seeded run as an agent-run token"
     )
     assert local_token.classify_agent_api_token(bearer, key) == "capability_expired"
+    assert DECLARED_CLASS[EXPIRED_RUN] == "agent_run", "the send policy reads another wire class"
     identity = {name: headers.get(name) for name in (RUN_HEADER, SESSION_HEADER)}
     assert identity == {RUN_HEADER: seat.run_id, SESSION_HEADER: seat.session_id}
     assert headers.get(CALLER_PROJECT_HEADER) == context.project_id, "the project is not named"
