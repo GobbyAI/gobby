@@ -17,10 +17,14 @@ Each is Python-observed behaviour, recorded as it is.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Mapping
+from importlib.metadata import version
+from pathlib import Path
 from typing import Any
 
 import pytest
+from clawcare.scanner.rules import resolve_rules
 
 from tests.contracts import pilot_policy
 from tests.contracts.catalog import corpus
@@ -130,7 +134,8 @@ def _named() -> dict[str, tuple[str, bool]]:
         f"{FAMILY}_inproc_{scenario}": (row, False) for scenario, row in CONSUMER_SCENARIOS.items()
     }
     named |= {
-        f"{FAMILY}_inproc_{scenario}": (row, False) for scenario, row in SOURCE_SCENARIOS.items()
+        f"{FAMILY}_inproc_{scenario}": (row, scenario in SCANNER_FAULT_SCENARIOS)
+        for scenario, row in SOURCE_SCENARIOS.items()
     }
     return {_case_id(name): entry for name, entry in named.items()}
 
@@ -170,6 +175,26 @@ def test_source_scenario_has_a_wire_policy_row(scenario: str) -> None:
     matching = [row for row in policy["cannot_record"] if row.get("evidence_twin") == case_id]
     assert len(matching) == 1, f"{case_id} has no unique cannot_record row"
     assert matching[0].get("reason") and matching[0].get("owner")
+
+
+def test_zip_limits_debt_is_documented() -> None:
+    note = Path(targets.__file__).with_name("family-policy.md").read_text(encoding="utf-8")
+    assert "Rust must bound ZIP members and expanded bytes" in note
+
+
+def test_retention_purge_is_documented_in_family_policy() -> None:
+    note = Path(targets.__file__).with_name("family-policy.md").read_text(encoding="utf-8")
+    assert f"`{PURGE_ROW}`" in note
+
+
+@pytest.mark.parametrize("scenario", SCANNER_SCENARIOS)
+def test_scanner_case_pins_package_and_rule_ids(scenario: str) -> None:
+    case_id = _case_id(f"{FAMILY}_inproc_{scenario}")
+    assert case_id in CASES, f"{case_id} is not recorded"
+    answer = CASES[case_id]["expect"]["result"]
+    rule_ids = sorted(rule.id for rule in resolve_rules(["default"]))
+    assert answer["scanner_version"] == version("clawcare")
+    assert answer["rule_ids_sha256"] == hashlib.sha256("\n".join(rule_ids).encode()).hexdigest()
 
 
 def test_every_inproc_case_is_named() -> None:
