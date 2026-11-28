@@ -233,6 +233,8 @@ fn sealed(
     }
     cwd::stage_transcript_archive(&home, invocation)
         .map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    cwd::stage_aged_build_cache(&home, invocation)
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let path = stub_path(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The timeout notice names the case's raw argv, as the Python recorder's does.
     let raw_argv: Vec<String> = invocation["argv"]

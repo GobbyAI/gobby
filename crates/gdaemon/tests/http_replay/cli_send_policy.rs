@@ -6,8 +6,9 @@
 //! what recording refuses:
 //!
 //! - the invocation gives only `argv`, `stdin`, `timeout_s`, `sandbox`, `cwd`, `archive`,
-//!   `plan`, `reset_service_start` and `transcript_archive`, a boolean `reset_service_start`,
-//!   a `transcript_archive` that selects a listed external ID, a `cwd` that names a fixture
+//!   `plan`, `reset_service_start`, `transcript_archive` and `aged_build_cache`, a boolean
+//!   `reset_service_start`, a `transcript_archive` that selects a listed external ID,
+//!   an `aged_build_cache` that selects a listed build folder, a `cwd` that names a fixture
 //!   `tests/contracts/cli_cwd_fixtures.json` lists, an
 //!   `archive` (beside the `archive` cwd only) that names an archive variant that file lists, a
 //!   `plan` (beside the `plan` cwd only) that names a plan variant that file lists, and a
@@ -74,8 +75,9 @@ pub(super) const ARCHIVE_KEY: &str = "archive";
 pub(super) const PLAN_KEY: &str = "plan";
 pub(super) const RESET_SERVICE_START_KEY: &str = "reset_service_start";
 pub(super) const TRANSCRIPT_ARCHIVE_KEY: &str = "transcript_archive";
+pub(super) const AGED_BUILD_CACHE_KEY: &str = "aged_build_cache";
 /// The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
-const INVOCATION_KEYS: [&str; 9] = [
+const INVOCATION_KEYS: [&str; 10] = [
     "argv",
     "stdin",
     "timeout_s",
@@ -85,16 +87,18 @@ const INVOCATION_KEYS: [&str; 9] = [
     PLAN_KEY,
     RESET_SERVICE_START_KEY,
     TRANSCRIPT_ARCHIVE_KEY,
+    AGED_BUILD_CACHE_KEY,
 ];
 /// The cwd fixture an `archive` variant goes with.
 const ARCHIVE_CWD: &str = "archive";
 /// The cwd fixture a `plan` variant goes with.
 const PLAN_CWD: &str = "plan";
 /// Each fixture variant key and the cwd fixture it requires, if any.
-const VARIANT_KEYS: [(&str, Option<&str>); 3] = [
+const VARIANT_KEYS: [(&str, Option<&str>); 4] = [
     (ARCHIVE_KEY, Some(ARCHIVE_CWD)),
     (PLAN_KEY, Some(PLAN_CWD)),
     (TRANSCRIPT_ARCHIVE_KEY, None),
+    (AGED_BUILD_CACHE_KEY, None),
 ];
 const POLICY_KEYS: [&str; 6] = [
     "default_mode",

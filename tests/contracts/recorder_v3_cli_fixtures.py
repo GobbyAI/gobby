@@ -52,7 +52,12 @@ from typing import Any
 
 import yaml
 
-from tests.contracts.cli_send_policy import ARCHIVE_KEY, PLAN_KEY, TRANSCRIPT_ARCHIVE_KEY
+from tests.contracts.cli_send_policy import (
+    AGED_BUILD_CACHE_KEY,
+    ARCHIVE_KEY,
+    PLAN_KEY,
+    TRANSCRIPT_ARCHIVE_KEY,
+)
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
 from tests.contracts.recorder_v3_delta import files_captures, files_delta, snapshot_files
 from tests.contracts.recorder_v3_support import RecorderError
@@ -102,6 +107,34 @@ def stage_transcript_archive(sandbox: CliSandbox, invocation: Mapping[str, Any])
         raise CliSandboxError("the transcript archive must stay in the sealed CLI home")
     directory.mkdir(exist_ok=True)
     archive.write_bytes(data)
+
+
+def stage_aged_build_cache(sandbox: CliSandbox, invocation: Mapping[str, Any]) -> None:
+    """Stage an unowned build folder with a fixed age under the CLI build root."""
+    if AGED_BUILD_CACHE_KEY not in invocation:
+        return
+    name = invocation[AGED_BUILD_CACHE_KEY]
+    spec = json.loads(FIXTURES_FILE.read_text(encoding="utf-8"))[AGED_BUILD_CACHE_KEY]
+    if (
+        not isinstance(name, str)
+        or _CASE_DIR_NAME.fullmatch(name) is None
+        or name not in spec["variants"]
+    ):
+        raise CliSandboxError(f"invalid {AGED_BUILD_CACHE_KEY} variant {name!r}")
+    variant = spec["variants"][name]
+    folder = sandbox.home / spec["dir"] / name
+    built = folder / variant["file"]
+    if (
+        not folder.is_relative_to(sandbox.home)
+        or built.parent != folder
+        or built.resolve() != built
+    ):
+        raise CliSandboxError("the build cache fixture must stay in the sealed CLI home")
+    folder.mkdir(parents=True, exist_ok=True)
+    built.write_bytes(variant["text"].encode())
+    mtime = spec["mtime"]
+    for path in (built, folder):
+        os.utime(path, (mtime, mtime))
 
 
 def _git_spec() -> dict[str, Any]:

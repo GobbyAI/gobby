@@ -574,6 +574,7 @@ def send_cli_case(
         arm_cli_files,
         open_case_cwd,
         reset_service_start,
+        stage_aged_build_cache,
         stage_transcript_archive,
     )
 
@@ -594,6 +595,7 @@ def send_cli_case(
     if invocation.get(RESET_SERVICE_START_KEY, False):
         reset_service_start(sandbox)
     stage_transcript_archive(sandbox, invocation)
+    stage_aged_build_cache(sandbox, invocation)
     arm_cli_files(cli_files, sandbox)
     run_roots = cli_run_text(sandbox, archive=archive_path(case, sandbox.cwd))
     for view in _OPEN_ARGV_CAPTURES.get(sandbox.root, ()):
