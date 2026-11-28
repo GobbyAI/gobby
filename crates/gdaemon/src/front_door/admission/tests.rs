@@ -117,6 +117,79 @@ async fn unavailable(response: Response<Body>) -> Value {
 }
 
 #[tokio::test]
+async fn every_worker_leg_refuses_unbound_admission_without_connecting() {
+    use crate::websocket::{publish, subscriptions::EntryMode, transport::NativeWs};
+    use gobby_terminals::write_api::TokenSlot;
+
+    let worker = Worker::listen().await;
+    let state = &worker.state;
+    let token = TokenSlot::default();
+    let _credential = token.install("test-backend-token".into());
+    let websocket = NativeWs::new(
+        Default::default(),
+        "test-secret".into(),
+        Some(token),
+        state.target,
+    )
+    .with_admission(state.admission.clone());
+    let bind = Request::post("/_gobby/ws/bind")
+        .header("x-gobby-front-door", "test-secret")
+        .header("x-gobby-backend-token", "test-backend-token")
+        .body(Body::from(
+            r#"{"max_message_size":8192,"ping_interval":1,"ping_timeout":1}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        publish::handle(&websocket, bind, state.target)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    assert!(matches!(
+        proxy::try_forward(state, request(Method::GET, "/example")).await,
+        Err(proxy::ForwardError::Unavailable)
+    ));
+    let mut websocket_request = request(Method::GET, "/example");
+    upgrade(&mut websocket_request);
+    websocket_request
+        .headers_mut()
+        .insert("sec-websocket-version", "13".parse().unwrap());
+    websocket_request.headers_mut().insert(
+        "sec-websocket-key",
+        "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+    );
+    let (parts, _) = websocket_request.into_parts();
+    unavailable(ws::splice(state, Request::from_parts(parts.clone(), Body::empty())).await).await;
+    unavailable(
+        websocket
+            .accept(
+                Request::from_parts(parts.clone(), Body::empty()),
+                EntryMode::Direct,
+                state.target,
+            )
+            .await,
+    )
+    .await;
+    worker.assert_no_connections();
+
+    worker.writer.bound(1);
+    let mut replay_upgrade = Request::from_parts(parts, Body::empty());
+    *replay_upgrade.method_mut() = Method::POST;
+    *replay_upgrade.uri_mut() = "/api/hooks/execute".parse().unwrap();
+    replay_upgrade
+        .headers_mut()
+        .insert("x-gobby-hook-replay", "1".parse().unwrap());
+    unavailable(
+        websocket
+            .accept(replay_upgrade, EntryMode::Direct, state.target)
+            .await,
+    )
+    .await;
+    worker.assert_no_connections();
+}
+
+#[tokio::test]
 async fn worker_admission_refuses_writes_and_upgrades_before_any_backend_connection() {
     for complete in [None, Some(true), Some(false)] {
         let worker = Worker::listen().await;
