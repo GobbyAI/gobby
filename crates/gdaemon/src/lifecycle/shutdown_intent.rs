@@ -32,6 +32,9 @@ struct Fresh {
     digest: [u8; 32],
     restart: bool,
     intent: Intent,
+    /// Who wrote it, and the wall-clock second it was written.
+    source: String,
+    timestamp: f64,
 }
 
 pub struct IntentMarker {
@@ -66,6 +69,15 @@ impl IntentMarker {
     /// The fresh, unapplied intent a live backend has announced. Observing it does not consume it.
     pub async fn pending(&self, now: f64) -> io::Result<Option<Intent>> {
         Ok(self.fresh(now).await?.map(|marker| marker.intent))
+    }
+
+    /// The fresh, unapplied marker's source and the wall-clock second it was written, without
+    /// consuming it.
+    pub async fn origin(&self, now: f64) -> io::Result<Option<(String, f64)>> {
+        Ok(self
+            .fresh(now)
+            .await?
+            .map(|marker| (marker.source, marker.timestamp)))
     }
 
     pub async fn after_exit(&mut self, now: f64) -> io::Result<Option<Intent>> {
@@ -142,10 +154,17 @@ impl IntentMarker {
             (false, true) => Intent::StopTerminals,
             (true, true) => Intent::RestartTerminals,
         };
+        let source = record
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
         Ok(Some(Fresh {
             digest,
             restart,
             intent,
+            source,
+            timestamp,
         }))
     }
 

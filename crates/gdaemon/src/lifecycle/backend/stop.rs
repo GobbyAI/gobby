@@ -7,7 +7,12 @@
 //! beside it, so a call in flight still gets the worker's reply. W3 sweeps the group and reaps.
 //! W5 reads the marker as the base loop does; an HTTP stop then follows its committed intent, a
 //! signal stop the marker read at exit.
+//!
+//! A Retire for the attached generation takes the same reservation, so an HTTP stop racing it
+//! is busy. It runs W2 and W3 from SIGTERM, releases after the reap, and leaves W5 to the
+//! supervise loop's exit path.
 
+use std::process::ExitStatus;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{io, path::Path, sync::Arc};
 
@@ -70,6 +75,14 @@ pub(super) enum StopEnd {
     Exit(SupervisorExit),
     /// A restart finished its generation; the next worker spawns.
     Respawn,
+}
+
+/// How a current Retire ends the attached generation.
+pub(super) enum RetireEnd {
+    /// The Retire's drain reaped the worker; the exit path reads the marker as after any exit.
+    Reaped(ExitStatus),
+    /// A stop held the reservation, and its driver ended the worker.
+    Stop(StopEnd),
 }
 
 /// A marker writer that missed its deadline and may still be running.
@@ -140,23 +153,8 @@ impl BackendSupervisor {
         // after it.
         let pending = request.marker.is_some() && self.close_marker_slot(stop_id, pulse).await;
         let signalled = signalled?;
-        let worker_deadline = budget.worker_deadline(sigterm_at);
         let reap_end = budget.reap_end(sigterm_at);
-        // The exchange drains beside W2 and W3 to its own end, so a reply in flight reaches its
-        // caller even when the reap comes first (P9.4). `drain_by` ends by the worker deadline
-        // plus its join slack, inside `reap_end`.
-        let drain = async move {
-            if let Some(exchange) = exchange {
-                exchange.drain_by(worker_deadline).await;
-            }
-        };
-        let ended = end_worker(backend, signalled, worker_deadline, reap_end);
-        pulse
-            .through(None, async {
-                let (ended, ()) = tokio::join!(ended, drain);
-                ended
-            })
-            .await?;
+        drain_from_sigterm(backend, exchange, signalled, budget, sigterm_at, pulse).await?;
         // The worker is reaped: no caller reaches its generation any more.
         self.wait.send_replace(None);
         if let Some(driver) = self.recovery_driver() {
@@ -246,13 +244,78 @@ impl BackendSupervisor {
                     marker: None,
                 })),
                 Err(_) => {
-                    let mut started = self.stop.started();
-                    tokio::select! { biased;
-                        Some(stop) = requests.recv() => return stop,
-                        _ = started.wait_for(|started| !*started) => {}
+                    if let Some(stop) = self.reserved_stop(requests).await {
+                        return stop;
                     }
                 }
             }
+        }
+    }
+
+    /// A current Retire's drain through the stop reservation (P9.3): SIGTERM at once, the kill
+    /// at the worker deadline, and the release after the reap. A stop that holds the
+    /// reservation ends the worker through its own driver instead.
+    pub(super) async fn retire_worker(
+        &self,
+        requests: &mut StopRequests,
+        backend: &mut BackendChild,
+        markers: &mut IntentMarker,
+        pulse: &mut Pulse<'_>,
+    ) -> Result<RetireEnd> {
+        // Only this loop takes the attached generation, so the Retire stays current across
+        // the wait for a released reservation.
+        let reservation = loop {
+            match self.stop.begin(Instant::now()) {
+                Ok(reservation) => break reservation,
+                Err(_) => {
+                    tracing::info!(
+                        target: "gobby.daemon",
+                        "retire deferred: a stop holds the reservation"
+                    );
+                    if let Some(stop) = pulse.through(None, self.reserved_stop(requests)).await {
+                        let ended = self.stop_worker(stop, requests, backend, markers, pulse);
+                        return Ok(RetireEnd::Stop(ended.await?));
+                    }
+                }
+            }
+        };
+        // W0: `begin` fenced the generation; its exchange drains from SIGTERM.
+        let exchange = self.take_for_stop();
+        let generation = exchange.as_ref().map(ExchangeDriver::generation);
+        let signalled = self.sigterm(backend)?;
+        let sigterm_at = Instant::now();
+        let sigterm_wall = wall_seconds()?;
+        let budget = reservation.budget();
+        let status =
+            drain_from_sigterm(backend, exchange, signalled, budget, sigterm_at, pulse).await?;
+        // The release lifts the registered flag, so the reaped generation ends first (P9.2).
+        if let Some(generation) = generation {
+            self.end_taken_generation(generation);
+        }
+        drop(reservation);
+        // The exit path applies a marker however late it came (J8 option A); the worker could
+        // not have read one written after its SIGTERM.
+        let fresh = pulse.through(None, markers.origin(wall_seconds()?)).await?;
+        if let Some((source, written)) = fresh
+            && written > sigterm_wall
+        {
+            tracing::warn!(
+                target: "gobby.daemon",
+                "marker arrived after the retire's SIGTERM; the worker shut down without it: \
+                 source {source}, written {:.3} s after it",
+                written - sigterm_wall
+            );
+        }
+        Ok(RetireEnd::Reaped(status))
+    }
+
+    /// After `begin` found a stop reserved: that stop once committed, or None once it is
+    /// released. `wait_for` reads the watch first, so a release before its first poll is seen.
+    async fn reserved_stop(&self, requests: &mut StopRequests) -> Option<CommittedStop> {
+        let mut started = self.stop.started();
+        tokio::select! { biased;
+            Some(stop) = requests.recv() => Some(stop),
+            _ = started.wait_for(|started| !*started) => None,
         }
     }
 
@@ -311,6 +374,38 @@ impl BackendSupervisor {
     }
 }
 
+/// The wall-clock second now, as markers stamp it.
+fn wall_seconds() -> Result<f64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64())
+}
+
+/// W2 and W3 from a SIGTERM at `sigterm_at`, through the pulse. The exchange drains beside them
+/// to its own end, so a reply in flight reaches its caller even when the reap comes first
+/// (P9.4). `drain_by` ends by the worker deadline plus its join slack, inside `reap_end`.
+async fn drain_from_sigterm(
+    backend: &mut BackendChild,
+    exchange: Option<ExchangeDriver>,
+    signalled: bool,
+    budget: StopBudget,
+    sigterm_at: Instant,
+    pulse: &mut Pulse<'_>,
+) -> Result<ExitStatus> {
+    let worker_deadline = budget.worker_deadline(sigterm_at);
+    let reap_end = budget.reap_end(sigterm_at);
+    let drain = async move {
+        if let Some(exchange) = exchange {
+            exchange.drain_by(worker_deadline).await;
+        }
+    };
+    let ended = end_worker(backend, signalled, worker_deadline, reap_end);
+    pulse
+        .through(None, async {
+            let (ended, ()) = tokio::join!(ended, drain);
+            ended
+        })
+        .await
+}
+
 /// W2 and W3: the drain's wait for the leader up to `deadline`, then its sweep of the group and
 /// the reap by `reap_end`.
 async fn end_worker(
@@ -318,12 +413,12 @@ async fn end_worker(
     signalled: bool,
     deadline: Instant,
     reap_end: Instant,
-) -> Result<()> {
+) -> Result<ExitStatus> {
     backend.await_leader(signalled, deadline).await?;
     phase("worker_terminated");
-    backend.sweep_and_reap(reap_end).await?;
+    let status = backend.sweep_and_reap(reap_end).await?;
     phase("worker_reaped");
-    Ok(())
+    Ok(status)
 }
 
 /// W5's outcome. An HTTP stop follows its committed intent; a signal stop follows the marker

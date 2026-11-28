@@ -57,7 +57,7 @@ use tokio::process::Command;
 pub use gobby_core::family::BackendStatus;
 pub use monitor::{HEARTBEAT_LOCK_LIMIT, LeaseScoped};
 pub use stop::MarkerPublish;
-use stop::StopEnd;
+use stop::{RetireEnd, StopEnd};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupervisorExit {
@@ -631,13 +631,22 @@ impl BackendSupervisor {
                             break (pulse.through(None, drain).await?, true);
                         }
                     }
-                    // A Retire for the attached generation replaces its worker as a crash; a
-                    // stale one, naming a replaced generation, changes nothing.
+                    // A Retire for the attached generation drains its worker through the stop
+                    // reservation, then takes the exit path below: the marker and shutdown
+                    // mappings, or the crash backoff. A stale one, naming a replaced generation,
+                    // changes nothing.
                     Some(retire) = retires.recv() => {
                         if self.retire_is_current(retire) {
-                            self.end_generation();
-                            backend.kill_group()?;
-                            break (pulse.through(None, backend.child.wait()).await?, false);
+                            let retired = self
+                                .retire_worker(&mut requests, &mut backend, &mut markers, pulse);
+                            match retired.await? {
+                                RetireEnd::Reaped(status) => break (status, true),
+                                RetireEnd::Stop(StopEnd::Exit(exit)) => return Ok(exit),
+                                RetireEnd::Stop(StopEnd::Respawn) => {
+                                    crashes = 0;
+                                    continue 'spawn;
+                                }
+                            }
                         }
                     }
                     _ = reports.tick() => {
