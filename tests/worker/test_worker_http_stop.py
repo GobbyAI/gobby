@@ -174,3 +174,30 @@ async def test_http_shutdown_runs_the_armed_workers_shutdown_sequence_once(
 
     assert calls == [runner], "the shutdown sequence did not run exactly once for the runner"
     assert runner._shutdown_intent is ShutdownIntent.STOP
+
+
+async def test_a_channel_close_inside_the_poll_window_still_runs_an_http_requested_stop(
+    monkeypatch: pytest.MonkeyPatch, restore_signals: None
+) -> None:
+    from gobby.worker import stop
+
+    runner = _Runner()
+    ran: list[object] = []
+    closed = MagicMock(name="close_channel")
+
+    async def recording_shutdown(target: object) -> None:
+        ran.append(target)
+
+    monkeypatch.setattr(stop, "_shutdown_runner", recording_shutdown)
+    try:
+        stop.arm_stop(runner, asyncio.Lock(), closed)
+        # The route's request: the flag only, which the stop's poll has not yet seen.
+        assert _lifecycle._request_runner_shutdown(cast(Any, _Server(runner)), ShutdownIntent.STOP)
+        async with asyncio.timeout(REPLY_SECONDS):
+            await stop.settle_stop(runner)
+    finally:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            asyncio.get_running_loop().remove_signal_handler(signum)
+
+    assert ran == [runner], "the serve loop's settle dropped an HTTP-requested stop"
+    closed.assert_called_once_with()

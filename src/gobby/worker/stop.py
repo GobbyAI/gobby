@@ -101,12 +101,15 @@ async def settle_stop(runner: object) -> None:
     """Settle the stop task when the serve loop ends.
 
     A requested stop runs to its end; an unrequested one is cancelled, because the channel it
-    would close is already gone.
+    would close is already gone. A request is the event or the runner's shutdown flag, which an
+    HTTP stop sets before the stop's poll sees it.
     """
     state = _state(runner)
     task = state.task
     if task is None or task.done():
         return
+    if getattr(runner, "_shutdown_requested", False):
+        state.event.set()
     if not state.event.is_set():
         task.cancel()
     await asyncio.wait({task})
