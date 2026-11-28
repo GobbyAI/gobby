@@ -167,20 +167,33 @@ def select_plan(
 def group_startup(group: str, family: str, manifest: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """The startup a group's daemon applies: the family startup plus the group's additions.
 
-    A group's definitions are added to the family's, kind by kind; any other key it names
-    replaces the family's value.
+    A group's definitions are added to the family's, kind by kind. An own daemon looks up
+    its case name in the family's groups and appends any case SQL after the family SQL.
+    Other keys named by the group replace the family's values.
     """
     startup: Mapping[str, Any] | None = manifest.get("startup", {}).get(family)
-    if "/" in group and not group.startswith(OWN_PREFIX):
-        named = manifest.get("groups", {}).get(family, {}).get(group.split("/", 1)[1], {})
-        merged: dict[str, Any] = {**(startup or {}), **dict(named)}
-        if "definitions" in named:
-            base = dict((startup or {}).get("definitions") or {})
-            for kind, items in (named.get("definitions") or {}).items():
-                base[kind] = [*(base.get(kind) or []), *items]
-            merged["definitions"] = base
-        return merged or None
-    return startup
+    own = group.startswith(OWN_PREFIX)
+    name = group.removeprefix(OWN_PREFIX) if own else group.partition("/")[2]
+    if not name:
+        return startup
+    named = manifest.get("groups", {}).get(family, {}).get(name, {})
+    if own and not named:
+        return startup
+    merged: dict[str, Any] = {**(startup or {}), **dict(named)}
+    if own and "sql" in named:
+        from tests.contracts.recorder_v3_startup import StartupError
+
+        family_sql = (startup or {}).get("sql") or []
+        case_sql = named["sql"] or []
+        if not isinstance(family_sql, list) or not isinstance(case_sql, list):
+            raise StartupError("the sql startup key lists .sql file names")
+        merged["sql"] = [*family_sql, *case_sql]
+    if "definitions" in named:
+        base = dict((startup or {}).get("definitions") or {})
+        for kind, items in (named.get("definitions") or {}).items():
+            base[kind] = [*(base.get(kind) or []), *items]
+        merged["definitions"] = base
+    return merged or None
 
 
 def after_tool_raise_marker(
