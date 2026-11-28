@@ -20,21 +20,22 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response};
 use bytes::Bytes;
 use futures_util::stream;
-use gobby_core::admission::LOGIN_GUIDANCE;
+use gobby_core::admission::{AgentClaims, LOGIN_GUIDANCE, REQUEST_REJECTED};
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::{BackendStatus, LeaseState};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::{Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
+use gobby_core::route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
 use gobby_core::schema::SchemaRunner;
+use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::admission::cookie::{
     BROWSER_COOKIE_PREFIX, SessionCookieVerifier, token_hash,
 };
@@ -46,7 +47,9 @@ use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::state::RuntimeState;
 use gobby_test_support::corpus_v2::RESPONSE_HEADER_ALLOWLIST;
-use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token};
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+};
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use http_body_util::combinators::BoxBody;
@@ -170,9 +173,48 @@ fn auth(resolver: bool) -> Arc<AuthState> {
     Arc::new(AuthState::new("boot-secret".into(), resolver, PathBuf::new()).expect("auth state"))
 }
 
-/// The listener state every door starts from: a resolver for every key.
+/// The key [`agent_bearer`] is signed with.
+const SIGNING_KEY: [u8; 32] = [7; 32];
+
+/// Hub state under which every agent capability is live and no session reference resolves.
+struct EveryAgentLive;
+
+impl AgentAuthority for EveryAgentLive {
+    fn is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn resolve_session<'a>(
+        &'a self,
+        _reference: &'a str,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// A Gobby home holding [`SIGNING_KEY`] as the capability signing key, written once and
+/// kept for the test process, because every door's state names it.
+fn signing_home() -> PathBuf {
+    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().expect("a temporary gobby home");
+        write_capability_signing_key(home.path(), &SIGNING_KEY).expect("write the signing key");
+        home
+    })
+    .path()
+    .to_owned()
+}
+
+/// The listener state every door starts from: a resolver for every key, and agent bearers
+/// verified with [`SIGNING_KEY`] against hub state under which every capability is live.
 fn base_state(backend: SocketAddr) -> FrontDoorState {
     FrontDoorState::new(backend, BackendState::Down, auth(true))
+        .with_credential_home(signing_home())
+        .with_agent_authority(Arc::new(EveryAgentLive))
 }
 
 fn table(mount: Mount, state: &FrontDoorState) -> RouteTable {
@@ -282,7 +324,7 @@ fn bearer_key() -> String {
 /// A well-signed agent bearer that is live for years, as a seat token is.
 fn agent_bearer() -> String {
     let token = mint_agent_token(
-        &[7; 32],
+        &SIGNING_KEY,
         &AgentTokenClaims {
             session_id: "4a000000-0000-4000-8000-000000000001",
             project_id: "4b000000-0000-4000-8000-000000000001",
@@ -1025,9 +1067,10 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
         .await;
         dormant.push((label.to_string(), with_default));
         dormant_expected.push((label.to_string(), without.clone()));
-        // The native mount's answer to an agent bearer waits on front-door agent-bearer
-        // classification, so nothing pins it yet on either path. The native preflight is
-        // the front door's own answer, pinned against Python's recording by its own test.
+        // The native mount refuses an agent bearer before Python: on `/mcp` that refusal is
+        // pinned by its own test, and on the cancel route nothing pins it yet. The native
+        // preflight is the front door's own answer, pinned against Python's recording by
+        // its own test.
         // Every other row relays as the fallback does, or is refused natively.
         if matches!(
             *label,
@@ -1305,6 +1348,33 @@ async fn the_native_mount_answers_413_above_4_mib_only_for_an_api_key() {
     assert_eq!(
         mismatches(&observed, &expected, brief),
         Vec::<String>::new()
+    );
+}
+
+/// On the native mount an agent bearer on `/mcp` is refused by the front door with the
+/// answer Python gives it there: `/mcp` has no agent capability row, so a live agent token is
+/// refused 401 `route_not_permitted` with Python's message for a capability rejection, and
+/// nothing reaches Python.
+#[tokio::test]
+async fn an_agent_bearer_on_the_native_mount_gets_pythons_route_not_permitted_refusal() {
+    let (backend, seen) = stub_backend().await;
+    let native = door(Mount::Native, base_state(backend));
+    let agent = agent_bearer();
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "probe", "arguments": {}}});
+    let probe = Probe::new(
+        Method::POST,
+        "/mcp",
+        &rpc_headers(&[("authorization", agent.as_str())]),
+        json_rpc(&call),
+    );
+    let (answer, received) = send(&native, &seen, &probe).await;
+    let body = json!({"error": REQUEST_REJECTED, "code": "route_not_permitted"}).to_string();
+    assert_eq!(
+        (answer.literal(), received),
+        (
+            front_door_answer(401, Some("application/json"), &body),
+            Vec::new()
+        )
     );
 }
 
