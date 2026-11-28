@@ -283,3 +283,50 @@ def test_a_step_reaching_its_own_symlink_by_another_spelling_is_refused_and_writ
         "a step reaching its own symlink by a case variant or at the link's own path is refused "
         f"as (error, names the case, names the path, files home, link target) {found}"
     )
+
+
+def test_a_later_step_writing_through_an_earlier_steps_final_symlink_is_refused(
+    tmp_path: Path,
+) -> None:
+    # A final symlink that a separate earlier step (or checkout setup) left at the entry's path
+    # must not carry the write, or its mode, to the link's target outside the root.
+    found: dict[str, tuple[bool, str | None, str | None, list[str]]] = {}
+    for label, existing in (("existing_target", True), ("dangling_target", False)):
+        run_root, files_home, checkout = _roots(tmp_path / label)
+        elsewhere = run_root / "elsewhere"
+        elsewhere.mkdir()
+        outside = elsewhere / "out.txt"
+        if existing:
+            outside.write_text("kept")
+            outside.chmod(0o644)
+        first = {
+            "root": "files_home",
+            "entries": [{"path": "link", "symlink": "../../elsewhere/out.txt"}],
+        }
+        second = {"root": "files_home", "entries": [{"path": "link", "text": "x", "mode": "600"}]}
+        apply_files_seed(
+            first, files_home=files_home, checkout=checkout, run_root=run_root, case_name=CASE
+        )
+        message = _refused_message(
+            second, files_home=files_home, checkout=checkout, run_root=run_root
+        )
+        named = message is not None and CASE in message and repr("link") in message
+        kept = outside.read_text() if outside.exists() else None
+        mode = oct(stat.S_IMODE(outside.stat().st_mode)) if outside.exists() else None
+        found[label] = (named, kept, mode, _tree(elsewhere))
+    assert found == {
+        "existing_target": (True, "kept", "0o644", ["out.txt"]),
+        "dangling_target": (True, None, None, []),
+    }, f"a write through an earlier final symlink left (refused, bytes, mode, target) {found}"
+
+
+def _refused_message(
+    step: dict[str, Any], *, files_home: Path, checkout: Path, run_root: Path
+) -> str | None:
+    try:
+        apply_files_seed(
+            step, files_home=files_home, checkout=checkout, run_root=run_root, case_name=CASE
+        )
+    except FilesSeedError as error:
+        return str(error)
+    return None
