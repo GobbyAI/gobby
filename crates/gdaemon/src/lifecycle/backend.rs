@@ -297,6 +297,10 @@ impl BackendSupervisor {
         let result = {
             let mut pulse = Pulse::new(self);
             let result = self.supervise(&mut shutdown, &mut pulse).await;
+            // Clear the worker's readiness before awaiting lease-scoped teardown.
+            if let Some(driver) = self.recovery_driver() {
+                driver.note_child_exited(&**shared());
+            }
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
             let exit = result.as_ref().ok().copied();
             pulse.through(exit, scoped.end(exit)).await;
