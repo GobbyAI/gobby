@@ -213,6 +213,12 @@ class TestServicesStop:
 # stop command
 # ---------------------------------------------------------------------------
 class TestStopCommand:
+    @pytest.fixture(autouse=True)
+    def _no_protected_runs(self) -> Iterator[MagicMock]:
+        """Stop asks the daemon on its port for protected cron runs; none here, and no network."""
+        with patch("gobby.cli.daemon_lifecycle.fetch_protected_runs", return_value=[]) as fetch:
+            yield fetch
+
     @patch(
         "gobby.cli.daemon_lifecycle.get_service_status",
         return_value={"installed": False, "running": False},
