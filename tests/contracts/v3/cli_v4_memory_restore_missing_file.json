@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_restore_missing_file",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby memory restore",
+  "invocation": {
+    "argv": [
+      "memory",
+      "restore",
+      "--input",
+      "@root:cwd@/synthetic-missing.jsonl"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: Memory backup not found: @root:cwd@/synthetic-missing.jsonl\n"
+  },
+  "mask": []
+}

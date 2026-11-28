@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_clear_graph_unconfigured",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby memory clear-graph",
+  "invocation": {
+    "argv": [
+      "memory",
+      "clear-graph",
+      "--yes"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "Clearing knowledge graph...\n",
+    "stderr": "Error: Clear failed (HTTP 400): {\"detail\":\"KnowledgeGraphService not initialized\"}\n"
+  },
+  "mask": []
+}

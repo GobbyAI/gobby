@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_help",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby skills",
+  "invocation": {
+    "argv": [
+      "skills",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby skills [OPTIONS] COMMAND [ARGS]...\n\n  Manage Gobby skills.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  disable   Disable a skill.\n  doc       Generate documentation for installed skills.\n  enable    Enable a skill.\n  hub       Manage skill hubs (registries).\n  init      Initialize skills directory for the current project.\n  install   Install a skill from a source.\n  list      List installed skills.\n  meta      Manage skill metadata fields.\n  new       Create a new skill scaffold.\n  remove    Remove an installed skill.\n  search    Search for skills across configured hubs.\n  show      Show details of a specific skill.\n  update    Update an installed skill from its source.\n  validate  Validate a SKILL.md file against the Agent Skills specification.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_backup_unknown_option",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby memory backup",
+  "invocation": {
+    "argv": [
+      "memory",
+      "backup",
+      "--synthetic-no-such-option"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby memory backup [OPTIONS]\nTry 'gobby memory backup --help' for help.\n\nError: No such option '--synthetic-no-such-option'.\n"
+  },
+  "mask": []
+}

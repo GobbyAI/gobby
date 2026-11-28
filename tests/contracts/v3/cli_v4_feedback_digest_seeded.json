@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_feedback_digest_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby feedback digest",
+  "invocation": {
+    "argv": [
+      "feedback",
+      "digest",
+      "--run-id",
+      "b4440000-0000-4000-8000-000000000004"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_feedback.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Review run: @uuid:1@\nStatus: completed  Dry run: True  Rows: 1\n\n# Synthetic orchard feedback\n",
+    "stderr": ""
+  },
+  "mask": []
+}

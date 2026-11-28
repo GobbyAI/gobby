@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_test_quality_audit_clean",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby test-quality audit",
+  "invocation": {
+    "argv": [
+      "test-quality",
+      "audit",
+      "tests/test_synthetic_orchard.py",
+      "--format",
+      "json"
+    ],
+    "stdin": null,
+    "cwd": "checkout",
+    "sandbox": "live"
+  },
+  "seed": [
+    {
+      "file": {
+        "path": "tests/test_synthetic_orchard.py",
+        "mtime": "2026-01-01T00:00:00Z",
+        "text": "def test_synthetic_orchard() -> None:\n    fruit_count = len(['apple', 'pear'])\n    assert fruit_count == 2\n"
+      }
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"report\": {\n    \"files_scanned\": 1,\n    \"issue_count\": 0,\n    \"issue_count_by_code\": {},\n    \"issue_count_by_severity\": {\n      \"high\": 0,\n      \"low\": 0,\n      \"medium\": 0\n    },\n    \"issues\": [],\n    \"paths\": [\n      \"tests/test_synthetic_orchard.py\"\n    ],\n    \"ranked_tests\": [],\n    \"root\": \"@root:cwd@\",\n    \"tests_scanned\": 1,\n    \"warning_count\": 0,\n    \"warnings\": []\n  }\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

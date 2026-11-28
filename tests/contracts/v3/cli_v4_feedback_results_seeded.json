@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_feedback_results_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby feedback results",
+  "invocation": {
+    "argv": [
+      "feedback",
+      "results",
+      "b4440000-0000-4000-8000-000000000004"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_feedback.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"run_id\": \"@uuid:1@\",\n  \"status\": \"completed\",\n  \"error\": null,\n  \"clusters\": [],\n  \"outcomes\": {\n    \"filed\": [],\n    \"suppressed\": [],\n    \"deferred\": [],\n    \"failed\": [],\n    \"retained\": []\n  },\n  \"review_attempts\": [],\n  \"total\": 0,\n  \"next_offset\": null\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

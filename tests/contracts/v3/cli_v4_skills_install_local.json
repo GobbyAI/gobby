@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_install_local",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby skills install",
+  "invocation": {
+    "argv": [
+      "skills",
+      "install",
+      "@root:cwd@/fixture-skill"
+    ],
+    "stdin": null,
+    "cwd": "checkout",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "file": {
+        "path": "fixture-skill/SKILL.md",
+        "mtime": "2026-01-01T00:00:00Z",
+        "text": "---\nname: fixture-skill\ndescription: Inspect a synthetic orchard.\n---\nCheck the fixture trees.\n"
+      }
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Installed skill: fixture-skill (local)\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "description",
+        "content",
+        "source_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "name": "fixture-skill",
+            "description": "Inspect a synthetic orchard.",
+            "content": "Check the fixture trees.",
+            "source_type": "local"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

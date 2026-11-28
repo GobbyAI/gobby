@@ -1,0 +1,194 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_dream_apply",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby memory dream",
+  "invocation": {
+    "argv": [
+      "memory",
+      "dream",
+      "--full",
+      "--timeout",
+      "15"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    },
+    {
+      "sql": "cli_v4_dream_prompt.sql"
+    },
+    {
+      "sql": "cli_v4_dream_journal.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Started dream run: @uuid:1@\n[coordinator] scope=all-due pass=1 batch=1 completed=2 remaining=0 mutations=0\nDream run @uuid:1@ completed\nSwept 1/1 project(s): 0 mutation(s) total\n  - @uuid:2@: 0 mutation(s) (run @uuid:3@)\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "memory_dream_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "dry_run"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "status": "completed",
+            "dry_run": false
+          },
+          {
+            "id": "@uuid:2@",
+            "status": "completed",
+            "dry_run": false
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "cli_v4_dream_journal",
+      "key": [
+        "run_id",
+        "memory_id"
+      ],
+      "columns": [
+        "run_id",
+        "memory_id",
+        "action",
+        "applied",
+        "status",
+        "dry_run"
+      ],
+      "order": "set",
+      "normalizers": {
+        "run_id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [
+          {
+            "run_id": "@uuid:1@",
+            "memory_id": "b4440000-0000-4000-8000-000000000001",
+            "action": "keep",
+            "applied": true,
+            "status": "completed",
+            "dry_run": false
+          },
+          {
+            "run_id": "@uuid:1@",
+            "memory_id": "f5350c4e-eb3f-5e66-a696-f68ef5c7d0c9",
+            "action": "keep",
+            "applied": true,
+            "status": "completed",
+            "dry_run": false
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "memories",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "last_dreamed_at"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "b4440000-0000-4000-8000-000000000001"
+            },
+            "column": "last_dreamed_at",
+            "before": null,
+            "after": "@mask@"
+          },
+          {
+            "key": {
+              "id": "f5350c4e-eb3f-5e66-a696-f68ef5c7d0c9"
+            },
+            "column": "last_dreamed_at",
+            "before": null,
+            "after": "2026-11-28T23:01:43.012890+00:00"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "synthetic_dream"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "synthetic_dream",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "synthetic_dream",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant. Respond with valid JSON."
+              },
+              {
+                "role": "user",
+                "content": "Review the synthetic orchard memory."
+              }
+            ],
+            "model": "synthetic-dream",
+            "max_tokens": 8192,
+            "response_format": {
+              "type": "json_object"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": [
+    "/db_delta/2/recorded/changed/0/after"
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_reconcile_dry_run",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby memory reconcile",
+  "invocation": {
+    "argv": [
+      "memory",
+      "reconcile",
+      "--dry-run"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Dry-run: scanning memory stores...\nHub memories: 1\nQdrant: 0 orphans found, 0 deleted\nFalkorDB: 0 orphan memories, 0 deleted; 0 orphan entities cleaned\n(dry run — no changes made)\n",
+    "stderr": ""
+  },
+  "mask": []
+}

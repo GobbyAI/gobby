@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_hub_list_configured",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby skills hub list",
+  "invocation": {
+    "argv": [
+      "skills",
+      "hub",
+      "list"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_skills.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Configured hubs:\n\n  anthropic-skills [github-collection]\n  gobby-topic [github-topic]\n  claude-plugins [claude-plugins] (https://claude-plugins.dev)\n  clawdhub [clawdhub]\n  skillsmp [skillsmp] (https://skillsmp.com/api/v1)\n",
+    "stderr": ""
+  },
+  "mask": []
+}

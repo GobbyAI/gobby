@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_embeddings_doctor_unresolved",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby embeddings doctor",
+  "invocation": {
+    "argv": [
+      "embeddings",
+      "doctor"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 10,
+    "stdout": "{\"agrees\": null, \"api_key_fingerprint\": null, \"api_key_present\": false, \"catalog_key\": null, \"dim\": 1024, \"drift\": null, \"endpoint\": null, \"model\": \"qwen3-embedding:0.6b-q8_0\", \"namespace_resolved\": false, \"source\": null}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

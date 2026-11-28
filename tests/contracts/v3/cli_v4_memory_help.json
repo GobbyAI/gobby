@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_help",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby memory",
+  "invocation": {
+    "argv": [
+      "memory",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby memory [OPTIONS] COMMAND [ARGS]...\n\n  Manage Gobby memories.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  backfill-unscoped-lessons  Stamp scope:unscoped on confirmed review...\n  backup                     Backup memories to JSONL file.\n  clear-graph                Clear only the FalkorDB knowledge graph...\n  create                     Create a new memory.\n  dedupe                     Remove duplicate memories (same content,...\n  delete                     Delete a memory by ID (UUID or prefix).\n  dream                      Start a memory dream sweep and watch it to a...\n  export                     Export memories as markdown.\n  graph-counts               Show actual FalkorDB knowledge graph counts.\n  invalidate                 Wipe and rebuild ALL memory indices...\n  list                       List all memories with optional filtering.\n  rebuild-crossrefs          Rebuild cross-references between memories...\n  rebuild-graph              Extract entities from memories into the...\n  recall                     Retrieve memories with optional tag filtering.\n  reconcile                  Reconcile Qdrant and FalkorDB with the...\n  reindex-embeddings         Regenerate embeddings for all memories.\n  restore                    Restore memories from a JSONL backup file.\n  show                       Show details of a specific memory (UUID or...\n  stats                      Show memory system statistics.\n  update                     Update an existing memory (UUID or prefix).\n",
+    "stderr": ""
+  },
+  "mask": []
+}

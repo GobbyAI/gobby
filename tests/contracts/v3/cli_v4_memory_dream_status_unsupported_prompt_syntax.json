@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_dream_status_unsupported_prompt_syntax",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+  ],
+  "ledger_key": "CLI gobby memory dream status",
+  "invocation": {
+    "argv": [
+      "memory",
+      "dream",
+      "status",
+      "b4440000-0000-4000-8000-000000000005"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_dream_prompt.sql"
+    },
+    {
+      "sql": "cli_v4_dream_run.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Dream run: @uuid:1@\nStatus: completed\nCandidates reviewed: 0\nMutations: 0\nSnapshots: 0\n",
+    "stderr": ""
+  },
+  "mask": []
+}
