@@ -361,7 +361,7 @@ fn gobby_cli(home: &Path, args: &[&str]) -> Result<Output, String> {
         .args(args)
         .current_dir(repo)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("PATH", cli_path())
         .env("HOME", home)
         .env("GOBBY_HOME", home)
         .env("GOBBY_CONFIG", home.join("config.yaml"))
@@ -371,6 +371,31 @@ fn gobby_cli(home: &Path, args: &[&str]) -> Result<Output, String> {
         .env("PYTHONPATH", repo.join("src"))
         .output()
         .map_err(|error| format!("run gobby {args:?}: {error}"))
+}
+
+/// The directory holding the host's `node`, found on the test's own PATH, or `None`.
+fn node_dir() -> Option<PathBuf> {
+    let output = Command::new("/usr/bin/which").arg("node").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let found = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    found.parent().map(Path::to_path_buf)
+}
+
+/// The CLI's PATH: the host's node, for the restart proof's sandbox check; the directory of the
+/// gdaemon under test, the schema authority the proof's schema plan and preflight run; then the
+/// fixed system directories.
+fn cli_path() -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    if let Some(node) = node_dir() {
+        dirs.push(node.display().to_string());
+    }
+    if let Some(gdaemon) = Path::new(GDAEMON).parent() {
+        dirs.push(gdaemon.display().to_string());
+    }
+    dirs.push("/usr/bin:/bin:/usr/sbin:/sbin".to_owned());
+    dirs.join(":")
 }
 
 fn wait_until(ceiling: Duration, mut probe: impl FnMut() -> bool) -> bool {
