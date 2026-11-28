@@ -31,14 +31,16 @@ import itertools
 import json
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 if TYPE_CHECKING:
     from tests.contracts.catalog.fakes.qdrant import Hold
+    from tests.contracts.catalog.fakes.stubs import StubTrigger
 
 LOOPBACK_HOST = "127.0.0.1"
 UNSCRIPTED_STATUS = 404
@@ -103,12 +105,20 @@ def _new_hold(method: str, path: str) -> Hold:
 
 
 class LoopbackProvider:
-    """A provider fake on loopback; ``port`` is 0 until it is started."""
+    """A loopback fake with an optional stub call that starts its listener."""
 
-    def __init__(self, name: str, replies: Sequence[ScriptedReply], *, port: int = 0) -> None:
+    def __init__(
+        self,
+        name: str,
+        replies: Sequence[ScriptedReply],
+        *,
+        port: int = 0,
+        trigger: StubTrigger | None = None,
+    ) -> None:
         self.name = name
         self.port = 0
         self._requested_port = port
+        self._trigger = trigger
         self._replies = tuple(replies)
         self._lock = threading.Lock()
         self._log: list[dict[str, Any]] = []
@@ -116,6 +126,7 @@ class LoopbackProvider:
         self._held: dict[int, Hold] = {}
         self._events: list[dict[str, Any]] = []
         self._stopping = False
+        self._stop_requested = threading.Event()
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
 
@@ -134,28 +145,70 @@ class LoopbackProvider:
         """Whether any of the fake's scripted replies is held."""
         return any(reply.hold for reply in self._replies)
 
+    @property
+    def waits_for_stub(self) -> bool:
+        """Whether a stub call controls this fake's listener."""
+        return self._trigger is not None
+
     def start(self) -> LoopbackProvider:
         """Bind and serve; a busy fixed port raises ``PortBusyError``."""
-        if self._server is not None:
-            return self
-        try:
-            server = _Server((LOOPBACK_HOST, self._requested_port), self._handler())
-        except OSError as error:
-            if error.errno == errno.EADDRINUSE:
-                raise PortBusyError(
-                    f"the {self.name} fake cannot bind {LOOPBACK_HOST}:{self._requested_port}:"
-                    " the port is busy"
-                ) from error
-            raise
+        if self._thread is None:
+            self._start(self._requested_port)
+        return self
+
+    def _start(self, port: int) -> None:
+        trigger = self._trigger
+        server = self._open_server(port, listen=trigger is None)
+        self.port = server.server_address[1]
+        target: Callable[[], None]
+        if trigger is not None:
+            # A bound socket that has not called listen() can drop SYNs on macOS.
+            # Release the port so a connection to the stopped fake gets a refusal.
+            server.server_close()
+            trigger.requested.unlink(missing_ok=True)
+            trigger.listening.unlink(missing_ok=True)
+            target = partial(self._serve_when_triggered, trigger)
+        else:
+            self._server = server
+            target = server.serve_forever
         with self._lock:
             self._stopping = False
-        self._server = server
-        self.port = server.server_address[1]
-        self._thread = threading.Thread(
-            target=server.serve_forever, name=f"loopback-{self.name}", daemon=True
-        )
+            self._stop_requested.clear()
+        self._thread = threading.Thread(target=target, name=f"loopback-{self.name}", daemon=True)
         self._thread.start()
-        return self
+
+    def _open_server(self, port: int, *, listen: bool) -> _Server:
+        server = _Server((LOOPBACK_HOST, port), self._handler(), bind_and_activate=False)
+        # Only a gated listener rebinds the same port after serving a case's connections.
+        server.allow_reuse_address = self._trigger is not None
+        try:
+            server.server_bind()
+            if listen:
+                server.server_activate()
+        except OSError as error:
+            server.server_close()
+            if error.errno == errno.EADDRINUSE:
+                raise PortBusyError(
+                    f"the {self.name} fake cannot bind {LOOPBACK_HOST}:{port}: the port is busy"
+                ) from error
+            raise
+        return server
+
+    def _serve_when_triggered(self, trigger: StubTrigger) -> None:
+        while not trigger.requested.is_file():
+            if self._stop_requested.wait(_POLL_SECONDS):
+                return
+        with self._lock:
+            if self._stopping:
+                return
+            server = self._open_server(self.port, listen=True)
+            try:
+                trigger.listening.touch()
+            except OSError:
+                server.server_close()
+                raise
+            self._server = server
+        server.serve_forever(poll_interval=_POLL_SECONDS)
 
     def stop(self) -> None:
         """Release every held reply, then stop serving and release the port.
@@ -164,16 +217,25 @@ class LoopbackProvider:
         """
         with self._lock:
             self._stopping = True
+            self._stop_requested.set()
+            server, thread = self._server, self._thread
+            self._server = self._thread = None
         self.release_held()
-        server, thread = self._server, self._thread
-        self._server = self._thread = None
-        if server is None:
-            return
-        server.shutdown()
-        server.server_close()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
         if thread is not None:
             thread.join(timeout=CAPTURE_CAP_SECONDS)
         self.port = 0
+
+    def reset_stub_trigger(self) -> None:
+        """Take the activated fake down again, keeping its configured origin."""
+        trigger = self._trigger
+        if self._thread is None or trigger is None or not trigger.requested.is_file():
+            return
+        port = self.port
+        self.stop()
+        self._start(port)
 
     def __enter__(self) -> LoopbackProvider:
         return self.start()

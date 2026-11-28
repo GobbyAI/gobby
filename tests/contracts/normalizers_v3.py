@@ -154,24 +154,27 @@ def _leaf_pointers(node: Any, prefix: str = "") -> Iterator[str]:
                 yield child
 
 
-def _parent_and_token(document: Any, pointer: str) -> tuple[Any, str] | None:
+def _parent_and_token(document: Any, pointer: str) -> tuple[Any, str | int] | None:
     """Return the container and the final token of a pointer, or None when it matches nothing."""
     if not pointer.startswith("/"):
         raise NormalizationError(f"pointer {pointer!r} must start with '/'")
     tokens = [raw.replace("~1", "/").replace("~0", "~") for raw in pointer[1:].split("/")]
     node: Any = document
-    for token in tokens[:-1]:
+    for position, token in enumerate(tokens, start=1):
         if isinstance(node, Mapping) and token in node:
-            node = node[token]
-        elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
-            node = node[int(token)]
+            key: str | int = token
+        elif isinstance(node, list) and token.isdecimal():
+            try:
+                key = int(token)
+            except ValueError:
+                return None
+            if key >= len(node):
+                return None
         else:
             return None
-    last = tokens[-1]
-    if isinstance(node, Mapping) and last in node:
-        return node, last
-    if isinstance(node, list) and last.isdigit() and int(last) < len(node):
-        return node, last
+        if position == len(tokens):
+            return node, key
+        node = node[key]
     return None
 
 
@@ -294,7 +297,7 @@ class _Ordinals:
     def __init__(self) -> None:
         self._seen: dict[str, int] = {}
         self._aliases: dict[str, int] = {}
-        self.ranked: dict[str, list[tuple[Any, str, Any]]] = {name: [] for name in RANKED}
+        self.ranked: dict[str, list[tuple[Any, str | int, Any]]] = {name: [] for name in RANKED}
 
     def token(self, value: str) -> str:
         number = self._seen.setdefault(value, len(self._seen) + 1)
@@ -311,8 +314,7 @@ class _Ordinals:
             order = sorted({key for _container, _token, key in entries})
             ranks = {key: index + 1 for index, key in enumerate(order)}
             for container, token, key in entries:
-                index = int(token) if isinstance(container, list) else token
-                container[index] = f"@{prefixes[name]}:{ranks[key]}@"
+                container[token] = f"@{prefixes[name]}:{ranks[key]}@"
             entries.clear()
 
 
@@ -375,7 +377,7 @@ def _apply_rules(
     """
     order = {pointer: index for index, pointer in enumerate(_leaf_pointers(document))}
     monotonic: list[str] = []
-    writes: list[tuple[Any, str, Any]] = []
+    writes: list[tuple[Any, str | int, Any]] = []
     for pointer, spec in sorted(rules.items(), key=lambda item: order.get(item[0], -1)):
         name, after = _spec(spec)
         found = _parent_and_token(document, pointer)
@@ -411,7 +413,7 @@ def _apply_rules(
             continue
         writes.append((container, token, value))
     for container, token, value in writes:
-        container[int(token) if isinstance(container, list) else token] = value
+        container[token] = value
     return monotonic
 
 
@@ -452,7 +454,7 @@ def _sort_collection(document: Any, pointer: str, key: str) -> None:
     if found is None:
         raise NormalizationError(f"normalizer pointer {pointer} matches nothing")
     container, token = found
-    items = container[int(token) if isinstance(container, list) else token]
+    items = container[token]
     if not isinstance(items, list):
         raise NormalizationError(f"unordered needs a list at {pointer}")
     for index, item in enumerate(items):

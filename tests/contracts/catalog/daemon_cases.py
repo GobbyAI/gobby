@@ -41,7 +41,7 @@ from tests.contracts.catalog.fakes.qdrant import (
     QdrantContainer,
     docker_precondition,
 )
-from tests.contracts.catalog.fakes.stubs import StubExecutable, StubReply
+from tests.contracts.catalog.fakes.stubs import StubExecutable, StubReply, StubTrigger
 from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     LOOPBACK_PLACEHOLDER,
@@ -81,7 +81,31 @@ class CatalogRecorderDaemon(RecorderDaemon):
     qdrant_proxy: HoldableProxy | None = None
 
 
-def _stubs(entries: Sequence[Mapping[str, Any]]) -> tuple[StubExecutable, ...]:
+def _stub_triggers(
+    entries: Mapping[str, Any], stubs: Sequence[Mapping[str, Any]], run_root: Path
+) -> dict[str, StubTrigger]:
+    stub_names = {stub["name"] for stub in stubs}
+    triggers: dict[str, StubTrigger] = {}
+    for name, entry in entries.items():
+        if "down_until_stub" not in entry:
+            continue
+        trigger = entry["down_until_stub"]
+        if trigger["name"] not in stub_names:
+            raise StartupError(f"the {name} fake names undeclared stub {trigger['name']!r}")
+        directory = run_root / "loopback-triggers" / name
+        directory.mkdir(parents=True, exist_ok=True)
+        triggers[name] = StubTrigger(
+            trigger["name"],
+            tuple(trigger["argv"]),
+            directory / "requested",
+            directory / "listening",
+        )
+    return triggers
+
+
+def _stubs(
+    entries: Sequence[Mapping[str, Any]], triggers: Sequence[StubTrigger]
+) -> tuple[StubExecutable, ...]:
     return tuple(
         StubExecutable(
             name=str(entry["name"]),
@@ -94,12 +118,13 @@ def _stubs(entries: Sequence[Mapping[str, Any]]) -> tuple[StubExecutable, ...]:
                 )
                 for reply in entry["replies"]
             ),
+            triggers=tuple(trigger for trigger in triggers if trigger.name == entry["name"]),
         )
         for entry in entries
     )
 
 
-def _fake(name: str, entry: Mapping[str, Any]) -> LoopbackProvider:
+def _fake(name: str, entry: Mapping[str, Any], trigger: StubTrigger | None) -> LoopbackProvider:
     replies = [
         ScriptedReply(
             method=str(reply["method"]),
@@ -111,7 +136,7 @@ def _fake(name: str, entry: Mapping[str, Any]) -> LoopbackProvider:
         )
         for reply in entry["replies"]
     ]
-    return LoopbackProvider(name, replies, port=int(entry.get("port", 0)))
+    return LoopbackProvider(name, replies, port=int(entry.get("port", 0)), trigger=trigger)
 
 
 def _substituted(
@@ -161,13 +186,16 @@ def harness_startup(
     problem = harness_startup_problem(startup)
     if problem is not None:
         raise StartupError(problem)
-    written = install_stub_executables(run_root, _stubs(startup.get("stubs") or []))
+    stub_entries = startup.get("stubs") or []
+    fake_entries = startup.get("loopback_fakes") or {}
+    triggers = _stub_triggers(fake_entries, stub_entries, run_root)
+    written = install_stub_executables(run_root, _stubs(stub_entries, tuple(triggers.values())))
     stub_names = tuple(path.name for path in written)
     with ExitStack() as stack:
         container, proxy = _start_qdrant(stack) if QDRANT_KEY in startup else (None, None)
         fakes = {
-            name: stack.enter_context(_fake(name, entry))
-            for name, entry in (startup.get("loopback_fakes") or {}).items()
+            name: stack.enter_context(_fake(name, entry, triggers.get(name)))
+            for name, entry in fake_entries.items()
         }
         rest = {key: value for key, value in startup.items() if key not in HARNESS_STARTUP_KEYS}
         if config:
@@ -213,23 +241,22 @@ def _states(daemon: Any, effect: Mapping[str, Any], checkout: Path | None) -> di
 
 @contextmanager
 def case_scope(daemon: Any) -> Iterator[None]:
-    """One whole case, seeds included: every held reply of the daemon's fakes is released when
-    it ends, however it ends."""
+    """Release held replies and reset stub triggers even when a case fails during its seeds."""
     try:
         yield
     finally:
         for fake in _fakes_of(daemon).values():
             fake.release_held()
+            fake.reset_stub_trigger()
 
 
 def case_boundary(
     daemon: Any, effects: Sequence[Mapping[str, Any]], checkout: Path | None
 ) -> dict[int, dict[str, Any]]:
-    """Open one case: restart every fake, and snapshot each ``git_delta`` effect's repositories.
+    """Clear replies and logs after the seeds, then snapshot the ``git_delta`` repositories.
 
-    A case whose ``provider_loopback`` effects leave out a fake that scripts a held reply is
-    refused with ``RecorderError``. Returns the before states by effect index, for
-    ``git_delta_items``.
+    Held and stub-triggered fakes need a ``provider_loopback`` capture to clean up at case end.
+    A stub that ran during a seed keeps its listener up through the case's captured request.
     """
     fakes = _fakes_of(daemon)
     captured = {
@@ -244,6 +271,14 @@ def case_boundary(
             f"the loopback fake {left_out[0]} scripts a held reply, so a case on this daemon"
             " lists it in a provider_loopback side effect, whose capture releases the hold"
         )
+    left_out = sorted(
+        name for name, fake in fakes.items() if fake.waits_for_stub and name not in captured
+    )
+    if left_out:
+        raise RecorderError(
+            f"the loopback fake {left_out[0]} waits for a stub, so a case on this daemon"
+            " lists it in a provider_loopback side effect, whose capture resets the trigger"
+        )
     for fake in fakes.values():
         fake.clear()
     return {
@@ -253,12 +288,21 @@ def case_boundary(
     }
 
 
-def loopback_capture(daemon: Any, effect: Mapping[str, Any]) -> ProviderLoopbackCapture:
-    """The capture of one ``provider_loopback`` effect over the daemon's started fakes."""
+@contextmanager
+def loopback_capture(daemon: Any, effect: Mapping[str, Any]) -> Iterator[ProviderLoopbackCapture]:
+    """Capture the case's requests, then reset listeners activated by a seed or the case send."""
+    fakes = _fakes_of(daemon)
+    names = effect["match"]["fakes"]
     try:
-        return ProviderLoopbackCapture(_fakes_of(daemon), effect["match"]["fakes"])
+        capture = ProviderLoopbackCapture(fakes, names)
     except ValueError as error:
         raise RecorderError(f"a provider_loopback side effect: {error}") from error
+    try:
+        with capture:
+            yield capture
+    finally:
+        for name in names:
+            fakes[name].reset_stub_trigger()
 
 
 def git_delta_items(

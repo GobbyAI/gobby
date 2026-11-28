@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import subprocess
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -344,6 +345,43 @@ def _daemon(home: Path, fakes: dict[str, LoopbackProvider]) -> CatalogRecorderDa
         pid=0,
         loopback_fakes=fakes,
     )
+
+
+def test_loopback_refuses_until_the_matching_stub_and_resets_per_case(tmp_path: Path) -> None:
+    name = "probe-revive"
+    startup = {
+        "stubs": [{"name": name, "replies": [{"argv": None}]}],
+        "loopback_fakes": {
+            "probe": {
+                "down_until_stub": {"name": name, "argv": ["wake"]},
+                "replies": [{"method": "GET", "path": "/ready", "body": {"ready": True}}],
+            },
+        },
+    }
+    assert harness_startup_problem(startup) is None
+    with daemon_cases.harness_startup(startup, tmp_path) as (_, started), _client() as client:
+        daemon = _daemon(tmp_path, dict(started.fakes))
+        fake = started.fakes["probe"]
+        url = f"{fake.base_url}/ready"
+        stub = str(tmp_path / "path-bin" / name)
+        with daemon_cases.case_scope(daemon):
+            with pytest.raises(ConnectionRefusedError):
+                socket.create_connection((fake.host, fake.port), timeout=1).close()
+            subprocess.run([stub, "skip"], check=True, timeout=10)
+            with pytest.raises(ConnectionRefusedError):
+                socket.create_connection((fake.host, fake.port), timeout=1).close()
+            subprocess.run([stub, "wake"], check=True, timeout=10)
+            assert client.get(url).json() == {"ready": True}
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((fake.host, fake.port), timeout=1).close()
+
+        subprocess.run([stub, "wake"], check=True, timeout=10)
+        effect = {"channel": "provider_loopback", "match": {"fakes": ["probe"]}}
+        daemon_cases.case_boundary(daemon, [effect], None)
+        with daemon_cases.loopback_capture(daemon, effect):
+            assert client.get(url).json() == {"ready": True}
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((fake.host, fake.port), timeout=1).close()
 
 
 def test_a_held_reply_is_released_when_its_case_scope_ends(tmp_path: Path) -> None:

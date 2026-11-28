@@ -18,12 +18,16 @@ import base64
 import hashlib
 import json
 import re
+import socket
 import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+import httpx
 import psycopg
 import pytest
 
@@ -115,6 +119,7 @@ PROBE_ROUTES = (
     "GET /api/providers",
     "POST /api/files/write",
     "POST /api/memories",
+    "PUT /api/memories/{memory_id}",
     "POST /api/chat/attachments",
     "GET /api/chat/attachments/limits",
 )
@@ -847,6 +852,115 @@ def test_loopback_case_replays_on_a_fresh_daemon(
     )
     outcome = replayed_loopback[name]
     assert outcome.error is None, f"{name} does not replay: {outcome.error}"
+
+
+@pytest.mark.parametrize("wake", [True, False], ids=["stub-called", "stub-skipped"])
+def test_down_loopback_stub_changes_the_recorded_and_replayed_answer(
+    tmp_path: Path, probe_policy: Path, monkeypatch: pytest.MonkeyPatch, wake: bool
+) -> None:
+    name = f"{FAMILY}_stub_wake"
+    group = "stub-wake"
+    stub_name = "probe-revive"
+    memory_id = "b45d126a-4c6f-4c97-9db3-794f5107596f"
+    seed_path = f"/api/memories/{memory_id}"
+    seed_file = "probe-memory.sql"
+    (tmp_path / seed_file).write_text(
+        "INSERT INTO memories (id, project_id, content) VALUES "
+        f"('{memory_id}', '{case_project_id(name)}', 'original probe memory');"
+    )
+    monkeypatch.setattr(
+        recorder_v3, "apply_seed", partial(recorder_v3.apply_seed, seed_dir=tmp_path)
+    )
+    template = _http(
+        name,
+        "POST",
+        "/api/embeddings",
+        body={"input": ["synthetic embedding after stub"]},
+        group=group,
+        credential="grant",
+        seed=[
+            {"project": {}},
+            {"sql": seed_file},
+            *(
+                {
+                    "http": {
+                        "method": "PUT",
+                        "path": seed_path,
+                        "credential": "operator",
+                        "body": {"content": f"probe update {index}"},
+                    }
+                }
+                for index in range(1 if wake else 2)
+            ),
+        ],
+        side_effects=[{"channel": "provider_loopback", "match": {"fakes": [FAKE]}}],
+        mask=[],
+    )
+    monkeypatch.setattr(__name__ + "._templates", lambda: [template])
+
+    def manifest(names: Sequence[str]) -> dict[str, Any]:
+        base = _manifest(names)
+        base["groups"][FAMILY][group] = {
+            **LOOPBACK_STARTUP,
+            "stubs": [{"name": stub_name, "replies": [{"argv": ["wake"]}]}],
+            "loopback_fakes": {
+                **LOOPBACK_STARTUP["loopback_fakes"],
+                FAKE: {
+                    "down_until_stub": {"name": stub_name, "argv": ["wake"]},
+                    "replies": [_embedding_reply(FIRST_VECTOR)],
+                },
+            },
+        }
+        return base
+
+    start = daemon_cases.harness_startup
+    send = recorder_v3.send_seed_http
+    statuses: list[int] = []
+    active: tuple[LoopbackProvider, Path] | None = None
+
+    @contextmanager
+    def observe_start(
+        startup: Mapping[str, Any] | None, run_root: Path
+    ) -> Iterator[tuple[Mapping[str, Any] | None, daemon_cases.StartedHarness]]:
+        nonlocal active
+        with start(startup, run_root) as (rest, started):
+            active = started.fakes[FAKE], run_root / "path-bin" / stub_name
+            yield rest, started
+
+    def observe_seed(
+        client: httpx.Client, step: Mapping[str, Any], **kwargs: Any
+    ) -> dict[str, str]:
+        assert step["path"] == seed_path
+        assert active is not None
+        fake, stub = active
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((fake.host, fake.port), timeout=1).close()
+        hooks = client.event_hooks["response"]
+        hooks.append(seed_status)
+        try:
+            headers = send(client, step, **kwargs)
+        finally:
+            hooks.remove(seed_status)
+        assert fake.requests() == []
+        if wake:
+            subprocess.run([stub, "wake"], check=True, timeout=10)
+        return headers
+
+    def seed_status(response: httpx.Response) -> None:
+        statuses.append(response.status_code)
+
+    monkeypatch.setattr(daemon_cases, "harness_startup", observe_start)
+    monkeypatch.setattr(recorder_v3, "send_seed_http", observe_seed)
+    group_key = f"{FAMILY}/{group}"
+    outcome = _record_group(group_key, [name], tmp_path, build=manifest)[name]
+    assert outcome.error is None, outcome.error
+    assert outcome.case is not None
+    assert outcome.case["response"]["status"] == (200 if wake else 400)
+    # Skipping the wake leaves the recorded answer degraded and the fake with zero HTTP hits.
+    assert len(_effect(outcome.case, "provider_loopback")) == int(wake)
+    replayed = _replay_group(group_key, [name], tmp_path)[name]
+    assert replayed.error is None, replayed.error
+    assert statuses == [200] * (2 if wake else 4)
 
 
 def _sha256(text: str) -> str:
