@@ -138,10 +138,10 @@ Its `order` array lists the same twenty slots in declaration order, each with it
 Python op and the census keys it places. A Rust test pins the compiled order to that fixture. The
 ops that the slots invoke are documented in `docs/contracts/worker-protocol.md` under Recovery ops.
 
-Census routing. The census phases `hook_replay_barrier`, `completion_subscriber_recovery` and
-`pipeline_recovery` now have next owner `R3`, the owner of this order. Before that routing they
-were routed to `R5`, `R5` and `R4`. The order also names the dead-handoff resume, which has no
-census row of its own.
+Census routing. The inventory phases `hook_replay_barrier`, `completion_subscriber_recovery` and
+`pipeline_recovery` in `tests/contracts/runner_lifecycle.json` now have next owner `R3`, the owner
+of this order. Before that routing they were routed to `R5`, `R5` and `R4`. The order also names the
+dead-handoff resume, which has no census row of its own.
 
 Slot isolation. Each slot runs on its own, and a failed slot does not stop the next one. An
 ordinary failure is a failed reply from the slot's op, an ordinary error of a native step, or a
@@ -168,8 +168,9 @@ Recovery completion runs only on an order that marks the row ready, and it runs 
 lifetime.
 
 Waiters. A native step that depends on other slots waits with `RecoveryProgress::wait_satisfied`
-(`crates/gcore/src/recovery_step.rs`). Progress is kept per spawn. Every slot of an order is
-passed, whether it succeeded or failed, so a waiter is always released within that spawn. A
+(`crates/gcore/src/recovery_step.rs`). Progress is kept per spawn. Every slot of an order that runs
+to its end is passed, and `complete(n)` then releases the waiters. A crash-class or fatal error
+returns before the later slots and before `complete(n)`, and that spawn ends with the error. A
 waiter is satisfied only when each of its prerequisites succeeded in that spawn. Otherwise the
 wait returns the first prerequisite that did not succeed. A slot that is withheld, not filled, or
 skipped by mode is published but not succeeded, so waiters on it are unsatisfied.
@@ -183,10 +184,13 @@ is removed, in that attempt. Their work waits for a later worker whose barrier i
 Incomplete barrier. When the barrier is incomplete, the order still runs every later slot with its
 inert input, except the two wake slots. It then runs the readiness op with the failed steps and
 completes progress. The order then returns `BarrierIncomplete`, named after the drain when the
-drain failed and after the classification otherwise. The supervisor takes its start-failure path.
-It kills and reaps the worker, backs off, and spawns a new worker that runs the whole order from
-the top with a fresh barrier. This path does not reset the crash count, so the backoff follows the
-crash schedule of 1, 2, 4, 8 and 16 seconds, then 30 seconds. The attempts are not capped.
+drain failed and after the classification otherwise. The supervisor takes its start-failure path:
+`handle_handshake_failure` in `crates/gdaemon/src/lifecycle/backend/handshake.rs` returns `None` for
+`BarrierIncomplete`, and its caller, the handshake-failure arm of `supervise` in
+`crates/gdaemon/src/lifecycle/backend.rs`, kills and reaps the child, backs off with the crash delay
+and respawns. The new worker runs the whole order from the top with a fresh barrier. This path does
+not reset the crash count, so the backoff follows the crash schedule of 1, 2, 4, 8 and 16 seconds,
+then 30 seconds. The attempts are not capped.
 
 **Barrier dependence per slot.** The table states what each slot does to agent runs and sessions,
 and whether that effect depends on the barrier. An effect that changes or ends an active run, or

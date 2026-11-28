@@ -431,9 +431,10 @@ classification the outcome is the fail-closed one: unsafe, nothing excluded and 
   The barrier is complete when the classification returned and its `session_recovery_safe` is
   true. The barrier-dependent params take that value as their completeness input: the session
   op's `recovery_safe`, the agent-run op's `run_ids`, the `barrier_complete` of the monitor,
-  handoff and pipeline ops, and the holds. None reads `settled`, and none reads the provenance
-  alone. A
-  returned classification whose `session_recovery_safe` is false fails the classification slot.
+  handoff and pipeline ops, and the handoff and pipeline holds. None reads `settled`, and none reads
+  the provenance alone. The wake and completion ops take no completeness input: the driver withholds
+  both slots after an incomplete barrier. A returned classification whose `session_recovery_safe` is
+  false fails the classification slot.
   A queued run leaves the barrier complete. Its run is left out of the agent-run op, and its
   child session is the only session that the holds keep from turn-end idling.
 
@@ -452,8 +453,8 @@ barrier slots. The driver builds their params as described above.
   The op then runs the startup pass over every active run except the runs in
   `excluded_run_ids`, which are the queued runs, and that pass includes the managed-credential
   half. After an incomplete barrier the driver sends `run_ids: []` and `excluded_run_ids: []`.
-  The op then reconciles no run and runs no credential half. With a list of ids, which only the
-  reclassification iteration below sends, the op reconciles those fenced runs and clears the
+  The op then reconciles no run and runs no credential half. With a non-empty list of ids, which only
+  the reclassification iteration below sends, the op reconciles those fenced runs and clears the
   reconciliation fence of each run it resolved. An empty list reconciles nothing. The op returns
   0 when the runner has no agent runner.
 - Sandbox reaping. The op reaps the orphaned sandbox runner processes. A failure is logged and
