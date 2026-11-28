@@ -258,8 +258,13 @@ def test_merge_gap_has_in_process_evidence(tool: str, outcome: str) -> None:
     assert evidence in IN_PROCESS_CASES, f"{name} needs a runnable in-process twin"
     assert row["owner"] == "Rust SRC chunk"
     if outcome == "llm_service_unavailable":
-        expected = IN_PROCESS_CASES[evidence]["expect"]["result"]
-        assert expected["failure_reason"] == "llm_service_unavailable"
+        # resolver.py also returns this failure from _resolve_full_file. Service
+        # initialization in runner_init/services.py can leave llm_service unset.
+        twin = IN_PROCESS_CASES[evidence]
+        kwargs = twin.get("kwargs", {})
+        assert "llm_service" in kwargs and kwargs.get("llm_service") is None
+        expected = twin.get("expect", {}).get("result", {})
+        assert expected.get("failure_reason") == "llm_service_unavailable"
 
 
 @pytest.mark.parametrize(("name", "tool"), EXPECTED_MERGE)
