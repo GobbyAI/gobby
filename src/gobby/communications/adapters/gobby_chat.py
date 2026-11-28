@@ -149,15 +149,13 @@ class GobbyChatAdapter(BaseChannelAdapter):
         raise NotImplementedError("GobbyChatAdapter does not support webhook verification")
 
     def parse_inbound(self, data: dict[str, Any]) -> CommsMessage | None:
-        """Parse an inbound WebSocket chat message into a CommsMessage.
+        """Normalize a raw chat payload for communications routing and storage.
 
-        This is a convenience method for the WebSocket chat handler to
-        convert raw chat messages into CommsMessage objects that can be
-        fed into the communications framework for routing/storage.
+        Storage assigns the row ID. A supplied client message ID becomes
+        ``platform_message_id``.
 
         Args:
-            data: Raw WebSocket message dict with at minimum ``content``
-                and ``conversation_id`` fields.
+            data: Chat payload with nonempty ``content`` and ``user_id`` strings.
 
         Returns:
             A CommsMessage or None if the data is insufficient.

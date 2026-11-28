@@ -359,7 +359,11 @@ class SlackAdapter(BaseChannelAdapter):
                     ts = item.get("ts")
 
                     if channel and reaction and ts and user:
-                        reaction_id = f"reaction:added:{channel}:{ts}:{user}:{reaction}"
+                        event_id = payload_dict.get("event_id")
+                        if isinstance(event_id, str) and event_id:
+                            reaction_id = f"reaction-event:added:{event_id}"
+                        else:
+                            reaction_id = f"reaction:added:{channel}:{ts}:{user}:{reaction}"
                         metadata = {
                             **event,
                             "platform_channel_id": channel,
