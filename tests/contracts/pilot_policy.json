@@ -1374,9 +1374,7 @@
       "closure_land_candidate_paths_allowed",
       "tasks_mcp_authority_land_scope_in_land"
     ],
-    "gobby_mnt_": [
-      "a1_runtime_handshake_maintenance_ok"
-    ]
+    "gobby_mnt_": []
   },
   "backend_twins": [
     {
@@ -1666,7 +1664,6 @@
       "state": "managed roles (cluster-wide)",
       "cases": [
         "a1_runtime_handshake_agent_run_ok",
-        "a1_runtime_handshake_maintenance_ok",
         "a1_runtime_handshake_operator_ok",
         "a1_runtime_handshake_renewal_ok",
         "a1_runtime_handshake_tool_ok",

@@ -876,6 +876,9 @@ async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
     );
 }
 
+/// The front-door twin of the backend interactive-challenge refusal, which the front door answers.
+const FRONT_DOOR_INTERACTIVE_CHALLENGE: &str = "a1_runtime_challenge_interactive_ok";
+
 #[tokio::test]
 async fn v3_cases_proxy_self_replay() {
     let cases = corpus::load_manifest(&v3_manifest()).expect("v3 manifest");
@@ -887,6 +890,22 @@ async fn v3_cases_proxy_self_replay() {
             .await
             .expect("observe");
         let replay = classify(case, &no_waivers(), &observed, &open_window()).expect("classify");
+        if case.name == FRONT_DOOR_INTERACTIVE_CHALLENGE {
+            // Known gap, as for the v2 challenge case: the front door answers an interactive
+            // challenge natively with a proof keyed by its own operator token, so the driver's
+            // front door, which holds no recorded token, cannot reproduce the recorded proof.
+            assert_eq!(
+                replay,
+                Replay::Diff {
+                    pointer: "/response/status".to_owned()
+                },
+                "{} (proxy self-replay, known gap)",
+                case.name
+            );
+            assert_ne!(observed.response["status"], json!(200), "{}", case.name);
+            replayed += 1;
+            continue;
+        }
         assert_eq!(replay, Replay::Match, "{} (proxy self-replay)", case.name);
         replayed += 1;
     }

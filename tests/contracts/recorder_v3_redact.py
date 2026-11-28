@@ -28,7 +28,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlsplit
 
+import psycopg
 import yaml
+from psycopg.conninfo import conninfo_to_dict
 
 from tests.contracts import secret_dispositions
 from tests.contracts.pilot_policy import route_matches
@@ -299,7 +301,8 @@ def registry_places(
 
     A pointer field of ``route`` counts when its place is exactly the kind's placeholder, or, for
     a component selector, holds it; a confined place counts when it is exactly the placeholder.
-    Name redaction leaves these places, so an absent, null or empty one is still name redacted.
+    A declared place that is present and empty carries no secret, so it counts too and stays
+    empty; an absent or null one is still name redacted.
     """
     places: set[str] = set()
     for spec in fields:
@@ -307,7 +310,9 @@ def registry_places(
             continue
         pointer, _, part = str(spec["pointer"]).partition("#")
         value, written = _pointer(answer, pointer), placeholder(str(spec["kind"]))
-        if isinstance(value, str) and (value == written or (part != "" and written in value)):
+        if value == "" or (
+            isinstance(value, str) and (value == written or (part != "" and written in value))
+        ):
             places.add(pointer)
     for spec in confined:
         written = placeholder(str(spec["kind"]))
@@ -350,10 +355,22 @@ def _url_component(value: Any, part: str) -> Any:
         return value
     if part != PASSWORD_COMPONENT:
         raise ValueError(f"unknown component selector #{part}")
+    return dsn_password(value)
+
+
+def dsn_password(value: Any) -> str | None:
+    """The decoded password of a DSN in URL or libpq keyword form, or None when it has none."""
     if not isinstance(value, str):
         return None
-    password = urlsplit(value).password
-    return unquote(password) if password else None
+    if "://" in value:
+        password = urlsplit(value).password
+        return unquote(password) if password else None
+    try:
+        parsed = conninfo_to_dict(value)
+    except psycopg.ProgrammingError:
+        return None
+    found = parsed.get("password")
+    return str(found) if found else None
 
 
 def _leaf(document: Any, leaf: str) -> Any:

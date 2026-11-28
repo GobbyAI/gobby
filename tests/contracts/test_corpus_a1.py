@@ -15,7 +15,6 @@ import secrets
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import pytest
 
@@ -26,6 +25,7 @@ from tests.contracts.recorder_v3_isolation import presents_grant, role_issuer_bl
 from tests.contracts.recorder_v3_redact import (
     SecretRegistry,
     capture_response_secrets,
+    dsn_password,
     placeholder,
 )
 
@@ -198,9 +198,9 @@ def _grant_secret_problems(response: Any) -> list[str]:
         if _carries_secret(value := _pointer(response, pointer)) and not _is_placeholder(value)
     ]
     dsn = _pointer(response, DSN_POINTER)
-    if _carries_secret(dsn) and not (
-        isinstance(dsn, str) and _is_placeholder(urlsplit(dsn).password)
-    ):
+    # The daemon writes the capability DSN in libpq keyword form, so the password is read by the
+    # harness's own DSN parser, which also reads the URL form.
+    if _carries_secret(dsn) and not _is_placeholder(dsn_password(dsn)):
         problems.append(f"{DSN_POINTER} holds no placeholder as its password component")
     problems.extend(
         f"the leaf {leaf} is not exactly one placeholder"

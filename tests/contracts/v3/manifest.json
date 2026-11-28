@@ -1134,7 +1134,25 @@
     "a1_publisher_restart_key_ok.json",
     "a1_publisher_stored_revision_ok.json",
     "a1_publisher_stored_template_ok.json",
-    "a1_publisher_stored_value_ok.json"
+    "a1_publisher_stored_value_ok.json",
+    "a1_runtime_challenge_credential_before_proof.json",
+    "a1_runtime_challenge_interactive_backend_refused.json",
+    "a1_runtime_challenge_interactive_ok.json",
+    "a1_runtime_challenge_managed_backend_ok.json",
+    "a1_runtime_challenge_managed_ok.json",
+    "a1_runtime_config_ok.json",
+    "a1_runtime_grant_presented_ok.json",
+    "a1_runtime_handshake_agent_run_ok.json",
+    "a1_runtime_handshake_machine_mismatch.json",
+    "a1_runtime_handshake_operator_ok.json",
+    "a1_runtime_handshake_renewal_expiry_notice.json",
+    "a1_runtime_handshake_renewal_ok.json",
+    "a1_runtime_handshake_tool_ok.json",
+    "a1_runtime_nonce_issue_ok.json",
+    "a1_runtime_nonce_reused_refused.json",
+    "a1_runtime_principal_issuance_ok.json",
+    "a1_runtime_principal_rotation_ok.json",
+    "a1_runtime_signed_protected_runs_ok.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1151,10 +1169,20 @@
     "gateway": {"parity": "proxy", "origin": "python"},
     "callers": {"parity": "proxy", "origin": "python"},
     "a1_config": {"parity": "proxy", "origin": "python"},
-    "a1_publisher": {"parity": "proxy", "origin": "python"}
+    "a1_publisher": {"parity": "proxy", "origin": "python"},
+    "a1_runtime": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "a1_config"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "a1_config", "a1_runtime"],
   "startup": {
+    "a1_runtime": {
+      "definitions": {
+        "agents": [
+          {"name": "default", "definition": {"name": "default", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}},
+          {"name": "synthetic-caller", "definition": {"name": "synthetic-caller", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}},
+          {"name": "synthetic-activator", "definition": {"name": "synthetic-activator", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}}
+        ]
+      }
+    },
     "a1_config": {"sql": ["a1_config_prompts.sql"]},
     "communications": {
       "config": {"communications.enabled": true},

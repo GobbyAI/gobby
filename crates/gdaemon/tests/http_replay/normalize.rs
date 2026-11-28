@@ -195,12 +195,52 @@ pub fn parse_name(name: &str) -> Result<Normalizer, NormalizeError> {
     }
 }
 
-/// Redact the `SECRET_KEYS` values of `document` at any depth (the v2 rule, unchanged).
+/// Redact the `SECRET_KEYS` values of `document` at any depth (the v2 rule), except a string the
+/// recorder's secret registry already wrote: one that holds a `@redacted:<kind>@` placeholder, as
+/// Python's name redaction leaves the places the registry wrote (`registry_places`). Such a value
+/// then reaches the case's own rules, such as a pattern rule over a capability DSN.
 pub fn redact(document: &Value) -> Value {
     let mut redacted = document.clone();
-    corpus_v2::redact_secrets(&mut redacted);
+    redact_unwritten(&mut redacted);
     redacted
 }
+
+fn holds_registry_placeholder(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        text.match_indices(REGISTRY_PLACEHOLDER_PREFIX)
+            .any(|(start, _)| {
+                let rest = &text[start + REGISTRY_PLACEHOLDER_PREFIX.len()..];
+                let kind_len = rest
+                    .bytes()
+                    .take_while(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_'
+                    })
+                    .count();
+                kind_len > 0 && rest.as_bytes().get(kind_len) == Some(&b'@')
+            })
+    })
+}
+
+fn redact_unwritten(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            for (key, item) in object.iter_mut() {
+                if corpus_v2::SECRET_KEYS.contains(&key.as_str()) {
+                    if !holds_registry_placeholder(item) {
+                        *item = Value::String(corpus_v2::SECRET.to_owned());
+                    }
+                } else {
+                    redact_unwritten(item);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_unwritten),
+        _ => {}
+    }
+}
+
+/// The opening of a placeholder the recorder's secret registry writes (`@redacted:<kind>@`).
+const REGISTRY_PLACEHOLDER_PREFIX: &str = "@redacted:";
 
 /// Normalize one document unit (Python `normalize_document`), then apply `mask` (RFC 6901
 /// pointers replaced by `@mask@`). Every rule names a scalar leaf, the replacements are computed in

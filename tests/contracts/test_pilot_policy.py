@@ -819,12 +819,13 @@ def test_mcp_path_refuses_non_operator_credential_and_selector_headers(
     _assert_refused(*_send(tmp_path, case, headers=headers, body=body), f"{detail} by {mode}")
 
 
-ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 8, "gobby_mnt_": 1}
+# No pilot case issues a maintenance role: the handshake refuses a maintenance token's execution,
+# which is bound already while the token is live.
+ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 8, "gobby_mnt_": 0}
 HANDSHAKES = {
     "a1_runtime_handshake_operator_ok": "gobby_ix_",
     "a1_runtime_handshake_agent_run_ok": "gobby_agent_",
     "a1_runtime_handshake_tool_ok": "gobby_agent_",
-    "a1_runtime_handshake_maintenance_ok": "gobby_mnt_",
 }
 
 
