@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from tests.contracts import recorder_v3_isolation
+from tests.contracts.catalog import daemon_cases
 from tests.contracts.catalog.fakes.stubs import (
     StubExecutable,
     StubReply,
@@ -51,7 +52,9 @@ def test_a_stub_is_the_run_local_match_on_the_isolated_path(tmp_path: Path) -> N
     run_root = home.parent
     path_bin = run_root / PATH_BIN_NAME
     written = recorder_v3_isolation.install_stub_executables(run_root, [STUB])
-    env = recorder_v3_isolation.isolated_daemon_env(home)
+    env = recorder_v3_isolation.isolated_daemon_env(
+        home, path_bin_entries=[path.name for path in written]
+    )
     system_path = ":".join(SYSTEM_PATH_DIRS)
     assert env["PATH"] == f"{path_bin}:{system_path}", "the stubs changed the daemon's PATH"
     assert written == (path_bin / "synthstub",), f"the stub was not written to path-bin: {written}"
@@ -66,7 +69,9 @@ def test_a_stub_answers_its_scripted_argv_and_logs_every_call(tmp_path: Path) ->
     run_root = home.parent
     written = recorder_v3_isolation.install_stub_executables(run_root, [STUB])
     assert len(written) == 1, f"one stub was installed, {len(written)} written"
-    env = recorder_v3_isolation.isolated_daemon_env(home)
+    env = recorder_v3_isolation.isolated_daemon_env(
+        home, path_bin_entries=[path.name for path in written]
+    )
     answers = [
         subprocess.run(
             ["synthstub", *argv],
@@ -105,3 +110,18 @@ def test_a_stub_may_not_shadow_a_run_tool_or_a_system_binary(tmp_path: Path, nam
     assert name in refusal, f"the refusal does not name {name}: {refusal}"
     path_bin = run_root / PATH_BIN_NAME
     assert not (path_bin / "synthstub").exists(), "a stub was written before the refusal"
+
+
+def test_a_harness_startup_names_its_stubs_and_the_daemon_path_accepts_them(
+    tmp_path: Path,
+) -> None:
+    home = _run_home(tmp_path)
+    run_root = home.parent
+    startup = {"stubs": [{"name": "synthstub", "replies": [{"argv": None, "stdout": "ok\n"}]}]}
+    with daemon_cases.harness_startup(startup, run_root) as (_applied, started):
+        assert started.stub_names == ("synthstub",), f"stub names: {started.stub_names}"
+        env = recorder_v3_isolation.isolated_daemon_env(home, path_bin_entries=started.stub_names)
+    found = shutil.which("synthstub", path=env["PATH"])
+    assert found == str(run_root / PATH_BIN_NAME / "synthstub"), f"stub not on PATH: {found}"
+    with pytest.raises(recorder_v3_isolation.PathBinReusedError, match="synthstub"):
+        recorder_v3_isolation.isolated_daemon_env(home)

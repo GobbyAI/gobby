@@ -61,12 +61,14 @@ CHECKOUT_REPO = "checkout"
 
 @dataclass(frozen=True)
 class StartedHarness:
-    """What one daemon's harness startup started: its loopback fakes, and its disposable Qdrant
-    with the proxy in front of it when the entry names ``qdrant``."""
+    """What one daemon's harness startup started: its loopback fakes, its disposable Qdrant
+    with the proxy in front of it when the entry names ``qdrant``, and the names of the stub
+    executables it wrote into the run's ``path-bin``."""
 
     fakes: Mapping[str, LoopbackProvider] = field(default_factory=dict)
     qdrant_container: QdrantContainer | None = None
     qdrant_proxy: HoldableProxy | None = None
+    stub_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -159,7 +161,8 @@ def harness_startup(
     problem = harness_startup_problem(startup)
     if problem is not None:
         raise StartupError(problem)
-    install_stub_executables(run_root, _stubs(startup.get("stubs") or []))
+    written = install_stub_executables(run_root, _stubs(startup.get("stubs") or []))
+    stub_names = tuple(path.name for path in written)
     with ExitStack() as stack:
         container, proxy = _start_qdrant(stack) if QDRANT_KEY in startup else (None, None)
         fakes = {
@@ -171,7 +174,7 @@ def harness_startup(
             rest["config"] = _substituted(config, fakes)
         if proxy is not None:
             rest["config"] = {**rest.get("config", {}), QDRANT_URL_KEY: proxy.base_url}
-        yield rest, StartedHarness(fakes, container, proxy)
+        yield rest, StartedHarness(fakes, container, proxy, stub_names)
 
 
 def with_fakes(daemon: RecorderDaemon, started: StartedHarness) -> RecorderDaemon:
