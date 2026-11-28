@@ -163,12 +163,13 @@ async fn resolve_project(client: &Client, project_ref: &str) -> Result<Option<St
 
 /// The project and sequence number of a `<project>#N` reference: Python's
 /// `^(?P<project>[^#\s].*)#(?P<seq>[0-9]+)$`. Digits hold no `#`, so the split is at the
-/// last one.
+/// last one. The pattern's `.` takes no newline, so a project part holding one is no match.
 fn qualified(reference: &str) -> Option<(&str, &str)> {
     let (project, seq) = reference.rsplit_once('#')?;
     let first = project.chars().next()?;
     let seq_ok = !seq.is_empty() && seq.bytes().all(|byte| byte.is_ascii_digit());
-    (seq_ok && first != '#' && !is_py_space(first)).then_some((project, seq))
+    let project_ok = first != '#' && !is_py_space(first) && !project.contains('\n');
+    (seq_ok && project_ok).then_some((project, seq))
 }
 
 /// Python's `str.isdigit` over the latin-1 range a decoded header can hold: ASCII digits
