@@ -23,10 +23,27 @@ import pytest
 from tests.contracts import pilot_teardown, recorder_v3, recorder_v3_isolation
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-# The runner's own watch polls its starter every 0.1 s and then gives its shutdown 20 s; the
-# bound adds the front door's stop of its backend on top of that.
+# Killing the starter closes the write end of the watchdog's input pipe. On that end of input the
+# watchdog stops the daemon's tree, front door first, then the run's hosts, each within one stage
+# of its budget; the backend runner also shuts down on end of input on the supervisor pipe the
+# front door holds, so it goes when the front door does. The bound covers both stages.
 LIFELINE_BOUND_SECONDS = 45.0
 STARTER_READY_SECONDS = 240.0
+STARTER_EXIT_SECONDS = pilot_teardown.REAP_SECONDS * 10
+# The stop of whatever the killed starter left: the daemon tree, the leftover kill, the hosts.
+LEFTOVER_STOP_SECONDS = 2 * pilot_teardown.DEFAULT_TIMEOUT_SECONDS + 2 * pilot_teardown.REAP_SECONDS
+# Creating and dropping the run database.
+RUN_DATABASE_SECONDS = 60.0
+# Above every wait the test can make: the native build, the starter's start, two starter exits,
+# the lifeline bound and the leftover stop.
+TEST_TIMEOUT_SECONDS = (
+    recorder_v3_isolation.CARGO_BUILD_TIMEOUT_SECONDS
+    + STARTER_READY_SECONDS
+    + 2 * STARTER_EXIT_SECONDS
+    + LIFELINE_BOUND_SECONDS
+    + LEFTOVER_STOP_SECONDS
+    + RUN_DATABASE_SECONDS
+)
 POLL_SECONDS = 0.1
 RUN_NAME_ENV = "GOBBY_LIFELINE_RUN_NAME"
 RUN_URL_ENV = "GOBBY_LIFELINE_RUN_URL"
@@ -142,6 +159,7 @@ def _stop_leftovers(tree: list[psutil.Process], scratch: Path, run_root: Path) -
 
 
 @pytest.mark.integration
+@pytest.mark.timeout(TEST_TIMEOUT_SECONDS)
 def test_an_isolated_daemon_exits_when_its_starter_is_killed(tmp_path: Path) -> None:
     # Build the native members here first, so the starter's own build is already current.
     recorder_v3_isolation.prebuild_native_bin(tmp_path / "warm")
@@ -168,13 +186,13 @@ def test_an_isolated_daemon_exits_when_its_starter_is_killed(tmp_path: Path) -> 
             daemon = psutil.Process(_await_daemon_pid(scratch, starter, log))
             tree = [daemon, *daemon.children(recursive=True)]
             starter.kill()
-            starter.wait(timeout=pilot_teardown.REAP_SECONDS * 10)
+            starter.wait(timeout=STARTER_EXIT_SECONDS)
             living = _living_after(tree, run_root, LIFELINE_BOUND_SECONDS)
             labels = sorted(_label(process) for process in living.values())
         finally:
             if starter.poll() is None:
                 starter.kill()
-                starter.wait(timeout=pilot_teardown.REAP_SECONDS * 10)
+                starter.wait(timeout=STARTER_EXIT_SECONDS)
             _stop_leftovers(tree, scratch, run_root)
     assert not living, (
         f"{len(labels)} process(es) of the isolated daemon outlived the killed starter by "

@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote
@@ -23,14 +23,16 @@ from urllib.parse import unquote
 import httpx
 import yaml
 
-from tests.contracts import v3_pins
+from gobby.servers import browser_sessions
+from tests.contracts import pilot_family, v3_pins
 
 POLICY_PATH = Path(__file__).resolve().parent / "pilot_policy.json"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "v3" / "templates"
 FAMILY_POLICY_DIR = Path(__file__).resolve().parent / "family_policy"
 HOME_NAME = ".gobby-home"
 AGENT_PREFIX = "gobby-agent-v1."
-BROWSER_PREFIX = "browser-testing."
+# The class B browser cookie prefix is the product's wire value; the harness holds no copy of it.
+BROWSER_PREFIX = browser_sessions.PREFIX
 SESSION_COOKIE = "gobby_session"
 GRANT_HEADER = "x-gobby-runtime-grant"
 BREAK_GLASS_HEADER = "x-gobby-break-glass"
@@ -92,6 +94,8 @@ BOOTSTRAP_MACHINE = "machine:bootstrap"
 # converter instead spans one or more segments.
 _SEGMENT = re.compile(r"\{[a-z_]+(?::[a-z]+)?\}|\*")
 _PATH_SEGMENT = re.compile(r"\{[a-z_]+:path\}")
+# Any ``{...:path}`` converter wherever it stands, whatever its name is spelled with.
+_ANY_PATH_CONVERTER = re.compile(r"\{[^{}/]*:path\}")
 
 
 class SendRefusedError(RuntimeError):
@@ -191,6 +195,7 @@ def _check_admits(policy: Mapping[str, Any], admits: Any, name: str) -> None:
     routes = policy.get("routes", {})
     for entry in admits:
         method, route = _admits_pair(entry, name)
+        _check_converters(route, f"{name}: the admits entry {entry}")
         if _covers_activation(policy, route):
             raise FamilyPolicyError(
                 f"{name}: {entry} names or covers an activation route, which the pilot restricts"
@@ -215,12 +220,41 @@ def _check_rows(rows: Any, name: str) -> None:
         raise FamilyPolicyError(f"{name}: cannot_record must be a list of rows with item and owner")
 
 
-def _check_role_issuers(listed: dict[str, str], document: Mapping[str, Any], name: str) -> None:
+def _check_converters(route: str, label: str) -> None:
+    """Refuse a route template that holds more than one ``{...:path}`` converter anywhere:
+    where one path converter ends and the next begins is not decided by the path. Refuse a
+    single converter unless it is a whole segment named in lowercase letters and underscores,
+    since route_matches matches no other placement."""
+    converters = _ANY_PATH_CONVERTER.findall(route)
+    if len(converters) > 1:
+        raise FamilyPolicyError(f"{label} holds more than one path converter")
+    if converters and not any(_PATH_SEGMENT.fullmatch(part) for part in route.split("/")):
+        raise FamilyPolicyError(
+            f"{label} holds a path converter that is not a whole segment named in lowercase"
+            " letters and underscores"
+        )
+
+
+def _owning_family(case: str, families: Iterable[str]) -> str | None:
+    """The longest of ``families`` whose name and an underscore prefix ``case`` with more
+    after them, or None when none does."""
+    owners = [
+        family
+        for family in families
+        if case.startswith(f"{family}_") and len(case) > len(family) + 1
+    ]
+    return max(owners, key=len) if owners else None
+
+
+def _check_role_issuers(
+    listed: dict[str, str], document: Mapping[str, Any], name: str, families: frozenset[str]
+) -> None:
     """Refuse a role issuers block that is not the pilot block's shape, that lists a case
     outside the file's family, or that lists a case under a second class.
 
     ``listed`` maps every case name already listed, by the pilot or an earlier family file, to
-    its class; the block's names are added to it.
+    its class; the block's names are added to it. A case belongs to the longest name among
+    ``families`` and the file's own family that prefixes it.
     """
     block = document.get("role_issuers", {})
     if not isinstance(block, Mapping) or not all(
@@ -233,10 +267,10 @@ def _check_role_issuers(listed: dict[str, str], document: Mapping[str, Any], nam
         raise FamilyPolicyError(
             f"{name}: role_issuers must map each role class prefix to a list of case names"
         )
-    own = f"{document['family']}_"
+    family = str(document["family"])
     for prefix, names in block.items():
         for case in names:
-            if not case.startswith(own) or case == own:
+            if _owning_family(case, families | {family}) != family:
                 raise FamilyPolicyError(
                     f"{name}: role issuer {case} is outside the family {document['family']}"
                 )
@@ -288,6 +322,8 @@ def _check_inventory(
             for entry in entries:
                 key = (str(entry[first]), str(entry[second]))
                 label = f"{key[0]} {key[1]}" if section == "routes" else f"{key[0]}:{key[1]}"
+                if section == "routes":
+                    _check_converters(key[1], f"{name}: the routes block {block} route {label}")
                 if section == "routes" and _covers_activation(policy, key[1]):
                     raise FamilyPolicyError(
                         f"{name}: {label} names or covers an activation route; only the pilot's"
@@ -299,12 +335,28 @@ def _check_inventory(
 
 
 def load_family_policies(
-    directory: Path | None = None, *, policy: Mapping[str, Any] | None = None
+    directory: Path | None = None,
+    *,
+    policy: Mapping[str, Any] | None = None,
+    manifest_families: Iterable[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Every ``<family>.json`` in ``directory`` (the family policy directory by default),
-    validated against the pilot policy and keyed by family."""
+    validated against the pilot policy and keyed by family.
+
+    ``manifest_families`` are the family names a case can belong to (the committed v3
+    manifest's families by default); a file's own family is always one of them. A case
+    belongs to the longest of them that prefixes its name, so a file lists only its own
+    cases. A route template in the pilot's routes or in a file's routes or admits holds at
+    most one path converter, and that converter is a whole segment.
+    """
     directory = directory if directory is not None else FAMILY_POLICY_DIR
     policy = policy if policy is not None else load_policy()
+    if manifest_families is None:
+        manifest_families = pilot_family.manifest().get("families", {})
+    names = frozenset(str(family) for family in manifest_families)
+    for block, pair in _pairs(policy):
+        route = str(pair.get("route"))
+        _check_converters(route, f"{POLICY_PATH.name}: the routes block {block} route {route}")
     seen: dict[str, set[Any]] = {
         "routes": {(str(p["method"]), str(p["route"])) for _block, p in _pairs(policy)},
         "tools": set(_tool_entries(policy)),
@@ -338,7 +390,7 @@ def load_family_policies(
         _check_rows(document["cannot_record"], name)
         _check_admits(policy, document["admits"], name)
         _check_inventory(seen, document, name, policy)
-        _check_role_issuers(listed, document, name)
+        _check_role_issuers(listed, document, name, names)
         families[family] = document
     return families
 
@@ -545,6 +597,39 @@ def _json_body(request: httpx.Request) -> Any:
         raise SendRefusedError("the request body is not JSON") from error
 
 
+WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+MULTIPART_TYPE = "multipart/form-data"
+
+
+def _write_body(request: httpx.Request, case: Mapping[str, Any], run_root: Path) -> Any:
+    """A write request's JSON body; a multipart/form-data body is checked part by part instead.
+
+    The body is parsed as JSON only under a JSON content type, and any other content type is
+    refused. ``read`` keeps a streamed body replayable, so the transport sends the same bytes.
+    """
+    request.read()
+    if not request.content:
+        return None
+    media, _, params = request.headers.get("content-type", "").partition(";")
+    media = media.strip().lower()
+    if media == "application/json" or (
+        media.startswith("application/") and media.endswith("+json")
+    ):
+        return _json_body(request)
+    if media == MULTIPART_TYPE:
+        # Imported here: the multipart check imports this module's refusal type.
+        from tests.contracts.pilot_policy_multipart import check_multipart_body
+
+        operator = _operator_key(run_root)
+        check_multipart_body(
+            request.content, params, case=case, run_root=run_root, operator=operator
+        )
+        return None
+    raise _refuse(
+        case, f"the write body's content type {media or '(none)'} is not JSON or multipart"
+    )
+
+
 def _tool_entries(policy: Mapping[str, Any]) -> set[tuple[str, str]]:
     return {
         (str(entry["server"]), str(entry["tool"]))
@@ -721,7 +806,7 @@ def check_send(
     _check_credential(declared, effective, case)
     landed = str(case.get("name")) in policy.get("landed", {}).get("cases", [])
     _check_headers(request, case, policy, landed)
-    body = _json_body(request) if method in ("POST", "PUT", "PATCH", "DELETE") else None
+    body = _write_body(request, case, run_root) if method in WRITE_METHODS else None
     if landed and _landed_pairs(policy, method, path):
         tools = {(str(t["server"]), str(t["tool"])) for t in policy["landed"].get("tools", [])}
         for server, tool, _arguments in _inner_calls(path, route_shape(path), body):
