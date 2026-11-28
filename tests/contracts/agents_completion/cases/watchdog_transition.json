@@ -1,0 +1,645 @@
+{
+  "cases": [
+    {
+      "id": "init-timeout-terminates-a-run-with-a-live-terminal",
+      "kind": "watchdog_transition",
+      "provenance": "synthetic",
+      "description": "A run whose child never initialized within the init timeout, with a live terminal, is terminated through its managed terminal and failed with the init timeout error.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {},
+        "op": "init_timeout"
+      },
+      "expect": {
+        "result": 1,
+        "calls": [
+          {
+            "collaborator": "runtime",
+            "method": "kill",
+            "args": [
+              "@terminal@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "error",
+                "error": "Provider connection timed out: agent never initialized after 3600s (provider=claude)\n\n--- Last 20 lines of terminal output ---\nsynthetic agent output\nsynthetic idle prompt\n[full capture in agent_runs.result]",
+                "run_id": "@run@"
+              },
+              "message": "Agent @run@ failed",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "error",
+              "agent_name": "synthetic-agent",
+              "error": "Provider connection timed out: agent never initialized after 3600s (provider=claude)\n\n--- Last 20 lines of terminal output ---\nsynthetic agent output\nsynthetic idle prompt\n[full capture in agent_runs.result]",
+              "result": "--- GOBBY TERMINAL CAPTURE @uuid:1@ ---\n{\"truncated\":false,\"dropped_bytes\":0,\"total_bytes\":45}\nsynthetic agent output\nsynthetic idle prompt\n\n--- END GOBBY TERMINAL CAPTURE @uuid:1@ ---",
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": {
+                "loop_dismissal_count": 0,
+                "spawn_lease_run_id": null
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "expired",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "exited",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "init-timeout-fails-a-run-whose-terminal-exited",
+      "kind": "watchdog_transition",
+      "provenance": "synthetic",
+      "description": "A run whose child never initialized, whose terminal already exited and whose recorded process reads as exited, is failed under the uninitialized-exit fence with the init timeout error.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {
+          "terminal": "exited"
+        },
+        "pid": 4000000,
+        "op": "init_timeout"
+      },
+      "expect": {
+        "result": 1,
+        "calls": [
+          {
+            "collaborator": "process",
+            "method": "inspect_identity",
+            "args": [
+              4000000
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "error",
+                "error": "Provider connection timed out: agent never initialized after 3600s (provider=claude)",
+                "run_id": "@run@"
+              },
+              "message": "Agent @run@ failed",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "error",
+              "agent_name": "synthetic-agent",
+              "error": "Provider connection timed out: agent never initialized after 3600s (provider=claude)",
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": {
+                "loop_dismissal_count": 0,
+                "spawn_lease_run_id": null
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "expired",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "exited",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "orphan-reap-delivers-the-recovery-window-expiry",
+      "kind": "watchdog_transition",
+      "provenance": "synthetic",
+      "description": "A daemon-stop original parked past its recovery window is reaped: its durable waiter is woken with the daemon-stop cancellation and the run is marked reaped.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            },
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "parked": [
+          {
+            "run": "original",
+            "child": "child",
+            "age_minutes": 1500
+          }
+        ],
+        "durable": [
+          "sub-a"
+        ],
+        "op": "orphan_reap"
+      },
+      "expect": {
+        "result": 1,
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "cancelled",
+                "terminal_reason": "daemon_stop",
+                "run_id": "@run@"
+              },
+              "message": "Agent @run@ recovery window expired",
+              "durable_subscriber_count": 1
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Agent @run@ recovery window expired"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "daemon_stop_orphan_reap_started_at": "<datetime>",
+                "daemon_stop_orphan_reaped_at": "<datetime>",
+                "loop_dismissal_count": 0,
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                },
+                "spawn_lease_run_id": null
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "expired",
+              "agent_run_id": "@run@"
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Agent @run@ recovery window expired",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Agent @run@ recovery window expired\",\"run_id\":\"@run@\",\"status\":\"cancelled\",\"terminal_reason\":\"daemon_stop\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "reconcile-drives-a-pending-fail-through-the-cleanup",
+      "kind": "watchdog_transition",
+      "provenance": "synthetic",
+      "description": "A running run with a durable pending fail intent is driven through its managed terminal's termination and the cleanup chain, which fails the run with the intent's reason.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {},
+        "pending": {
+          "action": "fail",
+          "reason": "synthetic pending failure"
+        },
+        "op": "reconcile"
+      },
+      "expect": {
+        "result": 1,
+        "calls": [
+          {
+            "collaborator": "runtime",
+            "method": "kill",
+            "args": [
+              "@terminal@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "error",
+                "error": "synthetic pending failure\n\n--- Last 20 lines of terminal output ---\nsynthetic agent output\nsynthetic idle prompt\n[full capture in agent_runs.result]",
+                "run_id": "@run@"
+              },
+              "message": "Agent @run@ failed",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "error",
+              "agent_name": "synthetic-agent",
+              "error": "synthetic pending failure\n\n--- Last 20 lines of terminal output ---\nsynthetic agent output\nsynthetic idle prompt\n[full capture in agent_runs.result]",
+              "result": "--- GOBBY TERMINAL CAPTURE @uuid:1@ ---\n{\"truncated\":false,\"dropped_bytes\":0,\"total_bytes\":45}\nsynthetic agent output\nsynthetic idle prompt\n\n--- END GOBBY TERMINAL CAPTURE @uuid:1@ ---",
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": {
+                "loop_dismissal_count": 0,
+                "spawn_lease_run_id": null
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "expired",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "exited",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "cleanup-agent-fails-a-running-run-and-delivers-its-error",
+      "kind": "watchdog_transition",
+      "provenance": "synthetic",
+      "description": "The cleanup chain fails a running run with its payload as the error and notifies the run's subscribers with that failure once.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            },
+            "sub-a": {
+              "status": "expired"
+            }
+          }
+        },
+        "watched": {},
+        "registered": [
+          "sub-a"
+        ],
+        "terminal_payload": "synthetic cleanup failure",
+        "op": "cleanup"
+      },
+      "expect": {
+        "result": null,
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "error",
+                "error": "synthetic cleanup failure",
+                "run_id": "@run@"
+              },
+              "message": "Agent @run@ failed",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@run@",
+              [
+                "@session:sub-a@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:sub-a@",
+              "Agent @run@ failed"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "subscribers",
+            "method": "remove_agent_completion_subscribers",
+            "args": [],
+            "kwargs": {
+              "run_id": "@run@",
+              "session_ids": [
+                "@session:sub-a@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "error",
+              "agent_name": "synthetic-agent",
+              "error": "synthetic cleanup failure",
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": {
+                "loop_dismissal_count": 0,
+                "spawn_lease_run_id": null
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "expired",
+              "agent_run_id": "@run@"
+            },
+            {
+              "id": "@session:sub-a@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "exited",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:sub-a@",
+              "to_session": "@session:sub-a@",
+              "content": "Agent @run@ failed",
+              "message_type": "completion_notification",
+              "priority": "normal",
+              "metadata": "{\"completion_id\":\"@run@\",\"completion_message\":\"Agent @run@ failed\",\"error\":\"synthetic cleanup failure\",\"run_id\":\"@run@\",\"status\":\"error\"}"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

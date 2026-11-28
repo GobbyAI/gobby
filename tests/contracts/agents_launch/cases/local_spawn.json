@@ -1,0 +1,1891 @@
+{
+  "cases": [
+    {
+      "id": "local-claude-launch",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "A claude seat launches on the local machine through the fake runtime.",
+      "input": {
+        "provider": "claude",
+        "agent_name": "synthetic-agent"
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": true,
+            "run_id": "@uuid:1@",
+            "child_session_id": "@uuid:2@",
+            "status": "pending",
+            "pid": 12345,
+            "backend": "native",
+            "error": null,
+            "error_detail": null,
+            "message": "claude agent spawned with session @uuid:2@",
+            "codex_session_id": null,
+            "terminal_id": "@uuid:3@",
+            "locator": {
+              "backend": "native",
+              "frame_host_epoch": "epoch",
+              "host_socket": null,
+              "host_terminal_id": null,
+              "socket_path": null,
+              "pane_id": null,
+              "server_pid": null,
+              "server_start_time": null
+            },
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 1,
+            "request": {
+              "command": [
+                "claude",
+                "--session-id",
+                "@uuid:2@",
+                "--dangerously-skip-permissions",
+                "--settings",
+                "{\"idleCompaction\":false}",
+                "Run the synthetic launch"
+              ],
+              "cwd": "<case>/checkout",
+              "env_keys": [
+                "CARGO_BUILD_JOBS",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+                "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
+                "GOBBY_AGENT_DEPTH",
+                "GOBBY_AGENT_RUN_ID",
+                "GOBBY_DAEMON_URL",
+                "GOBBY_IS_SPAWNED_AGENT",
+                "GOBBY_MACHINE_ID",
+                "GOBBY_MAX_AGENT_DEPTH",
+                "GOBBY_PARENT_SESSION_ID",
+                "GOBBY_PROJECT_ID",
+                "GOBBY_PROMPT",
+                "GOBBY_PS_SHIM",
+                "GOBBY_SESSION_ID",
+                "MCP_TIMEOUT",
+                "OCR_NO_UPDATE",
+                "PATH",
+                "UV_CACHE_DIR"
+              ],
+              "title": "gobby-claude-d1",
+              "auth_cli": "claude"
+            },
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "trust",
+            "method": "pre_approve_directory",
+            "args": [
+              "claude",
+              "<case>/checkout"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@uuid:3@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "live",
+              "spawn_key": "@uuid:3@",
+              "title": "gobby-claude-d1",
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-codex-launch",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "A codex seat launches; its prompt goes to the deferred delivery task.",
+      "input": {
+        "provider": "codex",
+        "agent_name": "synthetic-agent"
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": true,
+            "run_id": "@uuid:1@",
+            "child_session_id": "@uuid:2@",
+            "status": "pending",
+            "pid": 12345,
+            "backend": "native",
+            "error": null,
+            "error_detail": null,
+            "message": "codex agent spawned with session @uuid:2@",
+            "codex_session_id": null,
+            "terminal_id": "@uuid:3@",
+            "locator": {
+              "backend": "native",
+              "frame_host_epoch": "epoch",
+              "host_socket": null,
+              "host_terminal_id": null,
+              "socket_path": null,
+              "pane_id": null,
+              "server_pid": null,
+              "server_start_time": null
+            },
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 1,
+            "request": {
+              "command": [
+                "codex",
+                "--no-daemon",
+                "--ask-for-approval",
+                "never",
+                "--disable",
+                "guardian_approval",
+                "-C",
+                "<case>/checkout",
+                "-c",
+                "mcp_servers.gobby.command=\"<case>/gobby/bin/gmcp\"",
+                "-c",
+                "mcp_servers.gobby.args=[]",
+                "-c",
+                "mcp_servers.gobby.required=true",
+                "-c",
+                "mcp_servers.gobby.startup_timeout_sec=120",
+                "-c",
+                "mcp_servers.gobby.tool_timeout_sec=360",
+                "-c",
+                "mcp_servers.gobby.env.GOBBY_HOME=\"<case>/gobby\"",
+                "-c",
+                "shell_environment_policy.set.GOBBY_HOME=\"<case>/gobby\"",
+                "-c",
+                "mcp_servers.gobby.env.GOBBY_DAEMON_URL=\"http://127.0.0.1:60887\"",
+                "-c",
+                "shell_environment_policy.set.GOBBY_DAEMON_URL=\"http://127.0.0.1:60887\"",
+                "-c",
+                "mcp_servers.gobby.env.GOBBY_MACHINE_ID=\"@local-machine@\"",
+                "-c",
+                "shell_environment_policy.set.GOBBY_MACHINE_ID=\"@local-machine@\"",
+                "-c",
+                "mcp_servers.gobby.env.GOBBY_SESSION_ID=\"@uuid:2@\"",
+                "-c",
+                "mcp_servers.gobby.env.GOBBY_PROJECT_ID=\"@project@\"",
+                "-c",
+                "mcp_servers.gobby.env.GOBBY_AGENT_RUN_ID=\"@uuid:1@\"",
+                "-c",
+                "mcp_servers.gobby.env.UV_CACHE_DIR=\"<tmp>/gobby/uv-cache/@uuid:2@-<digest>\"",
+                "-c",
+                "shell_environment_policy.set.UV_CACHE_DIR=\"<tmp>/gobby/uv-cache/@uuid:2@-<digest>\"",
+                "-c",
+                "mcp_servers.gobby.env.CARGO_HOME=\"<case>/gobby/cache/cargo-home\"",
+                "-c",
+                "shell_environment_policy.set.CARGO_HOME=\"<case>/gobby/cache/cargo-home\"",
+                "-c",
+                "mcp_servers.gobby.env.CARGO_TARGET_DIR=\"<case>/gobby/cache/cargo-target-v2/@project@/port-rec-sessions-agents-25944-v3-6335942d9fed6c37-agent\"",
+                "-c",
+                "shell_environment_policy.set.CARGO_TARGET_DIR=\"<case>/gobby/cache/cargo-target-v2/@project@/port-rec-sessions-agents-25944-v3-6335942d9fed6c37-agent\"",
+                "-c",
+                "shell_environment_policy.set.GOBBY_PS_SHIM=\"ps\"",
+                "-c",
+                "mcp_servers.gobby.tools.list_mcp_servers.approval_mode=\"approve\"",
+                "-c",
+                "mcp_servers.gobby.tools.list_tools.approval_mode=\"approve\"",
+                "-c",
+                "mcp_servers.gobby.tools.get_tool_schema.approval_mode=\"approve\"",
+                "-c",
+                "mcp_servers.gobby.tools.call_tool.approval_mode=\"approve\"",
+                "-c",
+                "mcp_servers.gobby.tools.get_variable.approval_mode=\"approve\"",
+                "-c",
+                "mcp_servers.gobby.tools.set_variable.approval_mode=\"approve\"",
+                "-c",
+                "check_for_update_on_startup=false"
+              ],
+              "cwd": "<case>/checkout",
+              "env_keys": [
+                "CARGO_BUILD_JOBS",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "GOBBY_AGENT_DEPTH",
+                "GOBBY_AGENT_RUN_ID",
+                "GOBBY_DAEMON_URL",
+                "GOBBY_IS_SPAWNED_AGENT",
+                "GOBBY_MACHINE_ID",
+                "GOBBY_MAX_AGENT_DEPTH",
+                "GOBBY_PARENT_SESSION_ID",
+                "GOBBY_PROJECT_ID",
+                "GOBBY_PROMPT",
+                "GOBBY_PS_SHIM",
+                "GOBBY_SESSION_ID",
+                "OCR_NO_UPDATE",
+                "PATH",
+                "UV_CACHE_DIR"
+              ],
+              "title": "gobby-codex-d1",
+              "auth_cli": "codex"
+            },
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "trust",
+            "method": "pre_approve_directory",
+            "args": [
+              "codex",
+              "<case>/checkout",
+              []
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "codex",
+            "method": "schedule_prompt_delivery",
+            "args": [
+              "@uuid:3@",
+              "Run the synthetic launch",
+              "@uuid:1@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "codex",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@uuid:3@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "codex",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "live",
+              "spawn_key": "@uuid:3@",
+              "title": "gobby-codex-d1",
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-grok-launch",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "A grok seat launches on the local machine through the fake runtime.",
+      "input": {
+        "provider": "grok",
+        "agent_name": "synthetic-agent"
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": true,
+            "run_id": "@uuid:1@",
+            "child_session_id": "@uuid:2@",
+            "status": "pending",
+            "pid": 12345,
+            "backend": "native",
+            "error": null,
+            "error_detail": null,
+            "message": "grok agent spawned with session @uuid:2@",
+            "codex_session_id": null,
+            "terminal_id": "@uuid:3@",
+            "locator": {
+              "backend": "native",
+              "frame_host_epoch": "epoch",
+              "host_socket": null,
+              "host_terminal_id": null,
+              "socket_path": null,
+              "pane_id": null,
+              "server_pid": null,
+              "server_start_time": null
+            },
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 1,
+            "request": {
+              "command": [
+                "grok",
+                "--always-approve",
+                "--no-alt-screen",
+                "--cwd",
+                "<case>/checkout",
+                "--single",
+                "Run the synthetic launch"
+              ],
+              "cwd": "<case>/checkout",
+              "env_keys": [
+                "CARGO_BUILD_JOBS",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "GOBBY_AGENT_DEPTH",
+                "GOBBY_AGENT_RUN_ID",
+                "GOBBY_DAEMON_URL",
+                "GOBBY_IS_SPAWNED_AGENT",
+                "GOBBY_MACHINE_ID",
+                "GOBBY_MAX_AGENT_DEPTH",
+                "GOBBY_PARENT_SESSION_ID",
+                "GOBBY_PROJECT_ID",
+                "GOBBY_PROMPT",
+                "GOBBY_PS_SHIM",
+                "GOBBY_SESSION_ID",
+                "OCR_NO_UPDATE",
+                "PATH",
+                "UV_CACHE_DIR"
+              ],
+              "title": "gobby-grok-d1",
+              "auth_cli": "grok"
+            },
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "trust",
+            "method": "pre_approve_directory",
+            "args": [
+              "grok",
+              "<case>/checkout"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "grok",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@uuid:3@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "grok",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "live",
+              "spawn_key": "@uuid:3@",
+              "title": "gobby-grok-d1",
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-droid-launch",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "A droid seat launches once the droid executable resolves on PATH.",
+      "input": {
+        "provider": "droid",
+        "agent_name": "synthetic-agent"
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": true,
+            "run_id": "@uuid:1@",
+            "child_session_id": "@uuid:2@",
+            "status": "pending",
+            "pid": 12345,
+            "backend": "native",
+            "error": null,
+            "error_detail": null,
+            "message": "droid agent spawned with session @uuid:2@",
+            "codex_session_id": null,
+            "terminal_id": "@uuid:3@",
+            "locator": {
+              "backend": "native",
+              "frame_host_epoch": "epoch",
+              "host_socket": null,
+              "host_terminal_id": null,
+              "socket_path": null,
+              "pane_id": null,
+              "server_pid": null,
+              "server_start_time": null
+            },
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 1,
+            "request": {
+              "command": [
+                "droid",
+                "exec",
+                "--cwd",
+                "<case>/checkout",
+                "--auto",
+                "high",
+                "Run the synthetic launch"
+              ],
+              "cwd": "<case>/checkout",
+              "env_keys": [
+                "CARGO_BUILD_JOBS",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "GOBBY_AGENT_DEPTH",
+                "GOBBY_AGENT_RUN_ID",
+                "GOBBY_DAEMON_URL",
+                "GOBBY_IS_SPAWNED_AGENT",
+                "GOBBY_MACHINE_ID",
+                "GOBBY_MAX_AGENT_DEPTH",
+                "GOBBY_PARENT_SESSION_ID",
+                "GOBBY_PROJECT_ID",
+                "GOBBY_PROMPT",
+                "GOBBY_PS_SHIM",
+                "GOBBY_SESSION_ID",
+                "OCR_NO_UPDATE",
+                "PATH",
+                "UV_CACHE_DIR"
+              ],
+              "title": "gobby-droid-d1",
+              "auth_cli": "droid"
+            },
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "shutil",
+            "method": "which",
+            "args": [
+              "droid"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "trust",
+            "method": "pre_approve_directory",
+            "args": [
+              "droid",
+              "<case>/checkout"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "droid",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@uuid:3@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "droid",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "live",
+              "spawn_key": "@uuid:3@",
+              "title": "gobby-droid-d1",
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-agy-launch",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "An agy seat launches once the version gate publishes a supported record.",
+      "input": {
+        "provider": "agy",
+        "agent_name": "synthetic-agent",
+        "agy_executable": true
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": true,
+            "run_id": "@uuid:1@",
+            "child_session_id": "@uuid:2@",
+            "status": "pending",
+            "pid": 12345,
+            "backend": "native",
+            "error": null,
+            "error_detail": null,
+            "message": "agy agent spawned with session @uuid:2@",
+            "codex_session_id": null,
+            "terminal_id": "@uuid:3@",
+            "locator": {
+              "backend": "native",
+              "frame_host_epoch": "epoch",
+              "host_socket": null,
+              "host_terminal_id": null,
+              "socket_path": null,
+              "pane_id": null,
+              "server_pid": null,
+              "server_start_time": null
+            },
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 1,
+            "request": {
+              "command": [
+                "agy",
+                "--dangerously-skip-permissions",
+                "--add-dir",
+                "<case>/checkout",
+                "--print",
+                "Run the synthetic launch"
+              ],
+              "cwd": "<case>/checkout",
+              "env_keys": [
+                "CARGO_BUILD_JOBS",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "GOBBY_AGENT_DEPTH",
+                "GOBBY_AGENT_RUN_ID",
+                "GOBBY_DAEMON_URL",
+                "GOBBY_IS_SPAWNED_AGENT",
+                "GOBBY_MACHINE_ID",
+                "GOBBY_MAX_AGENT_DEPTH",
+                "GOBBY_PARENT_SESSION_ID",
+                "GOBBY_PROJECT_ID",
+                "GOBBY_PROMPT",
+                "GOBBY_PS_SHIM",
+                "GOBBY_SESSION_ID",
+                "OCR_NO_UPDATE",
+                "PATH",
+                "UV_CACHE_DIR"
+              ],
+              "title": "gobby-agy-d1",
+              "auth_cli": "agy"
+            },
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "shutil",
+            "method": "which",
+            "args": [
+              "agy"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "shutil",
+            "method": "which",
+            "args": [
+              "agy"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "shutil",
+            "method": "which",
+            "args": [
+              "agy"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "version_gate",
+            "method": "get_cli_version",
+            "args": [
+              "agy"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "shutil",
+            "method": "which",
+            "args": [
+              "agy"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "trust",
+            "method": "pre_approve_directory",
+            "args": [
+              "agy",
+              "<case>/checkout"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "agy",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@uuid:3@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "agy",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "live",
+              "spawn_key": "@uuid:3@",
+              "title": "gobby-agy-d1",
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-droid-not-on-path",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "A droid spawn is refused before any launch when droid is not on PATH.",
+      "input": {
+        "provider": "droid",
+        "agent_name": "synthetic-agent",
+        "which": {
+          "droid": null
+        }
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": false,
+            "run_id": "@uuid:1@",
+            "child_session_id": null,
+            "status": "failed",
+            "pid": null,
+            "backend": null,
+            "error": "droid CLI not found in PATH. Install droid first: see docs/cli-integrations/droid.md",
+            "error_detail": null,
+            "message": null,
+            "codex_session_id": null,
+            "terminal_id": null,
+            "locator": null,
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "shutil",
+            "method": "which",
+            "args": [
+              "droid"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "droid",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "droid",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-unknown-provider",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "A provider the dispatch does not know is refused with no launch.",
+      "input": {
+        "provider": "synthetic-cli",
+        "source": "claude",
+        "agent_name": "synthetic-agent"
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": false,
+            "run_id": "@uuid:1@",
+            "child_session_id": null,
+            "status": "failed",
+            "pid": null,
+            "backend": null,
+            "error": "Unsupported spawn provider: synthetic-cli",
+            "error_detail": null,
+            "message": null,
+            "codex_session_id": null,
+            "terminal_id": null,
+            "locator": null,
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-unsupported-sandbox-request",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "A sandbox request for a provider with no sandbox resolver is refused unsandboxed.",
+      "input": {
+        "provider": "droid",
+        "agent_name": "synthetic-agent",
+        "sandbox": {
+          "enabled": true,
+          "backend": "provider-native"
+        }
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": false,
+            "run_id": "@uuid:1@",
+            "child_session_id": null,
+            "status": "failed",
+            "pid": null,
+            "backend": null,
+            "error": "Sandbox requested for provider 'droid', but Gobby has no sandbox enforcement resolver for that provider. Refusing to spawn unsandboxed.",
+            "error_detail": null,
+            "message": null,
+            "codex_session_id": null,
+            "terminal_id": null,
+            "locator": null,
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "droid",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "droid",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-sandboxed-launch",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "A provider-native sandboxed claude seat launches with its resolved policy args.",
+      "input": {
+        "provider": "claude",
+        "agent_name": "synthetic-agent",
+        "sandbox": {
+          "enabled": true,
+          "backend": "provider-native"
+        }
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": true,
+            "run_id": "@uuid:1@",
+            "child_session_id": "@uuid:2@",
+            "status": "pending",
+            "pid": 12345,
+            "backend": "native",
+            "error": null,
+            "error_detail": null,
+            "message": "claude agent spawned with session @uuid:2@",
+            "codex_session_id": null,
+            "terminal_id": "@uuid:3@",
+            "locator": {
+              "backend": "native",
+              "frame_host_epoch": "epoch",
+              "host_socket": null,
+              "host_terminal_id": null,
+              "socket_path": null,
+              "pane_id": null,
+              "server_pid": null,
+              "server_start_time": null
+            },
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 1,
+            "request": {
+              "command": [
+                "claude",
+                "--session-id",
+                "@uuid:2@",
+                "--dangerously-skip-permissions",
+                "--settings",
+                "{\"sandbox\":{\"enabled\":true,\"allowUnsandboxedCommands\":false},\"idleCompaction\":false}",
+                "Run the synthetic launch"
+              ],
+              "cwd": "<case>/checkout",
+              "env_keys": [
+                "BUNDLE_PATH",
+                "CARGO_BUILD_JOBS",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+                "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
+                "CLAUDE_CODE_TMPDIR",
+                "COMPOSER_CACHE_DIR",
+                "COURSIER_CACHE",
+                "GEM_HOME",
+                "GOBBY_AGENT_DEPTH",
+                "GOBBY_AGENT_RUN_ID",
+                "GOBBY_DAEMON_URL",
+                "GOBBY_IS_SPAWNED_AGENT",
+                "GOBBY_LOG_DIR",
+                "GOBBY_MACHINE_ID",
+                "GOBBY_MAX_AGENT_DEPTH",
+                "GOBBY_PARENT_SESSION_ID",
+                "GOBBY_PROJECT_ID",
+                "GOBBY_PROMPT",
+                "GOBBY_PS_SHIM",
+                "GOBBY_SESSION_ID",
+                "GOCACHE",
+                "GOMODCACHE",
+                "GRADLE_USER_HOME",
+                "HEX_HOME",
+                "MCP_TIMEOUT",
+                "MIX_HOME",
+                "NUGET_PACKAGES",
+                "OCR_NO_UPDATE",
+                "PATH",
+                "PIP_CACHE_DIR",
+                "PNPM_HOME",
+                "PUB_CACHE",
+                "SYNTHETIC_SANDBOX_PROFILE",
+                "TMPDIR",
+                "TMPPREFIX",
+                "UV_CACHE_DIR",
+                "UV_PROJECT_ENVIRONMENT",
+                "XDG_CACHE_HOME",
+                "YARN_CACHE_FOLDER",
+                "ZDOTDIR",
+                "ZIG_GLOBAL_CACHE_DIR",
+                "npm_config_cache"
+              ],
+              "title": "gobby-claude-d1",
+              "auth_cli": "claude"
+            },
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "shutil",
+            "method": "which",
+            "args": [
+              "claude"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "shutil",
+            "method": "which",
+            "args": [
+              "node"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "sandbox_git",
+            "method": "run",
+            "args": [
+              [
+                "rev-parse",
+                "--git-dir",
+                "--git-common-dir"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "shutil",
+            "method": "which",
+            "args": [
+              "rtk"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "shutil",
+            "method": "which",
+            "args": [
+              "uv"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "sandbox_resolver",
+            "method": "resolve",
+            "args": [
+              "claude",
+              "provider-native",
+              "claude"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "sandbox_policy",
+            "method": "preflight_provider_native",
+            "args": [
+              "claude",
+              [
+                "sandbox"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "trust",
+            "method": "pre_approve_directory",
+            "args": [
+              "claude",
+              "<case>/checkout"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@uuid:3@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "live",
+              "spawn_key": "@uuid:3@",
+              "title": "gobby-claude-d1",
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-prepare-typed-failure",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "A typed prepare failure fails the spawn and settles its pending terminal row.",
+      "input": {
+        "provider": "claude",
+        "agent_name": "synthetic-agent",
+        "runtime": {
+          "typed_fail": true,
+          "spawn_error": "synthetic typed prepare failure"
+        }
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": false,
+            "run_id": "@uuid:1@",
+            "child_session_id": "@uuid:2@",
+            "status": "failed",
+            "pid": null,
+            "backend": null,
+            "error": "synthetic typed prepare failure",
+            "error_detail": "synthetic typed prepare failure",
+            "message": null,
+            "codex_session_id": null,
+            "terminal_id": "@uuid:3@",
+            "locator": null,
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 1,
+            "request": {
+              "command": [
+                "claude",
+                "--session-id",
+                "@uuid:2@",
+                "--dangerously-skip-permissions",
+                "--settings",
+                "{\"idleCompaction\":false}",
+                "Run the synthetic launch"
+              ],
+              "cwd": "<case>/checkout",
+              "env_keys": [
+                "CARGO_BUILD_JOBS",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+                "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
+                "GOBBY_AGENT_DEPTH",
+                "GOBBY_AGENT_RUN_ID",
+                "GOBBY_DAEMON_URL",
+                "GOBBY_IS_SPAWNED_AGENT",
+                "GOBBY_MACHINE_ID",
+                "GOBBY_MAX_AGENT_DEPTH",
+                "GOBBY_PARENT_SESSION_ID",
+                "GOBBY_PROJECT_ID",
+                "GOBBY_PROMPT",
+                "GOBBY_PS_SHIM",
+                "GOBBY_SESSION_ID",
+                "MCP_TIMEOUT",
+                "OCR_NO_UPDATE",
+                "PATH",
+                "UV_CACHE_DIR"
+              ],
+              "title": "gobby-claude-d1",
+              "auth_cli": "claude"
+            },
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "trust",
+            "method": "pre_approve_directory",
+            "args": [
+              "claude",
+              "<case>/checkout"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "exited",
+              "spawn_key": "@uuid:3@",
+              "title": "gobby-claude-d1",
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-prepare-untyped-failure",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "An untyped prepare exception fails the spawn and settles its pending row.",
+      "input": {
+        "provider": "claude",
+        "agent_name": "synthetic-agent",
+        "runtime": {
+          "fail_spawn": true,
+          "spawn_error": "synthetic prepare failure"
+        }
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": false,
+            "run_id": "@uuid:1@",
+            "child_session_id": "@uuid:2@",
+            "status": "failed",
+            "pid": null,
+            "backend": null,
+            "error": "synthetic prepare failure",
+            "error_detail": "synthetic prepare failure",
+            "message": null,
+            "codex_session_id": null,
+            "terminal_id": "@uuid:3@",
+            "locator": null,
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 1,
+            "request": {
+              "command": [
+                "claude",
+                "--session-id",
+                "@uuid:2@",
+                "--dangerously-skip-permissions",
+                "--settings",
+                "{\"idleCompaction\":false}",
+                "Run the synthetic launch"
+              ],
+              "cwd": "<case>/checkout",
+              "env_keys": [
+                "CARGO_BUILD_JOBS",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+                "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
+                "GOBBY_AGENT_DEPTH",
+                "GOBBY_AGENT_RUN_ID",
+                "GOBBY_DAEMON_URL",
+                "GOBBY_IS_SPAWNED_AGENT",
+                "GOBBY_MACHINE_ID",
+                "GOBBY_MAX_AGENT_DEPTH",
+                "GOBBY_PARENT_SESSION_ID",
+                "GOBBY_PROJECT_ID",
+                "GOBBY_PROMPT",
+                "GOBBY_PS_SHIM",
+                "GOBBY_SESSION_ID",
+                "MCP_TIMEOUT",
+                "OCR_NO_UPDATE",
+                "PATH",
+                "UV_CACHE_DIR"
+              ],
+              "title": "gobby-claude-d1",
+              "auth_cli": "claude"
+            },
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "trust",
+            "method": "pre_approve_directory",
+            "args": [
+              "claude",
+              "<case>/checkout"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "exited",
+              "spawn_key": "@uuid:3@",
+              "title": "gobby-claude-d1",
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "local-spawn-in-doubt",
+      "kind": "local_spawn",
+      "provenance": "synthetic",
+      "description": "A commit whose request may have reached the host leaves the terminal row in doubt.",
+      "input": {
+        "provider": "claude",
+        "agent_name": "synthetic-agent",
+        "runtime": {
+          "commit_error": {
+            "message": "synthetic commit reply lost",
+            "request_written": true
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "spawn": {
+            "success": false,
+            "run_id": "@uuid:1@",
+            "child_session_id": "@uuid:2@",
+            "status": "failed",
+            "pid": null,
+            "backend": null,
+            "error": "commit_indeterminate",
+            "error_detail": "synthetic commit reply lost",
+            "message": null,
+            "codex_session_id": null,
+            "terminal_id": "@uuid:3@",
+            "locator": null,
+            "retryable_infrastructure": false,
+            "prior_attempt": null
+          },
+          "agent_depth": 1
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 1,
+            "request": {
+              "command": [
+                "claude",
+                "--session-id",
+                "@uuid:2@",
+                "--dangerously-skip-permissions",
+                "--settings",
+                "{\"idleCompaction\":false}",
+                "Run the synthetic launch"
+              ],
+              "cwd": "<case>/checkout",
+              "env_keys": [
+                "CARGO_BUILD_JOBS",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+                "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
+                "GOBBY_AGENT_DEPTH",
+                "GOBBY_AGENT_RUN_ID",
+                "GOBBY_DAEMON_URL",
+                "GOBBY_IS_SPAWNED_AGENT",
+                "GOBBY_MACHINE_ID",
+                "GOBBY_MAX_AGENT_DEPTH",
+                "GOBBY_PARENT_SESSION_ID",
+                "GOBBY_PROJECT_ID",
+                "GOBBY_PROMPT",
+                "GOBBY_PS_SHIM",
+                "GOBBY_SESSION_ID",
+                "MCP_TIMEOUT",
+                "OCR_NO_UPDATE",
+                "PATH",
+                "UV_CACHE_DIR"
+              ],
+              "title": "gobby-claude-d1",
+              "auth_cli": "claude"
+            },
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "trust",
+            "method": "pre_approve_directory",
+            "args": [
+              "claude",
+              "<case>/checkout"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "@uuid:3@",
+              "title": "gobby-claude-d1",
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    }
+  ]
+}
