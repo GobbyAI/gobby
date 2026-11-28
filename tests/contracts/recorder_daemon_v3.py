@@ -17,7 +17,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -417,6 +417,7 @@ def isolated_daemon(
     *,
     run_root: Path | None = None,
     audit_root: Path | None = None,
+    path_bin_entries: Sequence[str] = (),
 ) -> Iterator[RecorderDaemon]:
     """Start one daemon through the recorder's own launcher, with an explicit child map.
 
@@ -468,6 +469,7 @@ def isolated_daemon(
             base_url=base_url,
             edge_variables=provider_edge_variables(present_edge),
             audit_root=audit_root,
+            path_bin_entries=path_bin_entries,
         )
         env.update(daemon_variables(startup))
         with start_isolated_daemon(
