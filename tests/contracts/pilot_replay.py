@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -31,6 +32,7 @@ from tests.contracts.recorder_v3_redact import (
 
 if TYPE_CHECKING:
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
+    from tests.contracts.recorder_v3 import RunDatabase
     from tests.contracts.recorder_v3_support import ProviderEdgeLog
 
 MCP_LOG_NAME = "mcp.log"
@@ -414,6 +416,30 @@ def _daemon_write_lines(run_root: Path) -> list[str]:
     return [str(json.loads(line)) for line in log.read_text().splitlines() if line.strip()]
 
 
+@contextmanager
+def _group_run(
+    scratch: Path,
+    run_roots: list[Path],
+    startup: Mapping[str, Any] | None,
+    edge: ProviderEdgeLog | None,
+) -> Iterator[tuple[RunDatabase, RecorderDaemon]]:
+    """One start of a family group's daemon: a fresh run database and the next run root.
+
+    Every start, a retried one too, appends its root to ``run_roots`` before it prepares
+    anything, so no two starts share a root and every root's write audit is read afterwards.
+    """
+    from tests.contracts import recorder_v3, recorder_v3_isolation
+
+    run_root = scratch / f"group-{len(run_roots)}"
+    run_roots.append(run_root)
+    with recorder_v3.open_run_database() as run:
+        with recorder_v3_isolation.isolated_recorder_daemon(
+            run, run_root=run_root, startup=startup, edge=edge
+        ) as daemon:
+            assert daemon is not None
+            yield run, daemon
+
+
 def record_family(
     family: str,
     *,
@@ -436,6 +462,7 @@ def record_family(
     worktree places under it, is not counted.
     """
     from tests.contracts import pilot_policy, recorder_v3, recorder_v3_isolation
+    from tests.contracts.recorder_daemon_v3 import started_on_fresh_ports
 
     recorder_v3_isolation.require_provider_edge(edge, "a family recording")
     hooks = hooks or RecordHooks()
@@ -451,42 +478,38 @@ def record_family(
     recorded: list[RecordedCase] = []
     in_process: list[str] = []
     daemon_writes: list[str] = []
+    run_roots: list[Path] = []
     for index, (group, names) in enumerate(plan.groups.items()):
-        run_root = scratch / f"group-{index}"
         audit_log = scratch / f"group-{index}-in-process.log"
+        startup = group_startup(group, family, manifest)
+        start = partial(_group_run, scratch, run_roots, startup, edge)
         with recorder_v3_isolation.observed_writes(home, audit_log) as audit:
-            with recorder_v3.open_run_database() as run:
-                with recorder_v3_isolation.isolated_recorder_daemon(
-                    run,
-                    run_root=run_root,
-                    startup=group_startup(group, family, manifest),
-                    edge=edge,
-                ) as daemon:
-                    assert daemon is not None
-                    registry = SecretRegistry()
-                    _seed_registry(registry, daemon, run)
-                    check_started_inventory(group_startup(group, family, manifest), run)
-                    if hooks.on_started is not None:
-                        hooks.on_started(daemon, registry)
-                    for name in names:
-                        case = recorder_v3.record_template(
-                            run,
-                            daemon,
-                            templates[name],
-                            operator=daemon.operator_headers(),
-                            scratch=scratch,
-                            edge=edge,
-                            registry=registry,
-                            role_issuers=issuers,
-                            after_pass_observation=policy["after_pass_observation"],
-                            response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
-                        )
-                        entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
-                        recorded.append(entry)
-                        if hooks.on_case is not None:
-                            hooks.on_case(entry, daemon)
+            with started_on_fresh_ports(start) as (run, daemon):
+                registry = SecretRegistry()
+                _seed_registry(registry, daemon, run)
+                check_started_inventory(startup, run)
+                if hooks.on_started is not None:
+                    hooks.on_started(daemon, registry)
+                for name in names:
+                    case = recorder_v3.record_template(
+                        run,
+                        daemon,
+                        templates[name],
+                        operator=daemon.operator_headers(),
+                        scratch=scratch,
+                        edge=edge,
+                        registry=registry,
+                        role_issuers=issuers,
+                        after_pass_observation=policy["after_pass_observation"],
+                        response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
+                    )
+                    entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
+                    recorded.append(entry)
+                    if hooks.on_case is not None:
+                        hooks.on_case(entry, daemon)
             if audit is not None:
                 in_process.extend(audit.writes)
+    for run_root in run_roots:
         daemon_writes.extend(_daemon_write_lines(run_root))
     watched = home / ".gobby"
     by_order = {name: position for position, name in enumerate(templates)}
@@ -567,6 +590,7 @@ class GroupDaemon:
 
     ``run_case`` runs a committed case through the recorder's case sequence, which calls the
     one pipeline around its send, and returns the response and the recorded deltas it observed.
+    A missing provider edge is refused before the run database opens.
     """
 
     def __init__(
@@ -582,6 +606,7 @@ class GroupDaemon:
 
         from tests.contracts import recorder_v3, recorder_v3_isolation
 
+        recorder_v3_isolation.require_provider_edge(edge, "a replay group daemon")
         self._stack = ExitStack()
         self.startup = group_startup(group, family, manifest)
         self.scratch = run_root
@@ -670,6 +695,8 @@ class ReplayGroups:
         self.scratch = scratch
         self._daemons: dict[str, GroupDaemon] = {}
         self._edge: FakeEdge | None = None
+        # Advanced before every start, so a start that raises never hands its root to the next.
+        self._start_attempts = 0
 
     def _started_edge(self) -> FakeEdge:
         if self._edge is None:
@@ -679,6 +706,7 @@ class ReplayGroups:
     def daemon_for(self, case: Mapping[str, Any]) -> CaseDaemon:
         """The running daemon of the case's group, started on first use."""
         from tests.contracts import corpus_v3
+        from tests.contracts.recorder_daemon_v3 import first_start_on_fresh_ports
 
         family = str(case.get("family", ""))
         if family not in self.families:
@@ -687,8 +715,14 @@ class ReplayGroups:
         group = group_key(case, manifest)
         daemon = self._daemons.get(group)
         if daemon is None:
-            run_root = self.scratch / f"group-{len(self._daemons)}"
-            daemon = GroupDaemon(group, family, manifest, run_root, edge=self._started_edge())
+
+            def start() -> GroupDaemon:
+                run_root = self.scratch / f"group-{self._start_attempts}"
+                self._start_attempts += 1
+                return GroupDaemon(group, family, manifest, run_root, edge=self._started_edge())
+
+            # A start that loses a picked port is made again in the next run root.
+            daemon = first_start_on_fresh_ports(start)
             self._daemons[group] = daemon
         return daemon
 

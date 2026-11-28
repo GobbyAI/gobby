@@ -68,6 +68,10 @@ AUDIT_PATH_MARKER = ": ~/.gobby/"
 STARTUP_NOTICE_LOGGED = re.compile(r"Daemon notice (sent|failed|exceeded)|Skipping daemon notice")
 STARTUP_NOTICE_TIMEOUT_SECONDS = 60.0
 STARTUP_NOTICE_POLL_SECONDS = 0.1
+# The bound on the websocket readiness wait that follows the daemon's HTTP health. The probe
+# returns as soon as the socket answers, so a long bound costs nothing when the daemon is ready
+# and keeps a heavily loaded host from failing a start whose socket answers late.
+WEBSOCKET_READY_TIMEOUT_SECONDS = 60.0
 _PATH_END = re.compile(r"[\s:\"',\[\]]")
 
 
@@ -79,13 +83,15 @@ class ProviderEdgeMissingError(RuntimeError):
     """A recording or a recorder daemon was asked to start without a provider edge."""
 
 
-def require_provider_edge(edge: object, what: str) -> None:
+def require_provider_edge[Edge](edge: Edge | None, what: str) -> Edge:
     """Refuse ``what`` when it was given no provider edge; no default edge is made up.
 
-    A daemon without an edge would send its outbound HTTPS to the public internet.
+    A daemon without an edge would send its outbound HTTPS to the public internet. The given
+    edge is returned, so a caller holds it as present from here on.
     """
     if edge is None:
         raise ProviderEdgeMissingError(f"{what} needs a provider edge and none was given")
+    return edge
 
 
 class RoleProvenanceError(RuntimeError):
@@ -98,6 +104,10 @@ class RoleProvenanceError(RuntimeError):
 
 class NativeBuildError(RuntimeError):
     """The checkout's native members could not be built."""
+
+
+class PathBinReusedError(RuntimeError):
+    """The run's PATH directory already holds an entry this run did not link there."""
 
 
 def real_home() -> Path:
@@ -117,13 +127,28 @@ def launcher_backend_command(config_path: Path) -> list[str]:
 
 
 def _path_bin(run_root: Path) -> Path:
-    """The run's own PATH directory: links to git, printf and this interpreter as python3."""
+    """The run's own PATH directory: links to git, printf and this interpreter as python3.
+
+    An existing directory is reused only when every entry in it is one of these links; anything
+    else was left by another start, and the directory is refused rather than silently shared.
+    """
     directory = run_root / PATH_BIN_NAME
     directory.mkdir(parents=True, exist_ok=True)
     targets = {
         name: shutil.which(name, path=os.pathsep.join(SYSTEM_PATH_DIRS)) for name in PATH_TOOLS
     }
     targets["python3"] = sys.executable
+    foreign = sorted(
+        entry.name
+        for entry in directory.iterdir()
+        if not (
+            targets.get(entry.name)
+            and entry.is_symlink()
+            and os.readlink(entry) == targets[entry.name]
+        )
+    )
+    if foreign:
+        raise PathBinReusedError(f"{directory} already holds {', '.join(foreign)}")
     for name, target in targets.items():
         link = directory / name
         if target and not link.is_symlink():
@@ -406,7 +431,8 @@ def start_isolated_daemon(
     (log_file.parent / "startup-timings.jsonl").touch()
     child = dict(env)
     command = e2e.native_daemon_command(child, launcher_backend_command(config_path))
-    with log_file.open("w") as log_stream, error_log_file.open("w") as error_stream:
+    # The watchdog appends its report to the error log, so the daemon's stream appends too.
+    with log_file.open("w") as log_stream, error_log_file.open("a") as error_stream:
         process = subprocess.Popen(
             command,
             stdout=log_stream,
@@ -440,7 +466,7 @@ def start_isolated_daemon(
             env=child,
         )
         e2e.wait_for_daemon_health(http_port, log_file=log_file, process=process)
-        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=10.0)
+        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=WEBSOCKET_READY_TIMEOUT_SECONDS)
         if failure is not None:
             raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
         await_startup_notice(log_file, process=process)
