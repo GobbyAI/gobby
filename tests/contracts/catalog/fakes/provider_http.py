@@ -260,7 +260,11 @@ class LoopbackProvider:
             self._served.clear()
 
     def pending(self) -> list[int]:
-        """The arrival numbers of the held requests whose replies are not yet released."""
+        """The arrival numbers of the held requests whose replies are not yet released.
+
+        It counts every unreleased hold since the fake started, with no arrival baseline, so a
+        caller that needs only later holds compares against its own earlier reading.
+        """
         with self._lock:
             return sorted(self._held)
 

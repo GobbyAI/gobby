@@ -13,7 +13,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -183,15 +183,27 @@ def apply_masks(document: Any, pointers: Iterable[str]) -> Any:
     return masked
 
 
-def redact_secrets(value: Any) -> Any:
-    """Replace the value of every ``SECRET_KEYS`` object key, at any depth, with ``SECRET``."""
+def redact_secrets(value: Any, keep: Collection[str] = frozenset()) -> Any:
+    """Replace the value of every ``SECRET_KEYS`` object key, at any depth, with ``SECRET``.
+
+    ``keep`` holds the RFC 6901 pointers of places the secret registry already wrote as its
+    placeholder; each is left as it is.
+    """
+    return _redact_at(value, keep, "")
+
+
+def _redact_at(value: Any, keep: Collection[str], at: str) -> Any:
     if isinstance(value, dict):
-        return {
-            key: SECRET if key in SECRET_KEYS else redact_secrets(item)
-            for key, item in value.items()
-        }
+        redacted: dict[Any, Any] = {}
+        for key, item in value.items():
+            pointer = f"{at}/{str(key).replace('~', '~0').replace('/', '~1')}"
+            if pointer in keep:
+                redacted[key] = item
+            else:
+                redacted[key] = SECRET if key in SECRET_KEYS else _redact_at(item, keep, pointer)
+        return redacted
     if isinstance(value, list):
-        return [redact_secrets(item) for item in value]
+        return [_redact_at(item, keep, f"{at}/{index}") for index, item in enumerate(value)]
     return value
 
 
@@ -307,7 +319,14 @@ def _normalized(document: dict[str, Any], mask: Iterable[str]) -> dict[str, Any]
 
 
 def normalize_response(case: Mapping[str, Any], response: httpx.Response) -> dict[str, Any]:
-    """Build the case's normalized ``response``: allowlisted headers, redacted and masked body.
+    """Build the case's normalized ``response``: allowlisted headers, redacted and masked body."""
+    captured = {"response": collected_response(case, response)}
+    normalized: dict[str, Any] = _normalized(captured, case["mask"])["response"]
+    return normalized
+
+
+def collected_response(case: Mapping[str, Any], response: httpx.Response) -> dict[str, Any]:
+    """The answer's status, allowlisted headers and raw body, neither redacted nor masked.
 
     A case whose ``cors_headers`` is true also keeps every ``access-control-`` header, after the
     allowlisted ones and in name order. It is a fixed prefix, never a list a case names, so no
@@ -323,15 +342,7 @@ def normalize_response(case: Mapping[str, Any], response: httpx.Response) -> dic
         for name in sorted(names):
             if name.startswith(CORS_HEADER_PREFIX):
                 headers[name] = response.headers[name]
-    captured = {
-        "response": {
-            "status": response.status_code,
-            "headers": headers,
-            "body": _response_body(response),
-        }
-    }
-    normalized: dict[str, Any] = _normalized(captured, case["mask"])["response"]
-    return normalized
+    return {"status": response.status_code, "headers": headers, "body": _response_body(response)}
 
 
 def normalize_case(case: Mapping[str, Any]) -> dict[str, Any]:

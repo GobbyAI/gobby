@@ -1,0 +1,11 @@
+{
+  "family": "a1_publisher",
+  "cannot_record": [
+    {
+      "item": "An unknown stored config key refuses start",
+      "reason": "The daemon rejects an unknown stored key before it can serve a request. A cutover must check stored keys before promotion.",
+      "owner": "Config native tests in tests/storage/test_revisioned_config_store.py::test_unknown_residual_row_fails_closed"
+    }
+  ],
+  "admits": []
+}

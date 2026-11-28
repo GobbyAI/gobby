@@ -1,0 +1,87 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_principal_rotation_ok",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "ledger_key": "HTTP POST /api/runtime/handshake",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake",
+    "query": {},
+    "headers": {},
+    "body": {
+      "machine_id": "21000000-0000-4000-8000-000000000002",
+      "project_id": "f4d5c437-42b8-5ef7-a07b-6af2839bc60a"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-caller"
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/runtime/handshake",
+        "credential": "agent_run:seat",
+        "body": {
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "project_id": "f4d5c437-42b8-5ef7-a07b-6af2839bc60a"
+        }
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "gobby_agent_auth.principal_bindings",
+      "key": [
+        "managed_execution_id",
+        "credential_generation"
+      ],
+      "columns": [
+        "managed_execution_id",
+        "role_name",
+        "owner_kind",
+        "credential_generation"
+      ],
+      "normalizers": {
+        "managed_execution_id": "uuid_ordinal",
+        "role_name": "alias"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "files_home_write",
+      "match": {
+        "root": "runtime",
+        "glob": "managed-executions/*/*"
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/grant/capabilities/postgres/valid_until",
+    "/response/body/grant/issued_at",
+    "/response/body/grant/expires_at"
+  ],
+  "daemon": "own",
+  "normalizers": {
+    "/response/body/grant/principal/execution_id": "uuid_ordinal",
+    "/response/body/grant/principal/session_id": "uuid_ordinal",
+    "/response/body/grant/capabilities/postgres/role_name": "alias",
+    "/response/body/grant/capabilities/postgres/dsn": {
+      "name": "pattern",
+      "pattern": "gobby_(?:agent|mnt|ix)_[0-9a-f_]+|gobby_harness_[0-9]+_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+      "sample": "gobby_harness_0_0"
+    }
+  }
+}
