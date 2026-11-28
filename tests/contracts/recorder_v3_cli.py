@@ -40,7 +40,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlsplit
 
 import yaml
@@ -95,6 +95,21 @@ SANDBOX_MACHINE_ID = "5a4db0c5-0000-4000-8000-00000000c11a"
 
 class CliSandboxError(RecorderError):
     """A CLI sandbox would reach the operator's daemon, database or real home."""
+
+
+class CliProviderEdgeError(CliSandboxError):
+    """A cli case's child reached a provider host that no script of the run's edge answers."""
+
+
+class CliProviderEdge(Protocol):
+    """The run's provider edge as the CLI child meets it: its proxy, its test authority and log."""
+
+    @property
+    def address(self) -> tuple[str, int]: ...
+
+    def ca_path(self) -> Path: ...
+
+    def hits(self) -> list[dict[str, Any]]: ...
 
 
 @dataclass(frozen=True)
@@ -401,12 +416,12 @@ def venv_base_prefix(venv: Path) -> str:
     return prefix
 
 
-def cli_env(sandbox: CliSandbox) -> dict[str, str]:
+def cli_env(sandbox: CliSandbox, *, edge: CliProviderEdge | None = None) -> dict[str, str]:
     """The CLI child's whole environment, built from nothing for ``sandbox``.
 
     PATH leads with the sandbox's stub directory, then the checkout's venv, then the isolation
     module's system directories. The database URL and the credential reach the child only
-    through the home's bootstrap.yaml.
+    through the home's bootstrap.yaml. ``edge`` is the run's provider edge (not yet routed).
     """
     path = [str(stub_dir(sandbox)), str(CLI_ENTRY_POINT.parent), *SYSTEM_PATH_DIRS]
     return {
@@ -484,6 +499,7 @@ def send_cli_case(
     daemon: RecorderDaemon,
     scratch: Path,
     cli_files: Sequence[CliFilesCapture] = (),
+    edge: CliProviderEdge | None = None,
 ) -> dict[str, Any]:
     """Run one cli case in its family's sealed home, bound to ``daemon`` and ``run``.
 
@@ -498,6 +514,7 @@ def send_cli_case(
     ``cli_files`` capture is armed once the sandbox and the cwd are open, before the child starts,
     and so is each open external argv capture view of the sandbox, with the same run text the
     response is aliased with. A timeout notice names the case's raw argv, never the expanded one.
+    ``edge`` is the run's provider edge (not yet routed).
     """
     from tests.contracts.recorder_v3_cli_fixtures import (
         archive_path,

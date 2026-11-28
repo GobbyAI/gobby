@@ -718,12 +718,14 @@ def _send(
     context: Any = None,
     run: RunDatabase | None = None,
     cli_files: Sequence[Any] = (),
+    edge: ProviderEdgeLog | None = None,
 ) -> Any:
     """Send one case of the given kind and return its raw response, redacted by kind.
 
     With a recipe ``context`` the case's declared credential sends its recipe's headers. A cli
     case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``,
-    and arms its ``cli_files`` captures just before its child starts.
+    and arms its ``cli_files`` captures just before its child starts. ``edge`` is the run's
+    provider edge (not yet passed to a cli case).
     Each base64url-JSON and large-body placeholder is expanded here, just before the request
     leaves.
     """

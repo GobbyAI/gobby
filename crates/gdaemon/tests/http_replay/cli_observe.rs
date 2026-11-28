@@ -49,8 +49,8 @@ mod cwd;
 mod cwd_tests;
 
 use super::cli_sandbox::{
-    CliRun, captured_argv, host_roots, install_gdaemon, invocation_timeout, run_with_timeout,
-    stub_path, write_machine_id,
+    CliEdge, CliRun, captured_argv, edge_env, host_roots, install_gdaemon, invocation_timeout,
+    run_with_timeout, stub_path, write_machine_id,
 };
 use super::cli_send_policy::{
     POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
@@ -149,6 +149,18 @@ fn missing_entry_point(binary: &Path, cwd: &Path) -> Option<PathBuf> {
     let interpreter = String::from_utf8_lossy(line);
     let interpreter = Path::new(interpreter.split_whitespace().next()?);
     (!cwd.join(interpreter).exists()).then(|| interpreter.to_path_buf())
+}
+
+/// Run the case as [`run_sealed`] does, with its child's provider calls routed through `edge`:
+/// not yet routed.
+pub(super) fn run_sealed_through(
+    case: &Case,
+    binary: &Path,
+    url: &str,
+    edge: &CliEdge,
+) -> Result<CliRun, DriverError> {
+    let _ = edge_env(edge);
+    run_sealed(case, binary, url)
 }
 
 /// Run the case's argv in a sealed home bound to the daemon at `url`: its exit, stdout and

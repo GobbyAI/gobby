@@ -36,9 +36,16 @@ use serde_json::{Value, json};
 
 use super::{DriverError, shape};
 
+#[path = "cli_sandbox/edge.rs"]
+mod edge;
+#[cfg(test)]
+#[path = "cli_sandbox/edge_tests.rs"]
+mod edge_tests;
 #[cfg(test)]
 #[path = "cli_sandbox/tests.rs"]
 mod tests;
+
+pub(super) use edge::{CliEdge, edge_env};
 
 /// The timeout of a case whose invocation gives none, as Python's `CLI_TIMEOUT_SECONDS`.
 pub(super) const CLI_TIMEOUT_SECONDS: f64 = 120.0;
