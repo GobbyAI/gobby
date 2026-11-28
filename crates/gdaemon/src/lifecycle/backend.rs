@@ -534,7 +534,7 @@ impl BackendSupervisor {
                             && seen.elapsed() >= self.config.exit_grace
                         {
                             let drain = backend.drain(self.config.drain_timeout);
-                            break (pulse.through(None, drain).await?, true);
+                            break (pulse.through(None, drain).await?.status, true);
                         }
                     }
                     // A Retire for the attached generation replaces its worker as a crash; a
@@ -639,10 +639,20 @@ impl BackendSupervisor {
         // note_child_exited closes it.
         // The worker gets no frame once its stop begins; its link stays open through the grace.
         self.stop_generation_frames();
+        let pid = backend.child.id();
         // The lease keeps its heartbeat through the drain, as through the pre-release end.
-        pulse
+        let drained = pulse
             .through(None, backend.drain(self.config.drain_timeout))
             .await?;
+        tracing::info!(
+            target: "gobby.lifecycle",
+            pid = ?pid,
+            generation = ?backend.worker_generation(),
+            code = ?drained.status.code(),
+            signal = ?std::os::unix::process::ExitStatusExt::signal(&drained.status),
+            killed = drained.killed,
+            "stop drain: worker drained"
+        );
         self.reset_admission();
         self.worker_reaped();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();

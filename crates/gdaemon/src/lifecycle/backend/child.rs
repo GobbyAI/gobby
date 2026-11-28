@@ -38,6 +38,14 @@ pub(super) struct BackendChild {
     pub(super) last_line: watch::Receiver<String>,
     /// The parent's attachment to the worker this child serves, or None when it serves none.
     pub(super) worker: Option<WorkerAttachment>,
+    /// The generation of that worker's session, kept after the attachment moves to its exchange.
+    generation: Option<u64>,
+}
+
+/// How a drained child ended: its status, and whether the drain killed it at the grace's end.
+pub(super) struct Drained {
+    pub(super) status: ExitStatus,
+    pub(super) killed: bool,
 }
 
 impl BackendChild {
@@ -182,16 +190,14 @@ impl BackendChild {
             _write_token: write_token,
             stderr,
             last_line,
+            generation: worker.as_ref().map(|worker| worker.session.generation()),
             worker,
         })
     }
 
     /// The generation of the worker session this child serves, or None when it serves none.
-    #[cfg(test)]
     pub(super) fn worker_generation(&self) -> Option<u64> {
-        self.worker
-            .as_ref()
-            .map(|worker| worker.session.generation())
+        self.generation
     }
 
     pub(super) async fn finish_stderr(&mut self) {
@@ -207,12 +213,15 @@ impl BackendChild {
         }
     }
 
-    pub(super) async fn drain(&mut self, deadline: Duration) -> Result<ExitStatus> {
+    pub(super) async fn drain(&mut self, deadline: Duration) -> Result<Drained> {
         if !self.signal_owned_group(libc::SIGTERM)? {
             self.group = None;
             let status = self.child.wait().await?;
             self.finish_stderr().await;
-            return Ok(status);
+            return Ok(Drained {
+                status,
+                killed: false,
+            });
         }
         // The drain returns when the leader exits inside the grace, so its caller sees the exit
         // then. Any descendant it left is killed at once, as the wait loop kills a group whose
@@ -223,12 +232,13 @@ impl BackendChild {
             () = sleep_until(Instant::now() + deadline) => None,
         };
         self.kill_group()?;
+        let killed = exited.is_none();
         let status = match exited {
             Some(status) => status,
             None => timeout(Duration::from_secs(5), self.child.wait()).await??,
         };
         self.finish_stderr().await;
-        Ok(status)
+        Ok(Drained { status, killed })
     }
 
     pub(super) fn signal_owned_group(&mut self, signal: i32) -> io::Result<bool> {
