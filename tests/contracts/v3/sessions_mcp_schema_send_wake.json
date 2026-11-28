@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+    "head:39cd583e9393817f61b4d81d29c31364f044af8c"
   ],
   "ledger_key": "MCP HTTP gobby:get_tool_schema",
   "invocation": {
@@ -25,7 +25,7 @@
     "result": {
       "content": [
         {
-          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"send_wake\",\n    \"description\": \"Wake a session whose agent is stuck at its prompt by typing one fixed line into its terminal: `continue: check your queued Gobby messages and proceed`, then Enter. Takes only session_id; no text can be supplied. The target must admit the caller under its message_sender_capabilities, the same admission gobby-agents:send_message applies, and it passes the same terminal checks as send_keys. Use gobby-agents:send_message for any other message.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"session_id\"\n      ]\n    }\n  }\n}",
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"send_wake\",\n    \"description\": \"Wake a session whose agent is stuck at its prompt by typing one fixed line into its terminal: `continue: check your queued Gobby messages and proceed`, then Enter. Takes only session_id; no text can be supplied. The target must admit the caller under its message_sender_capabilities, the same admission gobby-agents:send_message applies, and its terminal must show an idle agent composer. Use gobby-agents:send_message for any other message.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"session_id\"\n      ]\n    }\n  }\n}",
           "type": "text"
         }
       ],
@@ -34,7 +34,7 @@
         "success": true,
         "tool": {
           "name": "send_wake",
-          "description": "Wake a session whose agent is stuck at its prompt by typing one fixed line into its terminal: `continue: check your queued Gobby messages and proceed`, then Enter. Takes only session_id; no text can be supplied. The target must admit the caller under its message_sender_capabilities, the same admission gobby-agents:send_message applies, and it passes the same terminal checks as send_keys. Use gobby-agents:send_message for any other message.",
+          "description": "Wake a session whose agent is stuck at its prompt by typing one fixed line into its terminal: `continue: check your queued Gobby messages and proceed`, then Enter. Takes only session_id; no text can be supplied. The target must admit the caller under its message_sender_capabilities, the same admission gobby-agents:send_message applies, and its terminal must show an idle agent composer. Use gobby-agents:send_message for any other message.",
           "inputSchema": {
             "type": "object",
             "properties": {

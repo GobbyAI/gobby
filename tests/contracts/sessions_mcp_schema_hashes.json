@@ -81,7 +81,7 @@
   },
   {
     "tool": "gobby-sessions:send_wake",
-    "sha256": "fbc904835338c992f165452eeff6e6abda1241d1c03f342d6ad953bec2afe079"
+    "sha256": "e3c20d6dfd9f766d59d5542832541e7589fea090b367f00fbca372414df437b3"
   },
   {
     "tool": "gobby-sessions:session_stats",
