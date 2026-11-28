@@ -12,6 +12,7 @@
       "init"
     ],
     "stdin": null,
+    "cwd": "project",
     "sandbox": "live"
   },
   "mask": []

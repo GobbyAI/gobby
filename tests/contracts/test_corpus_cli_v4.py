@@ -161,7 +161,9 @@ def test_v4_writers_pin_recorded_changes(
         row
         for row in sorted(FILE_WRITERS)
         if not any(
-            entry["channel"] == "cli_files_write" and entry.get("recorded")
+            case["response"]["exit"] == 0
+            and entry["channel"] == "cli_files_write"
+            and entry.get("recorded")
             for case in cases_by_row.get(f"{PREFIX}{row}", [])
             for entry in case.get("side_effects", [])
         )
@@ -178,6 +180,7 @@ def test_v4_invalidate_and_dream_apply_pin_memory_effects(
     cases = {case["name"]: case for case in v4_cases}
     invalidate_name = "cli_v4_memory_invalidate_tracked_rebuild"
     dream_name = "cli_v4_memory_dream_apply"
+    seeded_memory_id = "b4440000-0000-4000-8000-000000000001"
     assert {invalidate_name, dream_name} <= cases.keys(), "Missing V4 memory writer goldens"
 
     invalidate = cases[invalidate_name]
@@ -185,7 +188,9 @@ def test_v4_invalidate_and_dream_apply_pin_memory_effects(
     assert invalidate["response"]["exit"] == 0
     assert any(
         table == "memory_crossrefs"
-        for table, _ in pilot_family.recorded_rows(invalidate, "removed")
+        and row["source_id"] == seeded_memory_id
+        and row["target_id"] == "b4440000-0000-4000-8000-000000000002"
+        for table, row in pilot_family.recorded_rows(invalidate, "removed")
     ), "Expected memory invalidate to remove the seeded cross-reference"
 
     dream = cases[dream_name]
@@ -196,7 +201,10 @@ def test_v4_invalidate_and_dream_apply_pin_memory_effects(
         for table, row in pilot_family.recorded_rows(dream, "added")
     ), "Expected a completed applying dream run"
     assert any(
-        table == "memory_dream_snapshots" and row["action"] == "keep" and row["applied"] is True
+        table == "memory_dream_snapshots"
+        and row["memory_id"] == seeded_memory_id
+        and row["action"] == "keep"
+        and row["applied"] is True
         for table, row in pilot_family.recorded_rows(dream, "added")
     ), "Expected an applied keep action for the seeded memory"
 
