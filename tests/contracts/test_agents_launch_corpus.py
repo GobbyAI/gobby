@@ -18,6 +18,7 @@ here can start or signal a real process whatever state the guard is in.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -555,6 +556,16 @@ def test_loopback_endpoint_spawn_is_recorded_as_one_frame_and_a_local_run() -> N
     )
     runs = expect.get("rows", {}).get("agent_runs", [])
     assert any(row.get("is_local") is True for row in runs), "the run is marked local"
+
+
+def test_the_agent_cargo_target_is_recorded_without_the_recording_checkout() -> None:
+    text = "".join(path.read_text() for path in sorted((CORPUS_DIR / "cases").glob("*.json")))
+    targets = re.findall(r"cargo-target-v2/@project@/([^\"\\]+)", text)
+
+    assert targets, "the corpus records an agent cargo target"
+    assert set(targets) == {"<checkout>-agent"}, (
+        "the checkout folder name and path hash are written as a placeholder"
+    )
 
 
 def test_every_definition_name_in_the_cases_is_synthetic() -> None:
