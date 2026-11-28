@@ -15,6 +15,10 @@
     ],
     "comms_channels": [
       {
+        "method": "POST",
+        "route": "/api/comms/channels"
+      },
+      {
         "method": "PUT",
         "route": "/api/comms/channels/{channel_id}"
       }
@@ -38,6 +42,18 @@
       "secret": "corpus_slack_signing_secret"
     }
   },
+  "issued_tokens": {
+    "comms_ext_teams_webhook": {
+      "route": "POST /api/comms/webhooks/{channel_name}",
+      "header": "Authorization",
+      "value": "Bearer {token}",
+      "key_set": "https://login.botframework.com/v1/.well-known/keys",
+      "kid": "corpus-teams-run-key",
+      "claims": {"aud": "corpus-teams-app-id", "iss": "https://api.botframework.com"},
+      "body_claims": {"serviceUrl": "/serviceUrl"},
+      "lifetime_seconds": 300
+    }
+  },
   "pipelines": ["synthetic-compose-report"],
   "daemon_side": [
     {
@@ -58,6 +74,7 @@
       {"server": "gobby-communications", "tool": "send_attachment"},
       {"server": "gobby-communications", "tool": "send_operator_attachment"},
       {"server": "gobby-communications", "tool": "send_operator_message"},
+      {"server": "gobby-communications", "tool": "send_proactive_message"},
       {"server": "gobby-communications", "tool": "set_channel_project"}
     ]
   }

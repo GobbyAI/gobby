@@ -195,10 +195,22 @@ keeps the Telegram channel in webhook mode, so it never polls. Record it with
   any minute. The report path (the run's checkout and a random file suffix), the step input's
   checkout path and the report digest (its text holds the clock and the host load) are masked.
   No request reaches the Telegram edge.
+- `comms_ext_mcp_send_proactive_message_ok` records the `send_proactive_message` success. Teams
+  keeps a conversation reference only after a verified inbound, so the case seeds a Teams channel
+  (`POST /api/comms/channels`, app id `corpus-teams-app-id`) and then a Teams inbound whose
+  credential is `issued:comms_ext_teams_webhook`. `family_policy/comms_ext.json` declares that
+  issued token on the webhook route: the run mints an RSA key pair, the run's provider edge
+  serves its public half at `https://login.botframework.com/v1/.well-known/keys` in place of the
+  static key set in `../comms/edge/teams.json`, and the recorder issues the RS256 bearer (audience
+  the channel's app id, the Bot Framework issuer, and the body's `serviceUrl`) just before the
+  seed leaves. The key and the token stay in memory; the case holds only the credential name. The
+  inbound's `serviceUrl` is `https://api.botframework.com/corpus/`, a Teams edge host, so the
+  OAuth token request, the key-set fetch and the activities POST all reach the loopback edge; the
+  case records the activities POST. The Rust self-replay sends no seed, so it reads the
+  credential name only, as a known credential kind.
 - Owed to a later commit, with no case and no cannot-record row: the Discord interaction ping (an
-  Ed25519-signed request), the decision-answer claim and block (a decision click carries a
-  callback token the daemon mints) and the `send_proactive_message` success (it needs a signed
-  Teams inbound).
+  Ed25519-signed request) and the decision-answer claim and block (a decision click carries a
+  callback token the daemon mints).
 - The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
   `../comms/retention_vectors.json`, not as cases.
 
