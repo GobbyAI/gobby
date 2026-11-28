@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_effective_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP GET /api/config/effective",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/effective",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "body": {
+      "revision": 1,
+      "config": {
+        "ai.embeddings.dim": "1024",
+        "ai.embeddings.model": "qwen3-embedding:0.6b-q8_0",
+        "ai.embeddings.routing": "daemon",
+        "databases.falkordb.host": "127.0.0.1",
+        "databases.falkordb.port": "16379",
+        "indexing.respect_gitignore": "true"
+      }
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

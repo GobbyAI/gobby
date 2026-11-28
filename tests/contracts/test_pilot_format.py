@@ -230,6 +230,20 @@ def test_target_key_and_backend_twin_and_coverage_label(tmp_path: Path) -> None:
     assert pilot_scan.covered_ledger_keys([twin, backend]) == {"HTTP GET /api/auth/status"}
 
 
+def test_ledger_path_converter_matches_nested_request_path(tmp_path: Path) -> None:
+    nested = _case("synthetic_nested_path", ledger_key="HTTP GET /api/probe/{name:path}")
+    nested["request"]["path"] = "/api/probe/alpha/beta"
+    _loads(tmp_path / "nested", [nested], "a path converter with two segments")
+
+    single = {**nested, "ledger_key": "HTTP GET /api/probe/{name}"}
+    refused = _load(tmp_path / "single", [single])
+    assert isinstance(refused, str) and "ledger_key route" in refused
+
+    empty = {**nested, "request": {**nested["request"], "path": "/api/probe/"}}
+    refused = _load(tmp_path / "empty", [empty])
+    assert isinstance(refused, str) and "ledger_key route" in refused
+
+
 def test_simulated_peer_backend_case_loads_without_a_twin(tmp_path: Path) -> None:
     forwarded = {"X-Forwarded-For": "203.0.113.9"}
     request = {"method": "GET", "path": "/api/auth/status", "query": {}, "headers": forwarded}
@@ -362,6 +376,9 @@ TEAM_SEED = {
 
 
 def test_team_seed_records_a_treeless_single_task_binding(tmp_path: Path) -> None:
+    from gobby.agents.team_admission_records import admission_step, recorded_team
+    from gobby.storage.pipelines import LocalPipelineExecutionManager
+
     case = {"name": "pilot_probe_team", "seed": [{"project": {}}, TEAM_SEED]}
     with _migrated(tmp_path) as (database, token):
         recorder_v3_startup.apply_pilot_startup(
@@ -379,7 +396,11 @@ def test_team_seed_records_a_treeless_single_task_binding(tmp_path: Path) -> Non
                 "SELECT id FROM pipeline_executions WHERE pipeline_name = %s",
                 (TEAM_FLOW["name"],),
             ).fetchall()
-        binding = team_binding(database, str(rows[0]["id"])) if len(rows) == 1 else None
+        assert len(rows) == 1
+        execution_id = str(rows[0]["id"])
+        binding = team_binding(database, execution_id)
+        executions = LocalPipelineExecutionManager(database, None)
+        team_record = recorded_team(admission_step(executions, execution_id)) or {}
     assert set(seeded.principals) == {"builder"}, "the team seed does not seat its one seat"
     assert binding is not None, "the team seed leaves no readable admission binding"
     recorded = {
@@ -390,6 +411,7 @@ def test_team_seed_records_a_treeless_single_task_binding(tmp_path: Path) -> Non
     }
     expected = {"branch": "main", "base_branch": "main", "mode": "single", "worktree_id": None}
     assert recorded == expected, f"the team seed's binding records {recorded}"
+    assert team_record.get("checkout_mode") == "none"
 
 
 def test_family_startup_sends_landed_and_pilot_keys_to_their_appliers(tmp_path: Path) -> None:
@@ -504,6 +526,22 @@ def test_group_startup_adds_its_definitions_to_the_family_startup() -> None:
     )
     assert definitions.get("agents") == [{"name": "default"}], "the family agents are dropped"
     assert pilot_replay.group_startup(FAMILY, FAMILY, manifest) == family
+
+
+OWN_SQL_CASE = "pilot_probe_own_sql"
+
+
+def test_own_daemon_startup_adds_the_entry_named_after_its_case() -> None:
+    family = {"definitions": {"rules": [{"name": "synthetic-a"}]}, "break_glass": True}
+    added = {"sql": ["make_marker.sql", "fill_marker.sql"]}
+    manifest = {"startup": {FAMILY: family}, "groups": {FAMILY: {OWN_SQL_CASE: added}}}
+    group = pilot_replay.group_key(_case(OWN_SQL_CASE, daemon="own"), manifest)
+    merged = dict(pilot_replay.group_startup(group, FAMILY, manifest) or {})
+    assert merged.get("sql") == added["sql"], (
+        f"an own-daemon case's daemon does not apply the sql named after the case: {merged}"
+    )
+    assert merged.get("definitions") == family["definitions"], "the family definitions are dropped"
+    assert merged.get("break_glass") is True, "the family break_glass key is dropped"
 
 
 FIXTURE_SERVER = {
@@ -626,6 +664,28 @@ def test_group_addition_sql_applies_with_the_family_mcp_servers_and_definitions(
     assert markers == ["applied"], f"the group's startup sql left the markers {markers}"
     assert problems == [], f"the family MCP server row under the group is wrong: {problems}"
     assert rules == ["synthetic-probe-rule"], f"the group startup rules are {rules}"
+
+
+def test_own_daemon_case_sql_applies_with_the_family_mcp_servers_and_definitions(
+    tmp_path: Path,
+) -> None:
+    family = {
+        "mcp_servers": [dict(FIXTURE_SERVER)],
+        "definitions": {"rules": PROBE_DEFINITIONS["rules"]},
+    }
+    added = {"sql": ["make_marker.sql", "fill_marker.sql"]}
+    manifest = {"startup": {FAMILY: family}, "groups": {FAMILY: {OWN_SQL_CASE: added}}}
+    group = pilot_replay.group_key(_case(OWN_SQL_CASE, daemon="own"), manifest)
+    merged = dict(pilot_replay.group_startup(group, FAMILY, manifest) or {})
+    with _migrated(tmp_path) as (database, _token):
+        refusal = _apply_family_startup(merged, tmp_path, database)
+        markers = _startup_markers(database)
+        problems = _stored_fixture_server_problems(database)
+        rules = recorder_v3_startup.definition_inventory(database).get("rules")
+    assert refusal is None, f"an own-daemon startup with the case's sql is refused: {refusal}"
+    assert markers == ["applied"], f"the own-daemon case's startup sql left the markers {markers}"
+    assert problems == [], f"the family MCP server row under the own daemon is wrong: {problems}"
+    assert rules == ["synthetic-probe-rule"], f"the own-daemon startup rules are {rules}"
 
 
 def test_seed_accepts_201() -> None:

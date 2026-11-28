@@ -3,6 +3,7 @@
 The family modules are written by the recorder's ``--pins``; ``ALL`` is the manifest's case list.
 """
 
+from tests.contracts.v3_pins.a1 import A1 as A1
 from tests.contracts.v3_pins.callers import CALLERS as CALLERS
 from tests.contracts.v3_pins.catalog_skills import CATALOG_SKILLS as CATALOG_SKILLS
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
@@ -21,4 +22,5 @@ ALL: tuple[str, ...] = (
     *GATEWAY,
     *CALLERS,
     *CATALOG_SKILLS,
+    *A1,
 )

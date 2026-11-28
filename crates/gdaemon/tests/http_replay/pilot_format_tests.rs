@@ -1023,6 +1023,20 @@ fn a_catalog_case_may_seed_files_and_symlinks_with_mtimes() {
 }
 
 #[test]
+fn a_catalog_case_may_wait_for_held_seed_requests() {
+    let seeds = json!([
+        {"wait_held": {"fake": "synthetic-model", "count": 2, "timeout_seconds": 5}}
+    ]);
+    let refusal = parse_case(&seeded_case("catalog_probe_wait_held", seeds))
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        refusal.is_none(),
+        "the loader refused the held wait: {refusal:?}"
+    );
+}
+
+#[test]
 fn a_catalog_git_step_may_stage_remove_push_to_an_origin_and_install_hooks() {
     // The git step's further keys (Python `corpus_v3.GIT_STEP_KEYS`).
     let seeds = json!([

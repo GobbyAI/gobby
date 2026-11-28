@@ -1,0 +1,188 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_principal_rotation_ok",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "daemon": "own",
+  "tags": [
+    "head:9f3a34471dd9ee4d4b2d3ff2bbe26fd7c571479d"
+  ],
+  "ledger_key": "HTTP POST /api/runtime/handshake",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake",
+    "query": {},
+    "headers": {},
+    "body": {
+      "machine_id": "21000000-0000-4000-8000-000000000002",
+      "project_id": "f4d5c437-42b8-5ef7-a07b-6af2839bc60a"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-caller"
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/runtime/handshake",
+        "credential": "agent_run:seat",
+        "body": {
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "project_id": "f4d5c437-42b8-5ef7-a07b-6af2839bc60a"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "body": {
+      "grant": {
+        "version": 2,
+        "api_contract": 1,
+        "config_revision": 1,
+        "deployment": {
+          "token": "@redacted:deployment_token@",
+          "fencing_epoch": 1
+        },
+        "schema_identity": {
+          "runner_protocol": 1,
+          "baseline_version": 420,
+          "baseline_checksum": "e5b08e67d3f5df97cfac96b9b12aac1f4f936a9465220f27b95d6e067e207e3a",
+          "latest_version": 503,
+          "latest_checksum": "f35a846e2726027cbc55aef908a5269ceee49d6feab12a12eb09884799728bd3",
+          "assets_root_hash": "bc0e3f4573e862926ad80660bd5507f7a524f1f397d601a7245ec9db0cced7a8"
+        },
+        "principal": {
+          "kind": "agent_run",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "project_id": "f4d5c437-42b8-5ef7-a07b-6af2839bc60a",
+          "execution_id": "@uuid:1@",
+          "session_id": "@uuid:2@",
+          "code_overlay_project_id": null
+        },
+        "capabilities": {
+          "postgres": {
+            "mode": "direct",
+            "dsn": "user=@pattern@ password=@redacted:grant_capabilities_postgres_dsn_password@ dbname=@pattern@ host=127.0.0.1 port=60892 options=-ctimezone=UTC application_name=gobby-agent-@pattern@",
+            "role_name": "@alias:1@",
+            "credential_generation": 2,
+            "valid_until": "@mask@"
+          },
+          "falkordb": {
+            "mode": "direct",
+            "host": "127.0.0.1",
+            "port": 16379,
+            "password": ""
+          },
+          "qdrant": {
+            "mode": "unavailable"
+          },
+          "embed": {
+            "mode": "daemon"
+          },
+          "text_generate": {
+            "mode": "daemon"
+          },
+          "tool_chat": {
+            "mode": "daemon"
+          },
+          "vision_extract": {
+            "mode": "unavailable"
+          },
+          "audio_transcribe": {
+            "mode": "unavailable"
+          },
+          "broker_operations": [
+            {
+              "name": "embed",
+              "method": "POST",
+              "path": "/api/embeddings"
+            }
+          ]
+        },
+        "issued_at": "@mask@",
+        "expires_at": "@mask@",
+        "payload_checksum": "@redacted:grant_payload_checksum@",
+        "signature": "@redacted:grant_signature@"
+      },
+      "deployment_token": "@redacted:deployment_token@",
+      "fencing_epoch": 1
+    }
+  },
+  "db_delta": [
+    {
+      "table": "gobby_agent_auth.principal_bindings",
+      "key": [
+        "managed_execution_id",
+        "credential_generation"
+      ],
+      "columns": [
+        "managed_execution_id",
+        "role_name",
+        "owner_kind",
+        "credential_generation"
+      ],
+      "normalizers": {
+        "managed_execution_id": "uuid_ordinal",
+        "role_name": "alias"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "managed_execution_id": "@uuid:1@",
+            "role_name": "@alias:1@",
+            "owner_kind": "agent_run",
+            "credential_generation": 2
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "files_home_write",
+      "match": {
+        "root": "runtime",
+        "glob": "managed-executions/*/*"
+      },
+      "recorded": [
+        {
+          "path": "managed-executions/@uuid:1@/bootstrap.json",
+          "present": true
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/grant/principal/execution_id": "uuid_ordinal",
+    "/response/body/grant/principal/session_id": "uuid_ordinal",
+    "/response/body/grant/capabilities/postgres/role_name": "alias",
+    "/response/body/grant/capabilities/postgres/dsn": {
+      "name": "pattern",
+      "pattern": "gobby_(?:agent|mnt|ix)_[0-9a-f_]+|gobby_harness_[0-9]+_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+      "sample": "gobby_harness_0_0"
+    }
+  },
+  "mask": [
+    "/response/body/grant/capabilities/postgres/valid_until",
+    "/response/body/grant/issued_at",
+    "/response/body/grant/expires_at"
+  ]
+}

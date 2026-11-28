@@ -107,3 +107,15 @@ def test_nodefault_pins_write_the_shared_closure_module(tmp_path: Path) -> None:
     assert _pinned(written) == ("CLOSURE", CLOSURE_FILES), (
         "the shared closure module differs when written from the closure_nodefault family"
     )
+
+
+def test_pin_text_wraps_long_case_names_without_changing_the_tuple(tmp_path: Path) -> None:
+    boundary = "a" * 88 + ".json"
+    long_name = "synthetic_" + "b" * 190 + ".json"
+    text = recorder_v3_pins.pin_text("synthetic", [boundary, long_name])
+    module = tmp_path / "synthetic.py"
+    module.write_text(text)
+
+    assert _pinned(module) == ("SYNTHETIC", (boundary, long_name))
+    assert f'    "{boundary}",' in text.splitlines()
+    assert all(len(line) <= 100 for line in text.splitlines())
