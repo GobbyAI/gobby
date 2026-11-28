@@ -7,8 +7,10 @@ of the case, whose HEAD is the file's pinned ``head``) or ``archive`` (a fresh d
 the CLI home holding one synthetic pack archive, the variant the invocation's ``archive`` key
 names, whose bytes have the variant's pinned ``sha256``). A ``plan`` cwd is a fresh directory
 under the CLI home holding the fixture's ``files`` (a ``.gobby/project.json`` naming a fixed
-synthetic project) and the plan file of the variant the invocation's ``plan`` key names. The
-Rust replay's sealed CLI observer reads the same file.
+synthetic project) and the plan file of the variant the invocation's ``plan`` key names.
+``checkout`` is the case's seeded project directory inside the recorder's run root. The
+Rust replay's sealed CLI observer reads the same registry and stages the checkout's file seeds
+inside its own run root.
 
 The archive is a gzip file holding one stored (uncompressed) deflate block, with a zero mtime,
 no file name and the unknown-OS byte, around a USTAR tar stream as Python's tarfile writes it:
@@ -290,7 +292,12 @@ def build_plan_fixture(directory: Path, variant: str) -> Path:
 
 
 def open_case_cwd(
-    sandbox: CliSandbox, case: Mapping[str, Any], *, project_dir: Path | None
+    sandbox: CliSandbox,
+    case: Mapping[str, Any],
+    *,
+    project_dir: Path | None,
+    seeded_checkout: Path | None = None,
+    run_root: Path | None = None,
 ) -> Path:
     """The cwd ``case`` runs in: its ``invocation.cwd`` fixture, opened fresh for this run."""
     name = str(case.get("name", "<unnamed>"))
@@ -303,6 +310,16 @@ def open_case_cwd(
                 f"cli case {name!r} names the project cwd fixture, but no family project is open"
             )
         return project_dir.resolve()
+    if fixture == "checkout":
+        if seeded_checkout is None or run_root is None:
+            raise CliSandboxError(
+                f"cli case {name!r} names the checkout cwd fixture, but has no seeded checkout"
+            )
+        root = run_root.resolve()
+        checkout = seeded_checkout.resolve()
+        if checkout == root or not checkout.is_relative_to(root) or not checkout.is_dir():
+            raise CliSandboxError(f"cli case {name!r} has no seeded checkout inside its run root")
+        return checkout
     if fixture == "git":
         if _CASE_DIR_NAME.fullmatch(name) is None:
             raise CliSandboxError(f"cli case {name!r} is not a git fixture directory name")

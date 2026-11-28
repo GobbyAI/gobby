@@ -651,6 +651,7 @@ def _run_case(
                     run=run,
                     cli_files=cli_files,
                     edge=edge,
+                    seeded_checkout=checkout,
                 )
 
             sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)
@@ -720,6 +721,7 @@ def _send(
     run: RunDatabase | None = None,
     cli_files: Sequence[Any] = (),
     edge: ProviderEdgeLog | None = None,
+    seeded_checkout: Path | None = None,
 ) -> Any:
     """Send one case of the given kind and return its raw response, redacted by kind.
 
@@ -781,7 +783,13 @@ def _send(
         if edge is not None and not isinstance(edge, CliProviderEdge):
             raise RecorderError("a cli case's provider edge names no proxy or test authority")
         return send_cli_case(
-            case, run=run, daemon=daemon, scratch=scratch, cli_files=cli_files, edge=edge
+            case,
+            run=run,
+            daemon=daemon,
+            scratch=scratch,
+            cli_files=cli_files,
+            edge=edge,
+            seeded_checkout=seeded_checkout,
         )
     raise RecorderError(f"unknown kind {kind!r}")
 

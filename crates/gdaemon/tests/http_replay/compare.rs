@@ -310,6 +310,7 @@ mod tests {
             ledger_key: None,
             request: None,
             invocation: None,
+            cli_seed: Vec::new(),
             response: None,
             db_delta: Vec::new(),
             side_effects,

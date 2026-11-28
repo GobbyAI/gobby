@@ -16,7 +16,10 @@
 //! process when it finishes. A `plan` cwd is refused before it is built when the invocation's
 //! `plan` key is not a string the fixture file lists as a variant.
 
-use std::path::{Path, PathBuf};
+use std::ffi::CString;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use base64::Engine as _;
@@ -320,6 +323,8 @@ pub(super) fn case_cwd(case: &Case, home: &Path, scratch: &Path) -> Result<PathB
             "cli case {:?} names the project cwd fixture, but this replay has no family project",
             case.name
         )),
+        "checkout" => checkout_fixture(case, scratch)
+            .map_err(|error| format!("cli case {:?}: {error}", case.name)),
         "git" => git_fixture(home, &case.name),
         ARCHIVE_CWD => {
             if !is_directory_name(&case.name) {
@@ -380,4 +385,132 @@ pub(super) fn case_cwd(case: &Case, home: &Path, scratch: &Path) -> Result<PathB
             case.name
         )),
     }
+}
+
+/// Apply the checkout's filesystem seeds in the empty cwd owned by this sealed run.
+fn checkout_fixture(case: &Case, checkout: &Path) -> Result<PathBuf, String> {
+    let mut open = false;
+    for step in &case.cli_seed {
+        if step.get("http").is_some()
+            || step.get("sql").is_some()
+            || step["project"]
+                .get("as")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty())
+        {
+            continue;
+        }
+        if !open {
+            // The same name and namespace the recorder uses to register the seeded checkout.
+            let namespace = uuid::uuid!("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80");
+            let id = uuid::Uuid::new_v5(&namespace, case.name.as_bytes());
+            let mut marker =
+                serde_json::json!({"id": id.to_string(), "name": case.name.replace('/', "-")});
+            if let Some(policy) = step["project"]
+                .get("policy")
+                .filter(|value| value.as_object().is_some_and(|policy| !policy.is_empty()))
+            {
+                marker["task_protection_policy"] = policy.clone();
+            }
+            let directory = checkout.join(".gobby");
+            std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
+            std::fs::write(directory.join("project.json"), marker.to_string())
+                .map_err(|error| error.to_string())?;
+            open = true;
+        } else if step.get("project").is_some() {
+            return Err("a case seeds its project once".to_owned());
+        }
+        if let Some(file) = step.get("file") {
+            stage_checkout_file(checkout, file, false)?;
+        } else if let Some(link) = step.get("symlink") {
+            stage_checkout_file(checkout, link, true)?;
+        } else if step.get("git").is_some() {
+            return Err("the checkout cwd fixture cannot replay a git history seed".to_owned());
+        }
+    }
+    if !open {
+        return Err("names the checkout cwd fixture, but has no seeded checkout".to_owned());
+    }
+    Ok(checkout.to_path_buf())
+}
+
+fn checkout_path(root: &Path, base: &Path, text: &str) -> Result<PathBuf, String> {
+    let refused = || format!("seed path {text:?} lies outside the checkout");
+    let path = Path::new(text);
+    if text.is_empty() || path.is_absolute() {
+        return Err(refused());
+    }
+    let joined = base.join(path);
+    let relative = joined.strip_prefix(root).map_err(|_| refused())?;
+    let mut resolved = root.to_path_buf();
+    for part in relative.components() {
+        match part {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match resolved.symlink_metadata() {
+                    Ok(metadata) if metadata.is_symlink() => {
+                        resolved = resolved.canonicalize().map_err(|error| error.to_string())?;
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            _ => return Err(refused()),
+        }
+        if !resolved.starts_with(root) {
+            return Err(refused());
+        }
+    }
+    Ok(joined)
+}
+
+fn stage_checkout_file(root: &Path, seed: &Value, link: bool) -> Result<(), String> {
+    let path = checkout_path(root, root, seed["path"].as_str().unwrap_or_default())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "seed path has no parent".to_owned())?;
+    let mtime = seed["mtime"]
+        .as_str()
+        .and_then(|text| {
+            time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .ok_or_else(|| "seed mtime must be an aware ISO 8601 instant".to_owned())?;
+    let link_target = if link {
+        let target = seed["target"].as_str().unwrap_or_default();
+        checkout_path(root, parent, target)?;
+        Some(target)
+    } else {
+        None
+    };
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    if let Some(target) = link_target {
+        std::os::unix::fs::symlink(target, &path).map_err(|error| error.to_string())?;
+    } else {
+        std::fs::write(&path, seed["text"].as_str().unwrap_or_default())
+            .map_err(|error| error.to_string())?;
+    }
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+    let stamp = libc::timespec {
+        tv_sec: mtime.unix_timestamp(),
+        tv_nsec: mtime.nanosecond().into(),
+    };
+    let times = [stamp, stamp];
+    // SAFETY: path is NUL-terminated and times holds both timestamps for the duration of the call.
+    let result = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }

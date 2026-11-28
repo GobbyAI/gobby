@@ -550,14 +550,14 @@ def send_cli_case(
     scratch: Path,
     cli_files: Sequence[CliFilesCapture] = (),
     edge: CliProviderEdge | None = None,
+    seeded_checkout: Path | None = None,
 ) -> dict[str, Any]:
     """Run one cli case in its family's sealed home, bound to ``daemon`` and ``run``.
 
     The credential is the daemon's bootstrap key, minted when the run's daemon started. The
-    child runs in the case's cwd fixture (``recorder_v3_cli_fixtures``): the sandbox cwd, the
-    daemon's project directory, or a fresh git repository or archive directory under the home.
-    Its stdout and stderr
-    come back with the sandbox's roots (that cwd among them) and ports, and the ids, timestamps
+    child runs in the case's cwd fixture (``recorder_v3_cli_fixtures``), which can be the
+    case's seeded checkout. Its stdout and stderr come back with the sandbox's roots (that
+    cwd among them) and ports, and the ids, timestamps
     and SHAs they print, aliased (``cli_text_aliases``), so runs with different homes, ports and
     clocks compare equal. The CLI send policy (``cli_send_policy``) checks the case before its
     child starts and expands the run placeholders in its argv; a refused case runs nothing. Each
@@ -587,7 +587,14 @@ def send_cli_case(
         gdaemon=checkout_gdaemon(),
     )
     project_dir = getattr(daemon, "project_dir", None)
-    sandbox = replace(opened, cwd=open_case_cwd(opened, case, project_dir=project_dir))
+    cwd = open_case_cwd(
+        opened,
+        case,
+        project_dir=project_dir,
+        seeded_checkout=seeded_checkout,
+        run_root=daemon.home.parent if seeded_checkout is not None else None,
+    )
+    sandbox = replace(opened, cwd=cwd)
     sent = check_cli_send(
         case, home=sandbox.home, cwd=sandbox.cwd, database_url=sandbox.database_url
     )
