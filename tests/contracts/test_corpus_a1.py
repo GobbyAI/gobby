@@ -364,7 +364,9 @@ def test_role_issuer_block_unites_the_pilot_and_family_blocks(
         f"the role issuer block holds no family file's issuer: classes {sorted(block)}"
     )
     pilot = _policy()["role_issuers"]
-    missing = sorted(n for prefix, names in pilot.items() for n in names if n not in block[prefix])
+    missing = sorted(
+        n for prefix, names in pilot.items() for n in names if n not in block.get(prefix, [])
+    )
     assert not missing, f"the role issuer block lost pilot issuers: {missing}"
 
 

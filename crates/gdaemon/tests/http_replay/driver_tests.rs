@@ -23,7 +23,8 @@
 //! that names its bound and can never read as the refusal. The missing-entry-point test points a
 //! CLI case at an absent `.venv/bin/gobby`: the replay must fail with a typed error that names
 //! the case, the path and `uv sync --frozen`, never a bare I/O error; an entry point whose `#!`
-//! interpreter is absent names that interpreter. The replayed CLI sees `GOBBY_TEST_PROTECT=1`.
+//! interpreter is absent names that interpreter, a bare-name interpreter included, and the Debug
+//! form the replay loops print carries the same hint. The replayed CLI sees `GOBBY_TEST_PROTECT=1`.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -246,6 +247,61 @@ async fn an_entry_point_whose_interpreter_is_gone_is_a_typed_error_naming_the_in
         ),
         "a missing interpreter is not the typed MissingCli error at {}: {error:?}",
         python.display()
+    );
+}
+
+#[tokio::test]
+async fn an_entry_point_whose_bare_name_interpreter_is_gone_names_that_interpreter() {
+    // A `#!` line with a relative interpreter name resolves against the working directory, where
+    // no file of that name exists, so the spawn fails and the error names the interpreter.
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("checkout dir");
+    let interpreter = PathBuf::from("gobby-absent-interpreter-probe");
+    assert!(!interpreter.exists(), "the bare name must not exist here");
+    let entry = dir.path().join("gobby");
+    std::fs::write(&entry, format!("#!{}\nprint('x')\n", interpreter.display())).expect("write");
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut transports = Transports::recorded();
+    transports.gobby = entry;
+    let home = tempfile::tempdir().expect("home");
+    let error = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect_err("a missing bare-name interpreter is refused");
+
+    assert!(
+        matches!(
+            &error,
+            DriverError::MissingCli { case: name, path } if *name == case.name && *path == interpreter
+        ),
+        "a missing bare-name interpreter is not the typed MissingCli error naming {}: {error:?}",
+        interpreter.display()
+    );
+    assert!(
+        error.to_string().contains("uv sync --frozen"),
+        "the error must carry the sync hint: {error}"
+    );
+}
+
+#[tokio::test]
+async fn the_debug_form_of_a_missing_entry_point_carries_the_sync_hint() {
+    // The replay loops report a failed observation with `{:?}` or `expect`, which print Debug.
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("checkout dir");
+    let absent = dir.path().join(".venv/bin/gobby");
+    let mut transports = Transports::recorded();
+    transports.gobby = absent.clone();
+    let home = tempfile::tempdir().expect("home");
+    let error = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect_err("a missing entry point is refused");
+    let debug = format!("{error:?}");
+
+    assert!(
+        debug.contains("MissingCli")
+            && debug.contains(&case.name)
+            && debug.contains(&absent.display().to_string())
+            && debug.contains("uv sync --frozen"),
+        "the Debug form must name the variant, the case, the path and `uv sync --frozen`: {debug}"
     );
 }
 

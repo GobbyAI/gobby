@@ -197,7 +197,10 @@ def stop_orphaned_run(pid: int, created: float, run_root: Path, socket_dir: Path
     from tests.contracts import pilot_teardown
 
     if _same_process(pid, created):
-        pilot_teardown.stop_daemon_tree(pid, timeout=STAGE_SECONDS)
+        try:
+            pilot_teardown.stop_daemon_tree(pid, timeout=STAGE_SECONDS)
+        except RuntimeError as error:
+            _report(f"the daemon tree did not stop: {error}")
     if socket_dir is not None:
         try:
             pilot_teardown.stop_run_hosts(socket_dir, run_root, timeout=STAGE_SECONDS)
