@@ -15,14 +15,14 @@ use nix::sys::signal::killpg;
 #[cfg(unix)]
 use nix::unistd::Pid;
 
-use super::process::{GroupWatch, Identity, signal_group};
-use super::{FullDaemon, FullDaemonError, POLL, wait_ready, worker_of};
+use super::process::{GroupWatch, signal_group};
+use super::{FullDaemon, FullDaemonError, POLL, wait_ready};
 
 /// How long the killed process groups may take to disappear.
 const KILL_WAIT: Duration = Duration::from_secs(30);
 
 impl FullDaemon {
-    /// Sends SIGKILL to gdaemon's process group and to the recorded worker's process group, then
+    /// Sends SIGKILL to gdaemon's process group and to its current worker's process group, then
     /// waits until both groups are gone. Nothing gets a chance to clean up: no lease release, no
     /// pid file removal, no inbox flush. The home, the run database and the gterm host are kept,
     /// so [`FullDaemon::relaunch`] can start again on them.
@@ -33,11 +33,7 @@ impl FullDaemon {
             .ok_or_else(|| FullDaemonError::Io("kill_hard needs a running gdaemon".into()))?;
         // Read while gdaemon lives: a worker is found through its parent, and gdaemon's killed
         // children are reparented where no lookup by parent finds them.
-        let worker = self
-            .worker
-            .take()
-            .or_else(|| worker_of(self.daemon_pid).and_then(Identity::observe))
-            .filter(Identity::is_same_process);
+        let worker = self.take_current_worker(true);
         let groups: Vec<u32> = std::iter::once(self.daemon_pid)
             .chain(worker.as_ref().map(|worker| worker.pid))
             .collect();
