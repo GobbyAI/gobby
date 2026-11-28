@@ -135,8 +135,9 @@ pub async fn start_listener_task(
     target: SocketAddr,
     home: &Path,
 ) -> (SocketAddr, JoinHandle<()>) {
-    let auth =
-        Arc::new(AuthState::new("driver-secret".into(), None, Default::default()).expect("auth"));
+    let auth = Arc::new(
+        AuthState::new("driver-secret".into(), None, driver_bootstrap(home)).expect("auth"),
+    );
     let mut state = FrontDoorState::new(target, BackendState::Down, auth);
     state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
     let table = RouteTable::new(families, backends.routes(), &state);
@@ -150,6 +151,21 @@ pub async fn start_listener_task(
         let _ = serve_doors(doors, None, HeartbeatHost::new(), std::future::pending()).await;
     });
     (addr, task)
+}
+
+/// The listener's bootstrap file under `home`, written once with a run-generated `api_key`, as a
+/// daemon's home holds one: the front door keys its native interactive challenge proof from it.
+fn driver_bootstrap(home: &Path) -> std::path::PathBuf {
+    let path = home.join("bootstrap.yaml");
+    if !path.exists() {
+        let key = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        std::fs::write(&path, format!("api_key: {key}\n")).expect("write the driver bootstrap");
+    }
+    path
 }
 
 /// The tasks of one leg. Dropping the leg stops them, so no listener outlives its request, and

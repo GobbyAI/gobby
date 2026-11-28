@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_template_put_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP PUT /api/config/template",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/template",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "content": "code_index:\n  enabled: false\n"
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "committed": true,
+      "revision": 2,
+      "changed_keys": [
+        "bin_freshness.enabled",
+        "gobby-tasks.expansion.enabled",
+        "gobby-tasks.validation.enabled",
+        "memory.dream.enabled",
+        "provider_capabilities.refresh_enabled",
+        "session_lifecycle.expire_check_interval_minutes",
+        "terminal_host.health_interval_seconds",
+        "terminal_host.socket_dir",
+        "test_mode"
+      ],
+      "apply_status": "pending_restart",
+      "pending_restart_keys": [
+        "provider_capabilities.refresh_enabled",
+        "test_mode"
+      ],
+      "failed_live_keys": {}
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

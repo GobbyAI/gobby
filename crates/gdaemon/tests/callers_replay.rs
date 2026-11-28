@@ -612,9 +612,11 @@ fn credential_headers(
             "gobby-agent-v1.callers-replay-unsigned-token-body-0000000000000000000000",
         )]),
         ("invalid", "agent_expired") => {
-            // The recorded answer is the empty-project refusal, which precedes the expiry check.
+            // The recording seeds a project, so the token names a real one and the refusal is
+            // the expiry check's.
             let session = uuid::Uuid::new_v4().to_string();
-            let token = mint_session_token(&SIGNING_KEY, &session, "", MACHINE, now_seconds(), -60);
+            let token =
+                mint_session_token(&SIGNING_KEY, &session, PROJECT, MACHINE, now_seconds(), -60);
             Ok(vec![bearer(&token)])
         }
         ("invalid", "cookie_unknown") => Ok(vec![header(

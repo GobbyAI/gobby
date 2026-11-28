@@ -1,0 +1,310 @@
+//! The response places the recorder's secret registry writes, and name redaction around them.
+//!
+//! The port of `capture_response_secrets`, `registry_places` and `redact_secrets(..., keep)` in
+//! `tests/contracts/recorder_v3_redact.py` and `tests/contracts/http_corpus.py`, for the pointer
+//! fields of `RESPONSE_SECRET_FIELDS` and the places of `CONFINED_FIELDS` in
+//! `tests/contracts/pilot_policy.json`, which both engines read.
+//!
+//! A pointer field applies to a response of its route. Python registers the value at its place
+//! (for a `#password` selector, the DSN's password) and the registry then writes every occurrence
+//! as `@redacted:<kind>@`. `write_declared` does the same with the value it finds, so a recording,
+//! which already holds the placeholder, and a live answer, which holds the value, meet in one form.
+//! The kept places are then exactly Python's: a pointer field whose place is the kind's
+//! placeholder, or for a component selector holds it, or is present and empty; and a confined
+//! place that is exactly its placeholder. `redact_except` name-redacts every other `SECRET_KEYS`
+//! value, as the v2 rule does.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use gobby_test_support::corpus_v2;
+use serde_json::Value;
+
+use super::corpus::Case;
+
+/// The pointer field selector that names a DSN's password component.
+const PASSWORD_COMPONENT: &str = "password";
+/// The route of a field that applies to every response.
+const ANY_ROUTE: &str = "*";
+
+/// One declared pointer field: its route, its place, its component selector and its kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub route: String,
+    pub pointer: String,
+    pub component: Option<String>,
+    /// A `query` selector names one query parameter of the place; the place itself is not
+    /// written for it.
+    pub query: bool,
+    pub kind: String,
+}
+
+/// The declarations of one engine run: the pointer fields and the confined places.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Declarations {
+    pub fields: Vec<Field>,
+    /// Each confined place with its kind.
+    pub confined: Vec<(String, String)>,
+}
+
+/// The text that replaces every form of a registered value of `kind` (Python `placeholder`).
+pub fn placeholder(kind: &str) -> String {
+    format!("@redacted:{kind}@")
+}
+
+/// The declarations of `tests/contracts/pilot_policy.json`, read once.
+pub fn declarations() -> &'static Declarations {
+    static TABLE: OnceLock<Declarations> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/contracts/pilot_policy.json");
+        let policy: Value = serde_json::from_slice(&std::fs::read(&path).expect("read the policy"))
+            .expect("the pilot policy is JSON");
+        parse_declarations(&policy)
+    })
+}
+
+/// The pointer fields and confined places of a policy document; key and cookie fields have no
+/// place and are skipped.
+pub fn parse_declarations(policy: &Value) -> Declarations {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let fields = policy["RESPONSE_SECRET_FIELDS"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|spec| {
+            let (pointer, component) = match spec["pointer"].as_str()?.split_once('#') {
+                Some((pointer, part)) => (pointer.to_owned(), Some(part.to_owned())),
+                None => (spec["pointer"].as_str()?.to_owned(), None),
+            };
+            Some(Field {
+                route: text(&spec["route"]),
+                pointer,
+                component,
+                query: spec.get("query").is_some(),
+                kind: text(&spec["kind"]),
+            })
+        })
+        .collect();
+    let confined = policy["CONFINED_FIELDS"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|spec| {
+            let kind = text(&spec["kind"]);
+            spec["places"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |place| (text(place), kind.clone()))
+        })
+        .collect();
+    Declarations { fields, confined }
+}
+
+/// The route of a case's response, as Python's `_route` names it: `<METHOD> <path>`.
+pub fn case_route(case: &Case) -> String {
+    match &case.request {
+        Some(request) => format!(
+            "{} {}",
+            request["method"].as_str().unwrap_or_default(),
+            request["path"].as_str().unwrap_or_default()
+        ),
+        None => {
+            let invocation = case.invocation.clone().unwrap_or(Value::Null);
+            format!(
+                "POST /api/mcp/{}/tools/{}",
+                invocation["server"].as_str().unwrap_or_default(),
+                invocation["tool"].as_str().unwrap_or_default()
+            )
+        }
+    }
+}
+
+/// Whether a field declared for `declared` applies to a response of `route` (Python
+/// `_selects_route`): the same route, every route, or a template with the route's method.
+pub fn selects_route(declared: &str, route: &str) -> bool {
+    if declared == ANY_ROUTE || declared == route {
+        return true;
+    }
+    let (Some((method, template)), Some((sent, path))) =
+        (declared.split_once(' '), route.split_once(' '))
+    else {
+        return false;
+    };
+    let path = path.split('?').next().unwrap_or_default();
+    template.contains('{') && method == sent && template_matches(template, path)
+}
+
+/// Whether `path` matches a ledger template: `{name}` takes one segment and `{name:path}` takes
+/// one or more remaining segments.
+fn template_matches(template: &str, path: &str) -> bool {
+    let parts: Vec<&str> = template.trim_matches('/').split('/').collect();
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    for (index, part) in parts.iter().enumerate() {
+        if part.starts_with('{') && part.ends_with(":path}") {
+            return index + 1 == parts.len()
+                && segments.len() > index
+                && segments[index..].iter().all(|segment| !segment.is_empty());
+        }
+        let Some(segment) = segments.get(index) else {
+            return false;
+        };
+        let parameter = part.starts_with('{') && part.ends_with('}');
+        if segment.is_empty() || (!parameter && part != segment) {
+            return false;
+        }
+    }
+    parts.len() == segments.len()
+}
+
+/// The password of a DSN in URL or libpq keyword form (Python `dsn_password`), percent-decoded
+/// for the URL form.
+fn dsn_password(dsn: &str) -> Option<String> {
+    if let Some((_, rest)) = dsn.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let (userinfo, _) = authority.rsplit_once('@')?;
+        let (_, password) = userinfo.split_once(':')?;
+        let decoded = percent_decode(password);
+        return (!decoded.is_empty()).then_some(decoded);
+    }
+    dsn.split_whitespace()
+        .find_map(|pair| pair.strip_prefix("password="))
+        .filter(|password| !password.is_empty())
+        .map(str::to_owned)
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = bytes
+            .get(index + 1..index + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match (bytes[index], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                index += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The value a field registers from `response`: the whole string at its place, or the
+/// component it selects. A query field and an empty, absent or non-string place register none.
+fn registered_value(response: &Value, field: &Field) -> Option<String> {
+    if field.query {
+        return None;
+    }
+    let value = response.pointer(&field.pointer)?.as_str()?;
+    let found = match field.component.as_deref() {
+        None => Some(value.to_owned()),
+        Some(PASSWORD_COMPONENT) => dsn_password(value),
+        Some(_) => None,
+    }?;
+    (!found.is_empty() && found != placeholder(&field.kind)).then_some(found)
+}
+
+/// Write every occurrence of `value` in the strings of `document` as `written`.
+fn replace_everywhere(document: &mut Value, value: &str, written: &str) {
+    match document {
+        Value::String(text) if text.contains(value) => *text = text.replace(value, written),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| replace_everywhere(item, value, written)),
+        Value::Object(object) => object
+            .values_mut()
+            .for_each(|item| replace_everywhere(item, value, written)),
+        _ => {}
+    }
+}
+
+/// `response` with each value a field of `route` declares written as its placeholder, and the
+/// pointers of the places the registry wrote (Python `capture_response_secrets`, the registry's
+/// redaction of those values, then `registry_places`).
+pub fn write_declared(
+    response: &Value,
+    route: &str,
+    declarations: &Declarations,
+) -> (Value, BTreeSet<String>) {
+    let fields: Vec<&Field> = declarations
+        .fields
+        .iter()
+        .filter(|field| selects_route(&field.route, route))
+        .collect();
+    let mut written = response.clone();
+    for field in &fields {
+        if let Some(value) = registered_value(&written, field) {
+            replace_everywhere(&mut written, &value, &placeholder(&field.kind));
+        }
+    }
+    let mut kept = BTreeSet::new();
+    for field in &fields {
+        let Some(value) = written.pointer(&field.pointer) else {
+            continue;
+        };
+        let target = placeholder(&field.kind);
+        let held = value.as_str().is_some_and(|text| {
+            text.is_empty()
+                || text == target
+                || (field.component.is_some() && text.contains(&target))
+        });
+        if held {
+            kept.insert(field.pointer.clone());
+        }
+    }
+    for (place, kind) in &declarations.confined {
+        if written.pointer(place).and_then(Value::as_str) == Some(placeholder(kind).as_str()) {
+            kept.insert(place.clone());
+        }
+    }
+    (written, kept)
+}
+
+/// `write_declared` for one case's response under the shared declarations.
+pub fn written_response(case: &Case, response: &Value) -> (Value, BTreeSet<String>) {
+    write_declared(response, &case_route(case), declarations())
+}
+
+/// Replace the value of every `SECRET_KEYS` key of `document` at any depth with `SECRET`, except
+/// at a pointer of `kept`, which stays as it is (Python `redact_secrets(value, keep)`).
+pub fn redact_except(document: &Value, kept: &BTreeSet<String>) -> Value {
+    redact_at(document, kept, "")
+}
+
+fn redact_at(value: &Value, kept: &BTreeSet<String>, at: &str) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, item)| {
+                    let pointer = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
+                    let redacted = if kept.contains(&pointer) {
+                        item.clone()
+                    } else if corpus_v2::SECRET_KEYS.contains(&key.as_str()) {
+                        Value::String(corpus_v2::SECRET.to_owned())
+                    } else {
+                        redact_at(item, kept, &pointer)
+                    };
+                    (key.clone(), redacted)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| redact_at(item, kept, &format!("{at}/{index}")))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}

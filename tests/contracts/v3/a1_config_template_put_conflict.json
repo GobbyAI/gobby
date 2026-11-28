@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_template_put_conflict",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP PUT /api/config/template",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/template",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 0,
+      "content": "code_index:\n  enabled: true\n"
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": "revision_conflict",
+        "message": "Configuration revision is stale",
+        "path": [
+          "expected_revision"
+        ],
+        "retryable": true,
+        "expected_revision": 0,
+        "actual_revision": 1
+      }
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

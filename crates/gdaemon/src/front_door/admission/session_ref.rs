@@ -2,25 +2,28 @@
 //! (`storage/session_resolution.py`) resolves them, for an agent token's session header.
 //!
 //! The forms are `<project>#N` (a project by UUID, then by name, then its sequence
-//! number), `#N` and `N` (a sequence number in the token's project; a plain number of eight
+//! number), `#N` and `N` (a sequence number in the caller's project; a plain number of eight
 //! or more digits that prefixes exactly one session id names that session instead), a
-//! UUID (the session id, then the external id in the token's project), and a prefix (of the
-//! session id across projects, then of the external id in the token's project). A reference
-//! that names no session or more than one resolves to nothing, as Python's `ValueError`
-//! does at the auth boundary.
+//! UUID (the session id, then the external id), and a prefix (of the session id across
+//! projects, then of the external id). With a project, the sequence-number and external-id
+//! lookups stay in it, as an agent token's session header resolves. With none, `#N` and `N`
+//! name nothing and the external id is looked up across projects, as `/mcp` resolves
+//! (`resolve_and_seed_contexts` in `utils/session_context.py`). A reference that names no
+//! session or more than one resolves to nothing, as Python's `ValueError` does at the auth
+//! boundary.
 
 use deadpool_postgres::tokio_postgres::types::ToSql;
 use deadpool_postgres::tokio_postgres::{Client, Error, Row};
 
 use super::cookie::{is_py_space, py_strip};
 
-/// The session id `reference` names, with `project_id` scoping the sequence-number and
+/// The session id `reference` names, with `project` scoping the sequence-number and
 /// external-id lookups, or `None` when it names none or more than one. A failing query is
 /// an error, which the caller reads as unresolved.
-pub(super) async fn resolve(
+pub async fn resolve(
     client: &Client,
     reference: &str,
-    project_id: &str,
+    project: Option<&str>,
 ) -> Result<Option<String>, Error> {
     if reference.is_empty() {
         return Ok(None);
@@ -47,9 +50,9 @@ pub(super) async fn resolve(
                 return Ok(Some(row.try_get(0)?));
             }
         }
-        if project_id.is_empty() {
+        let Some(project_id) = project.filter(|project_id| !project_id.is_empty()) else {
             return Ok(None);
-        }
+        };
         return by_seq_num(client, project_id, seq).await;
     }
     if let Some(canonical) = python_uuid(reference) {
@@ -62,13 +65,7 @@ pub(super) async fn resolve(
         if let Some(row) = row {
             return Ok(Some(row.try_get(0)?));
         }
-        let rows = client
-            .query(
-                "SELECT id::text FROM sessions \
-                 WHERE external_id = $1 AND project_id = $2::text::uuid LIMIT 5",
-                &[&canonical.as_str(), &project_id],
-            )
-            .await?;
+        let rows = by_external_id(client, "external_id = $1", &canonical, project).await?;
         return single(&rows);
     }
     let prefix = like_prefix(reference);
@@ -81,14 +78,31 @@ pub(super) async fn resolve(
     if !rows.is_empty() {
         return single(&rows);
     }
-    let rows = client
-        .query(
-            "SELECT id::text FROM sessions \
-             WHERE external_id LIKE $1 ESCAPE '\\' AND project_id = $2::text::uuid LIMIT 5",
-            &[&prefix.as_str(), &project_id],
-        )
-        .await?;
+    let rows = by_external_id(client, "external_id LIKE $1 ESCAPE '\\'", &prefix, project).await?;
     single(&rows)
+}
+
+/// Up to five sessions whose external id meets `condition` on `$1`, in `project` when one
+/// is given and across projects when none is.
+async fn by_external_id(
+    client: &Client,
+    condition: &str,
+    value: &str,
+    project: Option<&str>,
+) -> Result<Vec<Row>, Error> {
+    match project {
+        Some(project_id) => {
+            let sql = format!(
+                "SELECT id::text FROM sessions \
+                 WHERE {condition} AND project_id = $2::text::uuid LIMIT 5"
+            );
+            client.query(&sql, &[&value, &project_id]).await
+        }
+        None => {
+            let sql = format!("SELECT id::text FROM sessions WHERE {condition} LIMIT 5");
+            client.query(&sql, &[&value]).await
+        }
+    }
 }
 
 /// The one id in `rows`, or `None` for none or more than one.

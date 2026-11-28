@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_patch_invalid",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP PATCH /api/config/values",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/config/values",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "values": {
+        "code_index.enabled": "synthetic-not-bool"
+      },
+      "unset": []
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": "validation_error",
+        "message": "Invalid value for configuration key 'code_index.enabled': 1 validation error for bool\n  Input should be a valid boolean [type=bool_type, input_value='synthetic-not-bool', input_type=str]\n    For further information visit https://errors.pydantic.dev/2.12/v/bool_type",
+        "path": [
+          "values",
+          "code_index.enabled"
+        ],
+        "retryable": false
+      }
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}
