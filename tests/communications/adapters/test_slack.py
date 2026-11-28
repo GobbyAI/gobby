@@ -288,6 +288,31 @@ def test_parse_webhook_reaction_key(
     assert reaction.platform_message_id == expected_id
 
 
+@pytest.mark.parametrize(
+    ("user_id", "expected_deliveries"),
+    [
+        pytest.param("U123", 0, id="own-user-id"),
+        pytest.param("U456", 1, id="another-user"),
+    ],
+)
+def test_parse_webhook_reaction_filters_own_user(
+    adapter: SlackAdapter, user_id: str, expected_deliveries: int
+) -> None:
+    adapter._bot_user_id = "U123"
+    payload = {
+        "type": "event_callback",
+        "event_id": "Ev1",
+        "event": {
+            "type": "reaction_added",
+            "user": user_id,
+            "reaction": "thumbsup",
+            "item": {"type": "message", "channel": "C123", "ts": "123.456"},
+        },
+    }
+
+    assert len(adapter.parse_webhook(payload, {})) == expected_deliveries
+
+
 def test_verify_webhook(adapter: SlackAdapter) -> None:
     secret = "test_secret"
     timestamp = str(int(time.time()))

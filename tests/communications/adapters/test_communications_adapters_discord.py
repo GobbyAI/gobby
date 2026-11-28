@@ -362,6 +362,37 @@ async def test_gateway_message_create_forwards_to_manager(adapter: DiscordAdapte
     assert messages[0].metadata_json["platform_channel_id"] == "channel_123"
 
 
+@pytest.mark.parametrize(
+    ("author_id", "author_is_bot", "expected_deliveries"),
+    [
+        pytest.param("bot-user", False, 0, id="own-user-id"),
+        pytest.param("another-bot", True, 0, id="bot-author"),
+        pytest.param("human-user", False, 1, id="human-author"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_gateway_message_filters_bot_authors(
+    adapter: DiscordAdapter, author_id: str, author_is_bot: bool, expected_deliveries: int
+) -> None:
+    inbound_callback = AsyncMock(return_value=[])
+    adapter.set_inbound_callback(inbound_callback)
+    await adapter._handle_gateway_dispatch(
+        "READY", {"session_id": "session-1", "user": {"id": "bot-user"}}
+    )
+
+    await adapter._handle_gateway_dispatch(
+        "MESSAGE_CREATE",
+        {
+            "id": "msg_456",
+            "channel_id": "channel_123",
+            "author": {"id": author_id, "bot": author_is_bot},
+            "content": "Hello from gateway",
+        },
+    )
+
+    assert inbound_callback.await_count == expected_deliveries
+
+
 @pytest.mark.asyncio
 async def test_gateway_reaction_add_forwards_to_manager(adapter: DiscordAdapter) -> None:
     inbound_callback = AsyncMock(return_value=[])
@@ -383,6 +414,37 @@ async def test_gateway_reaction_add_forwards_to_manager(adapter: DiscordAdapter)
     assert reaction.content == "👍"
     assert reaction.metadata_json["reaction_target_message_id"] == "msg_456"
     assert reaction.platform_message_id == "reaction:added:channel_123:msg_456:user_789:👍"
+
+
+@pytest.mark.parametrize(
+    ("user_id", "expected_deliveries"),
+    [
+        pytest.param("bot-user", 0, id="own-user-id"),
+        pytest.param("human-user", 1, id="another-user"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_gateway_reaction_filters_own_user(
+    adapter: DiscordAdapter, user_id: str, expected_deliveries: int
+) -> None:
+    inbound_callback = AsyncMock(return_value=[])
+    adapter.set_inbound_callback(inbound_callback)
+    await adapter._handle_gateway_dispatch(
+        "READY", {"session_id": "session-1", "user": {"id": "bot-user"}}
+    )
+
+    await adapter._handle_gateway_dispatch(
+        "MESSAGE_REACTION_ADD",
+        {
+            "user_id": user_id,
+            "channel_id": "channel_123",
+            "message_id": "msg_456",
+            "emoji": {"name": "👍"},
+        },
+        sequence=2,
+    )
+
+    assert inbound_callback.await_count == expected_deliveries
 
 
 @pytest.mark.asyncio
