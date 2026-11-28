@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import shutil
+import time
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -24,8 +25,14 @@ import pytest
 from gobby.files_home_http import FILES_PROXY_HOP_HEADER
 from gobby.servers.auth_service import _AGENT_CAPABILITY_MATRIX
 from gobby.servers.browser_sessions import PREFIX as BROWSER_COOKIE_PREFIX
-from tests.contracts import pilot_policy, pilot_scan, pilot_send, recorder_v3_credentials
-from tests.contracts.pilot_policy import LivenessError, SendRefusedError
+from tests.contracts import (
+    pilot_key_set,
+    pilot_policy,
+    pilot_scan,
+    pilot_send,
+    recorder_v3_credentials,
+)
+from tests.contracts.pilot_policy import FamilyPolicyError, LivenessError, SendRefusedError
 from tests.contracts.pilot_send import ClientPool, PolicyTransport
 from tests.contracts.recorder_v3_seeds import case_project_id
 
@@ -906,3 +913,350 @@ def test_harness_holds_no_literal_of_the_class_b_browser_cookie_prefix() -> None
     harness = sorted((*CONTRACTS.glob("*.py"), *CONTRACTS.glob("*.json")))
     holders = [p.name for p in harness if spelled.search(p.read_text(encoding="utf-8"))]
     assert not holders, f"harness files spelling the class B browser cookie prefix: {holders}"
+
+
+# A family file's issued token: the bearer a provider presents on its webhook route. The send
+# policy is handed no run key, so it admits a bearer by its declared shape (the declaration's key
+# id, issuer and audience) on the declaration's route for the declaring family only; that the
+# bearer is minted from the run's own key set is pinned with the recipe in
+# test_pilot_issued_recipe.py. Every family, route, host, claim and key id is synthetic, the
+# key-set host sits under the reserved ``.test`` suffix, and every request below is a built
+# ``httpx.Request`` handed to check_send, so nothing opens a socket.
+ISSUED_FAMILY = "synthetic_issuer_alpha"
+ISSUED_OTHER = "synthetic_issuer_beta"
+ISSUED_BLOCK = "issuer_alpha_inbound"
+ISSUED_CREDENTIAL = f"issued:{ISSUED_BLOCK}"
+ISSUED_ROUTE = {"method": "POST", "route": "/api/synthetic-issuer/hooks/{hook_name}"}
+ISSUED_PLAIN = {"method": "POST", "route": "/api/synthetic-issuer/plain"}
+ISSUED_BETA = {"method": "POST", "route": "/api/synthetic-issuer-beta/hooks/{hook_name}"}
+ISSUED_PATH = "/api/synthetic-issuer/hooks/inbound"
+ISSUED_KID = "synthetic-issuer-kid-1"
+ISSUED_DECLARATION: dict[str, Any] = {
+    "route": "POST /api/synthetic-issuer/hooks/{hook_name}",
+    "header": "Authorization",
+    "value": "Bearer {token}",
+    "key_set": "https://keys.synthetic-issuer.test/v1/synthetic-keys",
+    "kid": ISSUED_KID,
+    "claims": {"iss": "https://issuer.synthetic.test", "aud": "synthetic-app-id"},
+    "body_claims": {"serviceUrl": "/serviceUrl"},
+    "lifetime_seconds": 300,
+}
+ISSUED_WIRE = json.dumps(
+    {"type": "message", "serviceUrl": "https://service.synthetic.test/region/", "text": "hi"},
+    separators=(",", ":"),
+).encode()
+
+
+def _issued_document(family: str, **extra: Any) -> dict[str, Any]:
+    return {"family": family, "cannot_record": [], "admits": [], **extra}
+
+
+def _issued_families(declaration: Mapping[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Alpha declares the issued token on its hook route; beta has a hook route of its own."""
+    chosen = dict(declaration if declaration is not None else ISSUED_DECLARATION)
+    return {
+        ISSUED_FAMILY: _issued_document(
+            ISSUED_FAMILY,
+            routes={"hooks": [ISSUED_ROUTE, ISSUED_PLAIN]},
+            issued_tokens={ISSUED_BLOCK: chosen},
+        ),
+        ISSUED_OTHER: _issued_document(ISSUED_OTHER, routes={"hooks": [ISSUED_BETA]}),
+    }
+
+
+def _issued_token(
+    key: pilot_key_set.RunKey, *, without: tuple[str, ...] = (), **claims: Any
+) -> str:
+    """A token over the declaration's claims with ``claims`` overriding and ``without`` dropped."""
+    merged = {**ISSUED_DECLARATION["claims"], **claims}
+    kept = {name: value for name, value in merged.items() if name not in without}
+    declaration = {**ISSUED_DECLARATION, "claims": kept}
+    return pilot_key_set.issue_token(declaration, key, body=ISSUED_WIRE, now=int(time.time()))
+
+
+def _issued_case(family: str, credential: str, path: str) -> dict[str, Any]:
+    return {
+        "name": f"{family}_probe",
+        "kind": "http",
+        "family": family,
+        "credential": credential,
+        "request": {"method": "POST", "path": path, "query": {}, "headers": {}},
+    }
+
+
+def _issued_request(path: str, headers: Mapping[str, str]) -> httpx.Request:
+    return httpx.Request(
+        "POST",
+        f"{ORIGIN}{path}",
+        headers={"Content-Type": "application/json", **headers},
+        content=ISSUED_WIRE,
+    )
+
+
+def _issued_refusal(
+    run_root: Path,
+    case: Mapping[str, Any],
+    headers: Mapping[str, str],
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str | None:
+    """The policy's refusal of ``case`` sent with ``headers``, or None when it is admitted."""
+    request = _issued_request(str(case["request"]["path"]), headers)
+    try:
+        pilot_policy.check_send(
+            request,
+            case=case,
+            run_root=run_root,
+            origin=ORIGIN,
+            families=families if families is not None else _issued_families(),
+        )
+    except SendRefusedError as error:
+        return str(error)
+    return None
+
+
+def _bearer_header(value: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {value}"}
+
+
+def test_a_declared_bearer_is_admitted_on_its_declared_route(tmp_path: Path) -> None:
+    run_root, _operator = _run_root(tmp_path)
+    bearer = _bearer_header(_issued_token(pilot_key_set.mint_run_key(ISSUED_KID)))
+    plain = _issued_case(ISSUED_FAMILY, "none", ISSUED_PATH)
+    declared = _issued_case(ISSUED_FAMILY, ISSUED_CREDENTIAL, ISSUED_PATH)
+    # Guards that hold before and after the issued token lands: the bearer's own wire class
+    # stays invalid, a case declaring none may not carry it, a bare none case still goes
+    # through, and the bearer beside a second credential is refused as two credentials.
+    wire_class = pilot_policy.effective_credential(
+        _issued_request(ISSUED_PATH, bearer), run_root=run_root
+    )
+    assert wire_class == "invalid", f"the declared bearer's wire class changed to {wire_class}"
+    on_none = _issued_refusal(run_root, plain, bearer)
+    refused_on_none = on_none is not None and "present invalid, the case declares none" in on_none
+    assert refused_on_none, f"the bearer on a case declaring none is not refused: {on_none}"
+    bare = _issued_refusal(run_root, plain, {})
+    assert bare is None, f"a bare none case on the route is refused: {bare}"
+    beside = {**bearer, "X-Gobby-Break-Glass": secrets.token_urlsafe(32)}
+    doubled = _issued_refusal(run_root, declared, beside)
+    refused_as_two = doubled is not None and "the request carries two credentials" in doubled
+    assert refused_as_two, f"the bearer beside break-glass is not refused as two: {doubled}"
+    refusal = _issued_refusal(run_root, declared, bearer)
+    assert refusal is None, f"the declared bearer on its declared route is refused: {refusal}"
+
+
+def _key_id_token(_key: pilot_key_set.RunKey, _operator: str) -> str:
+    return _issued_token(pilot_key_set.mint_run_key("synthetic-issuer-kid-2"))
+
+
+# Each undeclared bearer: the case's family, its credential, its path, how the bearer is made
+# from the run key and the operator key, the refusal it gets, and its wire class (None where the
+# bearer is another kind's credential rather than an unknown bearer).
+ISSUED_UNDECLARED: dict[str, tuple[str, str, str, Any, str, str | None]] = {
+    "garbage": (
+        ISSUED_FAMILY,
+        ISSUED_CREDENTIAL,
+        ISSUED_PATH,
+        lambda _key, _operator: secrets.token_urlsafe(32),
+        "is not the token",
+        "invalid",
+    ),
+    "another key id": (
+        ISSUED_FAMILY,
+        ISSUED_CREDENTIAL,
+        ISSUED_PATH,
+        _key_id_token,
+        "is not the token",
+        "invalid",
+    ),
+    "a missing audience claim": (
+        ISSUED_FAMILY,
+        ISSUED_CREDENTIAL,
+        ISSUED_PATH,
+        lambda key, _operator: _issued_token(key, without=("aud",)),
+        "is not the token",
+        "invalid",
+    ),
+    "another audience": (
+        ISSUED_FAMILY,
+        ISSUED_CREDENTIAL,
+        ISSUED_PATH,
+        lambda key, _operator: _issued_token(key, aud="synthetic-other-app-id"),
+        "is not the token",
+        "invalid",
+    ),
+    "another issuer": (
+        ISSUED_FAMILY,
+        ISSUED_CREDENTIAL,
+        ISSUED_PATH,
+        lambda key, _operator: _issued_token(key, iss="https://other-issuer.synthetic.test"),
+        "is not the token",
+        "invalid",
+    ),
+    "the declared bearer on another route of its family": (
+        ISSUED_FAMILY,
+        ISSUED_CREDENTIAL,
+        ISSUED_PLAIN["route"],
+        lambda key, _operator: _issued_token(key),
+        "is not declared on",
+        "invalid",
+    ),
+    "the declared bearer on another family's route": (
+        ISSUED_OTHER,
+        ISSUED_CREDENTIAL,
+        "/api/synthetic-issuer-beta/hooks/inbound",
+        lambda key, _operator: _issued_token(key),
+        "is not declared on",
+        "invalid",
+    ),
+    "a block no family declares": (
+        ISSUED_FAMILY,
+        f"issued:{ISSUED_BLOCK}_missing",
+        ISSUED_PATH,
+        lambda key, _operator: _issued_token(key),
+        "is not declared on",
+        "invalid",
+    ),
+    "the operator key": (
+        ISSUED_FAMILY,
+        ISSUED_CREDENTIAL,
+        ISSUED_PATH,
+        lambda _key, operator: operator,
+        "is not the token",
+        None,
+    ),
+    "an agent token": (
+        ISSUED_FAMILY,
+        ISSUED_CREDENTIAL,
+        ISSUED_PATH,
+        lambda _key, _operator: "gobby-agent-v1." + secrets.token_urlsafe(48),
+        "is not the token",
+        None,
+    ),
+    "an API key": (
+        ISSUED_FAMILY,
+        ISSUED_CREDENTIAL,
+        ISSUED_PATH,
+        lambda _key, _operator: "gobby_" + secrets.token_hex(24),
+        "is not the token",
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(ISSUED_UNDECLARED))
+def test_an_undeclared_bearer_is_classed_invalid_and_refused(tmp_path: Path, shape: str) -> None:
+    family, credential, path, make, expected, wire = ISSUED_UNDECLARED[shape]
+    run_root, operator = _run_root(tmp_path)
+    bearer = _bearer_header(make(pilot_key_set.mint_run_key(ISSUED_KID), operator))
+    if wire is not None:
+        # A guard that holds before and after the issued token lands: an unknown bearer's wire
+        # class stays invalid whatever route or family it is sent for.
+        found = pilot_policy.effective_credential(_issued_request(path, bearer), run_root=run_root)
+        assert found == wire, f"{shape}: the bearer's wire class changed to {found}"
+    refusal = _issued_refusal(run_root, _issued_case(family, credential, path), bearer)
+    refused = refusal is not None and expected in refusal
+    assert refused, f"{shape}: the bearer is not refused with {expected!r}: {refusal}"
+
+
+def _issued_load(
+    directory: Path, *documents: Mapping[str, Any]
+) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    """The loader's refusal of ``documents`` and, when it loads them, the loaded families."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for document in documents:
+        (directory / f"{document['family']}.json").write_text(json.dumps(document))
+    try:
+        return None, pilot_policy.load_family_policies(directory)
+    except FamilyPolicyError as error:
+        return str(error), {}
+
+
+def _issued_load_error(directory: Path, *documents: Mapping[str, Any]) -> str | None:
+    return _issued_load(directory, *documents)[0]
+
+
+def test_a_well_formed_issued_token_declaration_loads(tmp_path: Path) -> None:
+    full_error, loaded = _issued_load(tmp_path / "full", *_issued_families().values())
+    bare = {k: v for k, v in ISSUED_DECLARATION.items() if k != "body_claims"}
+    bare_error = _issued_load_error(tmp_path / "bare", *_issued_families(bare).values())
+    blocks = loaded.get(ISSUED_FAMILY, {}).get("issued_tokens")
+    problems = [
+        *([f"the full declaration is refused: {full_error}"] if full_error else []),
+        *([] if blocks == {ISSUED_BLOCK: ISSUED_DECLARATION} else ["it is not loaded as written"]),
+        *([f"a declaration without body claims is refused: {bare_error}"] if bare_error else []),
+    ]
+    assert not problems, f"a well-formed issued token declaration does not load: {problems}"
+
+
+ISSUED_MALFORMED: dict[str, tuple[dict[str, Any], str]] = {
+    "route outside the inventory": (
+        {"route": "POST /api/synthetic-issuer/elsewhere"},
+        "issues a token on a route outside the inventory",
+    ),
+    "another header": ({"header": "X-Synthetic-Token"}, "presents its token other than as"),
+    "another scheme": ({"value": "Token {token}"}, "presents its token other than as"),
+    "plain key set": (
+        {"key_set": "http://keys.synthetic-issuer.test/v1/synthetic-keys"},
+        "names a key set that is not an https URL with a host",
+    ),
+    "no key id": ({"kid": ""}, "names no key id"),
+    "claims not a mapping": ({"claims": ["aud"]}, "claims must map claim names to values"),
+    "claims set the expiry": (
+        {"claims": {"aud": "synthetic-app-id", "exp": 1}},
+        "leave iat, nbf and exp to the issuer",
+    ),
+    "body claim not a pointer": (
+        {"body_claims": {"serviceUrl": "serviceUrl"}},
+        "body_claims must map claim names to JSON pointers",
+    ),
+    "zero lifetime": ({"lifetime_seconds": 0}, "lifetime_seconds must be a positive whole number"),
+    "text lifetime": (
+        {"lifetime_seconds": "300"},
+        "lifetime_seconds must be a positive whole number",
+    ),
+    "unknown field": ({"secret": "synthetic_secret"}, "may give only ['body_claims'] besides"),
+    "missing field": ({"kid": None}, "must give"),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(ISSUED_MALFORMED))
+def test_a_malformed_issued_token_declaration_is_refused(tmp_path: Path, shape: str) -> None:
+    change, expected = ISSUED_MALFORMED[shape]
+    declaration = {**ISSUED_DECLARATION, **change}
+    declaration = {k: v for k, v in declaration.items() if v is not None}
+    error = _issued_load_error(tmp_path, *_issued_families(declaration).values())
+    prefix = f"{ISSUED_FAMILY}.json: the issued token {ISSUED_BLOCK} "
+    assert error is not None and error.startswith(prefix) and expected in error, (
+        f"{shape}: the declaration is not refused with {expected!r}: {error}"
+    )
+
+
+def test_an_issued_tokens_list_is_refused(tmp_path: Path) -> None:
+    routes = _issued_families()[ISSUED_FAMILY]["routes"]
+    malformed = _issued_document(ISSUED_FAMILY, routes=routes, issued_tokens=["x"])
+    error = _issued_load_error(tmp_path, malformed)
+    expected = f"{ISSUED_FAMILY}.json: issued_tokens must map block names to declarations"
+    assert error == expected, f"an issued_tokens list is not refused as such: {error}"
+
+
+def test_a_second_issued_token_on_one_route_is_refused(tmp_path: Path) -> None:
+    alpha = _issued_families()[ISSUED_FAMILY]
+    again = dict(ISSUED_DECLARATION, kid="synthetic-issuer-kid-3")
+    twice = dict(
+        alpha, issued_tokens={ISSUED_BLOCK: ISSUED_DECLARATION, "issuer_alpha_again": again}
+    )
+    error = _issued_load_error(tmp_path, twice)
+    refused = error is not None and "its route already carries an issued token" in error
+    assert refused, f"a second issued token on one route is not refused: {error}"
+
+
+def test_an_issued_token_block_name_declared_by_two_families_is_refused(tmp_path: Path) -> None:
+    families = _issued_families()
+    beta = dict(
+        families[ISSUED_OTHER],
+        issued_tokens={
+            ISSUED_BLOCK: dict(ISSUED_DECLARATION, route="POST " + ISSUED_BETA["route"])
+        },
+    )
+    error = _issued_load_error(tmp_path, families[ISSUED_FAMILY], beta)
+    refused = error is not None and f"the issued token {ISSUED_BLOCK} is already declared" in error
+    assert refused, f"an issued token block name declared by two families is not refused: {error}"

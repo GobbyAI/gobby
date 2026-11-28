@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "code_index_prune_ok",
+  "kind": "http",
+  "family": "code_index",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/code-index/prune",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/prune",
+    "query": {},
+    "headers": {},
+    "body": {"force": true}
+  },
+  "mask": []
+}

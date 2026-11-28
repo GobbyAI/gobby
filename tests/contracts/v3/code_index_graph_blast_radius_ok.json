@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_blast_radius_ok",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b75893981d02eb5e27cc93b8c656f112ea55a317"
+  ],
+  "ledger_key": "HTTP GET /api/code-index/graph/blast-radius",
+  "request": {
+    "method": "GET",
+    "path": "/api/code-index/graph/blast-radius",
+    "query": {
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9",
+      "symbol_id": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "nodes": [
+        {
+          "id": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+          "name": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+          "type": "function",
+          "blast_distance": 0
+        },
+        {
+          "id": "167ee82f-f4ad-5eda-9168-c928ec4892a4",
+          "name": "count_words",
+          "type": "function",
+          "kind": "function",
+          "line_start": 4,
+          "blast_distance": 1
+        },
+        {
+          "id": "15f89f8e-c2b8-5a2e-92a7-019763efa806",
+          "name": "main",
+          "type": "function",
+          "kind": "function",
+          "line_start": 8,
+          "blast_distance": 2
+        }
+      ],
+      "links": [
+        {
+          "source": "167ee82f-f4ad-5eda-9168-c928ec4892a4",
+          "target": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+          "type": "CALLS",
+          "distance": 1
+        },
+        {
+          "source": "15f89f8e-c2b8-5a2e-92a7-019763efa806",
+          "target": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+          "type": "CALLS",
+          "distance": 2
+        }
+      ],
+      "center": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6"
+    }
+  },
+  "mask": []
+}

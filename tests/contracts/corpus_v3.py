@@ -26,6 +26,7 @@ from tests.contracts.http_corpus import (
     is_known_credential,
 )
 from tests.contracts.normalizers_v3 import NormalizationError, pattern_of
+from tests.contracts.pilot_minted import capture_edge_admitted
 from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
@@ -94,6 +95,10 @@ STARTUP_KEYS = frozenset(
         "sql",
         "keep_cors_origins",
         *RUN_STARTUP_KEYS,
+        # a pilot key too: recorder_v3_code_index seeds it before the start, indexes it after
+        "code_index_project",
+        # a pilot key too: recorder_v3_files_home writes its files under the run home's files root
+        "files_home_files",
     }
 )
 # One startup MCP server: the keys it may name, each passed to the server manager's upsert.
@@ -375,6 +380,7 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
         for step in value:
             _check_seed_expect(step, file_name)
             _check_seed_capture(step, file_name, bound)
+            _check_seed_capture_edge(step, file_name, bound)
     elif not isinstance(value, list):
         raise CorpusError(f"{file_name}: {name} must be a list")
 
@@ -432,6 +438,30 @@ def _check_seed_capture(step: Mapping[str, Any], file_name: str, bound: set[str]
             "which an earlier seed step bound"
         )
     bound.update(capture.values())
+
+
+def _check_seed_capture_edge(step: Mapping[str, Any], file_name: str, bound: set[str]) -> None:
+    """An http seed step's ``capture_edge`` binds edge values to placeholders nothing else bound.
+
+    ``bound`` already holds this step's capture_header placeholders, so one step cannot bind a
+    placeholder twice either.
+    """
+    http = step.get("http")
+    if not isinstance(http, Mapping) or "capture_edge" not in http:
+        return
+    capture = http["capture_edge"]
+    if not capture_edge_admitted(capture):
+        raise CorpusError(
+            f"{file_name}: a seed step's capture_edge is a non-empty host and fields mapping "
+            "JSON pointers to distinct @placeholder@ names"
+        )
+    rebound = sorted(bound.intersection(capture["fields"].values()))
+    if rebound:
+        raise CorpusError(
+            f"{file_name}: a seed step's capture_edge captures into {', '.join(rebound)}, "
+            "which another capture bound"
+        )
+    bound.update(capture["fields"].values())
 
 
 def _check_pilot_keys(case: Mapping[str, Any], file_name: str, groups: Mapping[str, Any]) -> None:
@@ -841,6 +871,15 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
     if not isinstance(sql, list) or not all(_relative_file(name, ".sql") for name in sql):
         raise CorpusError(
             f"{label}: startup {family!r} sql must list relative .sql seed file names"
+        )
+    files = entry.get("files_home_files")
+    if "files_home_files" in entry and (
+        not isinstance(files, dict)
+        or not files
+        or not all(_relative_file(name) and isinstance(text, str) for name, text in files.items())
+    ):
+        raise CorpusError(
+            f"{label}: startup {family!r} files_home_files maps relative paths to text"
         )
 
 

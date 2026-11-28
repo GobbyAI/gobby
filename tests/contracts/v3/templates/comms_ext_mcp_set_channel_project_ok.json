@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_set_channel_project_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "session:admin",
+  "ledger_key": "MCP gobby-communications:set_channel_project",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "set_channel_project",
+    "arguments": {"channel": "corpus-slack", "project": "comms_ext_mcp_set_channel_project_ok"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "admin", "agent": "synthetic-comms-admin"}}
+  ],
+  "db_delta": [
+    {
+      "table": "comms_channels",
+      "key": ["id"],
+      "columns": ["id", "channel_type", "name", "enabled", "config_json"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {"hosts": ["slack.com"]}
+    }
+  ],
+  "normalizers": {},
+  "mask": [
+    "/response/result/project_path"
+  ]
+}

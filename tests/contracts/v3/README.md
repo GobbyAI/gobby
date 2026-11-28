@@ -321,3 +321,131 @@ with lists nested 1842 deep. The trigger is that value depth: repair descends on
 nested list, gives up, and the daemon answers the unrepaired text with no deviations. The exact
 depth at which repair gives up is implementation-defined, so a port must fall open on a value this
 deep and need not match the threshold.
+
+## Code index
+
+The `code_index` family records the ten `/api/code-index/` routes, each with a success and a
+failure, and the BM25 startup verification on `GET /api/admin/status`. Its startup turns the code
+index and the graph on (`engines`), so the daemon's FalkorDB and Qdrant are the docker test
+stack's, under run-unique names where the product takes a name. The code graph's FalkorDB name is
+fixed by gcode, so the family's project id is fixed too, and each daemon clears that project's
+code graph before it indexes.
+
+- `code_index_project` names the fixture project's files. Before the daemon starts, the recorder
+  seeds the project (a fixed id, its checkout under the run home, a git repository with no
+  commit, since gcode indexes only a git checkout). Once the daemon is up, the run's own gcode
+  build, copied into the run's `native-bin`, indexes the checkout against that daemon with its
+  graph and vector projections written synchronously. gcode gets its grant from the run's daemon
+  through the run home and an allowlisted environment.
+- The reads, the three refusals of the grant-gated POSTs and the prune refusal run on the shared
+  daemon. Each mutating success (`graph/clear`, `graph/rebuild`, `invalidate`) runs on a daemon
+  of its own. The grant-gated POSTs present the daemon's own runtime grant (`grant`).
+  `family_policy/code_index.json` lists the reads and the status route in its own routes blocks
+  and admits the four POSTs' successes for this family only.
+- The global prune's success (`code_index_prune_ok`, operator credential, `force: true`) runs on
+  a daemon of its own. Pruning the indexed project opens a maintenance launch, which mints a
+  maintenance database role (`gobby_mnt_`), so `family_policy/code_index.json` lists that case,
+  and only that case, under `role_issuers.gobby_mnt_`. The prune is scoped to the run's indexed
+  project, so it touches no other collection or graph on the docker test stack.
+- The file route is recorded on a one-segment file path (`main.py`). A multi-segment path depends
+  on the pilot's route segment grammar, whose placeholder matches one segment.
+- `code_index_bm25_startup_degraded` runs in the `bm25_degraded` group, whose startup `sql`
+  replaces `pdb.verify_index` in the run database with a function that raises a sentinel error.
+  The startup repair then cannot verify the indexes, so it reports `healthy: false` and marks the
+  `code_index_bm25` service degraded. The indexes stay in the catalog: the front door refuses to
+  start on a schema whose BM25 index is missing.
+- `code_index_bm25_startup_repaired` runs in the `bm25_repaired` group. Its startup `sql` keeps
+  the extension's verifier under another name and puts in its place one that answers the
+  corruption SQLSTATE `XX001` while an index still has the storage it had before the start. The
+  startup repair sees both indexes damaged, REINDEXes them (new storage), and the second
+  verification is the extension's own answer, so the status reports `healthy: true`. Which
+  indexes were rebuilt reaches only the daemon log.
+- The status cases mask every host-dependent value (`status`, `degraded_services`, process,
+  server, sessions, MCP servers, the run database name, `verified_at` and the rest) and keep the
+  PostgreSQL extensions and the code-index BM25 block; the degraded case keeps `status`.
+- The operator CLI row `gobby postgres repair-code-index` belongs to the CLI family.
+- The recorder's redaction replaces a search result's `signature` value with `@secret@`, since
+  it redacts every key of that name.
+
+## Communications behaviours left unrecorded
+
+The `comms_ext` family records, through the comms routes and the `gobby-communications` tools,
+what the communications family records only as a refusal or not at all. It is not a shared
+family: every case starts its own daemon from the family startup, which holds the `corpus-slack`
+channel, a `corpus-telegram` channel whose `allow_from` enrolls one operator, and three synthetic
+agent definitions (a plain seat, a seat with `communications_admin`, and a seat with
+`operator_messaging` and the operator auto-attach capability). `communications.webhook_base_url`
+keeps the Telegram channel in webhook mode, so it never polls. Record it with
+`--family comms_ext`; each case's daemon runs behind its own provider edge.
+
+- Attachment refusals: a bad filename (400), content over the 64 KiB cap (413, through
+  `@large_body:65537@`), and a failed delivery (502: the Telegram channel has no default
+  destination, so the adapter refuses before any provider request).
+- The `communications_event` pushes `comms.message_sent` and `comms.attachment_sent`, captured
+  from `POST /api/comms/send` and `POST /api/comms/attachment`.
+- Tool successes: `add_channel`, `remove_channel` and `set_channel_project` by the admin seat;
+  `attach_conversation` and `detach_conversation` by a seat in the project the Telegram
+  channel's `operator_project_id` names (set by a `PUT` seed with the case's fixed project id);
+  `link_identity` and `resolve_operator_conversation` on seeded identities; `send_attachment` of
+  the case checkout's `project.json`; and `send_operator_message` and `send_operator_attachment`
+  by the operator seat to the operator's recorded DM.
+- `comms_ext_operator_message_recovery`: two operator DMs are seeded pending, one with the
+  mailbox row Python writes for it. The `PUT` that binds the Telegram channel to the project
+  reactivates it, and the activation's drain settles the first through the join with
+  `inter_session_messages` and delivers the second through Python's mailbox, so both tables
+  change.
+- Signed Slack webhooks: `family_policy/comms_ext.json` declares the `X-Slack-Signature` and
+  `X-Slack-Request-Timestamp` headers on `POST /api/comms/webhooks/{channel_name}`. Each run
+  generates its own signing key, gives the daemon its half as `corpus_slack_signing_secret`, and
+  signs each request's wire body as it leaves, so no case, template or log holds a signature.
+  `comms_ext_webhook_url_verification` records the text/plain challenge;
+  `comms_ext_webhook_message_received` records `{"status": "ok", "messages": 1}`, the stored
+  inbound row, the sender's new identity and the `comms.message_received` push; and
+  `comms_ext_webhook_message_redelivered` seeds the same signed delivery first, so the repeat
+  answers `messages: 1` with no new row and no push. The event users differ from the bot user the
+  edge's `auth.test` names, so no recorded event is the bot's own.
+- `comms_ext_pipeline_compose_report` records the `compose_status_report` success, which only a
+  daemon-run pipeline step may reach, through `POST /api/pipelines/run`. It is the one family
+  case off the comms surfaces. The family startup defines the synthetic pipeline
+  `synthetic-compose-report` (one compose step, `operator_messaging` granted), and
+  `family_policy/comms_ext.json` declares that pipeline name and its compose step. The case binds
+  the Telegram channel to its project and seeds the operator's DM, as the operator-tool cases do.
+  The step's load threshold is set far above any host load, so the verdict is nominal and the
+  report snapshot holds no load entry; a first compose has no baseline, so its mode is `full` at
+  any minute. The report path (the run's checkout and a random file suffix), the step input's
+  checkout path and the report digest (its text holds the clock and the host load) are masked.
+  No request reaches the Telegram edge.
+- Owed to a later commit, with no case and no cannot-record row: the Discord interaction ping (an
+  Ed25519-signed request), the decision-answer claim and block (a decision click carries a
+  callback token the daemon mints) and the `send_proactive_message` success (it needs a signed
+  Teams inbound).
+- The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
+  `../comms/retention_vectors.json`, not as cases.
+
+## Chat history
+
+The `chat_history` family records `GET` and `DELETE /api/chat/{conversation_id}/messages` on a
+local daemon. It is not a shared family: every case starts its own daemon. Record it with
+`--family chat_history`.
+
+- Reads: the whole conversation (`chat_history_get_full`, with tool calls, content blocks and
+  metadata decoded, and another conversation's row left out), a page after a seq with a limit
+  (`chat_history_get_page`, whose `max_seq` is past the page), and the 422 for `limit=0`.
+- Deletes: the conversation's messages, with another conversation's row kept
+  (`chat_history_delete_local`), and the attachment sweep (`chat_history_delete_attachment_sweep`):
+  one attachment bound to the conversation and one bound to its message lose their rows and their
+  bytes. The family startup's `files_home_files` writes those bytes under the run home's files
+  root before the daemon starts, at the locator the sweep rebuilds from project id, attachment id
+  and file name; the case's `files_home_write` capture records both removals.
+- The Rust self-replay does not observe those removals. It returns each case's recorded captures
+  unchanged (`self_side_effects`, `crates/gdaemon/tests/http_replay/mod.rs:672-678`), and no Rust
+  code reads `files_home_files`, so a green self-replay of the sweep is no evidence of the file
+  removals. The chat port's full-daemon replay must seed `files_home_files` before the daemon
+  starts and check that both files are gone.
+- The message rows' JSON columns are typed, so the read's fallback for undecodable JSON is not
+  reachable from state and no case records it.
+- The remote-files branch is not recorded. An isolated daemon cannot run in remote files mode
+  (the bootstrap refuses a loopback hub there, and the owner forward ignores a proxy), so the
+  remote read, the forward to the owner hub and the owner refusal each have a cannot-record row
+  in `../family_policy/chat_history.json`, owned by the chat port, which proves them by unit test
+  against a fake owner hub.

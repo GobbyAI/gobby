@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_remove_channel_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "session:admin",
+  "ledger_key": "MCP gobby-communications:remove_channel",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "remove_channel",
+    "arguments": {"name": "corpus-slack"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "admin", "agent": "synthetic-comms-admin"}}
+  ],
+  "db_delta": [
+    {
+      "table": "comms_channels",
+      "key": ["id"],
+      "columns": ["id", "channel_type", "name", "enabled"],
+      "order": "set"
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

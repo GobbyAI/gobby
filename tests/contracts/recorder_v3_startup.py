@@ -13,6 +13,9 @@ its own transaction, after the rows above are written and before the daemon star
 
 ``break_glass: true`` ensures the run home's break-glass credential before the daemon starts,
 so the registry seeded from the run home holds its value before the first case.
+
+``files_home_files`` writes its files under the run home's files root before the daemon starts
+(``recorder_v3_files_home``).
 """
 
 from __future__ import annotations
@@ -28,7 +31,16 @@ import psycopg
 from gobby.storage.hub.postgres import PostgresHubDatabase
 
 PILOT_STARTUP_KEYS = frozenset(
-    {"definitions", "mcp_servers", "break_glass", "git_histories", "sql", "engines"}
+    {
+        "definitions",
+        "mcp_servers",
+        "break_glass",
+        "git_histories",
+        "sql",
+        "engines",
+        "code_index_project",
+        "files_home_files",
+    }
 )
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
 # Startup keys applied as daemon environment variables, never as rows: key to (variable, value).
@@ -213,13 +225,16 @@ def apply_pilot_startup(
     machine_id: str,
     policy: Mapping[str, Any] | None = None,
     seed_dir: Path | None = None,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
     """Apply the pilot startup keys of ``entry`` before the daemon starts.
 
     Every definition, server row and sql file name is checked before any is written, so an entry
     refused by those checks writes no row. A sql file that fails as it runs is refused by its
     name, after the rows and the files listed before it are written. Startup ``sql`` names files
-    under ``seed_dir``, the corpus seed directory when omitted.
+    under ``seed_dir``, the corpus seed directory when omitted. ``families`` are the loaded
+    family policy files (read from the family policy directory when None); their daemon-side
+    entries join the pilot's for the daemon-side call check.
     """
     from gobby.storage.definitions.agents import AgentDefinitionManager
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
@@ -233,8 +248,12 @@ def apply_pilot_startup(
     for kind in definitions:
         if kind not in DEFINITION_KINDS:
             raise StartupError(f"unknown definition kind {kind!r}")
+    base = policy if policy is not None else pilot_policy.load_policy()
+    if families is None:
+        families = pilot_policy.load_family_policies(policy=base)
+    # A startup entry carries no family, so every family's daemon-side entries count.
     problems = check_daemon_side_calls(
-        definitions, policy=policy if policy is not None else pilot_policy.load_policy()
+        definitions, policy=pilot_policy.effective_policy(base, families)
     )
     if problems:
         raise StartupError(problems[0])
@@ -247,6 +266,13 @@ def apply_pilot_startup(
 
         seed_dir = V3_DIR / "seeds"
     sql_files = _startup_sql_paths(entry.get("sql", []) or [], seed_dir)
+    if "files_home_files" in entry:
+        from tests.contracts.recorder_v3_files_home import FilesHomeStartupError, checked_files
+
+        try:
+            checked_files(entry["files_home_files"])
+        except FilesHomeStartupError as error:
+            raise StartupError(str(error)) from error
     if "git_histories" in entry:
         from tests.contracts.recorder_v3_git import GitHistoryError, apply_git_histories
 
@@ -271,6 +297,29 @@ def apply_pilot_startup(
     pipelines = PipelineDefinitionManager(database)
     for pipeline in definitions.get("pipelines", []) or []:
         pipelines.create(**_create_arguments(pipeline))
+    if "engines" in entry:
+        from tests.contracts.recorder_v3_engines import apply_engines
+
+        apply_engines(
+            entry["engines"],
+            database=database,
+            home=home,
+            project_root=project_root,
+            machine_id=machine_id,
+        )
+    if "code_index_project" in entry:
+        from tests.contracts.recorder_v3_code_index import prepare_code_index_project
+
+        prepare_code_index_project(
+            entry["code_index_project"],
+            database=database,
+            run_root=project_root,
+            machine_id=machine_id,
+        )
+    if "files_home_files" in entry:
+        from tests.contracts.recorder_v3_files_home import write_files_home_files
+
+        write_files_home_files(entry["files_home_files"], home=home)
     if servers:
         from gobby.storage.mcp import LocalMCPManager
 
@@ -298,8 +347,14 @@ def apply_family_startup(
     project_root: Path,
     machine_id: str,
     seed_dir: Path | None = None,
+    signer_secrets: Mapping[str, str] | None = None,
 ) -> None:
-    """Apply one daemon's whole startup entry: the landed keys, then the pilot keys."""
+    """Apply one daemon's whole startup entry: the landed keys, then the pilot keys.
+
+    The code-index family applies its own ``sql`` seed files, last, against the database the
+    other keys have written; for any other family ``sql`` stays with the pilot applier.
+    ``signer_secrets`` are the daemon's halves of the run's signer keys, by secret name.
+    """
     from tests.contracts.recorder_v3_support import apply_startup
 
     landed = {
@@ -307,8 +362,19 @@ def apply_family_startup(
         for key, value in entry.items()
         if key not in PILOT_STARTUP_KEYS and key not in DAEMON_VARIABLE_KEYS
     }
-    pilot = {key: value for key, value in entry.items() if key in PILOT_STARTUP_KEYS}
-    apply_startup(landed, database=database, home=home, machine_id=machine_id)
+    own_sql = "code_index_project" in entry
+    pilot = {
+        key: value
+        for key, value in entry.items()
+        if key in PILOT_STARTUP_KEYS and not (own_sql and key == "sql")
+    }
+    apply_startup(
+        landed,
+        database=database,
+        home=home,
+        machine_id=machine_id,
+        signer_secrets=signer_secrets,
+    )
     if pilot:
         apply_pilot_startup(
             pilot,
@@ -318,6 +384,10 @@ def apply_family_startup(
             machine_id=machine_id,
             seed_dir=seed_dir,
         )
+    if own_sql and entry.get("sql"):
+        from tests.contracts.recorder_v3_code_index import apply_startup_sql
+
+        apply_startup_sql(entry["sql"], database=database)
 
 
 def daemon_variables(entry: Mapping[str, Any] | None) -> dict[str, str]:

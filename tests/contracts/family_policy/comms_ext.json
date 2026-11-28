@@ -1,0 +1,64 @@
+{
+  "family": "comms_ext",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "comms_sends": [
+      {
+        "method": "POST",
+        "route": "/api/comms/send"
+      },
+      {
+        "method": "POST",
+        "route": "/api/comms/attachment"
+      }
+    ],
+    "comms_channels": [
+      {
+        "method": "PUT",
+        "route": "/api/comms/channels/{channel_id}"
+      }
+    ],
+    "comms_webhooks": [
+      {
+        "method": "POST",
+        "route": "/api/comms/webhooks/{channel_name}"
+      }
+    ]
+  },
+  "signed_headers": {
+    "comms_ext_slack_webhook": {
+      "route": "POST /api/comms/webhooks/{channel_name}",
+      "header": "X-Slack-Signature",
+      "timestamp_header": "X-Slack-Request-Timestamp",
+      "kind": "hmac_sha256",
+      "signs": "v0:{timestamp}:{body}",
+      "value": "v0={signature}",
+      "encoding": "hex",
+      "secret": "corpus_slack_signing_secret"
+    }
+  },
+  "pipelines": ["synthetic-compose-report"],
+  "daemon_side": [
+    {
+      "kind": "pipeline_mcp_step",
+      "pipeline": "synthetic-compose-report",
+      "server": "gobby-communications",
+      "tool": "compose_status_report"
+    }
+  ],
+  "tools": {
+    "comms_tools": [
+      {"server": "gobby-communications", "tool": "add_channel"},
+      {"server": "gobby-communications", "tool": "attach_conversation"},
+      {"server": "gobby-communications", "tool": "detach_conversation"},
+      {"server": "gobby-communications", "tool": "link_identity"},
+      {"server": "gobby-communications", "tool": "remove_channel"},
+      {"server": "gobby-communications", "tool": "resolve_operator_conversation"},
+      {"server": "gobby-communications", "tool": "send_attachment"},
+      {"server": "gobby-communications", "tool": "send_operator_attachment"},
+      {"server": "gobby-communications", "tool": "send_operator_message"},
+      {"server": "gobby-communications", "tool": "set_channel_project"}
+    ]
+  }
+}

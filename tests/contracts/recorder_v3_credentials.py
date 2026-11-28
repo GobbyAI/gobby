@@ -12,6 +12,7 @@ import base64
 import binascii
 import re
 import secrets
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
@@ -30,6 +31,7 @@ from gobby.runtime_grants.signed_request import (
 )
 from gobby.utils import local_token
 from gobby.utils.break_glass import break_glass_path
+from tests.contracts.pilot_key_set import RunKey, issue_token
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_seeds import Principal
 
@@ -45,11 +47,13 @@ CREDENTIAL_KINDS = frozenset(
         "session_unbound",
         "agent_run",
         "agent_run_unbound",
+        "agent_run_expired",
         "maintenance",
         "tool",
         "managed",
         "signed",
         "grant_for",
+        "issued",
     }
 )
 INVALID_FORMS = frozenset(
@@ -83,6 +87,9 @@ FRONT_DOOR_HEADER = "X-Gobby-Front-Door"
 SIGNED_HEADERS = ("X-Gobby-Signed-Payload", "X-Gobby-Signed-Nonce", "X-Gobby-Signed-Mac")
 AGENT_PREFIX = "gobby-agent-v1."
 TOOL_TIMEOUT_SECONDS = 300.0
+# A run timeout this far below zero puts an agent token's expiry before its issue time, past the
+# issuer's fixed grace, so the token verifies and reads as expired from the moment it is minted.
+EXPIRED_RUN_TIMEOUT_SECONDS = -3600.0
 COOKIE_NAME = "gobby_session"
 ORIGIN_HEADER = "Origin"
 # The web UI's development origin, inside the daemon's default ``http://localhost:*`` CORS list.
@@ -95,6 +102,8 @@ COOKIE_KINDS = frozenset({"cookie", "cookie_revoked", "browser"})
 BOOTSTRAP_LABEL = "bootstrap"
 # Kinds whose label names a key minted in the run database rather than a seeded principal.
 MINTED_KEY_KINDS = frozenset({"api_key", "machine"})
+# The registry kind of an issued token, so a recording holds ``@redacted:issued_token@``.
+ISSUED_TOKEN_KIND = "issued_token"
 
 
 class CredentialError(ValueError):
@@ -121,6 +130,9 @@ class RecipeContext:
     principals: Mapping[str, Principal] = field(default_factory=dict)
     project_id: str = ""
     owned: dict[str, str] = field(default_factory=dict, repr=False)
+    # Every family's issued token declarations and the run's key for each, by block name.
+    issued_tokens: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    issued_keys: Mapping[str, RunKey] = field(default_factory=dict, repr=False)
 
 
 def parse_credential(name: str) -> Credential:
@@ -191,22 +203,49 @@ def _session_token(context: RecipeContext, principal: Principal, *, ttl: int | N
     return token
 
 
-def _run_token(context: RecipeContext, principal: Principal) -> str:
+def _run_token(
+    context: RecipeContext, principal: Principal, *, timeout_seconds: float | None = None
+) -> str:
     token = local_token.issue_agent_api_token(
         _signing_key(context),
         agent_run_id=principal.run_id or "",
         session_id=principal.session_id,
         project_id=principal.project_id or context.project_id,
         machine_id=_machine_id(context),
+        timeout_seconds=timeout_seconds,
     )
     context.registry.register(token, "agent_token")
     return token
 
 
+def _expired_run_token(context: RecipeContext, principal: Principal) -> str:
+    """A verified agent-run token for the principal's live run whose expiry has passed."""
+    if not principal.run_id:
+        raise CredentialError(f"principal {principal.label!r} has no agent run to expire for")
+    return _run_token(context, principal, timeout_seconds=EXPIRED_RUN_TIMEOUT_SECONDS)
+
+
+def run_token_payload(context: RecipeContext, principal: Principal) -> str:
+    """The payload segment of the principal's run token, registered when it is made."""
+    if not principal.run_id:
+        raise CredentialError(f"principal {principal.label!r} has no agent run for a payload")
+    version, _, rest = _run_token(context, principal).partition(".")
+    payload = rest.partition(".")[0]
+    if f"{version}." != AGENT_PREFIX or not payload:
+        raise CredentialError("the run token is not a managed token")
+    context.registry.register(payload, "agent_token")
+    return payload
+
+
+def _execution_id(principal: Principal) -> str:
+    """The execution a tool or maintenance token names: the one the principal's seed issued."""
+    return principal.execution_id or principal.run_id or principal.session_id
+
+
 def _tool_token(context: RecipeContext, principal: Principal) -> str:
     token = local_token.issue_tool_api_token(
         _signing_key(context),
-        managed_execution_id=principal.run_id or principal.session_id,
+        managed_execution_id=_execution_id(principal),
         session_id=principal.session_id,
         project_id=context.project_id,
         timeout_seconds=TOOL_TIMEOUT_SECONDS,
@@ -219,7 +258,7 @@ def _tool_token(context: RecipeContext, principal: Principal) -> str:
 def _maintenance_token(context: RecipeContext, principal: Principal) -> str:
     token = local_token.issue_maintenance_api_token(
         _signing_key(context),
-        execution_id=principal.run_id or principal.session_id,
+        execution_id=_execution_id(principal),
         project_id=context.project_id,
         timeout_seconds=TOOL_TIMEOUT_SECONDS,
         machine_id=_machine_id(context),
@@ -507,6 +546,38 @@ def signed_headers(
     }
 
 
+def issued_headers(
+    context: RecipeContext, label: str, request: Mapping[str, Any] | None
+) -> dict[str, str]:
+    """The bearer a family's issued token declaration names, minted at send time.
+
+    The token is issued with the run's own key for the block, the one the provider edge serves
+    as the key set the daemon fetches, over the wire body the case sends, so its body claims
+    hold the values the daemon reads. Building the body sends nothing. The token is registered
+    when it is made, so a recording holds only its placeholder.
+    """
+    declaration = context.issued_tokens.get(label)
+    if declaration is None:
+        raise CredentialError(f"no issued token {label!r} is declared")
+    key = context.issued_keys.get(label)
+    if key is None:
+        raise CredentialError(f"the run holds no key for the issued token {label}")
+    if request is None:
+        raise CredentialError("the issued recipe needs the request its token is issued over")
+    built = context.client.build_request(
+        str(request.get("method", "POST")).upper(),
+        str(request.get("path", "")),
+        params=request.get("query") or {},
+        json=request.get("body"),
+    )
+    try:
+        token = issue_token(declaration, key, body=built.read(), now=int(time.time()))
+    except ValueError as error:
+        raise CredentialError(f"the issued token {label} cannot be issued: {error}") from error
+    context.registry.register(token, ISSUED_TOKEN_KIND)
+    return {str(declaration["header"]): str(declaration["value"]).replace("{token}", token)}
+
+
 def credential_headers(
     credential: str,
     *,
@@ -537,6 +608,8 @@ def credential_headers(
         return _bearer(context.operator)
     if kind in MINTED_KEY_KINDS:
         return _bearer(_minted_key(context, parsed.label or ""))
+    if kind == "issued":
+        return issued_headers(context, parsed.label or "", request)
     principal = _principal(context, parsed)
     # A bound credential names its caller project, as the hook and CLI clients send it: an
     # identity-binding route refuses a token whose caller project or session is not named.
@@ -554,6 +627,13 @@ def credential_headers(
             **_bearer(_run_token(context, principal)),
             RUN_HEADER: principal.run_id or "",
             SESSION_HEADER: principal.session_id,
+        }
+    if kind == "agent_run_expired":
+        return {
+            **_bearer(_expired_run_token(context, principal)),
+            RUN_HEADER: principal.run_id or "",
+            SESSION_HEADER: principal.session_id,
+            **bound,
         }
     if kind in ("agent_run", "managed"):
         return {
@@ -573,7 +653,7 @@ def credential_headers(
     if kind == "tool":
         return {
             **_bearer(_tool_token(context, principal)),
-            EXECUTION_HEADER: principal.run_id or principal.session_id,
+            EXECUTION_HEADER: _execution_id(principal),
             SESSION_HEADER: principal.session_id,
             **bound,
         }

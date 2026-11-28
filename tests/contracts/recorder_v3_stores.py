@@ -270,6 +270,7 @@ def apply_engine_startup(
     home: Path,
     project_root: Path,
     machine_id: str,
+    signer_secrets: Mapping[str, str] | None = None,
 ) -> None:
     """Apply a run's engine startup entry: the family's other startup keys, then the engines.
 
@@ -289,6 +290,7 @@ def apply_engine_startup(
         home=home,
         project_root=project_root,
         machine_id=machine_id,
+        signer_secrets=signer_secrets,
     )
     run = entry.get(ENGINE_RUN_KEY)
     if isinstance(run, Mapping):

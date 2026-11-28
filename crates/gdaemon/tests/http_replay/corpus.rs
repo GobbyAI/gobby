@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
 use super::corpus_pilot::{
-    check_pilot_keys, check_seed_capture, check_seed_expect, is_known_credential, is_seed_step,
-    target_of,
+    check_pilot_keys, check_seed_capture, check_seed_capture_edge, check_seed_expect,
+    is_known_credential, is_seed_step, target_of,
 };
 use super::normalize::{PATTERN, parse_pattern, parse_unordered};
 
@@ -308,6 +308,7 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         for step in steps {
             check_seed_expect(step).map_err(|detail| shape(case, detail))?;
             check_seed_capture(step, &mut bound).map_err(|detail| shape(case, detail))?;
+            check_seed_capture_edge(step, &mut bound).map_err(|detail| shape(case, detail))?;
         }
     }
     if let Some(normalizers) = value.get("normalizers") {

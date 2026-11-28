@@ -1561,7 +1561,55 @@
     "mux_gated_off_drop_item.json",
     "mux_gated_off_empty_item.json",
     "mux_gated_repair_loop_falls_open.json",
-    "mux_gated_repair_error_skipped.json"
+    "mux_gated_repair_error_skipped.json",
+    "code_index_graph_overview_ok.json",
+    "code_index_graph_overview_missing_project.json",
+    "code_index_graph_file_ok.json",
+    "code_index_graph_file_unknown_project.json",
+    "code_index_graph_neighbors_ok.json",
+    "code_index_graph_neighbors_unknown_project.json",
+    "code_index_graph_blast_radius_ok.json",
+    "code_index_graph_blast_radius_two_targets.json",
+    "code_index_graph_path_ok.json",
+    "code_index_graph_path_missing_symbols.json",
+    "code_index_graph_search_ok.json",
+    "code_index_graph_search_missing_query.json",
+    "code_index_graph_clear_ok.json",
+    "code_index_graph_clear_missing_project.json",
+    "code_index_graph_rebuild_ok.json",
+    "code_index_graph_rebuild_unknown_project.json",
+    "code_index_invalidate_ok.json",
+    "code_index_invalidate_missing_project.json",
+    "code_index_prune_ok.json",
+    "code_index_prune_invalid_retention.json",
+    "code_index_bm25_startup_healthy.json",
+    "code_index_bm25_startup_degraded.json",
+    "code_index_bm25_startup_repaired.json",
+    "comms_ext_attachment_bad_filename.json",
+    "comms_ext_attachment_oversize.json",
+    "comms_ext_attachment_delivery_failed.json",
+    "comms_ext_send_message_event.json",
+    "comms_ext_attachment_event.json",
+    "comms_ext_mcp_add_channel_ok.json",
+    "comms_ext_mcp_remove_channel_ok.json",
+    "comms_ext_mcp_set_channel_project_ok.json",
+    "comms_ext_mcp_attach_conversation_ok.json",
+    "comms_ext_mcp_detach_conversation_ok.json",
+    "comms_ext_mcp_link_identity_ok.json",
+    "comms_ext_mcp_resolve_operator_conversation_ok.json",
+    "comms_ext_mcp_send_attachment_ok.json",
+    "comms_ext_mcp_send_operator_message_ok.json",
+    "comms_ext_mcp_send_operator_attachment_ok.json",
+    "comms_ext_operator_message_recovery.json",
+    "comms_ext_webhook_url_verification.json",
+    "comms_ext_webhook_message_received.json",
+    "comms_ext_webhook_message_redelivered.json",
+    "comms_ext_pipeline_compose_report.json",
+    "chat_history_get_full.json",
+    "chat_history_get_page.json",
+    "chat_history_get_out_of_range.json",
+    "chat_history_delete_local.json",
+    "chat_history_delete_attachment_sweep.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1580,9 +1628,12 @@
     "callers": {"parity": "proxy", "origin": "python"},
     "memory_engines": {"parity": "proxy", "origin": "python"},
     "chat_ws": {"parity": "proxy", "origin": "python"},
-    "mux": {"parity": "proxy", "origin": "python"}
+    "mux": {"parity": "proxy", "origin": "python"},
+    "code_index": {"parity": "proxy", "origin": "python"},
+    "comms_ext": {"parity": "proxy", "origin": "python"},
+    "chat_history": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "memory", "memory_engines", "chat_ws"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "memory", "memory_engines", "chat_ws", "code_index"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -1853,6 +1904,55 @@
         {"name": "mux-gated-off-drop", "transport": "stdio", "script": "mux_gated.json", "template": "openapi", "template_values": {"spec_path": "@mcp_fixture_dir@/openapi_spec.json", "output_validation": "off", "repair_null_policy": "drop"}},
         {"name": "mux-gated-off-empty", "transport": "stdio", "script": "mux_gated.json", "template": "openapi", "template_values": {"spec_path": "@mcp_fixture_dir@/openapi_spec.json", "output_validation": "off", "repair_null_policy": "empty"}}
       ]
+    },
+    "code_index": {
+      "engines": {"code_index": true, "graph": true},
+      "code_index_project": {
+        "files": {
+          "main.py": "from util import tokenize\n\n\ndef count_words(text):\n    return len(tokenize(text))\n\n\ndef main():\n    return count_words(\"Hello corpus world\")\n",
+          "util.py": "def normalize(text):\n    return text.strip().lower()\n\n\ndef tokenize(text):\n    return normalize(text).split()\n"
+        }
+      }
+    },
+    "comms_ext": {
+      "config": {"communications.enabled": true, "communications.webhook_base_url": "https://corpus-webhooks.test"},
+      "channels": [
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+          "channel_type": "slack",
+          "name": "corpus-slack",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:corpus_slack_bot_token",
+            "signing_secret": "$secret:corpus_slack_signing_secret",
+            "default_destination": "C0CORPUS0001"
+          }
+        },
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+          "channel_type": "telegram",
+          "name": "corpus-telegram",
+          "enabled": true,
+          "config": {"bot_token": "$secret:corpus_telegram_bot_token", "allow_from": ["700001"]}
+        }
+      ],
+      "secrets": ["corpus_slack_bot_token", "corpus_slack_signing_secret", "corpus_telegram_bot_token"],
+      "definitions": {
+        "agents": [
+          {"name": "synthetic-comms-seat", "definition": {"name": "synthetic-comms-seat", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}},
+          {"name": "synthetic-comms-admin", "definition": {"name": "synthetic-comms-admin", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "communications_admin": true}},
+          {"name": "synthetic-comms-operator", "definition": {"name": "synthetic-comms-operator", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "operator_messaging": true, "capabilities": ["auto_attach_operator_conversations"]}}
+        ],
+        "pipelines": [
+          {"name": "synthetic-compose-report", "definition": {"name": "synthetic-compose-report", "operator_messaging": true, "steps": [{"id": "compose", "mcp": {"server": "gobby-communications", "tool": "compose_status_report", "arguments": {"channel": "corpus-telegram", "integration_branch": "main", "operator_timezone": "UTC", "load_threshold": 1000000.0}}}]}}
+        ]
+      }
+    },
+    "chat_history": {
+      "files_home_files": {
+        "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2001/corpus-note.txt": "corpus attachment one",
+        "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2002/corpus-bound.txt": "corpus attachment two"
+      }
     }
   },
   "groups": {
@@ -1911,6 +2011,10 @@
       "redaction_restore": {"config": {"memory_backup.backup_path": ".gobby/corpus-memories.jsonl"}},
       "waiver_branches": {},
       "prompt_overrides": {"engines": {"memory": true, "graph": true, "dream": true, "completions": true}, "config": {"memory.temporal_decay_half_life_days": 0, "memory.kg.max_rebuild_concurrency": 1}}
+    },
+    "code_index": {
+      "bm25_degraded": {"sql": ["code_index_bm25_startup_degraded.sql"]},
+      "bm25_repaired": {"sql": ["code_index_bm25_startup_repaired.sql"]}
     }
   }
 }

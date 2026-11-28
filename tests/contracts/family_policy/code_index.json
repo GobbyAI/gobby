@@ -1,0 +1,49 @@
+{
+  "family": "code_index",
+  "cannot_record": [],
+  "admits": [
+    "POST /api/code-index/graph/clear",
+    "POST /api/code-index/graph/rebuild",
+    "POST /api/code-index/invalidate",
+    "POST /api/code-index/prune"
+  ],
+  "role_issuers": {
+    "gobby_mnt_": [
+      "code_index_prune_ok"
+    ]
+  },
+  "routes": {
+    "graph_reads": [
+      {
+        "method": "GET",
+        "route": "/api/code-index/graph"
+      },
+      {
+        "method": "GET",
+        "route": "/api/code-index/graph/blast-radius"
+      },
+      {
+        "method": "GET",
+        "route": "/api/code-index/graph/file/{file_path}"
+      },
+      {
+        "method": "GET",
+        "route": "/api/code-index/graph/path"
+      },
+      {
+        "method": "GET",
+        "route": "/api/code-index/graph/search"
+      },
+      {
+        "method": "GET",
+        "route": "/api/code-index/graph/symbol/{symbol_id}/neighbors"
+      }
+    ],
+    "status": [
+      {
+        "method": "GET",
+        "route": "/api/admin/status"
+      }
+    ]
+  }
+}

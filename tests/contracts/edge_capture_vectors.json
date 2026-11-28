@@ -1,0 +1,66 @@
+{
+  "description": "Shapes of an http seed step's capture_edge, which binds a value the daemon sent to a provider edge host to a placeholder a later send carries. Both loaders read this file: the good shape loads and every malformed shape is refused. Hosts and pointers are synthetic.",
+  "good": {
+    "host": "minted.corpus.test",
+    "fields": {
+      "/reply/choices/0/token": "@minted_token@"
+    }
+  },
+  "malformed": [
+    {
+      "label": "not_a_mapping",
+      "capture": ["minted.corpus.test"]
+    },
+    {
+      "label": "no_host",
+      "capture": {"fields": {"/reply/choices/0/token": "@minted_token@"}}
+    },
+    {
+      "label": "empty_host",
+      "capture": {"host": "", "fields": {"/reply/choices/0/token": "@minted_token@"}}
+    },
+    {
+      "label": "non_string_host",
+      "capture": {"host": 7, "fields": {"/reply/choices/0/token": "@minted_token@"}}
+    },
+    {
+      "label": "no_fields",
+      "capture": {"host": "minted.corpus.test"}
+    },
+    {
+      "label": "empty_fields",
+      "capture": {"host": "minted.corpus.test", "fields": {}}
+    },
+    {
+      "label": "bare_pointer",
+      "capture": {"host": "minted.corpus.test", "fields": {"reply/choices/0/token": "@minted_token@"}}
+    },
+    {
+      "label": "bare_placeholder",
+      "capture": {"host": "minted.corpus.test", "fields": {"/reply/choices/0/token": "minted_token"}}
+    },
+    {
+      "label": "upper_placeholder",
+      "capture": {"host": "minted.corpus.test", "fields": {"/reply/choices/0/token": "@Minted@"}}
+    },
+    {
+      "label": "non_string_placeholder",
+      "capture": {"host": "minted.corpus.test", "fields": {"/reply/choices/0/token": 7}}
+    },
+    {
+      "label": "shared_placeholder",
+      "capture": {
+        "host": "minted.corpus.test",
+        "fields": {"/reply/choices/0/token": "@minted@", "/reply/choices/1/token": "@minted@"}
+      }
+    },
+    {
+      "label": "unknown_key",
+      "capture": {
+        "host": "minted.corpus.test",
+        "fields": {"/reply/choices/0/token": "@minted_token@"},
+        "wait": 5
+      }
+    }
+  ]
+}

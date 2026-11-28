@@ -122,6 +122,7 @@ def apply_run_startup(
     home: Path,
     project_root: Path,
     machine_id: str,
+    signer_secrets: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Apply one daemon's startup entry and return the files installed on its run PATH.
 
@@ -149,7 +150,12 @@ def apply_run_startup(
         )
     if stores.ENGINES_KEY not in family:
         apply_family_startup(
-            family, database=database, home=home, project_root=project_root, machine_id=machine_id
+            family,
+            database=database,
+            home=home,
+            project_root=project_root,
+            machine_id=machine_id,
+            signer_secrets=signer_secrets,
         )
         return tuple(sorted(written))
     switches = family[stores.ENGINES_KEY]
@@ -163,6 +169,11 @@ def apply_run_startup(
         family, stores=stores.run_stores(stores.new_run_token()), edge_base_url="", embedding_dim=0
     )
     stores.apply_engine_startup(
-        run_entry, database=database, home=home, project_root=project_root, machine_id=machine_id
+        run_entry,
+        database=database,
+        home=home,
+        project_root=project_root,
+        machine_id=machine_id,
+        signer_secrets=signer_secrets,
     )
     return tuple(sorted(written))

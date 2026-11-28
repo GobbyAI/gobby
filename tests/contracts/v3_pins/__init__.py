@@ -4,8 +4,11 @@ The family modules are written by the recorder's ``--pins``; ``ALL`` is the mani
 """
 
 from tests.contracts.v3_pins.callers import CALLERS as CALLERS
+from tests.contracts.v3_pins.chat_history import CHAT_HISTORY as CHAT_HISTORY
 from tests.contracts.v3_pins.chat_ws import CHAT_WS as CHAT_WS
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
+from tests.contracts.v3_pins.code_index import CODE_INDEX as CODE_INDEX
+from tests.contracts.v3_pins.comms_ext import COMMS_EXT as COMMS_EXT
 from tests.contracts.v3_pins.gateway import GATEWAY as GATEWAY
 from tests.contracts.v3_pins.hooks import HOOKS as HOOKS
 from tests.contracts.v3_pins.landed import LANDED as LANDED
@@ -27,4 +30,7 @@ ALL: tuple[str, ...] = (
     *MEMORY_ENGINES,
     *CHAT_WS,
     *MUX,
+    *CODE_INDEX,
+    *COMMS_EXT,
+    *CHAT_HISTORY,
 )
