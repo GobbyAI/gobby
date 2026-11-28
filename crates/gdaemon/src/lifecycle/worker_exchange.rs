@@ -351,6 +351,9 @@ enum Control {
 /// How long `drain_by` waits for the task past its cut before it aborts it.
 const DRAIN_JOIN_SLACK: Duration = Duration::from_millis(250);
 
+/// How long a join waits for an aborted driver task to unwind before it abandons the task.
+const ABORT_JOIN_BOUND: Duration = Duration::from_millis(250);
+
 /// How the in-flight request ended.
 enum Flight {
     Done(Result<Value, WorkerCallError>),
@@ -636,20 +639,27 @@ impl ExchangeDriver {
     }
 
     /// As [`ExchangeDriver::drain`], with the in-flight request cut at the earlier of its own
-    /// deadline and `cut`. The task is awaited until `cut + 250 ms`, then aborted and abandoned.
-    /// Dropped while it awaits, it drops the control sender, which the task reads as lease loss,
-    /// so no path detaches the task.
+    /// deadline and `cut`. The task is awaited until `cut + 250 ms`, then aborted and abandoned
+    /// (see [`ExchangeDriver::join_by`]). Dropped while it awaits, it drops the control sender,
+    /// which the task reads as lease loss.
     pub async fn drain_by(mut self, cut: Instant) -> ExchangeState {
         self.begin_drain(Some(cut));
-        let Some(mut task) = self.task.take() else {
+        let Some(task) = self.task.take() else {
             return self.state();
         };
-        match tokio::time::timeout_at(cut + DRAIN_JOIN_SLACK, &mut task).await {
+        self.join_by(task, cut + DRAIN_JOIN_SLACK).await
+    }
+
+    /// Joins the driver task until `by`. Past it, the task is aborted and given
+    /// [`ABORT_JOIN_BOUND`] to unwind; a task that is not polled in that time, because it
+    /// blocks its thread, is left to end at its next poll, and the generation is abandoned.
+    async fn join_by(&self, mut task: JoinHandle<ExchangeState>, by: Instant) -> ExchangeState {
+        match tokio::time::timeout_at(by, &mut task).await {
             Ok(Ok(end)) => end,
             Ok(Err(_)) => self.abandon(),
             Err(_) => {
                 task.abort();
-                let _ = task.await;
+                let _ = timeout(ABORT_JOIN_BOUND, task).await;
                 self.abandon()
             }
         }
@@ -670,18 +680,10 @@ impl ExchangeDriver {
     /// request, sends one [`Retire`] and joins the driver task within [`LEASE_LOSS_BOUND`].
     pub async fn lease_lost(mut self) -> ExchangeState {
         self.control.send_replace(Control::LeaseLost);
-        let Some(mut task) = self.task.take() else {
+        let Some(task) = self.task.take() else {
             return self.state();
         };
-        match timeout(LEASE_LOSS_BOUND, &mut task).await {
-            Ok(Ok(end)) => end,
-            Ok(Err(_)) => self.abandon(),
-            Err(_) => {
-                task.abort();
-                let _ = task.await;
-                self.abandon()
-            }
-        }
+        self.join_by(task, Instant::now() + LEASE_LOSS_BOUND).await
     }
 
     /// Marks a driver task that died or was aborted retired, and sends its one [`Retire`]

@@ -320,7 +320,16 @@ impl Lease {
         }
     }
 
+    /// Whether the lease still runs: an attach or admission that reaches the loop after
+    /// `drain_by` fenced it starts nothing.
+    fn running(&self) -> bool {
+        *self.mode.borrow() == Mode::Run
+    }
+
     fn attach(&mut self, attachment: Attachment) {
+        if !self.running() {
+            return;
+        }
         if let Some(previous) = self.current.take() {
             previous.abort();
         }
@@ -334,9 +343,20 @@ impl Lease {
         let deps = self.deps;
         let admitted = self.admitted.clone();
         let admission_port = Arc::clone(&port);
+        let mut mode = self.mode.subscribe();
         let admission = tokio::spawn(async move {
-            let admission =
-                admit_generation(generation, &*admission_port, &succeeded, &registry, deps).await;
+            // Ends at its next poll once the lease is fenced, before any further frame.
+            let admission = tokio::select! {
+                biased;
+                _ = stopping(&mut mode) => None,
+                admission = admit_generation(
+                    generation,
+                    &*admission_port,
+                    &succeeded,
+                    &registry,
+                    deps,
+                ) => admission,
+            };
             if let Some(admission) = admission {
                 let _ = admitted.send(admission);
             }
@@ -363,6 +383,9 @@ impl Lease {
     }
 
     fn admit(&mut self, admission: Admission) {
+        if !self.running() {
+            return;
+        }
         let Some(current) = self.current.as_ref() else {
             return;
         };
@@ -436,6 +459,13 @@ impl Lease {
         })
         .await;
         if joined.is_err() {
+            // The native join may have kept groups that already ended from being joined.
+            while let Some(joined) = self.natives.try_join_next_with_id() {
+                names.remove(&joined_id(&joined));
+            }
+            while let Some(joined) = groups.try_join_next_with_id() {
+                names.remove(&joined_id(&joined));
+            }
             let mut pending: Vec<&str> = names.values().map(String::as_str).collect();
             pending.sort_unstable();
             tracing::warn!(
