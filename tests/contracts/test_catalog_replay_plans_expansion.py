@@ -128,6 +128,53 @@ def test_start_accepted_case_answers_a_running_run(name: str) -> None:
     assert not result.get("reused"), f"{name} reuses a run instead of starting one"
 
 
+@pytest.mark.parametrize(
+    ("outcome", "status", "manifest_hash"),
+    [
+        (
+            "contract_plan_start_accepted",
+            "completed",
+            "d497720daf13f67f1e0843faf080dd2b6209356101209023d6aa5dad41957e6b",
+        ),
+        (
+            "contract_plan_compile_only_start_accepted",
+            "compiled",
+            "d497720daf13f67f1e0843faf080dd2b6209356101209023d6aa5dad41957e6b",
+        ),
+        (
+            "invalid_contract_plan_start_accepted",
+            "failed",
+            "2fe923186e93f053afcdac6fa88d98be27d582a120e4cac8d09134d85e4f839d",
+        ),
+    ],
+)
+def test_contract_plan_start_records_the_settled_run_and_manifest(
+    outcome: str, status: str, manifest_hash: str
+) -> None:
+    name = f"{PREFIX}start_expansion_run_{outcome}"
+    case = _recorded()[name]
+    wait = case.get("post_answer_wait", {}).get("row", {})
+    assert wait.get("table") == RUN_TABLE, f"{name} does not wait for its expansion run"
+    assert wait.get("column") == "status"
+    assert status in wait["in"]
+
+    [run_delta] = [item for item in case["db_delta"] if item["table"] == RUN_TABLE]
+    [run] = run_delta["recorded"]["added"]
+    assert run["status"] == status
+    if status == "failed":
+        assert "must use path::test_symbol" in run["error"]
+    else:
+        assert run["error"] is None
+
+    [git_delta] = [effect for effect in case["side_effects"] if effect["channel"] == "git_delta"]
+    [checkout] = git_delta["recorded"]
+    assert checkout["repo"] == "checkout"
+    files = checkout["delta"]["files"]
+    plan_file = ".gobby/plans/task-1-synthetic.md"
+    assert files["after"][plan_file] == manifest_hash
+    assert files["before"][plan_file] != manifest_hash
+
+
 def _recorded() -> dict[str, dict[str, Any]]:
     return {str(case["name"]): case for case in pilot_family.family_cases(FAMILY)}
 
