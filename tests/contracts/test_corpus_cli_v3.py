@@ -47,6 +47,10 @@ REFUSAL_ONLY = {
 DEFERRED_ROWS = {f"{KEY_PREFIX}{row} success path" for row in REFUSAL_ONLY} | {
     "CLI gobby build-sweep success path",
     "CLI gobby sessions approve-dirty-paths",
+    "CLI gobby worktrees claim success path",
+    "CLI gobby worktrees delete success path",
+    "CLI gobby worktrees release success path",
+    "CLI gobby worktrees sync success path",
 }
 RESTORE_SUCCESS = "CLI gobby sessions restore success path"
 LEGACY_CLONE_TAG = "known_bad_candidate:cli-clones-legacy-mcp-route"

@@ -100,6 +100,26 @@
       "item": "CLI gobby sessions terminate-terminal success path",
       "reason": "A successful termination stops the target process. This family records the unknown-terminal refusal.",
       "owner": "V3 native CLI"
+    },
+    {
+      "item": "CLI gobby worktrees claim success path",
+      "reason": "Sealed CLI and isolated daemon machine identities differ; needs an aligned sandbox identity.",
+      "owner": "REC-CLI engine"
+    },
+    {
+      "item": "CLI gobby worktrees delete success path",
+      "reason": "Sealed CLI and isolated daemon machine identities differ; needs an aligned sandbox identity.",
+      "owner": "REC-CLI engine"
+    },
+    {
+      "item": "CLI gobby worktrees release success path",
+      "reason": "Sealed CLI and isolated daemon machine identities differ; needs an aligned sandbox identity.",
+      "owner": "REC-CLI engine"
+    },
+    {
+      "item": "CLI gobby worktrees sync success path",
+      "reason": "Sealed CLI and isolated daemon machine identities differ; needs an aligned sandbox identity.",
+      "owner": "REC-CLI engine"
     }
   ],
   "admits": []
