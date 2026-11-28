@@ -8,10 +8,8 @@ fault seam and are named in test_catalog_inproc_skills.py.
 Batch delivery, caller-project selection, and soft-deleted destination slots replay here.
 The caller-project override cases also have in-process evidence for the registry check.
 
-Recorded later:
-- the GitHub and ZIP imports, the hub-backed success and failure cases (configured
-  hub search, hub install, unreachable hub), the scanner cases of POST /api/skills/scan and
-  install_skill (rule hit, scanner missing, scan refusal) and the retention purge.
+Hub stub search and scanner requests replay here. GitHub and ZIP import details, hub
+transports, scanner fault injection, and retention purge are named in the in-process suite.
 """
 
 from __future__ import annotations
@@ -161,6 +159,21 @@ CONSUMER_SCENARIOS = (
 )
 CALLER_OVERRIDES = ("caller_project_override_refused", "caller_project_override_matching")
 
+SCANNER_SCENARIOS = (
+    "scanner_clean",
+    "scanner_exfil_near",
+    "scanner_exfil_hit",
+    "scanner_execution_near",
+    "scanner_execution_hit",
+    "scanner_privilege_near",
+    "scanner_privilege_hit",
+    "scanner_injection_near",
+    "scanner_injection_hit",
+    "scanner_postgres_guard",
+    "scanner_post_hit",
+)
+HUB_STUB_SCENARIOS = ("hub_stub_search_ok", "hub_stub_search_error")
+
 # The paged delivery cursor cases: tool, case, and the argument the request must send.
 CURSOR = {
     ("get_skill", "cursor_first_page"): None,
@@ -230,6 +243,8 @@ def _named() -> dict[str, str]:
         for case in CALLER_OVERRIDES
     }
     named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for tool, case in CURSOR}
+    named |= {f"{FAMILY}_{case}": HTTP_ROWS["scan"] for case in SCANNER_SCENARIOS}
+    named |= {f"{FAMILY}_{case}": MCP_ROWS["search_hub"] for case in HUB_STUB_SCENARIOS}
     return {_case_id(name): row for name, row in named.items()}
 
 

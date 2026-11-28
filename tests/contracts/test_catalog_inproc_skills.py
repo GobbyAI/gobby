@@ -22,9 +22,16 @@ from typing import Any
 
 import pytest
 
+from tests.contracts import pilot_policy
 from tests.contracts.catalog import corpus
 from tests.contracts.catalog.catalog_skills import targets
-from tests.contracts.test_catalog_replay_skills import FAMILY, HTTP_ROWS, MCP_ROWS
+from tests.contracts.test_catalog_replay_skills import (
+    FAMILY,
+    HTTP_ROWS,
+    HUB_STUB_SCENARIOS,
+    MCP_ROWS,
+    SCANNER_SCENARIOS,
+)
 
 CASES = {str(case["id"]): case for case in corpus.load_family(FAMILY)}
 # The builders the cases name as targets, bound to the test hub database per test.
@@ -52,6 +59,51 @@ CONSUMER_SCENARIOS = {
     "caller_project_override_matching": MCP_ROWS["install_skill"],
 }
 
+GITHUB_SCENARIOS = (
+    "github_explicit",
+    "github_implicit",
+    "github_full_url",
+    "github_branch",
+    "github_subpath",
+    "github_local_precedence",
+    "github_binary_companions",
+    "github_clone_failure",
+)
+ZIP_SCENARIOS = (
+    "zip_valid",
+    "zip_traversal",
+    "zip_absolute",
+    "zip_symlink",
+    "zip_malformed",
+    "zip_many_members",
+    "zip_ratio",
+    "zip_failure_cleanup",
+)
+HUB_SCENARIOS = {
+    "hub_collection_search": "search_hub",
+    "hub_collection_install": "install_skill",
+    "hub_topic_search": "search_hub",
+    "hub_topic_install": "install_skill",
+    "hub_plugins_search": "search_hub",
+    "hub_plugins_install": "install_skill",
+    "hub_market_search": "search_hub",
+    "hub_market_install": "install_skill",
+    "hub_market_unreachable": "search_hub",
+    "hub_stub_install_ok": "install_skill",
+    "hub_stub_install_error": "install_skill",
+    **dict.fromkeys(HUB_STUB_SCENARIOS, "search_hub"),
+}
+SCANNER_FAULT_SCENARIOS = ("scanner_missing", "scanner_error")
+PURGE_ROW = "maintenance purge_deleted_skills_loop"
+SOURCE_SCENARIOS = {
+    **dict.fromkeys((*GITHUB_SCENARIOS, *ZIP_SCENARIOS), MCP_ROWS["install_skill"]),
+    **{case: MCP_ROWS[tool] for case, tool in HUB_SCENARIOS.items()},
+    **dict.fromkeys((*SCANNER_SCENARIOS, *SCANNER_FAULT_SCENARIOS), HTTP_ROWS["scan"]),
+    "scanner_companion": MCP_ROWS["install_skill"],
+    "retention_purge": PURGE_ROW,
+}
+INPROC_ONLY = SOURCE_SCENARIOS.keys() - set(SCANNER_SCENARIOS) - set(HUB_STUB_SCENARIOS)
+
 
 def _case_id(name: str) -> str:
     """The pilot scan refuses a 43-character case name, so such a name gains ``_case``."""
@@ -76,6 +128,9 @@ def _named() -> dict[str, tuple[str, bool]]:
     }
     named |= {
         f"{FAMILY}_inproc_{scenario}": (row, False) for scenario, row in CONSUMER_SCENARIOS.items()
+    }
+    named |= {
+        f"{FAMILY}_inproc_{scenario}": (row, False) for scenario, row in SOURCE_SCENARIOS.items()
     }
     return {_case_id(name): entry for name, entry in named.items()}
 
@@ -105,6 +160,16 @@ def test_named_fault_case_is_recorded(name: str) -> None:
         assert injected, f"{name} injects no failing collaborator"
     else:
         assert not injected, f"{name} injects a failure into a case that must not fail"
+
+
+@pytest.mark.parametrize("scenario", sorted(INPROC_ONLY))
+def test_source_scenario_has_a_wire_policy_row(scenario: str) -> None:
+    case_id = _case_id(f"{FAMILY}_inproc_{scenario}")
+    assert case_id in CASES, f"{case_id} is not recorded"
+    policy = pilot_policy.load_family_policies()[FAMILY]
+    matching = [row for row in policy["cannot_record"] if row.get("evidence_twin") == case_id]
+    assert len(matching) == 1, f"{case_id} has no unique cannot_record row"
+    assert matching[0].get("reason") and matching[0].get("owner")
 
 
 def test_every_inproc_case_is_named() -> None:
