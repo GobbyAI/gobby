@@ -48,8 +48,10 @@ from tests.contracts import (
     pilot_send,
     pilot_writer,
     recorder_v3_pins,
+    recorder_v3_seeds,
 )
 from tests.contracts.catalog import daemon_cases, post_answer_wait
+from tests.contracts.catalog.fakes.provider_http import LoopbackProvider
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.normalizers_v3 import (
@@ -187,6 +189,7 @@ def apply_seed(
     *,
     seed_dir: Path = SEED_DIR,
     send_http: Callable[[Mapping[str, Any]], None] | None = None,
+    loopback_fakes: Mapping[str, LoopbackProvider] | None = None,
 ) -> None:
     """Apply one case's seed steps in order; a failing step fails the run."""
     for index, step in enumerate(steps):
@@ -202,6 +205,10 @@ def apply_seed(
             if send_http is None:
                 raise RecorderError(f"seed step {index} is an http step with no sender")
             send_http(step["http"])
+        elif recorder_v3_seeds.WAIT_HELD_SEED in step:
+            recorder_v3_seeds.wait_held(
+                step[recorder_v3_seeds.WAIT_HELD_SEED], loopback_fakes or {}
+            )
         elif "git" in step or next(iter(step), "") in PER_CASE_SEED_KINDS:
             # Per-case seeds: applied before these steps, when the case is prepared.
             continue
@@ -566,7 +573,7 @@ def _run_case(
                 )
             )
 
-        apply_seed(run, seed, send_http=seed_http)
+        apply_seed(run, seed, send_http=seed_http, loopback_fakes=daemon_cases._fakes_of(daemon))
         entries = list(case.get("db_delta", []))
         effects = list(case.get("side_effects", []))
         before = [snapshot_table(run, entry) for entry in entries]
