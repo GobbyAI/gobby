@@ -795,8 +795,13 @@ def snapshot(db: Any, home: Path, case: dict[str, Any]) -> dict[str, Any]:
 def _panes(case: dict[str, Any], session_ids: dict[str, str]) -> list[dict[str, Any]]:
     """The real panes the worker opens on its started host: one per session or run seeded with
     ``pane: true``, each running a long-lived command."""
+    subscribers = {sub["session"] for sub in case["seed"].get("subscribers", [])}
     panes: list[dict[str, Any]] = [
-        {"session_id": session_ids[spec["label"]], "run_id": None}
+        {
+            "session_id": session_ids[spec["label"]],
+            "run_id": None,
+            "subscriber": spec["label"] in subscribers,
+        }
         for spec in case["seed"].get("sessions", [])
         if spec.get("pane") is True
     ]

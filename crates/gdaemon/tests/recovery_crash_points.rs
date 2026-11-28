@@ -72,34 +72,11 @@ struct OwnedLater {
     slot: &'static str,
     owner: &'static str,
 }
-/// The cases a storage seed cannot bring to their named end state on the Python leg, so the
-/// chunk that owns the terminal host authors them. The reasons, in code:
-/// - The harness installs gterm for both backends
-///   (`crates/gtest-support/src/full_daemon/mod.rs:378-379`), and the terminal host takes a fresh
-///   epoch at each start (`crates/gterminal/src/host/mod.rs:189-192`), so startup reconcile
-///   orphans a seeded `live` terminal row of another epoch and interrupts its run
-///   (`src/gobby/terminals/host_reconcile.py:368-377`).
-/// - A seeded `pending` terminal row is fenced rather than refreshed
-///   (`src/gobby/runner_lifecycle_reconcile.py:229-238`).
-/// - A completion wake finds no live pane, so it is not delivered and the subscriber row stays
-///   (`src/gobby/runner_lifecycle_agents.py:118-137`).
-const OWNED_LATER: [OwnedLater; 2] = [
-    OwnedLater {
-        case: "agent-run-with-terminal-refreshed",
-        checkpoint: 3,
-        slot: "agent_run_reconciliation",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "completion-subscriber-notified",
-        checkpoint: 3,
-        slot: "completion_subscriber_recovery",
-        owner: "R5",
-    },
-];
-/// The checkpoint-3 cases: the 24 planned cases the corpus records, the two no-live-transport
-/// cases (the raise case and its recorded control) and the two planned cases a later chunk
-/// owns, 28 in all.
+/// The cases a later chunk owns. None remain: the terminal-backed cases run against a real pane
+/// that the bootstrap opens on the started terminal host, so the corpus records them.
+const OWNED_LATER: [OwnedLater; 0] = [];
+/// The checkpoint-3 cases: the 26 planned cases the corpus records and the two no-live-transport
+/// cases (the raise case and its recorded control), 28 in all.
 const CHECKPOINT_3_CASES: usize = 28;
 /// The stale pending run every barrier raise case seeds for the sweep: the monitor's 60-minute
 /// pending timeout has passed for a run created two hours before seeding.
@@ -222,7 +199,6 @@ fn rust_only(case: &Value) -> bool {
 fn needs_nothing(case: &Value) -> bool {
     case["needs"].as_array().is_some_and(Vec::is_empty)
 }
-
 fn point_kind(case: &Value) -> &str {
     case["point"]["kind"].as_str().unwrap_or("none")
 }

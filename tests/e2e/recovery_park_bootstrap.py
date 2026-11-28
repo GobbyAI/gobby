@@ -304,7 +304,15 @@ def _pane_subject(runner: Any, pane: dict[str, Any]) -> dict[str, Any]:
     variables = json.loads(row["variables"]) if row["variables"] else {}
     marker = variables.get(STAGED_HANDOFF_VARIABLE)
     owner = marker.get("dispatch_owner") if isinstance(marker, dict) else None
+    subject: dict[str, Any] = {}
+    if pane.get("subscriber"):
+        found = runner.database.fetchone(
+            "SELECT count(*) AS n FROM completion_subscribers WHERE session_id = %s",
+            (pane["session_id"],),
+        )
+        subject["subscriptions"] = found["n"]
     return {
+        **subject,
         "session_status": row["status"],
         "live_wake": LIVE_WAKE_VARIABLE in variables,
         "handoff_claim": (
