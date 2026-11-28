@@ -39,6 +39,8 @@ pub enum Normalizer {
     SeqRank,
     /// A non-UUID string, numbered by first appearance in the unit (`@alias:<n>@`).
     Alias,
+    /// A replay home prefix inside a string, replaced by `@run@`.
+    RunHome,
 }
 
 /// The run window that a `timestamp` value must lie within.
@@ -88,6 +90,8 @@ pub enum NormalizeError {
     AliasNotString { pointer: String },
     /// An alias value is a UUID, which only uuid_ordinal may number.
     AliasUuid { pointer: String },
+    /// A run_home value is not a string at this pointer.
+    RunHomeNotString { pointer: String },
     /// A side-effect entry's recorded value is not a list of captures.
     NotAList { pointer: String },
     /// A pattern value is not a string at this pointer.
@@ -155,6 +159,9 @@ impl fmt::Display for NormalizeError {
                 write!(f, "alias needs a string at {pointer}")
             }
             NormalizeError::AliasUuid { pointer } => write!(f, "alias refuses a UUID at {pointer}"),
+            NormalizeError::RunHomeNotString { pointer } => {
+                write!(f, "run_home needs a string at {pointer}")
+            }
             NormalizeError::NotAList { pointer } => write!(f, "{pointer} must be a list"),
             NormalizeError::PatternNotString { pointer } => {
                 write!(f, "pattern needs a string at {pointer}")
@@ -182,6 +189,7 @@ pub fn parse_name(name: &str) -> Result<Normalizer, NormalizeError> {
         "ts_rank" => Ok(Normalizer::TsRank),
         "seq_rank" => Ok(Normalizer::SeqRank),
         "alias" => Ok(Normalizer::Alias),
+        "run_home" => Ok(Normalizer::RunHome),
         "set" => Err(NormalizeError::PerTableSet),
         other => Err(NormalizeError::UnknownName(other.to_owned())),
     }
@@ -360,9 +368,17 @@ fn apply_rules(
                 let Value::String(text) = value else {
                     return Err(NormalizeError::PatternNotString { pointer: where_ });
                 };
-                let replaced = replace_pattern(pattern, text)?
+                let replaced = replace_pattern(pattern, text, PATTERN_TOKEN)?
                     .ok_or(NormalizeError::PatternNoMatch { pointer: where_ })?;
                 writes.push((pointer.clone(), json!(replaced)));
+            }
+            Normalizer::RunHome => {
+                let Value::String(text) = value else {
+                    return Err(NormalizeError::RunHomeNotString { pointer: where_ });
+                };
+                if let Some(replaced) = replace_pattern(RUN_HOME_PATTERN, text, "@run@")? {
+                    writes.push((pointer.clone(), json!(replaced)));
+                }
             }
             Normalizer::Monotonic => {
                 if !sequence {
@@ -673,6 +689,13 @@ pub fn parse_spec(spec: &Value, allow_after: bool) -> Result<Spec, NormalizeErro
 pub const PATTERN: &str = "pattern";
 pub const PATTERN_TOKEN: &str = "@pattern@";
 
+// Both replay harnesses give their isolated homes a distinct path component.
+const RUN_HOME_PATTERN: &str = concat!(
+    r#"(?<![^\s="'`<>()\[\]{},;:|])/(?:[^/\s="'`<>()\[\]{},;:|]+/)*?"#,
+    r"(?:\.gobby-home|gobby-full-daemon-[A-Za-z0-9]+/home)",
+    r#"(?=$|[/\s="'`<>()\[\]{},;:|])"#,
+);
+
 /// The texts a pattern is searched in, from every offset, for an empty match. The sample is
 /// searched alone and inside surrounding text as well (Python `normalizers_v3.ZERO_WIDTH_PROBES`).
 const ZERO_WIDTH_PROBES: [&str; 7] = ["", " ", "a", "0", "_", "-", "a b-c_0.1:/\n"];
@@ -763,7 +786,11 @@ fn compile_pattern(pattern: &str) -> Result<fancy_regex::Regex, NormalizeError> 
 }
 
 /// `text` with every match of `pattern` replaced by the fixed token, or `None` when nothing matched.
-fn replace_pattern(pattern: &str, text: &str) -> Result<Option<String>, NormalizeError> {
+fn replace_pattern(
+    pattern: &str,
+    text: &str,
+    replacement: &str,
+) -> Result<Option<String>, NormalizeError> {
     let compiled = compile_pattern(pattern)?;
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
@@ -774,7 +801,7 @@ fn replace_pattern(pattern: &str, text: &str) -> Result<Option<String>, Normaliz
             detail: "failed while matching".to_owned(),
         })?;
         out.push_str(&text[last..found.start()]);
-        out.push_str(PATTERN_TOKEN);
+        out.push_str(replacement);
         last = found.end();
         matched = true;
     }
@@ -925,7 +952,7 @@ mod vector_tests {
             end: at("end"),
         };
         let vectors = file["vectors"].as_array().expect("vectors");
-        assert_eq!(vectors.len(), 21, "the vector file has 21 vectors");
+        assert_eq!(vectors.len(), 24, "the vector file has 24 vectors");
         for vector in vectors {
             let id = vector["id"].as_str().unwrap_or("vector");
             let result = run_vector(vector, &window);

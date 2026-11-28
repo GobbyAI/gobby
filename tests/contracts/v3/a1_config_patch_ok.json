@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_patch_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP PATCH /api/config/values",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/config/values",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "values": {
+        "code_index.enabled": false
+      },
+      "unset": []
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "committed": true,
+      "revision": 1,
+      "changed_keys": [],
+      "apply_status": "applied",
+      "pending_restart_keys": [],
+      "failed_live_keys": {}
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}
