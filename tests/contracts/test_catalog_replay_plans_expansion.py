@@ -1,10 +1,11 @@
 """The catalog_plans corpus: expansion run daemon cases (start, resume, cancel, reads, reset, QA).
 
 These are outcome cases on gobby-tasks-ops: each records the tool answer, the run and
-task rows it changes and its error codes, never the prompt text a model would receive. Cases
-that need the fake model, a session lineage or the completion registry effects are in-process
-cases (test_catalog_inproc_plans.py). Each test first requires the cases, pins or policy rows it
-reads, so none passes on an absent corpus.
+task rows it changes and its error codes, never the prompt text a model would receive. The
+in-flight cancel case holds the loopback fake model's reply only to keep its run active; cases
+that read what the fake model received, a session lineage or the completion registry effects
+are in-process cases (test_catalog_inproc_plans.py). Each test first requires the cases, pins or
+policy rows it reads, so none passes on an absent corpus.
 """
 
 from __future__ import annotations
