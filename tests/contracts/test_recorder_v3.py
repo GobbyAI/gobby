@@ -313,6 +313,23 @@ def test_db_delta_reports_one_changed_column_one_removed_row_and_one_added_row(
     }
 
 
+@pytest.mark.unit
+def test_db_delta_refuses_a_selector_missing_from_a_recorded_change() -> None:
+    entry = {
+        "table": "probe_rows",
+        "key": ["id"],
+        "order": "set",
+        "normalizers": {"owner/name": "alias"},
+    }
+    before = [{"id": 1, "owner": {"name": "same"}, "note": "one"}]
+    after = [{"id": 1, "owner": {"name": "same"}, "note": "two"}]
+
+    with pytest.raises(
+        normalizers_v3.NormalizationError, match="normalizer pointer /owner/name matches nothing"
+    ):
+        recorder_v3.table_delta(before, after, entry, window=WINDOW)
+
+
 @pytest.mark.integration
 def test_pg_notify_capture_keeps_listened_channels_in_arrival_order(
     hub_run: recorder_v3.RunDatabase,
