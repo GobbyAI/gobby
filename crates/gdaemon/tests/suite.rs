@@ -107,6 +107,10 @@ mod run_modes;
 #[path = "schema_cli.rs"]
 mod schema_cli;
 
+#[path = "service_drain/mod.rs"]
+#[cfg(unix)]
+mod service_drain;
+
 #[path = "service_lifecycle/mod.rs"]
 mod service_lifecycle;
 

@@ -444,11 +444,21 @@ async def run_gobby(
         raise
     if worker is not None:
         # A marked start serves the worker and owns no lifecycle: no PID claim, no runner.
+        if bootstrap.database_url is None:
+            raise RuntimeError("bootstrap database_url is required for runtime authority")
+        # Python mode's read-only view of gdaemon's lease: the worker acquires nothing, and
+        # serve_worker binds the view and the front-door secret to the runner at READY.
+        worker_lease = RuntimeLeaseView(
+            bootstrap.database_url,
+            machine_id=require_machine_id(),
+            deployment_token=deployment_token(),
+        )
         from gobby.worker.channel import serve_worker
         from gobby.worker.services import listener_lost
 
         try:
-            await serve_worker(worker, config_path=config_path, verbose=verbose)
+            await asyncio.to_thread(worker_lease.bind)
+            await serve_worker(worker, config_path=config_path, verbose=verbose, lease=worker_lease)
         except asyncio.CancelledError:
             # http_serve cancels this task when its bound listener ends unannounced. That
             # cancel exits the worker 1, as Python mode exits on listener loss; any other
@@ -458,6 +468,8 @@ async def run_gobby(
                 raise
             serving.uncancel()
             raise SystemExit(1) from None
+        finally:
+            worker_lease.release()
         return
     if ownership_resolution is None:
         if supervisor_fd() is not None:

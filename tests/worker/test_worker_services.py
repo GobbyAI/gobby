@@ -27,6 +27,7 @@ from gobby.runner import GobbyRunner, run_gobby
 from gobby.runner_init.services import _build_message_processor
 from gobby.runner_lifecycle_shutdown import _cancel_periodic_tasks
 from gobby.runner_lifecycle_startup import StartupTracker
+from gobby.runtime_grants.lease_view import RuntimeLeaseView
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.worker import services
 from gobby.worker.channel import WorkerBoot
@@ -724,6 +725,8 @@ async def test_listener_loss_after_bind_exits_the_worker_one_and_an_announced_st
 ) -> None:
     config_path = _bootstrap(tmp_path)
     served: list[str] = []
+    # The worker binds a view of gdaemon's lease before serving; no database is read here.
+    monkeypatch.setattr(RuntimeLeaseView, "bind", lambda _self: None)
 
     def serving(announced: bool) -> Any:
         async def serve_worker(boot: WorkerBoot, **_kwargs: object) -> None:

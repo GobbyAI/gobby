@@ -79,7 +79,7 @@ fn value(text: &str) -> HeaderValue {
 
 /// The credential shapes of the hook-auth case list, as headers on a hook POST.
 fn shapes() -> Vec<Shape> {
-    let agent = |session: &str| {
+    let agent = |session: &str, run: &str| {
         vec![
             (
                 "authorization",
@@ -87,7 +87,7 @@ fn shapes() -> Vec<Shape> {
             ),
             ("x-gobby-caller-project-id", value("synthetic-project")),
             ("x-gobby-session-id", value(session)),
-            ("x-gobby-agent-run-id", value("synthetic-run")),
+            ("x-gobby-agent-run-id", value(run)),
         ]
     };
     vec![
@@ -117,12 +117,25 @@ fn shapes() -> Vec<Shape> {
         ),
         shape(
             "agent bearer with matching identity",
-            agent("synthetic-session"),
+            agent("synthetic-session", "synthetic-run"),
             Door::Passes,
         ),
         shape(
             "agent bearer naming another session",
-            agent("synthetic-other-session"),
+            agent("synthetic-other-session", "synthetic-run"),
+            Door::Passes,
+        ),
+        shape(
+            "agent bearer with an inactive run",
+            agent("synthetic-session", "synthetic-inactive-run"),
+            Door::Passes,
+        ),
+        shape(
+            "bearer with no identity headers",
+            vec![(
+                "authorization",
+                value("Bearer gobby-agent-v1.e30.c3ludGhldGlj"),
+            )],
             Door::Passes,
         ),
         shape(

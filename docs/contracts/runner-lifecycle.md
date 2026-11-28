@@ -161,8 +161,8 @@ classification leaves the outcome fail-closed: unsettled and unsafe, with no exc
 queued ids. A classification that returned keeps its own excluded ids, even when it is unsafe.
 
 Readiness. The shared startup row is marked pending at the start of each attempt, before the
-pre-spawn pass, again when the child's exit is observed, before any backoff, and again at the end
-of every lease lifetime, whatever its exit, an error included. A dead worker's readiness is never reported. The row is marked ready only when the
+pre-spawn pass, again when the child's exit is observed, before any backoff, and again as soon as
+supervision returns, before lease-scoped teardown, on every exit, an error included. A dead worker's readiness is never reported. The row is marked ready only when the
 readiness op sets the flag and no slot of the attempt failed. Otherwise the row stays pending, and
 admission stays closed. Only the worker's readiness op can mark the row ready:
 `RecoveryRegistry::register` refuses a native registration for `RecoveryReady` at either timing

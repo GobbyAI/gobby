@@ -1,8 +1,9 @@
 """Seeds and snapshots for the recovery crash-point corpus.
 
 ``seed`` writes one case's rows (agent runs with their terminals and tasks, sessions,
-inter-session messages, completion subscribers, feedback review runs, memory dream runs,
-worktree records and pipeline executions), inbox envelopes and processing markers into an
+inter-session messages, pending interactions, coordination waits, completion subscribers,
+feedback review runs, memory dream runs, worktree records and pipeline executions), inbox
+envelopes and processing markers into an
 isolated run database and temporary home, writes ``<home>/recovery-park.json``, and for the Rust
 leg routes the startup-progress row native in ``<home>/bootstrap.yaml``. It prints
 ``{"tables": [...], "seeded": <snapshot>, "session_ids": {<label>: <id>}, "run_ids": {<label>:
@@ -33,6 +34,9 @@ INBOX = Path("hooks") / "inbox"
 PARENT_LABEL = "parent"
 LIVE_WAKE_VARIABLE = "live_wake_sent_at"
 STAGED_HANDOFF_VARIABLE = "set_handoff_pending"
+NOTICE_TYPE = "daemon_notice"
+# A stop kill parks the stop where the test kills it; before any SIGTERM nothing is parked.
+BEFORE_SIGTERM = "before_sigterm"
 
 
 def _seeded_id(case: dict[str, Any], label: str) -> str:
@@ -265,6 +269,36 @@ def _seed_messages(db: Any, case: dict[str, Any], session_ids: dict[str, str]) -
                 "UPDATE inter_session_messages SET delivered_at = sent_at WHERE id = %s",
                 (message_id,),
             )
+
+
+def _seed_pending_interactions(db: Any, case: dict[str, Any], session_ids: dict[str, str]) -> None:
+    """Write each pending interaction for its session, still awaiting an answer."""
+    from gobby.servers.pending_interactions import PendingInteractionManager
+
+    manager = PendingInteractionManager(db)
+    for spec in case["seed"].get("pending_interactions", []):
+        manager._insert_pending(
+            _seeded_id(case, spec["label"]),
+            session_ids[spec["session"]],
+            spec["kind"],
+            "claude",
+            None,
+            json.dumps({"question": "r3 recovery probe"}),
+            300,
+        )
+
+
+def _seed_coordination_waits(db: Any, case: dict[str, Any], session_ids: dict[str, str]) -> None:
+    """Register each waiter's reply wait on its owner, then give it the seeded id."""
+    from gobby.storage.coordination_waits import CoordinationWaitManager
+
+    manager = CoordinationWaitManager(db)
+    for spec in case["seed"].get("coordination_waits", []):
+        row = manager.register(session_ids[spec["waiter"]], session_ids[spec["owner"]], reply=True)
+        db.execute(
+            "UPDATE coordination_waits SET id = %s WHERE id = %s",
+            (_seeded_id(case, spec["label"]), row["id"]),
+        )
 
 
 def _seed_envelopes(
@@ -533,6 +567,76 @@ def _subscriber_labels(db: Any, case: dict[str, Any]) -> list[dict[str, str]]:
     return sorted(rows, key=lambda row: (row["completion"], row["session"]))
 
 
+def _pending_interaction_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for spec in sorted(case["seed"].get("pending_interactions", []), key=lambda s: s["label"]):
+        row = db.fetchone(
+            "SELECT status, decision FROM pending_interactions WHERE id = %s",
+            (_seeded_id(case, spec["label"]),),
+        )
+        entry: dict[str, Any] = {"label": spec["label"], "present": row is not None}
+        if row is not None:
+            entry["status"] = row["status"]
+            entry["decision"] = row["decision"]
+        rows.append(entry)
+    return rows
+
+
+def _coordination_wait_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for spec in sorted(case["seed"].get("coordination_waits", []), key=lambda s: s["label"]):
+        row = db.fetchone(
+            "SELECT outcome FROM coordination_waits WHERE id = %s",
+            (_seeded_id(case, spec["label"]),),
+        )
+        entry: dict[str, Any] = {"label": spec["label"], "present": row is not None}
+        if row is not None:
+            entry["outcome"] = row["outcome"]
+        rows.append(entry)
+    return rows
+
+
+def _terminal_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each seeded run terminal's state, by run label."""
+    rows: list[dict[str, Any]] = []
+    for run in sorted(case["seed"]["runs"], key=lambda run: run["label"]):
+        if run["terminal"] is None:
+            continue
+        row = db.fetchone(
+            "SELECT state FROM terminals WHERE id = %s",
+            (_seeded_id(case, f"{run['label']}/terminal"),),
+        )
+        entry: dict[str, Any] = {"run": run["label"], "present": row is not None}
+        if row is not None:
+            entry["state"] = row["state"]
+        rows.append(entry)
+    return rows
+
+
+def _session_inbox_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
+    """Per seeded session: its daemon hold and back notices, and its other messages."""
+    rows: list[dict[str, Any]] = []
+    for label in sorted(_session_labels(case)):
+        found = db.fetchall(
+            """
+            SELECT m.message_type, m.content FROM inter_session_messages m
+            JOIN sessions s ON s.id = m.to_session
+            WHERE s.external_id = %s
+            """,
+            (_external_id(case, label),),
+        )
+        notices = [str(row["content"]) for row in found if row["message_type"] == NOTICE_TYPE]
+        rows.append(
+            {
+                "label": label,
+                "daemon_hold": sum(text.startswith("DAEMON HOLD") for text in notices),
+                "daemon_back": sum(text.startswith("DAEMON BACK") for text in notices),
+                "message": len(found) - len(notices),
+            }
+        )
+    return rows
+
+
 def snapshot(db: Any, home: Path, case: dict[str, Any]) -> dict[str, Any]:
     tables: dict[str, Any] = {}
     if "agent_runs" in case["tables"]:
@@ -557,6 +661,14 @@ def snapshot(db: Any, home: Path, case: dict[str, Any]) -> dict[str, Any]:
         tables["worktrees"] = _status_rows(db, case, "worktrees", "worktrees")
     if "pipeline_executions" in case["tables"]:
         tables["pipeline_executions"] = _status_rows(db, case, "pipeline_executions", "pipelines")
+    if "pending_interactions" in case["tables"]:
+        tables["pending_interactions"] = _pending_interaction_rows(db, case)
+    if "coordination_waits" in case["tables"]:
+        tables["coordination_waits"] = _coordination_wait_rows(db, case)
+    if "terminals" in case["tables"]:
+        tables["terminals"] = _terminal_rows(db, case)
+    if "session_inbox" in case["tables"]:
+        tables["session_inbox"] = _session_inbox_rows(db, case)
     taken: dict[str, Any] = {"tables": tables, "inbox": _inbox(home)}
     if case.get("transport") == "record":
         taken["live_wake"] = _live_wake_labels(db, case)
@@ -569,13 +681,17 @@ def _park_directive(case: dict[str, Any]) -> dict[str, Any]:
     # A kill case parks at its point, and the test kills the parked worker.
     actions = {"kill": "park", "raise": "raise", "fail_run_lookup": "fail_run_lookup"}
     park: dict[str, Any] = {}
-    if point["kind"] != "none":
+    if point["kind"] == "stop_kill":
+        # The order runs unparked; the stop parks at the step the test kills it at.
+        if point["step"] != BEFORE_SIGTERM:
+            park["drain"] = {"park": {"step": point["step"], "mode": "block"}}
+    elif point["kind"] != "none":
         park = {"step": point["step"], "action": actions[point["kind"]]}
     if point["kind"] == "fail_run_lookup":
         park["run_id"] = _seeded_id(case, point["run"])
     if point["kind"] in {"raise", "fail_run_lookup"}:
         park["once"] = point.get("once") is True
-    for key in ("probe", "transport"):
+    for key in ("probe", "transport", "drain"):
         if case.get(key) is not None:
             park[key] = case[key]
     return park
@@ -586,6 +702,8 @@ def seed(db: Any, home: Path, case: dict[str, Any], leg: str) -> dict[str, Any]:
     session_ids = _seed_runs(db, case, now)
     session_ids.update(_seed_sessions(db, case, now))
     _seed_messages(db, case, session_ids)
+    _seed_pending_interactions(db, case, session_ids)
+    _seed_coordination_waits(db, case, session_ids)
     _seed_subscribers(db, case, session_ids)
     _seed_feedback_runs(db, case)
     _seed_dream_runs(db, case)

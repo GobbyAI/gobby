@@ -19,8 +19,12 @@ import struct
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from gobby.runner_init import StartRefusal
+
+if TYPE_CHECKING:
+    from gobby.runtime_grants.lease_view import RuntimeLeaseView
 
 logger = logging.getLogger(__name__)
 
@@ -137,13 +141,19 @@ def encode_frame(payload: bytes) -> bytes:
 
 
 async def serve_worker(
-    boot: WorkerBoot, *, config_path: Path | None = None, verbose: bool = False
+    boot: WorkerBoot,
+    *,
+    config_path: Path | None = None,
+    verbose: bool = False,
+    lease: RuntimeLeaseView | None = None,
 ) -> None:
     """Serve the worker facade over the channel until the peer closes it or breaks framing.
 
     The facade's phases run the real GobbyRunner.create with ``config_path`` and ``verbose``.
     Each request frame gets exactly one reply frame, except the frame a stop abandons. At READY
-    the stop is armed (``gobby.worker.stop``); once it is stopping, a frame gets
+    ``lease`` becomes the runner's daemon lease and its runtime grants and front-door secret are
+    bound, as Python mode binds them after create; then the stop is armed
+    (``gobby.worker.stop``). Once it is stopping, a frame gets
     ``worker_unusable``, and the stop closes the channel when Python's shutdown has run. The
     channel is closed on return.
     """
@@ -156,7 +166,7 @@ async def serve_worker(
     mark_in_worker()
     try:
         reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=boot.channel_fd))
-        serving = _Serving(writer)
+        serving = _Serving(writer, lease)
         facade = WorkerFacade(
             credential=boot.credential,
             config_path=config_path,
@@ -188,8 +198,9 @@ async def serve_worker(
 class _Serving:
     """The serve loop's side of the stop: the frame lock, the armed runner and the close."""
 
-    def __init__(self, writer: asyncio.StreamWriter) -> None:
+    def __init__(self, writer: asyncio.StreamWriter, lease: RuntimeLeaseView | None) -> None:
         self._writer = writer
+        self._lease = lease
         self._task = asyncio.current_task()
         self.frame_lock = asyncio.Lock()
         self.runner: object | None = None
@@ -197,9 +208,15 @@ class _Serving:
         self._in_frame = False
 
     def arm(self, runner: object) -> None:
-        """The facade's READY callback: arm the stop for ``runner``."""
+        """The facade's READY callback: bind the lease's runtime grants, then arm the stop."""
         from gobby.worker import stop
 
+        if self._lease is not None:
+            from gobby.runner_init.servers import _bind_runtime_grants
+
+            target: Any = runner
+            target.daemon_lease = self._lease
+            _bind_runtime_grants(target.http_server, target)
         stop.arm_stop(runner, self.frame_lock, self.close)
         self.runner = runner
 
