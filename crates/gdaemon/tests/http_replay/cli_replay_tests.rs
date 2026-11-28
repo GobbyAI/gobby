@@ -186,12 +186,17 @@ async fn a_missing_cli_entry_point_is_a_typed_error_naming_its_path_and_uv_sync(
         .expect_err("a missing entry point is refused");
 
     assert!(
-        matches!(&error, DriverError::MissingCli { path } if *path == absent),
+        matches!(
+            &error,
+            DriverError::MissingCli { case: name, path } if *name == case.name && *path == absent
+        ),
         "a missing entry point is not the typed MissingCli error: {error:?}"
     );
     let message = error.to_string();
     assert!(
-        message.contains(&absent.display().to_string()) && message.contains("uv sync --frozen"),
+        message.contains(&case.name)
+            && message.contains(&absent.display().to_string())
+            && message.contains("uv sync --frozen"),
         "the error names neither the missing path nor `uv sync --frozen`: {message}"
     );
 }

@@ -33,7 +33,13 @@
 //! aliases them, so the recording and the run compare equal. The child runs under
 //! `GOBBY_TEST_PROTECT=1` with no isolated-home marker, as the Python sandbox's child does, so the
 //! CLI's daemon stop never signals a process.
+//!
+//! The child's provider calls go through a provider edge (`cli_sandbox`'s `edge`), as the Python
+//! sandbox's go through the run's: its proxy and trust-root variables name the edge, and loopback
+//! stays direct. A replay scripts no provider reply, so its edge is a closed one the run owns, and
+//! a child that reached a provider host through it fails its case closed, naming both.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -48,8 +54,8 @@ mod cwd;
 mod cwd_tests;
 
 use super::cli_sandbox::{
-    CliRun, host_roots, install_gdaemon, invocation_timeout, run_with_timeout, stub_path,
-    write_machine_id,
+    CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
+    invocation_timeout, run_with_timeout, stub_path, write_machine_id,
 };
 use super::cli_send_policy::{
     POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
@@ -57,7 +63,7 @@ use super::cli_send_policy::{
 use super::corpus::Case;
 use super::differential::Observation;
 use super::normalize::Window;
-use super::text_alias::{alias_response, run_text};
+use super::text_alias::{alias_external_argv, alias_response, run_text};
 use super::{
     DriverError, Transports, expanded, recorded_response, self_db_delta, self_side_effects, shape,
 };
@@ -119,20 +125,66 @@ fn daemon_endpoint(url: &str) -> Result<(&str, u16), DriverError> {
 }
 
 /// The CLI entry point, resolved once before the run: a missing file is a typed error that names
-/// the path and the command that creates it.
-fn resolved_binary(binary: &Path) -> Result<PathBuf, DriverError> {
+/// the case, the path and the command that creates it.
+fn resolved_binary(case: &Case, binary: &Path) -> Result<PathBuf, DriverError> {
     binary
         .canonicalize()
         .ok()
         .filter(|path| path.is_file())
         .ok_or_else(|| DriverError::MissingCli {
+            case: case.name.clone(),
             path: binary.to_path_buf(),
         })
 }
 
+/// The absent path that keeps `binary` from running in `cwd`: `binary` itself, or the interpreter
+/// its `#!` line names (a venv entry point whose interpreter is gone). A bare-name interpreter is
+/// checked against `cwd`, the child's working directory, where the kernel resolves it, and is
+/// named as the `#!` line spells it. `None` when neither is found absent; a not-found spawn then
+/// names `binary`.
+fn missing_entry_point(binary: &Path, cwd: &Path) -> Option<PathBuf> {
+    if !binary.exists() {
+        return Some(binary.to_path_buf());
+    }
+    let text = std::fs::read(binary).ok()?;
+    let line = text
+        .split(|byte| *byte == b'\n')
+        .next()?
+        .strip_prefix(b"#!")?;
+    let interpreter = String::from_utf8_lossy(line);
+    let interpreter = Path::new(interpreter.split_whitespace().next()?);
+    (!cwd.join(interpreter).exists()).then(|| interpreter.to_path_buf())
+}
+
+/// Run the case as [`run_sealed`] does, with its child's provider calls routed through `edge`,
+/// which answers them: what the child reached through it is the edge owner's to judge.
+pub(super) fn run_sealed_through(
+    case: &Case,
+    binary: &Path,
+    url: &str,
+    edge: &CliEdge,
+) -> Result<CliRun, DriverError> {
+    sealed(case, binary, url, Some(edge))
+}
+
 /// Run the case's argv in a sealed home bound to the daemon at `url`: its exit, stdout and
-/// stderr, and whether its timeout expired.
+/// stderr, whether its timeout expired, and the calls its stubbed tools captured, each aliased
+/// for the run and its account uid.
+///
+/// The child's provider calls go through a [`ClosedEdge`] the run owns, since a replay scripts no
+/// provider reply: a child that reached any provider host, whatever its exit, fails the case
+/// closed with a shape error naming the case and the hosts.
 pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun, DriverError> {
+    sealed(case, binary, url, None)
+}
+
+/// The sealed run, through `edge` when given, else through a closed edge of its own.
+fn sealed(
+    case: &Case,
+    binary: &Path,
+    url: &str,
+    edge: Option<&CliEdge>,
+) -> Result<CliRun, DriverError> {
     let invocation = case
         .invocation
         .as_ref()
@@ -143,7 +195,7 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
     let policy = load_cli_policy(Path::new(POLICY_PATH))
         .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let (host, port) = daemon_endpoint(url)?;
-    let binary = resolved_binary(binary)?;
+    let binary = resolved_binary(case, binary)?;
     let sandbox = tempfile::Builder::new()
         .prefix("gobby-cli-sandbox-")
         .tempdir()
@@ -184,7 +236,7 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         "home": home.to_string_lossy(),
         "cwd": cwd.to_string_lossy(),
     });
-    for (name, path) in host_roots().map_err(|error| shape(format!("{}: {error}", case.name)))? {
+    for (name, path) in host_roots().map_err(|error| error.into_driver_error(&case.name))? {
         roots[name] = Value::String(path);
     }
     if let Some(archive) = cwd::archive_path(case, &cwd).map_err(shape)? {
@@ -202,9 +254,39 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         .env("GOBBY_DAEMON_URL", url)
         .env("GOBBY_TEST_PROTECT", "1")
         .env("PATH", path);
-    let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(DriverError::Io)?;
+    let closed = match edge {
+        Some(_) => None,
+        None => Some(
+            ClosedEdge::start(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?,
+        ),
+    };
+    let routed = edge.or_else(|| closed.as_ref().map(ClosedEdge::edge));
+    command.envs(routed.into_iter().flat_map(edge_env));
+    // A not-found spawn of a present entry point is an absent `#!` interpreter.
+    let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            DriverError::MissingCli {
+                case: case.name.clone(),
+                path: missing_entry_point(&binary, &cwd).unwrap_or_else(|| binary.clone()),
+            }
+        } else {
+            DriverError::Io(error)
+        }
+    })?;
+    let reached = closed.map(ClosedEdge::finish).unwrap_or_default();
+    if !reached.is_empty() {
+        return Err(shape(format!(
+            "{}: the CLI child reached the provider host(s) {reached:?}, and a replay scripts no \
+             provider reply",
+            case.name
+        )));
+    }
+    let calls = captured_argv(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    // The sandbox root was created by this run, so it is owned by the account the child ran as.
+    let account_uid = std::fs::metadata(&root).map_err(DriverError::Io)?.uid();
     Ok(CliRun {
         response: alias_response(&ran.response, &run),
         timed_out: ran.timed_out,
+        external_argv: alias_external_argv(&calls, &run, account_uid),
     })
 }

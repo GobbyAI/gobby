@@ -294,5 +294,275 @@
         "before Run_of_exactly_forty_two_characters_000042-@uuid:1@\nspaced @token:1@ @uuid:1@\n"
       ]
     }
+  ],
+  "run_database_description": "The run_database_vectors pin the run database aliases. Each vector also names the run's database_url. The database name that URL's path names becomes @run:database@, and the user that URL names (the test hub user) becomes @run:hub_user@, wherever each stands as a whole word: no [A-Za-z0-9_] character directly before or after it in the printed text. Both passes run right after the roots, the database before the user, so a root that holds either word wins, and a later pass still judges its boundaries on the printed text. A fail vector pins a substring of the error a URL raises when it is not a PostgreSQL URL, names no database or no user, names one that is not a word of [A-Za-z0-9_], or names one word for both; the error never echoes the URL. The URL is split as Python's urlsplit splits it: the query and fragment are not part of the database name, and the user ends at the first colon of the userinfo. The response_time_vectors pin the duration mask: in `Response time: <digits>ms` with no ASCII letter or digit after the ms, the digits become @elapsed@. That pass runs after the run database aliases and before the UUIDs.",
+  "run_database_vectors": [
+    {
+      "id": "D01",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "texts": [
+        "database=gobby_harness_4242_0123456789ab user=vec_user\n{\"dsn_db\": \"gobby_harness_4242_0123456789ab\", \"dsn_user\": \"vec_user\"}\n",
+        "connect vec_user@127.0.0.1/gobby_harness_4242_0123456789ab\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "database=@run:database@ user=@run:hub_user@\n{\"dsn_db\": \"@run:database@\", \"dsn_user\": \"@run:hub_user@\"}\n",
+        "connect @run:hub_user@@127.0.0.1/@run:database@\n"
+      ]
+    },
+    {
+      "id": "D02",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "texts": [
+        "",
+        "Error: PostgreSQL backup and restore require the Gobby-managed production database or protected gobby_test database; got host=127.0.0.1, port=60892, user=gobby_test, database=gobby_harness_4242_0123456789ab.\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "",
+        "Error: PostgreSQL backup and restore require the Gobby-managed production database or protected @run:hub_user@ database; got host=127.0.0.1, port=60892, user=@run:hub_user@, database=@run:database@.\n"
+      ]
+    },
+    {
+      "id": "D03",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "texts": [
+        "words vec_users xvec_user vec_user_old 9vec_user vec_user-x (vec_user) vec_user.\nnames gobby_harness_4242_0123456789abc xgobby_harness_4242_0123456789ab gobby_harness_4242_0123456789ab_copy gobby_harness_4242_0123456789ab-copy gobby_harness_4243_0123456789ab\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "words vec_users xvec_user vec_user_old 9vec_user @run:hub_user@-x (@run:hub_user@) @run:hub_user@.\nnames gobby_harness_4242_0123456789abc xgobby_harness_4242_0123456789ab gobby_harness_4242_0123456789ab_copy @run:database@-copy gobby_harness_4243_0123456789ab\n"
+      ]
+    },
+    {
+      "id": "D04",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "texts": [
+        "db gobby_harness_4242_0123456789ab-Run_of_exactly_forty_two_characters_000042\nuser vec_user-Run_of_exactly_forty_two_characters_000042\n",
+        "before Run_of_exactly_forty_two_characters_000042-vec_user\nspaced Hold-Token-One_for-the-CLI-alias-vectors-01 vec_user\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "db @run:database@-Run_of_exactly_forty_two_characters_000042\nuser @run:hub_user@-Run_of_exactly_forty_two_characters_000042\n",
+        "before Run_of_exactly_forty_two_characters_000042-@run:hub_user@\nspaced @token:1@ @run:hub_user@\n"
+      ]
+    },
+    {
+      "id": "D05",
+      "roots": {
+        "home": "/tmp/gobby-cli-7f3a/home",
+        "scratch": "/tmp/vec_user"
+      },
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "texts": [
+        "dump /tmp/gobby-cli-7f3a/home/vec_user/gobby_harness_4242_0123456789ab.dump\nscratch /tmp/vec_user/files for vec_user\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "dump @root:home@/@run:hub_user@/@run:database@.dump\nscratch @root:scratch@/files for @run:hub_user@\n"
+      ]
+    },
+    {
+      "id": "D06",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgres://vec_user:vec:secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab?sslmode=disable#frag",
+      "texts": [
+        "user=vec_user database=gobby_harness_4242_0123456789ab sslmode=disable\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "user=@run:hub_user@ database=@run:database@ sslmode=disable\n"
+      ]
+    },
+    {
+      "id": "D90",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892",
+      "expect": "fail",
+      "error": "run database URL names no database"
+    },
+    {
+      "id": "D91",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "expect": "fail",
+      "error": "run database URL names no user"
+    },
+    {
+      "id": "D92",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_same:vec_secret@127.0.0.1:60892/vec_same",
+      "expect": "fail",
+      "error": "run database and hub user share one name"
+    },
+    {
+      "id": "D93",
+      "roots": {},
+      "ports": {},
+      "database_url": "mysql://vec_user:vec_secret@127.0.0.1:3306/gobby_harness_4242_0123456789ab",
+      "expect": "fail",
+      "error": "run database URL is not a PostgreSQL URL"
+    },
+    {
+      "id": "D94",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec_user:vec_secret@127.0.0.1:60892/vec-db",
+      "expect": "fail",
+      "error": "run database name is not a word of [A-Za-z0-9_]"
+    },
+    {
+      "id": "D95",
+      "roots": {},
+      "ports": {},
+      "database_url": "postgresql://vec.user:vec_secret@127.0.0.1:60892/gobby_harness_4242_0123456789ab",
+      "expect": "fail",
+      "error": "run database URL's user is not a word of [A-Za-z0-9_]"
+    }
+  ],
+  "response_time_vectors": [
+    {
+      "id": "E01",
+      "roots": {},
+      "ports": {
+        "daemon": 61234
+      },
+      "texts": [
+        "Webhook 'cli-hook' test successful!\n  Status: 200\n  Response time: 12ms\n",
+        "  Response time: 61234ms\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "Webhook 'cli-hook' test successful!\n  Status: 200\n  Response time: @elapsed@ms\n",
+        "  Response time: @elapsed@ms\n"
+      ]
+    },
+    {
+      "id": "E02",
+      "roots": {},
+      "ports": {},
+      "texts": [
+        "Response time: 12 ms\nResponse time: 12.5ms\nresponse time: 12ms\nResponse time: 12msec\nResponse time: ms\nElapsed: 12ms\n"
+      ],
+      "expect": "pass",
+      "aliased": [
+        "Response time: 12 ms\nResponse time: 12.5ms\nresponse time: 12ms\nResponse time: 12msec\nResponse time: ms\nElapsed: 12ms\n"
+      ]
+    }
+  ],
+  "external_argv_description": "The external_argv_vectors pin the aliases of the argv a case's stubbed external tools recorded. Each vector names the run's roots and ports, the account_uid the run ran as, and the calls ({tool, argv}) one case captured, in call order. Every argv string of the case, call by call, is one alias unit of its own, apart from the case's stdout and stderr, and goes through the same passes as response text with the same roots and ports. First, an argument that starts with launchctl's per-user domain gui/<uid> or user/<uid>, whose digits are exactly the account uid in decimal and are followed by the argument's end or a /, has those digits replaced by @account:uid@; the rest of that argument still goes through the passes. The uid anywhere else (a bare number, a port, a path such as /private/tmp/claude-<uid>/), another uid, another domain (pid/, login/) and a domain that does not start the argument all stay literal. Tool names are kept. A fail vector pins a substring of the error an account_uid raises when it is not a non-negative integer; a bool is not one. Rust takes the uid as a u32, so its type refuses what the fail vectors pin.",
+  "external_argv_vectors": [
+    {
+      "id": "X01",
+      "roots": {
+        "sandbox": "/private/var/folders/x7/k2m9q4zn0000gn/T/pytest-of-runner/pytest-3/test_service0/cli/cli_v1a",
+        "home": "/private/var/folders/x7/k2m9q4zn0000gn/T/pytest-of-runner/pytest-3/test_service0/cli/cli_v1a/home",
+        "cwd": "/private/var/folders/x7/k2m9q4zn0000gn/T/pytest-of-runner/pytest-3/test_service0/cli/cli_v1a/cwd",
+        "checkout": "/Users/runner/src/gobby-wt"
+      },
+      "ports": {
+        "daemon": 61234
+      },
+      "account_uid": 501,
+      "calls": [
+        {"tool": "launchctl", "argv": ["bootout", "gui/501/com.gobby.daemon"]},
+        {"tool": "launchctl", "argv": ["bootstrap", "gui/501", "/private/var/folders/x7/k2m9q4zn0000gn/T/pytest-of-runner/pytest-3/test_service0/cli/cli_v1a/home/Library/LaunchAgents/com.gobby.daemon.plist"]},
+        {"tool": "docker", "argv": ["run", "-v", "/private/var/folders/x7/k2m9q4zn0000gn/T/pytest-of-runner/pytest-3/test_service0/cli/cli_v1a/cwd:/w", "-v", "/Users/runner/src/gobby-wt/src:/src", "-p", "61234:61234", "probe"]}
+      ],
+      "expect": "pass",
+      "aliased": [
+        {"tool": "launchctl", "argv": ["bootout", "gui/@account:uid@/com.gobby.daemon"]},
+        {"tool": "launchctl", "argv": ["bootstrap", "gui/@account:uid@", "@root:home@/Library/LaunchAgents/com.gobby.daemon.plist"]},
+        {"tool": "docker", "argv": ["run", "-v", "@root:cwd@:/w", "-v", "@root:checkout@/src:/src", "-p", "@port:daemon@:@port:daemon@", "probe"]}
+      ]
+    },
+    {
+      "id": "X02",
+      "roots": {},
+      "ports": {},
+      "account_uid": 501,
+      "calls": [
+        {"tool": "launchctl", "argv": ["print", "user/501"]},
+        {"tool": "launchctl", "argv": ["print", "gui/5011"]},
+        {"tool": "launchctl", "argv": ["print", "gui/502"]},
+        {"tool": "launchctl", "argv": ["kickstart", "-k", "gui/501x/com.gobby.daemon"]},
+        {"tool": "launchctl", "argv": ["print", "pid/501"]},
+        {"tool": "launchctl", "argv": ["print", "login/501"]},
+        {"tool": "launchctl", "argv": ["asuser", "501", "/bin/true"]},
+        {"tool": "launchctl", "argv": ["print", "--domain=gui/501", "xgui/501"]},
+        {"tool": "docker", "argv": ["run", "-p", "501:501", "-v", "/private/tmp/claude-501/x:/x", "probe"]}
+      ],
+      "expect": "pass",
+      "aliased": [
+        {"tool": "launchctl", "argv": ["print", "user/@account:uid@"]},
+        {"tool": "launchctl", "argv": ["print", "gui/5011"]},
+        {"tool": "launchctl", "argv": ["print", "gui/502"]},
+        {"tool": "launchctl", "argv": ["kickstart", "-k", "gui/501x/com.gobby.daemon"]},
+        {"tool": "launchctl", "argv": ["print", "pid/501"]},
+        {"tool": "launchctl", "argv": ["print", "login/501"]},
+        {"tool": "launchctl", "argv": ["asuser", "501", "/bin/true"]},
+        {"tool": "launchctl", "argv": ["print", "--domain=gui/501", "xgui/501"]},
+        {"tool": "docker", "argv": ["run", "-p", "501:501", "-v", "/private/tmp/claude-501/x:/x", "probe"]}
+      ]
+    },
+    {
+      "id": "X03",
+      "roots": {},
+      "ports": {},
+      "account_uid": 0,
+      "calls": [
+        {"tool": "launchctl", "argv": ["bootstrap", "gui/0", "/Library/LaunchDaemons/probe.plist"]},
+        {"tool": "launchctl", "argv": ["print", "gui/00", "gui/0/probe"]},
+        {"tool": "docker", "argv": ["run", "--label", "id=11111111-1111-4111-8111-111111111111", "--label", "at=2026-01-02T03:04:05Z"]},
+        {"tool": "docker", "argv": ["rm", "22222222-2222-4222-8222-222222222222", "11111111-1111-4111-8111-111111111111"]}
+      ],
+      "expect": "pass",
+      "aliased": [
+        {"tool": "launchctl", "argv": ["bootstrap", "gui/@account:uid@", "/Library/LaunchDaemons/probe.plist"]},
+        {"tool": "launchctl", "argv": ["print", "gui/00", "gui/@account:uid@/probe"]},
+        {"tool": "docker", "argv": ["run", "--label", "id=@uuid:1@", "--label", "at=@ts:1@"]},
+        {"tool": "docker", "argv": ["rm", "@uuid:2@", "@uuid:1@"]}
+      ]
+    },
+    {
+      "id": "X90",
+      "roots": {},
+      "ports": {},
+      "account_uid": -1,
+      "calls": [{"tool": "launchctl", "argv": ["print", "gui/501"]}],
+      "expect": "fail",
+      "error": "account uid must be a non-negative integer"
+    },
+    {
+      "id": "X91",
+      "roots": {},
+      "ports": {},
+      "account_uid": true,
+      "calls": [{"tool": "launchctl", "argv": ["print", "gui/1"]}],
+      "expect": "fail",
+      "error": "account uid must be a non-negative integer"
+    },
+    {
+      "id": "X92",
+      "roots": {},
+      "ports": {},
+      "account_uid": "501",
+      "calls": [{"tool": "launchctl", "argv": ["print", "gui/501"]}],
+      "expect": "fail",
+      "error": "account uid must be a non-negative integer"
+    }
   ]
 }

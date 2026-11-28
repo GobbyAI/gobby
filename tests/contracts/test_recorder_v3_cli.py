@@ -12,7 +12,8 @@ import secrets
 import shutil
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,6 +30,7 @@ from gobby.utils.local_token import read_local_api_token
 from tests.contracts import corpus_v3, pilot_writer, recorder_v3, recorder_v3_cli
 from tests.contracts.cli_send_policy import CliSendRefusedError
 from tests.contracts.cli_text_aliases import alias_texts
+from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_daemon_v3 import recorder_daemon
 from tests.contracts.recorder_v3 import RunDatabase
@@ -37,7 +39,7 @@ from tests.contracts.recorder_v3_cli_fixtures import SYNTHETIC_ONLY_KEY
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS, real_home
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon, checkout_debug_dir
-from tests.fixtures.hub_guard import TEST_HUB_PORT, harness_database_name
+from tests.fixtures.hub_guard import TEST_HUB_PORT, TEST_HUB_USER, harness_database_name
 
 pytestmark = pytest.mark.unit
 
@@ -83,6 +85,8 @@ REQUIRED_STUB_TOOLS = (
     "lms",
     "ollama",
 )
+# A launchctl domain of a uid that is not this account's, so no account uid alias applies to it.
+OTHER_DOMAIN = f"gui/{os.getuid() + 1}"
 # Calls each tool through PATH, but only once every one of them resolves under @ROOT@ (the
 # sandbox root), so a tool that would reach the host is never executed.
 TOOL_CALLER = """#!/bin/sh
@@ -92,15 +96,15 @@ for tool in launchctl docker brew; do
     *) printf 'unstubbed %s\\n' "$tool" >&2; exit 9 ;;
   esac
 done
-launchctl bootstrap gui/501 com.example.probe.plist
+launchctl bootstrap @DOMAIN@ com.example.probe.plist
 docker run --name 'two words' probe
 brew --version
-launchctl print gui/501
+launchctl print @DOMAIN@
 exit 0
-"""
+""".replace("@DOMAIN@", OTHER_DOMAIN)
 LAUNCHCTL_CALLS = [
-    {"tool": "launchctl", "argv": ["bootstrap", "gui/501", "com.example.probe.plist"]},
-    {"tool": "launchctl", "argv": ["print", "gui/501"]},
+    {"tool": "launchctl", "argv": ["bootstrap", OTHER_DOMAIN, "com.example.probe.plist"]},
+    {"tool": "launchctl", "argv": ["print", OTHER_DOMAIN]},
 ]
 REAL_TOOL = """#!/bin/sh
 : > "@MARKER@"
@@ -149,6 +153,14 @@ printf '%s\\t%s\\t%s\\n' "$0" "$GOBBY_DATABASE_URL" "$*" >> '{log}'
 exec '{real}' "$@"
 """
 # Names each argument it was given, and whether it is an existing directory.
+# The managed-database refusal `gobby postgres backup` prints in a sealed home, once aliased: the
+# run's database name and the hub user (which the refusal also prints as a protected database's
+# name) become run placeholders.
+MANAGED_DATABASE_REFUSAL = (
+    "Error: PostgreSQL backup and restore require the Gobby-managed production database or "
+    "protected @run:hub_user@ database; got host=127.0.0.1, port=60892, user=@run:hub_user@, "
+    "database=@run:database@.\n"
+)
 ARGV_PROBE = """#!/bin/sh
 for arg in "$@"; do
   if [ -d "$arg" ]; then printf 'dir=%s\\n' "$arg"; else printf 'arg=%s\\n' "$arg"; fi
@@ -668,8 +680,10 @@ def _hold_token_template(argv: list[str]) -> dict[str, Any]:
     }
 
 
-def _record_and_write(tmp_path: Path, template: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
-    """Record ``template`` as the recorder does and write it through the committed-case writer."""
+def _record(
+    tmp_path: Path, template: Mapping[str, Any], *, run: RunDatabase | None = None
+) -> dict[str, Any]:
+    """Record ``template`` as the recorder does, against ``run`` or a fresh run database name."""
     daemon = SimpleNamespace(
         http_url=FAMILY_DAEMON_URL,
         ws_port=61235,
@@ -677,12 +691,23 @@ def _record_and_write(tmp_path: Path, template: Mapping[str, Any]) -> tuple[dict
         home=tmp_path / "daemon-home",
     )
     case, _tags = recorder_v3.observe_template(
-        _run_database(), daemon, template, operator={}, scratch=tmp_path
+        run if run is not None else _run_database(), daemon, template, operator={}, scratch=tmp_path
     )
+    return case
+
+
+def _write(tmp_path: Path, case: Mapping[str, Any]) -> str:
+    """Write ``case`` through the committed-case writer and return the file it wrote."""
     out = tmp_path / "recorded"
     target = out / f"{case['name']}.json"
     pilot_writer.write_committed(target, case, registry=SecretRegistry(), scratch_root=out)
-    return case, target.read_text(encoding="utf-8")
+    return target.read_text(encoding="utf-8")
+
+
+def _record_and_write(tmp_path: Path, template: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    """Record ``template`` as the recorder does and write it through the committed-case writer."""
+    case = _record(tmp_path, template)
+    return case, _write(tmp_path, case)
 
 
 def test_a_recorded_hold_set_case_carries_no_raw_hold_token(
@@ -721,6 +746,35 @@ def test_a_recorded_case_masks_hold_tokens_in_json_output_on_stdout_and_stderr(
     assert json.loads(response["stderr"]) == {"error": "held by\r@token:2@", "again": "é@token:1@"}
 
 
+def test_a_recorded_managed_database_refusal_names_the_run_database_and_hub_user_by_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The real CLI refuses before it connects, because the sandbox's database URL names the run's
+    # own database rather than the protected shared one.
+    built = _built_gdaemon(tmp_path)
+    monkeypatch.setattr(recorder_v3_cli, "build_checkout_gdaemon", lambda *_args: built)
+    run = _run_database()
+    template = {**_hold_token_template(["postgres", "backup"]), "name": "cli_probe_managed_refusal"}
+    case = _record(tmp_path, template, run=run)
+    assert case["response"] == {"exit": 1, "stdout": "", "stderr": MANAGED_DATABASE_REFUSAL}
+    recorded = _write(tmp_path, case)
+    assert run.name not in recorded, "the recorded case file carries the run database name"
+    assert TEST_HUB_USER not in recorded, "the recorded case file carries the hub user"
+    assert json.loads(recorded)["response"] == case["response"]
+
+
+@contextmanager
+def _started_edge(root: Path) -> Iterator[FakeEdge]:
+    """A loopback provider edge under ``root``, started for the block: a daemon needs one."""
+    root.mkdir(parents=True, exist_ok=True)
+    edge = FakeEdge(root)
+    edge.start()
+    try:
+        yield edge
+    finally:
+        edge.stop()
+
+
 @pytest.mark.e2e
 def test_a_test_hub_cli_case_applies_schema_to_the_run_database_with_the_checkout_gdaemon(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -749,8 +803,11 @@ def test_a_test_hub_cli_case_applies_schema_to_the_run_database_with_the_checkou
     }
     startup = {SYNTHETIC_ONLY_KEY: True}
     with (
+        _started_edge(tmp_path / "edge") as edge,
         recorder_v3.open_run_database() as run,
-        recorder_daemon(base_url=run.base_url, database_url=run.url, startup=startup) as daemon,
+        recorder_daemon(
+            base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
+        ) as daemon,
     ):
         response = recorder_v3_cli.send_cli_case(case, run=run, daemon=daemon, scratch=tmp_path)
     assert "gdaemon is required" not in response["stderr"], response

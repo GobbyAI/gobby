@@ -8,12 +8,18 @@ recording live in the replay and recorder modules.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from tests.contracts.b64json_placeholder import ANSWERS_KEY, answers_problem
+from tests.contracts.catalog.harness_startup import (
+    HARNESS_STARTUP_KEYS,
+    harness_startup_problem,
+)
 from tests.contracts.http_corpus import (
     BACKEND_VALUES,
     CORPUS_DIR,
@@ -23,6 +29,7 @@ from tests.contracts.http_corpus import (
     PARITY_VALUES,
     SCHEMA_VERSIONS,
     CorpusError,
+    check_multipart,
     is_known_credential,
 )
 from tests.contracts.normalizers_v3 import NormalizationError, pattern_of
@@ -41,6 +48,8 @@ CHANNELS = frozenset(
         "provider_edge",
         "external_argv",
         "cli_files_write",
+        "provider_loopback",
+        "git_delta",
     }
 )
 # The roots a cli case's cli_files_write side effect may snapshot: the CLI home or its cwd.
@@ -62,7 +71,7 @@ PATTERN_KINDS = frozenset({"http", "mcp"})
 PATTERN_PLACEMENT = "a pattern rule belongs on a response string of an http or mcp case"
 MCP_TRANSPORTS = frozenset({"http", "stdio", "rest"})
 TARGETS = frozenset({"front_door", "backend"})
-GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty"})
+GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty", "staged", "removed", "origin", "hooks"})
 # The REST tool route, the one path on which an http seed step may expect a tool failure.
 REST_TOOL_SEED_PREFIX = "/api/mcp/"
 # The ledger's method for a route served under every method: its key admits any request method.
@@ -90,6 +99,9 @@ STARTUP_KEYS = frozenset(
         "sql",
         "keep_cors_origins",
         "synthetic_only",
+        # The catalog harness keys (stubs, loopback fakes): the recorder daemon applies them
+        # itself, before the start, and they never reach the startup applier.
+        *HARNESS_STARTUP_KEYS,
     }
 )
 # One startup MCP server: the keys it may name, each passed to the server manager's upsert.
@@ -102,6 +114,10 @@ _SHA_TEXT = re.compile(r"[0-9a-f]{40}")
 # The definition kinds of a pilot startup entry; each item names itself and carries its body.
 DEFINITION_KINDS = ("rules", "agents", "pipelines")
 STARTUP_CHANNEL_KEYS = frozenset({"id", "channel_type", "name", "enabled", "config"})
+# The config registry's generated contract: each key's type, and the fields a list item declares.
+CONFIG_CONTRACT_PATH = (
+    Path(__file__).resolve().parents[2] / "crates/gcore/assets/config/runtime_config_contract.json"
+)
 SECRET_REFERENCE = "$secret:"
 _SECRET_NAME = re.compile(r"[a-z][a-z0-9_]*")
 _ROUTE_PARAMETER = re.compile(r"\{[^{}/]+\}")
@@ -127,6 +143,7 @@ V3_KEY_ORDER = (
     "side_effects",
     "cors_headers",
     "normalizers",
+    ANSWERS_KEY,
     "mask",
     "waiver",
     "native_response",
@@ -319,6 +336,8 @@ def _validate_schema_3(case: Mapping[str, Any], file_name: str) -> None:
     for name in ("seed", "db_delta", "side_effects", "normalizers", "waiver"):
         if name in case:
             _check_optional(case, name, file_name)
+    if ANSWERS_KEY in case and (problem := answers_problem(case[ANSWERS_KEY])) is not None:
+        raise CorpusError(f"{file_name}: {problem}")
     for entry in case.get("db_delta", []):
         _check_db_delta(entry, file_name)
     for effect in case.get("side_effects", []):
@@ -509,6 +528,7 @@ def _check_request(case: Mapping[str, Any], file_name: str) -> None:
         or not isinstance(request.get("path"), str)
     ):
         raise CorpusError(f"{file_name}: request needs a method and a path")
+    check_multipart(request, file_name)
 
 
 def _check_response(response: Any, kind: str, file_name: str, *, subject: str = "response") -> None:
@@ -693,11 +713,12 @@ def _check_normalizers(
     A case's own normalizers (``allow_unordered``) may also declare a response collection
     ``{"name": "unordered", "key": "<field>"}``, which normalizers_v3 sorts by that field.
     A pattern rule stands only where ``allow_pattern`` says so: the case-level map of an http
-    or mcp case, never a db_delta column or a side-effect pointer.
+    or mcp case, under a pointer that is /response or starts with /response/, never a db_delta
+    column or a side-effect pointer.
     """
     if not isinstance(normalizers, dict):
         raise CorpusError(f"{file_name}: normalizers must be an object")
-    for spec in normalizers.values():
+    for pointer, spec in normalizers.items():
         if allow_unordered and isinstance(spec, dict) and spec.get("name") == UNORDERED:
             key = spec.get("key")
             if set(spec) != {"name", "key"} or not isinstance(key, str) or not key:
@@ -706,7 +727,8 @@ def _check_normalizers(
                 )
             continue
         name, after = _normalizer_spec(spec, file_name)
-        if name == PATTERN and not allow_pattern:
+        under_response = pointer == "/response" or pointer.startswith("/response/")
+        if name == PATTERN and not (allow_pattern and under_response):
             raise CorpusError(f"{file_name}: {PATTERN_PLACEMENT}")
         if after is not None and not allow_after:
             raise CorpusError(f"{file_name}: 'after' is declared only on db_delta normalizers")
@@ -805,6 +827,42 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         glob = effect["match"].get("glob")
         if not isinstance(glob, str) or not glob:
             raise CorpusError(f"{file_name}: a files_home_write capture needs a glob")
+    if effect["channel"] == "provider_loopback":
+        _check_provider_loopback(effect["match"], file_name)
+    if effect["channel"] == "git_delta":
+        _check_git_delta(effect["match"], file_name)
+
+
+def _check_provider_loopback(match: Mapping[str, Any], file_name: str) -> None:
+    """A ``provider_loopback`` effect lists the loopback fakes whose requests it captures."""
+    fakes = match.get("fakes")
+    named = isinstance(fakes, list) and all(isinstance(fake, str) and fake for fake in fakes)
+    if not named or not fakes:
+        raise CorpusError(f"{file_name}: a provider_loopback side effect needs a fakes list")
+
+
+def _check_git_delta(match: Mapping[str, Any], file_name: str) -> None:
+    """A ``git_delta`` effect lists the repositories it snapshots, each a relative path that
+    stays under the run root (``checkout`` names the case checkout). Its optional ``paths`` list
+    the repository-relative files whose content hashes each state carries."""
+    repos = match.get("repos")
+    named = isinstance(repos, list) and all(_is_run_relative(repo) for repo in repos)
+    if not named or not repos:
+        raise CorpusError(
+            f"{file_name}: a git_delta side effect needs a repos list of paths under the run root"
+        )
+    paths = match.get("paths", [])
+    if not isinstance(paths, list) or not all(_is_run_relative(path) for path in paths):
+        raise CorpusError(
+            f"{file_name}: a git_delta side effect's paths are relative paths in the repository"
+        )
+
+
+def _is_run_relative(path: Any) -> bool:
+    if not isinstance(path, str) or not path:
+        return False
+    parts = PurePosixPath(path).parts
+    return not PurePosixPath(path).is_absolute() and ".." not in parts and "\\" not in path
 
 
 def _check_external_argv(effect: Mapping[str, Any], kind: str, file_name: str) -> None:
@@ -849,11 +907,56 @@ def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> Non
         _check_startup_entry(entry, family, label)
 
 
-def _is_config_value(value: Any) -> bool:
-    """A startup config value: a scalar, or a list whose members are all strings."""
+@functools.cache
+def _registry_list_fields() -> dict[str, dict[str, Any]]:
+    """The declared fields of each config key the config registry types as a list of objects."""
+    contract = json.loads(CONFIG_CONTRACT_PATH.read_text())
+    return {
+        row["key"]: row["fields"]
+        for row in contract["exactKeys"]
+        if row.get("type") == "array" and isinstance(row.get("fields"), dict)
+    }
+
+
+def _is_config_value(key: str, value: Any) -> bool:
+    """A startup config value: a scalar, a list of strings, or a list on a fielded list key."""
     if isinstance(value, list):
-        return all(isinstance(item, str) for item in value)
+        return key in _registry_list_fields() or all(isinstance(item, str) for item in value)
     return isinstance(value, str | int | float | bool)
+
+
+def _json_typed(value: Any, declared: Any) -> bool:
+    """Whether value has the declared JSON type (or one of a declared list), with no coercion."""
+    names = declared if isinstance(declared, list) else [declared]
+    checks = {
+        "string": isinstance(value, str),
+        "boolean": isinstance(value, bool),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "number": isinstance(value, int | float) and not isinstance(value, bool),
+        "array": isinstance(value, list),
+        "object": isinstance(value, dict),
+        "null": value is None,
+    }
+    return any(checks.get(name, False) for name in names if isinstance(name, str))
+
+
+def _check_config_list(key: str, value: Any, where: str) -> None:
+    """A list on a fielded list key holds objects with only the declared fields, each typed."""
+    fields = _registry_list_fields().get(key)
+    if fields is None or not isinstance(value, list):
+        return
+    for index, item in enumerate(value):
+        shaped = (
+            isinstance(item, dict)
+            and set(item) <= set(fields)
+            and all(name in item for name, spec in fields.items() if "default" not in spec)
+            and all(_json_typed(item[name], fields[name]["type"]) for name in item)
+        )
+        if not shaped:
+            raise CorpusError(
+                f"{where} item {index} must be an object with the fields the config registry "
+                "declares"
+            )
 
 
 def _check_startup_entry(entry: Any, family: str, label: str) -> None:
@@ -862,13 +965,18 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
     unknown = sorted(set(entry) - STARTUP_KEYS)
     if unknown:
         raise CorpusError(f"{label}: startup {family!r} has unknown key {unknown[0]!r}")
+    harness = harness_startup_problem(entry)
+    if harness is not None:
+        raise CorpusError(f"{label}: startup {family!r}: {harness}")
     config = entry.get("config", {})
     if not isinstance(config, dict) or not all(
-        isinstance(key, str) and _is_config_value(value) for key, value in config.items()
+        isinstance(key, str) and _is_config_value(key, value) for key, value in config.items()
     ):
         raise CorpusError(
             f"{label}: startup {family!r} config maps keys to scalar values or lists of strings"
         )
+    for key, value in config.items():
+        _check_config_list(key, value, f"{label}: startup {family!r} config {key!r}")
     secrets = entry.get("secrets", [])
     if not isinstance(secrets, list):
         raise CorpusError(f"{label}: startup {family!r} secrets must be a list of names")

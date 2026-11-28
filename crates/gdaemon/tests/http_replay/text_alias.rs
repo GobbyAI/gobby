@@ -4,7 +4,12 @@
 //! `tests/contracts/cli_text_alias_vectors.json`. A unit is one CLI response, its stdout then its
 //! stderr, with one set of counters and ranks. The passes run in order, and a later pass never
 //! scans text an earlier pass produced: declared run roots become `@root:<name>@` (longest first,
-//! with no `[A-Za-z0-9._-]` directly before or after), lowercase canonical UUIDs become
+//! with no `[A-Za-z0-9._-]` directly before or after), the run database's name and then its hub
+//! user, once `with_run_database` has read them from the run's database URL, become
+//! `@run:database@` and `@run:hub_user@` where each stands as a whole word (no `[A-Za-z0-9_]`
+//! directly before or after), the digits of `Response time: <digits>ms` with no ASCII letter or
+//! digit after the `ms` become the constant `@elapsed@` (the only constant mask: a duration
+//! differs on every run and carries no identity), lowercase canonical UUIDs become
 //! `@uuid:<n>@` by first appearance, runs of exactly 40 or 64 lowercase hex digits become
 //! `@sha:<n>@` by first appearance, valid `YYYY-MM-DD[T ]HH:MM:SS[.f{1,6}][Z|±HH:MM]` timestamps
 //! become `@ts:<r>@` by dense rank of their instant (no offset reads as UTC), maximal runs of
@@ -25,6 +30,13 @@
 //! left over: a span an earlier pass aliased still shows its own characters to its neighbours. So
 //! a token run that starts right after, or ends right before, an aliased span is bounded by that
 //! span's characters, and a run that would reach into an aliased span stays literal.
+//!
+//! A case's captured stub calls ([`alias_external_argv`]) are a unit of their own: every argv
+//! string of every call, in call order, apart from the case's stdout and stderr. Before the passes
+//! run, an argument that starts with launchctl's per-user domain `gui/<uid>` or `user/<uid>`,
+//! whose maximal run of digits is the account uid in decimal and is followed by the argument's end
+//! or a `/`, has those digits aliased as `@account:uid@`; the rest of that argument still goes
+//! through the passes. The uid anywhere else stays literal, and tool names are kept.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -44,18 +56,26 @@ impl fmt::Display for TextAliasError {
 
 impl std::error::Error for TextAliasError {}
 
-/// What one run's text may name that differs per run: its roots and its ports, by name.
+/// What one run's text may name that differs per run: its roots and its ports, by name, and its
+/// database's name and hub user once `with_run_database` has read them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunText {
     pub roots: Vec<(String, String)>,
     pub ports: Vec<(String, u16)>,
+    pub database: Option<String>,
+    pub hub_user: Option<String>,
 }
+
+/// The text before a printed duration whose digits the response time pass masks.
+const RESPONSE_TIME: &[u8] = b"Response time: ";
 
 const UUID_LENGTH: usize = 36;
 const UUID_DASHES: [usize; 4] = [8, 13, 18, 23];
 const SHA_LENGTHS: [usize; 2] = [40, 64];
 /// The length of a printed token, `secrets.token_urlsafe(32)`'s 43 characters of `[A-Za-z0-9_-]`.
 const TOKEN_LENGTH: usize = 43;
+/// launchctl's per-user domains, whose uid an argv string's leading domain names.
+const ACCOUNT_DOMAINS: [&str; 2] = ["gui/", "user/"];
 const MAX_FRACTION_DIGITS: usize = 6;
 const MICROS: i64 = 1_000_000;
 /// Each field of `YYYY-MM-DD?HH:MM:SS`: its offset, its width, and the separators that may
@@ -141,6 +161,91 @@ pub fn run_text(roots: &Value, ports: &Value) -> Result<RunText, TextAliasError>
         run.ports.push((name.clone(), number));
     }
     Ok(run)
+}
+
+/// `run` with its database's name and its hub user, both read from `database_url`. A URL that is
+/// not a PostgreSQL URL, names no database or no user, names one that is not a word of
+/// `[A-Za-z0-9_]`, or names one word for both is refused, and the error never echoes the URL,
+/// which may carry a password.
+pub fn with_run_database(run: RunText, database_url: &str) -> Result<RunText, TextAliasError> {
+    let (database, user) = split_database_url(database_url)?;
+    if database.is_empty() {
+        return Err(refused("run database URL names no database".to_owned()));
+    }
+    if user.is_empty() {
+        return Err(refused("run database URL names no user".to_owned()));
+    }
+    if !is_word(database) {
+        return Err(refused(
+            "run database name is not a word of [A-Za-z0-9_]".to_owned(),
+        ));
+    }
+    if !is_word(user) {
+        return Err(refused(
+            "run database URL's user is not a word of [A-Za-z0-9_]".to_owned(),
+        ));
+    }
+    if database == user {
+        return Err(refused(
+            "run database and hub user share one name".to_owned(),
+        ));
+    }
+    Ok(RunText {
+        database: Some(database.to_owned()),
+        hub_user: Some(user.to_owned()),
+        ..run
+    })
+}
+
+/// The database name and the user a PostgreSQL URL names, split the way Python's `urlsplit`
+/// splits them (`path` without its leading `/`, `username`); either is empty when absent.
+fn split_database_url(url: &str) -> Result<(&str, &str), TextAliasError> {
+    let not_postgres = || refused("run database URL is not a PostgreSQL URL".to_owned());
+    let (scheme, rest) = url.split_once(':').ok_or_else(not_postgres)?;
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "postgresql" | "postgres"
+    ) {
+        return Err(not_postgres());
+    }
+    let (netloc, rest) = match rest.strip_prefix("//") {
+        Some(after) => after.split_at(after.find(['/', '?', '#']).unwrap_or(after.len())),
+        None => ("", rest),
+    };
+    let path = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let database = path.strip_prefix('/').unwrap_or("");
+    let user = netloc.rsplit_once('@').map_or("", |(userinfo, _host)| {
+        userinfo.split(':').next().unwrap_or("")
+    });
+    Ok((database, user))
+}
+
+fn is_word(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(is_word_char)
+}
+
+fn is_word_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The end of `word` when it starts at `index` with no `[A-Za-z0-9_]` directly before or after.
+fn word_at(text: &[u8], index: usize, word: &[u8]) -> Option<usize> {
+    let end = index + word.len();
+    let found = text.get(index..end) == Some(word);
+    (found && !is_word_char(before(text, index)) && !is_word_char(at(text, end))).then_some(end)
+}
+
+/// The end of the digits of a printed `Response time: <digits>ms` that start at `index`.
+fn elapsed_at(text: &[u8], index: usize) -> Option<usize> {
+    if !text[..index].ends_with(RESPONSE_TIME) {
+        return None;
+    }
+    let mut end = index;
+    while at(text, end).is_ascii_digit() {
+        end += 1;
+    }
+    let shaped = end > index && text.get(end..end + 2) == Some(b"ms".as_slice());
+    (shaped && !at(text, end + 2).is_ascii_alphanumeric()).then_some(end)
 }
 
 /// One span of a unit's text: a byte range of the printed text that later passes still scan, a
@@ -426,16 +531,21 @@ fn joined(text: &str, pieces: Unit) -> String {
 
 /// Alias one unit's texts, in order, with one set of counters and ranks.
 pub fn alias_texts(texts: &[String], run: &RunText) -> Vec<String> {
-    let mut units: Vec<Unit> = texts
-        .iter()
-        .map(|text| {
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![Piece::Text(0..text.len())]
-            }
-        })
-        .collect();
+    let units: Vec<Unit> = texts.iter().map(|text| literal(text, 0)).collect();
+    alias_units(texts, units, run)
+}
+
+/// The rest of `text` from `start` as one literal piece, or no piece when nothing is left.
+fn literal(text: &str, start: usize) -> Unit {
+    if start < text.len() {
+        vec![Piece::Text(start..text.len())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Run every pass over `units`, the pieces each text starts with, and join the results.
+fn alias_units(texts: &[String], mut units: Vec<Unit>, run: &RunText) -> Vec<String> {
     let mut roots: Vec<&(String, String)> = run.roots.iter().collect();
     roots.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     for (name, path) in roots {
@@ -446,6 +556,23 @@ pub fn alias_texts(texts: &[String], run: &RunText) -> Vec<String> {
                 .map(|end| (end, Piece::Alias(token.clone())))
         });
     }
+    let words = [
+        (run.database.as_deref(), "@run:database@"),
+        (run.hub_user.as_deref(), "@run:hub_user@"),
+    ];
+    for (word, alias) in words {
+        let Some(word) = word else { continue };
+        units = scan(texts, units, &mut |text, index, limit| {
+            word_at(text, index, word.as_bytes())
+                .filter(|&end| end <= limit)
+                .map(|end| (end, Piece::Alias(alias.to_owned())))
+        });
+    }
+    units = scan(texts, units, &mut |text, index, limit| {
+        elapsed_at(text, index)
+            .filter(|&end| end <= limit)
+            .map(|end| (end, Piece::Alias("@elapsed@".to_owned())))
+    });
     let mut uuids = HashMap::new();
     units = scan(texts, units, &mut |text, index, limit| {
         uuid_at(text, index)
@@ -504,4 +631,67 @@ pub fn alias_response(response: &Value, run: &RunText) -> Value {
         aliased.insert(key.to_owned(), Value::String(text));
     }
     Value::Object(aliased)
+}
+
+/// The account uid a declaration names, which must be a non-negative integer (a `u32`).
+pub fn account_uid(value: &Value) -> Result<u32, TextAliasError> {
+    value
+        .as_u64()
+        .and_then(|uid| u32::try_from(uid).ok())
+        .ok_or_else(|| TextAliasError("account uid must be a non-negative integer".to_owned()))
+}
+
+/// The pieces an argv string starts with: the uid of a leading launchctl per-user domain
+/// (`gui/<uid>` or `user/<uid>`, its maximal digit run exactly the uid, then the end or a `/`)
+/// already aliased as `@account:uid@`, and the rest literal.
+fn argv_pieces(text: &str, uid: &str) -> Unit {
+    let bytes = text.as_bytes();
+    for prefix in ACCOUNT_DOMAINS {
+        if !text.starts_with(prefix) {
+            continue;
+        }
+        let start = prefix.len();
+        let end = start
+            + bytes[start..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+        if &text[start..end] == uid && matches!(at(bytes, end), 0 | b'/') {
+            let mut pieces = vec![
+                Piece::Text(0..start),
+                Piece::Alias("@account:uid@".to_owned()),
+            ];
+            pieces.extend(literal(text, end));
+            return pieces;
+        }
+    }
+    literal(text, 0)
+}
+
+/// Alias one case's captured stub calls (`{"tool", "argv"}`) for `run`, as one unit: every
+/// string of every call's argv, in call order, with one set of counters and ranks, and the
+/// account uid of a leading launchctl per-user domain as `@account:uid@`. Other keys, and argv
+/// items that are not strings, are kept as they are.
+pub fn alias_external_argv(calls: &[Value], run: &RunText, account_uid: u32) -> Vec<Value> {
+    let uid = account_uid.to_string();
+    let mut out = calls.to_vec();
+    let texts: Vec<String> = out
+        .iter()
+        .filter_map(|call| call["argv"].as_array())
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect();
+    let units = texts.iter().map(|text| argv_pieces(text, &uid)).collect();
+    let mut aliased = alias_units(&texts, units, run).into_iter();
+    for call in &mut out {
+        let Some(argv) = call.get_mut("argv").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in argv.iter_mut().filter(|item| item.is_string()) {
+            if let Some(text) = aliased.next() {
+                *item = Value::String(text);
+            }
+        }
+    }
+    out
 }

@@ -34,6 +34,7 @@ from tests.contracts.pilot_lifeline import daemon_lifeline
 from tests.fixtures.build_timeout import outside_test_timeout
 
 if TYPE_CHECKING:
+    from tests.contracts.catalog.fakes.stubs import StubExecutable
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
     from tests.contracts.recorder_v3 import RunDatabase
     from tests.e2e import conftest as e2e
@@ -68,6 +69,10 @@ AUDIT_PATH_MARKER = ": ~/.gobby/"
 STARTUP_NOTICE_LOGGED = re.compile(r"Daemon notice (sent|failed|exceeded)|Skipping daemon notice")
 STARTUP_NOTICE_TIMEOUT_SECONDS = 60.0
 STARTUP_NOTICE_POLL_SECONDS = 0.1
+# The bound on the websocket readiness wait that follows the daemon's HTTP health. The probe
+# returns as soon as the socket answers, so a long bound costs nothing when the daemon is ready
+# and keeps a heavily loaded host from failing a start whose socket answers late.
+WEBSOCKET_READY_TIMEOUT_SECONDS = 60.0
 _PATH_END = re.compile(r"[\s:\"',\[\]]")
 
 
@@ -79,13 +84,15 @@ class ProviderEdgeMissingError(RuntimeError):
     """A recording or a recorder daemon was asked to start without a provider edge."""
 
 
-def require_provider_edge(edge: object, what: str) -> None:
+def require_provider_edge[Edge](edge: Edge | None, what: str) -> Edge:
     """Refuse ``what`` when it was given no provider edge; no default edge is made up.
 
-    A daemon without an edge would send its outbound HTTPS to the public internet.
+    A daemon without an edge would send its outbound HTTPS to the public internet. The given
+    edge is returned, so a caller holds it as present from here on.
     """
     if edge is None:
         raise ProviderEdgeMissingError(f"{what} needs a provider edge and none was given")
+    return edge
 
 
 class RoleProvenanceError(RuntimeError):
@@ -98,6 +105,10 @@ class RoleProvenanceError(RuntimeError):
 
 class NativeBuildError(RuntimeError):
     """The checkout's native members could not be built."""
+
+
+class PathBinReusedError(RuntimeError):
+    """The run's PATH directory already holds an entry this run did not link there."""
 
 
 def real_home() -> Path:
@@ -117,18 +128,57 @@ def launcher_backend_command(config_path: Path) -> list[str]:
 
 
 def _path_bin(run_root: Path) -> Path:
-    """The run's own PATH directory: links to git, printf and this interpreter as python3."""
+    """The run's own PATH directory: links to git, printf and this interpreter as python3.
+
+    An existing directory is reused only when every entry in it is one of these links; anything
+    else was left by another start, and the directory is refused rather than silently shared.
+    """
     directory = run_root / PATH_BIN_NAME
     directory.mkdir(parents=True, exist_ok=True)
     targets = {
         name: shutil.which(name, path=os.pathsep.join(SYSTEM_PATH_DIRS)) for name in PATH_TOOLS
     }
     targets["python3"] = sys.executable
+    foreign = sorted(
+        entry.name
+        for entry in directory.iterdir()
+        if not (
+            targets.get(entry.name)
+            and entry.is_symlink()
+            and os.readlink(entry) == targets[entry.name]
+        )
+    )
+    if foreign:
+        raise PathBinReusedError(f"{directory} already holds {', '.join(foreign)}")
     for name, target in targets.items():
         link = directory / name
         if target and not link.is_symlink():
             link.symlink_to(target)
     return directory
+
+
+def stub_call_log(run_root: Path) -> Path:
+    """Where the run's stub executables log the calls they receive."""
+    from tests.contracts.catalog.fakes.stubs import STUB_LOG_NAME
+
+    return run_root / STUB_LOG_NAME
+
+
+def install_stub_executables(run_root: Path, stubs: Sequence[StubExecutable]) -> tuple[Path, ...]:
+    """Write ``stubs`` into the run's own PATH directory, beside its linked tools.
+
+    A stub may not take the name of a linked tool (``PATH_TOOLS`` or ``python3``) or of a binary
+    in the system PATH directories. The daemon's PATH is unchanged: the stubs are found in the
+    run's ``path-bin``, which already leads it.
+    """
+    from tests.contracts.catalog.fakes.stubs import write_stubs
+
+    return write_stubs(
+        run_root / PATH_BIN_NAME,
+        stubs,
+        log=stub_call_log(run_root),
+        reserved=(*PATH_TOOLS, "python3"),
+    )
 
 
 def _owner_pair() -> tuple[str, str]:
@@ -406,7 +456,8 @@ def start_isolated_daemon(
     (log_file.parent / "startup-timings.jsonl").touch()
     child = dict(env)
     command = e2e.native_daemon_command(child, launcher_backend_command(config_path))
-    with log_file.open("w") as log_stream, error_log_file.open("w") as error_stream:
+    # The watchdog appends its report to the error log, so the daemon's stream appends too.
+    with log_file.open("w") as log_stream, error_log_file.open("a") as error_stream:
         process = subprocess.Popen(
             command,
             stdout=log_stream,
@@ -440,7 +491,7 @@ def start_isolated_daemon(
             env=child,
         )
         e2e.wait_for_daemon_health(http_port, log_file=log_file, process=process)
-        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=10.0)
+        failure = e2e.probe_daemon_websocket(ws_port, home, timeout=WEBSOCKET_READY_TIMEOUT_SECONDS)
         if failure is not None:
             raise RuntimeError(f"the daemon websocket on {ws_port} is not ready: {failure}")
         await_startup_notice(log_file, process=process)
@@ -469,19 +520,25 @@ def isolated_recorder_daemon(
     ``audit_root`` aims the daemon's write audit; by default it watches the real ``~/.gobby``.
     ``edge`` is the provider edge the daemon's outbound HTTPS goes through; without one the
     daemon is refused before it starts.
+    The startup's catalog harness keys (stubs, loopback fakes) are applied here, before the
+    start, and the started fakes ride on the yielded daemon.
     """
+    from tests.contracts.catalog.daemon_cases import harness_startup, with_fakes
     from tests.contracts.recorder_daemon_v3 import isolated_daemon
 
     require_provider_edge(edge, "a recorder daemon")
-    with isolated_daemon(
-        run.url,
-        run.base_url,
-        startup,
-        edge,
-        run_root=run_root,
-        audit_root=audit_root,
-    ) as daemon:
-        yield daemon
+    with (
+        harness_startup(startup, run_root.resolve()) as (applied, fakes),
+        isolated_daemon(
+            run.url,
+            run.base_url,
+            applied,
+            edge,
+            run_root=run_root,
+            audit_root=audit_root,
+        ) as daemon,
+    ):
+        yield with_fakes(daemon, fakes)
 
 
 @contextmanager
