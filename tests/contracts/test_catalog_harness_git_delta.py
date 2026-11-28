@@ -12,6 +12,8 @@ from tests.contracts.catalog import daemon_cases
 from tests.contracts.catalog.daemon_cases import case_boundary, git_delta_items
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3_git import GitHistoryError
+from tests.contracts.recorder_v3_isolation import RemovalRefusedError
+from tests.contracts.recorder_v3_startup import StartupError
 from tests.contracts.recorder_v3_support import RecorderError
 
 pytestmark = pytest.mark.unit
@@ -369,10 +371,10 @@ def startup_git() -> dict[str, object]:
                     {
                         "branch": "trunk",
                         "message": "synthetic-base",
-                        "files": {"README.md": "Synthetic base.\n"},
+                        "files": {"seeded.txt": "Synthetic base.\n"},
                     }
                 ],
-                "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"],
+                "expected_shas": ["2048dceaeb4ef91fac8c5aa9a9236397bad4460c"],
             }
         },
     }
@@ -382,13 +384,17 @@ def test_startup_checkout_replaces_the_initial_git_state(
     repo: Path, startup_git: dict[str, object]
 ) -> None:
     daemon = RecorderDaemon("http://127.0.0.1", 0, repo / "home", repo, 0)
-    unpinned = git(repo, "rev-parse", "HEAD")
     git(repo, "branch", "synthetic-before-seed")
     (repo / "launcher-only.txt").write_text("Launcher residue.\n")
-    git(repo, "add", "launcher-only.txt")
-    git(repo, "commit", "-m", "Launcher checkout")
+    (repo / "README.md").write_text("Launcher README.\n")
+    (repo / ".gobby-home").mkdir()
+    (repo / ".gobby-home/marker").touch()
     (repo / "loopback-triggers").mkdir()
-    (repo / "loopback-triggers/marker").touch()
+    (repo / "loopback-triggers/probe").mkdir()
+    (repo / "loopback-triggers/probe/marker").touch()
+    git(repo, "add", "README.md", "launcher-only.txt", "loopback-triggers/probe/marker")
+    git(repo, "commit", "-m", "Launcher checkout")
+    unpinned = git(repo, "rev-parse", "HEAD")
     (repo / "daemon-write-audit.log").touch()
     (repo / "README.md").write_text("Unpinned checkout.\n")
     git(repo, "add", "README.md")
@@ -405,12 +411,16 @@ def test_startup_checkout_replaces_the_initial_git_state(
         daemon = daemon_cases.with_fakes(daemon, started)
 
     assert git(repo, "show-ref").splitlines() == [
-        "370f771a3f7ab6bab858639c83ba753c408b9a05 refs/heads/trunk"
+        "2048dceaeb4ef91fac8c5aa9a9236397bad4460c refs/heads/trunk"
     ]
     assert git(repo, "status", "--porcelain") == ""
     assert git(repo, "symbolic-ref", "HEAD") == "refs/heads/trunk"
     assert not (repo / "launcher-only.txt").exists()
-    assert (repo / "README.md").read_text() == "Synthetic base.\n"
+    assert (repo / ".gobby-home/marker").is_file()
+    assert (repo / "loopback-triggers/probe/marker").is_file()
+    assert (repo / "daemon-write-audit.log").is_file()
+    assert not (repo / "README.md").exists()
+    assert (repo / "seeded.txt").read_text() == "Synthetic base.\n"
     before = case_boundary(daemon, [effect], None)[0]
     with pytest.raises(RecorderError, match="only one case"):
         case_boundary(daemon, [effect], None)
@@ -424,13 +434,23 @@ def test_startup_checkout_replaces_the_initial_git_state(
     assert unpinned not in str((before, delta, response))
 
 
+@pytest.mark.parametrize("location", ["outside", "run-evil", "repo-parent", "repo-parent/top"])
 def test_startup_checkout_refuses_a_project_dir_outside_the_run_root(
-    repo: Path, startup_git: dict[str, object]
+    tmp_path: Path, startup_git: dict[str, object], location: str
 ) -> None:
-    daemon = RecorderDaemon("http://127.0.0.1", 0, repo / "home", repo.parent, 0)
-    with daemon_cases.harness_startup(startup_git, repo) as (_, started):
+    root = tmp_path / "run"
+    root.mkdir()
+    outside = tmp_path / location
+    top = tmp_path / "repo-parent/top" if location == "repo-parent" else outside
+    top.mkdir(parents=True)
+    git(top, "init", "-b", "trunk")
+    sentinel = top / ".git/sentinel"
+    sentinel.write_bytes(b"synthetic repository sentinel\0")
+    daemon = RecorderDaemon("http://127.0.0.1", 0, root / "home", outside, 0)
+    with daemon_cases.harness_startup(startup_git, root) as (_, started):
         with pytest.raises(RecorderError, match="startup checkout.*run root"):
             daemon_cases.with_fakes(daemon, started)
+    assert sentinel.read_bytes() == b"synthetic repository sentinel\0"
 
 
 @pytest.mark.parametrize("entry", [".git", "escape.txt"])
@@ -441,6 +461,8 @@ def test_startup_checkout_refuses_an_escaping_symlink_before_building(
     root.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
+    sentinel = outside / "sentinel"
+    sentinel.write_bytes(b"synthetic outside sentinel\0")
     (root / entry).symlink_to(outside)
     startup = {**startup_git, "startup_git": {"history": "seeded", "staged": {entry: "changed"}}}
     if entry == ".git":
@@ -455,10 +477,17 @@ def test_startup_checkout_refuses_an_escaping_symlink_before_building(
         with pytest.raises(RecorderError, match="startup checkout"):
             daemon_cases.with_fakes(daemon, started)
     assert (root / entry).resolve() == outside
+    assert list(outside.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"synthetic outside sentinel\0"
 
 
 @pytest.mark.parametrize(
-    "exception", [OSError("synthetic disk error"), subprocess.TimeoutExpired("git", 1)]
+    "exception",
+    [
+        OSError("synthetic disk error"),
+        subprocess.TimeoutExpired("git", 1),
+        RemovalRefusedError("synthetic refusal"),
+    ],
 )
 def test_startup_checkout_translates_build_errors(
     repo: Path,
@@ -481,7 +510,7 @@ def test_startup_checkout_rejects_null_histories(
     repo: Path, startup_git: dict[str, object]
 ) -> None:
     startup = {**startup_git, "git_histories": None}
-    with pytest.raises(daemon_cases.StartupError, match="declared git_histories"):
+    with pytest.raises(StartupError, match="declared git_histories"):
         with daemon_cases.harness_startup(startup, repo):
             pytest.fail("Startup accepted null histories")
 
@@ -502,3 +531,72 @@ def test_startup_checkout_refuses_a_linked_worktree(
         with pytest.raises(RecorderError, match="startup checkout"):
             daemon_cases.with_fakes(daemon, started)
     assert (linked / ".git").read_text() == marker
+
+
+def test_startup_checkout_refuses_dot_gobby_even_under_temp(
+    tmp_path: Path, startup_git: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    root = home / ".gobby" / "project"
+    root.mkdir(parents=True)
+    sentinel = home / ".gobby/sentinel"
+    sentinel.write_bytes(b"synthetic home sentinel\0")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setattr(daemon_cases, "real_home", lambda: home, raising=False)
+
+    def forbid_build(*args: object, **kwargs: object) -> None:
+        pytest.fail("Git initialization reached the synthetic account home")
+
+    monkeypatch.setattr(daemon_cases, "build_history", forbid_build)
+    daemon = RecorderDaemon("http://127.0.0.1", 0, root / "home", root, 0)
+    with daemon_cases.harness_startup(startup_git, root) as (_, started):
+        with pytest.raises(RecorderError, match="disposable temporary directory"):
+            daemon_cases.with_fakes(daemon, started)
+    assert not (root / ".git").exists()
+    assert list(root.iterdir()) == []
+    assert sentinel.read_bytes() == b"synthetic home sentinel\0"
+
+
+def test_startup_checkout_rejects_history_file_outside_root(repo: Path) -> None:
+    initial = git(repo, "rev-parse", "HEAD")
+    startup = {
+        "startup_git": {"history": "seeded"},
+        "git_histories": {
+            "seeded": {"commits": [{"branch": "trunk", "files": {"../outside": "test"}}]}
+        },
+    }
+    daemon = RecorderDaemon("http://127.0.0.1", 0, repo / "home", repo, 0)
+    with daemon_cases.harness_startup(startup, repo) as (_, started):
+        with pytest.raises(RecorderError, match="invalid startup checkout file"):
+            daemon_cases.with_fakes(daemon, started)
+    assert git(repo, "rev-parse", "HEAD") == initial
+
+
+def test_startup_checkout_preserves_stub_trigger_files(
+    repo: Path, startup_git: dict[str, object]
+) -> None:
+    stub_name = "synthetic-wake"
+    startup = {
+        **startup_git,
+        "stubs": [{"name": stub_name, "replies": [{"argv": None}]}],
+        "loopback_fakes": {
+            "synthetic-probe": {
+                "down_until_stub": {"name": stub_name, "argv": ["wake"]},
+                "replies": [{"method": "GET", "path": "/ready", "body": {"ready": True}}],
+            }
+        },
+    }
+    stub = repo / "path-bin" / stub_name
+    trigger = repo / "loopback-triggers/synthetic-probe"
+    daemon = RecorderDaemon("http://127.0.0.1", 0, repo / ".gobby-home", repo, 0)
+    with daemon_cases.harness_startup(startup, repo) as (_, started):
+        (trigger / "marker").touch()
+        git(repo, "add", "path-bin", "loopback-triggers")
+        git(repo, "commit", "-m", "Launcher checkout")
+        daemon_cases.with_fakes(daemon, started)
+
+        assert stub_name in started.stub_names
+        assert stub.is_file()
+        assert (trigger / "marker").is_file()
+        assert git(repo, "status", "--porcelain") == ""
