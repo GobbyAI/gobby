@@ -50,18 +50,33 @@ from tests.contracts.catalog.harness_startup import (
     LOOPBACK_PLACEHOLDER,
     QDRANT_KEY,
     QDRANT_URL_KEY,
+    STARTUP_GIT_KEY,
     harness_startup_problem,
     loopback_placeholders,
 )
 from tests.contracts.normalizers_v3 import NormalizationError, _parent_and_token
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3_captures import git_state, git_state_delta
-from tests.contracts.recorder_v3_git import GitHistoryError, _git
+from tests.contracts.recorder_v3_git import (
+    GitHistoryError,
+    _git,
+    apply_git_steps,
+    build_history,
+    check_shas,
+)
 from tests.contracts.recorder_v3_isolation import install_stub_executables
 from tests.contracts.recorder_v3_startup import StartupError
 from tests.contracts.recorder_v3_support import RecorderError
 
 CHECKOUT_REPO = "checkout"
+_LAUNCHER_DIRS = (".gobby", ".gobby-home", "git-histories", "native-bin", "path-bin")
+
+
+@dataclass(frozen=True)
+class StartupGit:
+    run_root: Path
+    seed: Mapping[str, Any]
+    history: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -74,6 +89,7 @@ class StartedHarness:
     qdrant_container: QdrantContainer | None = None
     qdrant_proxy: HoldableProxy | None = None
     stub_names: tuple[str, ...] = ()
+    startup_git: StartupGit | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +207,13 @@ def harness_startup(
     problem = harness_startup_problem(startup)
     if problem is not None:
         raise StartupError(problem)
+    startup_git = None
+    if STARTUP_GIT_KEY in startup:
+        seed = startup[STARTUP_GIT_KEY]
+        history = startup.get("git_histories", {}).get(seed["history"])
+        if history is None:
+            raise StartupError(f"no startup git history named {seed['history']!r}")
+        startup_git = StartupGit(run_root.resolve(), seed, history)
     stub_entries = startup.get("stubs") or []
     fake_entries = startup.get("loopback_fakes") or {}
     triggers = _stub_triggers(fake_entries, stub_entries, run_root)
@@ -207,11 +230,48 @@ def harness_startup(
             rest["config"] = _substituted(config, fakes)
         if proxy is not None:
             rest["config"] = {**rest.get("config", {}), QDRANT_URL_KEY: proxy.base_url}
-        yield rest, StartedHarness(fakes, container, proxy, stub_names)
+        yield rest, StartedHarness(fakes, container, proxy, stub_names, startup_git)
+
+
+def _seed_startup_checkout(daemon: RecorderDaemon, startup: StartupGit) -> None:
+    root = startup.run_root
+    if root != daemon.project_dir.resolve() or root != daemon.home.parent.resolve():
+        raise RecorderError("the startup checkout must be the daemon's run root")
+
+    seed = startup.seed
+    history = startup.history
+    paths = set(seed.get("staged", {}))
+    for commit in history["commits"]:
+        paths.update(commit["files"])
+    for relative in paths:
+        path = Path(relative)
+        target = (root / path).resolve()
+        if (
+            path.is_absolute()
+            or ".." in path.parts
+            or target == root
+            or not target.is_relative_to(root)
+            or target.relative_to(root).parts[0] in (".git", *_LAUNCHER_DIRS)
+        ):
+            raise RecorderError(f"invalid startup checkout file {relative!r}")
+
+    try:
+        built = build_history(root, history, run_root=root)
+        check_shas(seed["history"], built, history)
+        (root / ".git/info/exclude").write_text(
+            "".join(f"/{directory}/\n" for directory in _LAUNCHER_DIRS), encoding="utf-8"
+        )
+        if seed.get("detach"):
+            _git(root, "checkout", "--detach", home=root)
+        apply_git_steps({"staged": seed.get("staged", {})}, checkout=root, run_root=root)
+    except GitHistoryError as error:
+        raise RecorderError(f"could not seed the startup checkout: {error}") from error
 
 
 def with_fakes(daemon: RecorderDaemon, started: StartedHarness) -> RecorderDaemon:
     """The daemon as the cases see it: holding what its startup started, when it started any."""
+    if started.startup_git is not None:
+        _seed_startup_checkout(daemon, started.startup_git)
     if not started.fakes and started.qdrant_container is None:
         return daemon
     values = {item.name: getattr(daemon, item.name) for item in fields(daemon)}
