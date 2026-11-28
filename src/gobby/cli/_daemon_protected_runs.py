@@ -40,7 +40,8 @@ def fetch_protected_runs(http_port: int) -> list[dict[str, Any]]:
     holds no lease this process could honor, so transport failures report no
     runs. A daemon that answers without a readable run list (a 401 without the
     token, a 503 while starting) leaves the lease unknown and raises
-    ``ProtectedRunsUnknown``.
+    ``ProtectedRunsUnknown``. The one readable 503 is gdaemon's gate refusal for a generation
+    that never opened while no opened worker may be live: it reports no runs.
     """
     try:
         response = httpx.get(
@@ -76,6 +77,8 @@ def fetch_signed_protected_runs(http_port: int) -> list[dict[str, Any]]:
 
 
 def _runs_from(response: httpx.Response) -> list[dict[str, Any]]:
+    if response.status_code == 503 and _never_opened_with_no_live_worker(response):
+        return []
     if response.status_code != 200:
         raise ProtectedRunsUnknown(
             f"the daemon answered {response.status_code} to the protected-run probe"
@@ -88,6 +91,32 @@ def _runs_from(response: httpx.Response) -> list[dict[str, Any]]:
     if not isinstance(runs, list):
         raise ProtectedRunsUnknown("the daemon's protected-run answer held no run list")
     return [run for run in runs if isinstance(run, dict)]
+
+
+# Gate states whose generation has never opened: cron starts only at Open, and Sealed never
+# follows Open within a generation.
+_NEVER_OPENED_STATES = frozenset({"unbound", "sealed"})
+
+
+def _never_opened_with_no_live_worker(response: httpx.Response) -> bool:
+    """Whether a 503 is gdaemon's gate refusal for a generation that never opened, while no
+    worker an earlier generation opened may still be alive.
+
+    Such a refusal holds no protected-run lease. ``opened_worker_live`` must be exactly false:
+    a missing flag (an older gdaemon) or any other value leaves the answer unknown.
+    """
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    backend = payload.get("backend") if isinstance(payload, dict) else None
+    admission = backend.get("admission") if isinstance(backend, dict) else None
+    if not isinstance(admission, dict):
+        return False
+    return (
+        admission.get("state") in _NEVER_OPENED_STATES
+        and admission.get("opened_worker_live") is False
+    )
 
 
 def describe_protected_run(run: dict[str, Any]) -> str:

@@ -451,6 +451,7 @@ async fn assert_admission_resets_on_exit(
         writer.carry_set(generation, true, None);
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
         assert_eq!(admission.snapshot().state, AdmissionState::Open);
+        assert!(admission.snapshot().opened_worker_live);
         if let Some(loss) = loss {
             loss.publish();
         } else {
@@ -466,6 +467,10 @@ async fn assert_admission_resets_on_exit(
     let snapshot = admission.snapshot();
     assert_eq!(snapshot.generation, generation?);
     assert_eq!(snapshot.state, AdmissionState::Unbound);
+    assert!(
+        !snapshot.opened_worker_live,
+        "the supervisor reaped the worker it opened, so no opened worker is live"
+    );
     Ok(())
 }
 
@@ -1324,10 +1329,17 @@ async fn rust_mode_channel_loss_respawns_with_a_new_generation() -> anyhow::Resu
 }
 
 /// A Rust-mode start of the real worker answers the handshake over its attached channel with the
-/// embedded schema identity and the three commands. The worker's boot does no database work, so the
-/// isolated test hub is named only through the environment.
+/// embedded schema identity and the three commands. As in production, the supervisor's lease holds
+/// this home's deployment_runtime row before the spawn: the worker binds its read-only view of that
+/// row before serving. The row lives in a run database on the isolated test hub.
 #[tokio::test]
 async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
+    use crate::lease::LeaseMode;
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_test_support::{
+        database::start_run_database,
+        hub_guard::{check_test_hub, database_url_for_tests},
+    };
     use std::os::unix::fs::PermissionsExt;
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1337,9 +1349,42 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
         "the real-worker test needs the checkout's interpreter at {}",
         python.display()
     );
-    let database_url =
-        std::env::var("DATABASE_URL").context("DATABASE_URL must name the isolated test hub")?;
+    let hub_url =
+        database_url_for_tests().context("DATABASE_URL must name the isolated test hub")?;
+    let guard = check_test_hub(Some(&hub_url), &|name| std::env::var(name).ok(), None)?;
+    let database = start_run_database(&guard)?;
+    let database_url = database.url().to_owned();
+    let (client, connection) =
+        tokio_postgres::connect(&database_url, tokio_postgres::NoTls).await?;
+    let connection = tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE TABLE deployment_runtime (deployment_token text PRIMARY KEY, \
+             fencing_epoch bigint NOT NULL, grant_signing_secret text NOT NULL, \
+             epoch_updated_at timestamptz NOT NULL)",
+        )
+        .await?;
+    drop(client);
+    connection.await??;
     let home = tempfile::tempdir()?;
+    let pool = Pool::build(
+        &database_url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-real-worker-handshake-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let mut lease = ActiveDaemonLease::new(
+        Arc::new(pool),
+        "real-worker-handshake-test",
+        &gobby_core::grant::deployment_token(home.path()),
+        LeaseMode::Hub,
+    )?;
+    assert!(
+        lease.try_acquire().await?,
+        "the test lease writes the deployment row"
+    );
     let files_home = home.path().join("files-home");
     std::fs::create_dir(&files_home)?;
     let bootstrap = home.path().join("bootstrap.yaml");

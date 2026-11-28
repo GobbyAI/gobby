@@ -468,6 +468,7 @@ impl BackendSupervisor {
                     HandshakeStep::LeaseLost => {
                         self.reset_admission();
                         backend.drain(self.config.drain_timeout).await?;
+                        self.worker_reaped();
                         self.state.send_replace(BackendStatus::Stopped);
                         return Ok(SupervisorExit::LeaseLost);
                     }
@@ -515,6 +516,7 @@ impl BackendSupervisor {
                             // The link is retired before the worker is drained.
                             self.end_generation();
                             backend.drain(self.config.drain_timeout).await?;
+                            self.worker_reaped();
                             self.state.send_replace(BackendStatus::Stopped);
                             return Ok(SupervisorExit::LeaseLost);
                         }
@@ -565,6 +567,8 @@ impl BackendSupervisor {
                 backend.kill_group()?;
                 pulse.through(None, backend.finish_stderr()).await;
             }
+            // The leader is reaped and its group is killed: the worker it opened is gone.
+            self.worker_reaped();
             if started_at.elapsed() >= Duration::from_secs(30) {
                 crashes = 0;
             }
@@ -613,6 +617,13 @@ impl BackendSupervisor {
         }
     }
 
+    /// Call only after an exit status was read for the round's child.
+    fn worker_reaped(&self) {
+        if let Some(driver) = self.recovery_driver() {
+            driver.note_worker_reaped();
+        }
+    }
+
     /// Drains a child after a shutdown was observed, and returns the exit its intent asks for.
     async fn drain_for_shutdown(
         &self,
@@ -625,6 +636,7 @@ impl BackendSupervisor {
         pulse
             .through(None, backend.drain(self.config.drain_timeout))
             .await?;
+        self.worker_reaped();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         if matches!(
             pulse.through(None, markers.after_exit(now)).await?,

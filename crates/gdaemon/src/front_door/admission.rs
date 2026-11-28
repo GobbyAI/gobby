@@ -16,13 +16,33 @@ pub enum AdmissionState {
     Open,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Admission {
     pub generation: u64,
     pub state: AdmissionState,
     pub failing_slot: Option<RecoverySlot>,
     pub incomplete_generations: u64,
+    /// Whether a worker that reached Open may still be alive. It starts true, since nothing
+    /// proves a worker opened by an earlier supervisor process is gone, survives every reset,
+    /// and clears only when this supervisor observes the exit of the worker it opened.
+    pub opened_worker_live: bool,
+    /// The generation whose worker this supervisor opened, until that worker's exit is seen.
+    opened_generation: Option<u64>,
     retired: bool,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            state: AdmissionState::Unbound,
+            failing_slot: None,
+            incomplete_generations: 0,
+            opened_worker_live: true,
+            opened_generation: None,
+            retired: false,
+        }
+    }
 }
 
 impl Admission {
@@ -42,6 +62,7 @@ impl Admission {
             "state": state,
             "failing_slot": self.failing_slot.map(RecoverySlot::name),
             "incomplete_generations": self.incomplete_generations,
+            "opened_worker_live": self.opened_worker_live,
         })
     }
 }
@@ -165,8 +186,23 @@ impl AdmissionWriter {
             state.state = AdmissionState::Open;
             state.failing_slot = None;
             state.incomplete_generations = 0;
+            state.opened_worker_live = true;
+            state.opened_generation = Some(generation);
             true
         })
+    }
+
+    /// The supervisor reaped the worker of `generation`. Only the exit of the worker this
+    /// supervisor opened clears `opened_worker_live`; any other exit leaves it as it is.
+    pub(crate) fn worker_exited(&self, generation: u64) {
+        self.0.send_if_modified(|state| {
+            if state.opened_generation != Some(generation) {
+                return false;
+            }
+            state.opened_generation = None;
+            state.opened_worker_live = false;
+            true
+        });
     }
 }
 
