@@ -174,7 +174,7 @@ def test_v4_writers_pin_recorded_changes(
 def test_v4_invalidate_and_dream_apply_pin_memory_effects(
     v4_cases: list[dict[str, Any]],
 ) -> None:
-    """Require the observed link removal and the non-dry-run dream's memory stamp."""
+    """Require the observed link removal and the non-dry-run dream's applied journal."""
     cases = {case["name"]: case for case in v4_cases}
     invalidate_name = "cli_v4_memory_invalidate_tracked_rebuild"
     dream_name = "cli_v4_memory_dream_apply"
@@ -196,9 +196,9 @@ def test_v4_invalidate_and_dream_apply_pin_memory_effects(
         for table, row in pilot_family.recorded_rows(dream, "added")
     ), "Expected a completed applying dream run"
     assert any(
-        table == "memories" and row["column"] == "last_dreamed_at" and row["before"] is None
-        for table, row in pilot_family.recorded_rows(dream, "changed")
-    ), "Expected the applying dream to stamp the seeded memory"
+        table == "memory_dream_snapshots" and row["action"] == "keep" and row["applied"] is True
+        for table, row in pilot_family.recorded_rows(dream, "added")
+    ), "Expected an applied keep action for the seeded memory"
 
 
 def test_v4_preserves_memory_baselines(v4_cases: list[dict[str, Any]]) -> None:

@@ -43,17 +43,20 @@
       }
     },
     {
-      "table": "memories",
+      "table": "memory_dream_snapshots",
       "key": [
-        "id"
+        "run_id",
+        "memory_id"
       ],
       "columns": [
-        "id",
-        "last_dreamed_at"
+        "run_id",
+        "memory_id",
+        "action",
+        "applied"
       ],
       "order": "set",
       "normalizers": {
-        "last_dreamed_at": "timestamp"
+        "run_id": "uuid_ordinal"
       }
     }
   ],
