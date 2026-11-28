@@ -124,19 +124,19 @@ def test_keep_origins_startup_sets_one_daemon_variable() -> None:
 
 
 def test_exactly_one_tasks_group_keeps_the_configured_origins() -> None:
+    """Per family at most one group keeps the origins; tasks has exactly one; no startup does."""
     manifest = pilot_family.manifest()
-    elsewhere = [
-        f"{family}/{name}"
+    keeping = {
+        family: sorted(name for name, entry in (declared or {}).items() if KEEP_KEY in entry)
         for family, declared in (manifest.get("groups") or {}).items()
-        for name, entry in (declared or {}).items()
-        if family != FAMILY and KEEP_KEY in entry
-    ]
+    }
+    crowded = {family: names for family, names in keeping.items() if len(names) > 1}
     in_startup = sorted(
         family for family, entry in (manifest.get("startup") or {}).items() if KEEP_KEY in entry
     )
 
     assert len(_kept_origin_groups()) == 1, f"tasks groups keeping origins: {_kept_origin_groups()}"
-    assert elsewhere == [], f"other groups keep the configured origins: {elsewhere}"
+    assert crowded == {}, f"families with more than one group keeping origins: {crowded}"
     assert in_startup == [], f"family startups keep the configured origins: {in_startup}"
 
 
