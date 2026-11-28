@@ -45,6 +45,27 @@ CREDENTIAL_HEADERS = (
     "x-gobby-runtime-grant",
 )
 _PASSWORD = re.escape(TEST_HUB_USER)
+_PLACEHOLDER = r"@redacted:[a-z0-9_]+@"
+_ENCODED_PLACEHOLDER = r"(?:@|%40)redacted(?::|%3a)[a-z0-9_]+(?:@|%40)"
+_QUOTES = ("'", '"', r"\\\"")
+_ENCODED_QUOTES = (*_QUOTES, "%27", "%22")
+
+
+def _keyword_password(key: str, held: str, quotes: Sequence[str], space: str) -> re.Pattern[str]:
+    """A keyword-DSN password that is neither empty nor exactly one placeholder.
+
+    libpq skips whitespace after ``=``, so whitespace does not end the value. The value is
+    admitted only when the text or the parameter ends there, or when it is exactly one
+    placeholder, bare or inside one pair of quotes, followed by a delimiter. Any other value,
+    quoted or not, and any text joined to a placeholder, is a password.
+    """
+    quote = "|".join(quotes)
+    quoted = "|".join(f"{q}(?:{held})?{q}" for q in quotes)
+    after = rf"(?:{space}|{quote}|&|$)"
+    whole = rf"(?:{space})*(?:&|$|(?:{held}|{quoted}){after})"
+    return re.compile(rf"{key}(?!{whole})", re.IGNORECASE)
+
+
 TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("agent_token", re.compile(r"gobby-agent-v1\.")),
     ("browser_token", re.compile(re.escape(BROWSER_COOKIE_PREFIX))),
@@ -53,14 +74,8 @@ TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("bearer", re.compile(r"Bearer\s+(?!@)[A-Za-z0-9._~+/=-]+")),
     ("set_cookie", re.compile(r"set-cookie", re.IGNORECASE)),
     ("database_url_password", re.compile(r"postgres(?:ql)?://[^\s:/@\"']+:(?!@)[^\s@\"'/]+@")),
-    # A keyword DSN whose whole password the registry wrote as its placeholder holds no secret;
-    # any text joined to the placeholder before the next separator is still a password.
-    (
-        "libpq_password",
-        re.compile(
-            r"password=(?![\s\"'&]|$|@redacted:[a-z0-9_]+@(?:[\s\"'&]|\\\"|$))", re.IGNORECASE
-        ),
-    ),
+    # A keyword DSN whose whole password the registry wrote as its placeholder holds no secret.
+    ("libpq_password", _keyword_password("password=", _PLACEHOLDER, _QUOTES, r"\s")),
     ("hub_password", re.compile(rf"(?<![A-Za-z0-9_]){_PASSWORD}(?![A-Za-z0-9_])")),
     ("hub_password_encoded", re.compile(rf"%3a{_PASSWORD}%40", re.IGNORECASE)),
     ("hub_password_encoded", re.compile(rf"%253a{_PASSWORD}%2540", re.IGNORECASE)),
@@ -68,7 +83,10 @@ TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "encoded_database_url_password",
         re.compile(r"postgres(?:ql)?%3a%2f%2f[^\s\"'%]+%3a(?!%40)[^\s\"']*?%40", re.IGNORECASE),
     ),
-    ("encoded_libpq_password", re.compile(r"password%3d(?![\s\"'&]|$)", re.IGNORECASE)),
+    (
+        "encoded_libpq_password",
+        _keyword_password("password%3d", _ENCODED_PLACEHOLDER, _ENCODED_QUOTES, r"\s|%20"),
+    ),
     (
         "credential_header",
         re.compile(
