@@ -8,8 +8,8 @@
 //! user, once `with_run_database` has read them from the run's database URL, become
 //! `@run:database@` and `@run:hub_user@` where each stands as a whole word (no `[A-Za-z0-9_]`
 //! directly before or after), the digits of `Response time: <digits>ms` with no ASCII letter or
-//! digit after the `ms` become the constant `@elapsed@` (the only constant mask: a duration
-//! differs on every run and carries no identity), lowercase canonical UUIDs become
+//! digit after the `ms` become the constant `@elapsed@` (a constant mask: a duration differs
+//! on every run and carries no identity), lowercase canonical UUIDs become
 //! `@uuid:<n>@` by first appearance, runs of exactly 40 or 64 lowercase hex digits become
 //! `@sha:<n>@` by first appearance, valid `YYYY-MM-DD[T ]HH:MM:SS[.f{1,6}][Z|±HH:MM]` timestamps
 //! become `@ts:<r>@` by dense rank of their instant (no offset reads as UTC), maximal runs of
@@ -37,6 +37,15 @@
 //! whose maximal run of digits is the account uid in decimal and is followed by the argument's end
 //! or a `/`, has those digits aliased as `@account:uid@`; the rest of that argument still goes
 //! through the passes. The uid anywhere else stays literal, and tool names are kept.
+//!
+//! Three masks are constants: `@elapsed@`, `@account:uid@` and the two sizes of the pack pass.
+//! The pack pass runs on stdout after the passes, and only when the run declares a `home` root
+//! and stdout starts with `Pack contents (dry run):`. The first `  gobby/bootstrap.yaml (<size>)`
+//! line, the sealed run's bootstrap whose bytes name the run's aliased roots, ports and database,
+//! gets `@bytes:bootstrap@`, and the first `Estimated size: <size> (before compression)` line
+//! after it gets `@bytes:pack_total@`. A size is `<digits>B` or `<digits>.<digit>` followed by
+//! `KB`, `MB`, `GB` or `TB`; every other size, a total before the bootstrap row and a second
+//! bootstrap row stay literal. Both ports replay `tests/contracts/cli_pack_size_vectors.json`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;

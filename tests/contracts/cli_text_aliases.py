@@ -2,10 +2,12 @@
 
 A CLI response is text, so the field normalizers of ``normalizers_v3`` (which replace whole JSON
 values) cannot reach the ids, timestamps, run paths, ports and SHAs a verb prints. This module
-rewrites those spans inside the text itself. Only a printed response time is masked to a
-constant: every other alias keeps equality, and timestamps also keep their order. The Rust port is
-``crates/gdaemon/tests/http_replay/text_alias.rs``; both replay
-``tests/contracts/cli_text_alias_vectors.json``.
+rewrites those spans inside the text itself. Three masks are constants: a printed response time
+(pass 3), the account uid of a captured stub call's launchctl domain, and the two sizes of the
+pack pass. Every other alias keeps equality, and timestamps also keep their order. The Rust port
+is ``crates/gdaemon/tests/http_replay/text_alias.rs``; both replay
+``tests/contracts/cli_text_alias_vectors.json`` and, for the pack pass,
+``tests/contracts/cli_pack_size_vectors.json``.
 
 A unit is one CLI response: its stdout, then its stderr. Every counter and rank belongs to the
 unit, so an id printed on stdout and again on stderr gets the same alias.
@@ -58,6 +60,14 @@ maximal run of digits is the account uid in decimal and is followed by the argum
 ``/``, has those digits aliased as ``@account:uid@``; the rest of that argument still goes through
 the passes. The uid anywhere else stays literal. Tool names and every other key of a call are
 kept. An account uid that is not a non-negative integer is refused.
+
+The pack pass runs on stdout after the passes, and only when the run declares a ``home`` root
+and stdout starts with ``Pack contents (dry run):``. The first ``  gobby/bootstrap.yaml (<size>)``
+line, the sealed run's bootstrap whose bytes name the run's aliased roots, ports and database,
+gets the constant size ``@bytes:bootstrap@``. The first ``Estimated size: <size> (before
+compression)`` line after it gets ``@bytes:pack_total@``. A size is ``<digits>B`` or
+``<digits>.<digit>`` followed by ``KB``, ``MB``, ``GB`` or ``TB``. Every other size, a total
+before the bootstrap row and a second bootstrap row stay literal.
 
 A run's declarations are refused when a name is not a token name (``[a-z][a-z0-9_]*``), a root
 is not absolute, is ``/`` or ends with ``/``, two names share a root or a port, or a port is not

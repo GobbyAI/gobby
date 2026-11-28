@@ -71,8 +71,12 @@ pub(super) fn stage_transcript_archive(home: &Path, invocation: &Value) -> Resul
         return Err("the transcript archive must stay in the sealed CLI home".to_owned());
     }
     let directory = home.join(directory);
+    let archive = directory.join(format!("{external_id}.jsonl.gz"));
+    if directory.is_symlink() || archive.is_symlink() {
+        return Err("the transcript archive must stay in the sealed CLI home".to_owned());
+    }
     std::fs::create_dir_all(&directory)
-        .and_then(|()| std::fs::write(directory.join(format!("{external_id}.jsonl.gz")), data))
+        .and_then(|()| std::fs::write(archive, data))
         .map_err(|error| format!("cannot stage the transcript archive: {error}"))
 }
 
