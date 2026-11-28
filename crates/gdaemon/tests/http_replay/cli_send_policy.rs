@@ -6,8 +6,9 @@
 //! what recording refuses:
 //!
 //! - the invocation gives only `argv`, `stdin`, `timeout_s`, `sandbox`, `cwd`, `archive`,
-//!   `plan` and `reset_service_start`, a boolean `reset_service_start`, a `cwd` that names a
-//!   fixture `tests/contracts/cli_cwd_fixtures.json` lists, an
+//!   `plan`, `reset_service_start` and `transcript_archive`, a boolean `reset_service_start`,
+//!   a `transcript_archive` that selects a listed external ID, a `cwd` that names a fixture
+//!   `tests/contracts/cli_cwd_fixtures.json` lists, an
 //!   `archive` (beside the `archive` cwd only) that names an archive variant that file lists, a
 //!   `plan` (beside the `plan` cwd only) that names a plan variant that file lists, and a
 //!   `sandbox` mode that is a name the policy defines and, when the policy lists the case's ledger row, one that
@@ -72,8 +73,9 @@ pub(super) const ARCHIVE_KEY: &str = "archive";
 /// The plan file variant a `plan` cwd case runs beside, one the shared fixture file lists.
 pub(super) const PLAN_KEY: &str = "plan";
 pub(super) const RESET_SERVICE_START_KEY: &str = "reset_service_start";
+pub(super) const TRANSCRIPT_ARCHIVE_KEY: &str = "transcript_archive";
 /// The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
-const INVOCATION_KEYS: [&str; 8] = [
+const INVOCATION_KEYS: [&str; 9] = [
     "argv",
     "stdin",
     "timeout_s",
@@ -82,14 +84,18 @@ const INVOCATION_KEYS: [&str; 8] = [
     ARCHIVE_KEY,
     PLAN_KEY,
     RESET_SERVICE_START_KEY,
+    TRANSCRIPT_ARCHIVE_KEY,
 ];
 /// The cwd fixture an `archive` variant goes with.
 const ARCHIVE_CWD: &str = "archive";
 /// The cwd fixture a `plan` variant goes with.
 const PLAN_CWD: &str = "plan";
-/// Each fixture variant key and the one cwd fixture it goes with, whose variants the shared
-/// fixture file lists.
-const VARIANT_KEYS: [(&str, &str); 2] = [(ARCHIVE_KEY, ARCHIVE_CWD), (PLAN_KEY, PLAN_CWD)];
+/// Each fixture variant key and the cwd fixture it requires, if any.
+const VARIANT_KEYS: [(&str, Option<&str>); 3] = [
+    (ARCHIVE_KEY, Some(ARCHIVE_CWD)),
+    (PLAN_KEY, Some(PLAN_CWD)),
+    (TRANSCRIPT_ARCHIVE_KEY, None),
+];
 const POLICY_KEYS: [&str; 6] = [
     "default_mode",
     "modes",
@@ -757,15 +763,20 @@ fn check_case(case: &Value, roots: &SendRoots<'_>, policy: &CliPolicy) -> Result
         let Some(variant) = invocation.get(key) else {
             continue;
         };
-        let variants = variant_names(fixture)?;
-        let cwd = invocation.get(CWD_KEY).unwrap_or(&Value::Null);
+        let variants = variant_names(key)?;
         let listed = variant
             .as_str()
             .is_some_and(|variant| variants.iter().any(|name| name == variant));
-        if cwd.as_str() != Some(fixture) || !listed {
+        if let Some(fixture) = fixture {
+            let cwd = invocation.get(CWD_KEY).unwrap_or(&Value::Null);
+            if cwd.as_str() != Some(fixture) || !listed {
+                return Err(format!(
+                    "names the {key} variant {variant} with the cwd {cwd}; that variant goes only with the {fixture:?} cwd and is one of {variants:?}"
+                ));
+            }
+        } else if !listed {
             return Err(format!(
-                "names the {key} variant {variant} with the cwd {cwd}; that variant goes only \
-                 with the {fixture:?} cwd and is one of {variants:?}"
+                "names the {key} variant {variant}, which must be one of {variants:?}"
             ));
         }
     }

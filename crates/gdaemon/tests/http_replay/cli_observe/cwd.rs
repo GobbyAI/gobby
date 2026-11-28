@@ -19,12 +19,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub(super) use super::super::cli_send_policy::CWD_FIXTURES_PATH;
 use super::super::cli_send_policy::{
-    ARCHIVE_KEY, PLAN_KEY, archive_variant_names, plan_variant_names,
+    ARCHIVE_KEY, PLAN_KEY, TRANSCRIPT_ARCHIVE_KEY, archive_variant_names, plan_variant_names,
 };
 use super::super::corpus::Case;
 use super::archive::archive_bytes;
@@ -45,6 +47,32 @@ fn fixture_spec(key: &str) -> Result<Value, String> {
     let document: Value = serde_json::from_str(&text)
         .map_err(|error| format!("the cwd fixture file is not JSON: {error}"))?;
     Ok(document[key].clone())
+}
+
+/// Stage the selected deterministic gzip member under the sealed CLI home.
+pub(super) fn stage_transcript_archive(home: &Path, invocation: &Value) -> Result<(), String> {
+    let Some(variant) = invocation.get(TRANSCRIPT_ARCHIVE_KEY) else {
+        return Ok(());
+    };
+    let spec = fixture_spec(TRANSCRIPT_ARCHIVE_KEY)?;
+    let external_id = variant
+        .as_str()
+        .filter(|name| is_directory_name(name))
+        .ok_or_else(|| format!("invalid {TRANSCRIPT_ARCHIVE_KEY} variant {variant}"))?;
+    let variant = spec["variants"]
+        .get(external_id)
+        .ok_or_else(|| format!("invalid {TRANSCRIPT_ARCHIVE_KEY} variant {external_id:?}"))?;
+    let data = STANDARD
+        .decode(spec_text(variant, "gzip_base64")?)
+        .map_err(|error| format!("the transcript archive fixture is not base64: {error}"))?;
+    let directory = spec_text(&spec, "dir")?;
+    if !is_directory_name(directory) {
+        return Err("the transcript archive must stay in the sealed CLI home".to_owned());
+    }
+    let directory = home.join(directory);
+    std::fs::create_dir_all(&directory)
+        .and_then(|()| std::fs::write(directory.join(format!("{external_id}.jsonl.gz")), data))
+        .map_err(|error| format!("cannot stage the transcript archive: {error}"))
 }
 
 fn git_spec() -> Result<Value, String> {

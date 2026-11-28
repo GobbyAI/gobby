@@ -5,9 +5,10 @@ case's argv (``@root:home@`` and ``@root:cwd@`` to the family sandbox's home and
 ``@run:database_url@`` to the run's own database URL), then refuses the case unless:
 
 - the invocation gives only the keys a cli invocation has (``argv``, ``stdin``, ``timeout_s``,
-  ``sandbox``, ``cwd``, ``archive``, ``plan`` and ``reset_service_start``), so a misspelled mode
-  key never falls back to the default mode;
+  ``sandbox``, ``cwd``, ``archive``, ``plan``, ``reset_service_start`` and
+  ``transcript_archive``), so a misspelled mode key never falls back to the default mode;
 - its ``reset_service_start``, when given, is a boolean;
+- its ``transcript_archive``, when given, selects an external ID the fixture file lists;
 - its ``cwd``, when it gives one, names a fixture cli_cwd_fixtures.json lists;
 - its ``archive``, when it gives one, beside the ``archive`` cwd only, names an archive variant
   that file lists, and its ``plan``, beside the ``plan`` cwd only, names a plan variant it lists;
@@ -73,6 +74,8 @@ PLAN_KEY = "plan"
 PLAN_CWD = "plan"
 PLAN_VARIANTS = frozenset(_CWD_DOCUMENT[PLAN_CWD]["variants"])
 RESET_SERVICE_START_KEY = "reset_service_start"
+TRANSCRIPT_ARCHIVE_KEY = "transcript_archive"
+TRANSCRIPT_ARCHIVE_VARIANTS = frozenset(_CWD_DOCUMENT[TRANSCRIPT_ARCHIVE_KEY]["variants"])
 # The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
 INVOCATION_KEYS = frozenset(
     {
@@ -84,12 +87,14 @@ INVOCATION_KEYS = frozenset(
         ARCHIVE_KEY,
         PLAN_KEY,
         RESET_SERVICE_START_KEY,
+        TRANSCRIPT_ARCHIVE_KEY,
     }
 )
-# Each fixture variant key, the one cwd fixture it goes with, and the variants that file lists.
+# Each variant key, its required cwd if any, and the variants the fixture file lists.
 _VARIANT_KEYS = (
     (ARCHIVE_KEY, ARCHIVE_CWD, ARCHIVE_VARIANTS),
     (PLAN_KEY, PLAN_CWD, PLAN_VARIANTS),
+    (TRANSCRIPT_ARCHIVE_KEY, None, TRANSCRIPT_ARCHIVE_VARIANTS),
 )
 POLICY_KEYS = frozenset(
     {"default_mode", "modes", "placeholders", "reserved_ports", "url_schemes", "rows"}
@@ -365,11 +370,16 @@ def check_cli_send(
             f"({sorted(CWD_FIXTURES)})"
         )
     for key, fixture, variants in _VARIANT_KEYS:
-        if key in invocation and (
-            invocation.get(CWD_KEY) != fixture or not _is_name(invocation[key], variants)
+        if key not in invocation:
+            continue
+        variant = invocation[key]
+        if fixture is None and not _is_name(variant, variants):
+            refuse(f"names the {key} variant {variant!r}, which must be one of {sorted(variants)}")
+        if fixture is not None and (
+            invocation.get(CWD_KEY) != fixture or not _is_name(variant, variants)
         ):
             refuse(
-                f"names the {key} variant {invocation[key]!r} with the cwd "
+                f"names the {key} variant {variant!r} with the cwd "
                 f"{invocation.get(CWD_KEY)!r}; that variant goes only with the "
                 f"{fixture!r} cwd and is one of {sorted(variants)}"
             )

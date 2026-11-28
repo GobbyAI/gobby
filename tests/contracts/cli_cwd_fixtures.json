@@ -43,6 +43,7 @@
     "dir": "session_transcripts",
     "variants": {
       "cli-fixture-transcript": {
+        "gzip_base64": "H4sIAAAAAAAA/wExAM7/eyJ0eXBlIjoibWVzc2FnZSIsInRleHQiOiJzeW50aGV0aWMgdHJhbnNjcmlwdCJ9CpIaxnExAAAA",
         "jsonl": "{\"type\":\"message\",\"text\":\"synthetic transcript\"}\n",
         "sha256": "8e361efd835af805a13e1383fc5ad6381bc9423762b5d6a2c8aca41118b68db6"
       }
