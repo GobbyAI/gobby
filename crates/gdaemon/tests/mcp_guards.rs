@@ -789,6 +789,56 @@ fn a_body_fitting_several_shapes_reads_as_the_sdk_reads_it() {
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":"x","message":"m"}}"#,
             Err(validation_error()),
         ),
+        (
+            "a request with a zero-fraction string code",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"1.0","message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a request with a two-zero fraction string code",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"1.00","message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a request with a string code ending in a point",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"1.","message":"m"}}"#,
+            request(json!(1)),
+        ),
+        (
+            "a request with a negative zero-fraction string code",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"-1.0","message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a request with an exponent string code",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"1e3","message":"m"}}"#,
+            request(json!(1)),
+        ),
+        (
+            "a request with a hexadecimal string code",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"0x1","message":"m"}}"#,
+            request(json!(1)),
+        ),
+        (
+            "a request with an underscored string code",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"1_0","message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a request with a plus-signed string code",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"+7","message":"m"}}"#,
+            Ok(Message::Response),
+        ),
+        (
+            "a request with an Arabic-Indic digit code",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"١","message":"m"}}"#,
+            request(json!(1)),
+        ),
+        (
+            "a request with a vulgar fraction code",
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","error":{"code":"½","message":"m"}}"#,
+            request(json!(1)),
+        ),
     ];
     let (observed, expected) = table(rows, |body| message(body.as_bytes()).map_err(fixed));
     assert_eq!(observed, expected);
@@ -1163,6 +1213,43 @@ fn exposure_and_hosts_are_read_from_the_active_configuration_values() {
     let (observed, expected) = table(rows, |value| {
         let map = values(value.clone());
         (Exposure::from_values(&map), configured_hosts(&map))
+    });
+    assert_eq!(observed, expected);
+}
+
+/// A port Python's exposure model coerces (a numeric string, padded or with a zero
+/// fraction, an integral float, a boolean) reads as the port it coerces to. A port that
+/// model refuses (a fraction, zero, above 65535) has no Python reading, because the
+/// configuration never validates with it, and keeps this port's fallback of 443.
+#[test]
+fn the_exposure_port_is_read_as_python_coerces_it() {
+    let tailnet = |port: u16| Exposure {
+        mode: ExposureMode::Tailnet,
+        port,
+    };
+    let rows: Vec<Row<Value, Exposure>> = vec![
+        ("an integer port", json!(8443), tailnet(8443)),
+        ("a numeric string port", json!("8443"), tailnet(8443)),
+        (
+            "a padded numeric string port",
+            json!(" 8443 "),
+            tailnet(8443),
+        ),
+        (
+            "a zero-fraction string port",
+            json!("8443.0"),
+            tailnet(8443),
+        ),
+        ("an integral float port", json!(8443.0), tailnet(8443)),
+        ("a boolean port", json!(true), tailnet(1)),
+        ("a fractional float port", json!(8443.5), tailnet(443)),
+        ("a fractional string port", json!("8443.5"), tailnet(443)),
+        ("a port above 65535", json!(70000), tailnet(443)),
+        ("a zero port", json!(0), tailnet(443)),
+    ];
+    let (observed, expected) = table(rows, |port| {
+        let map = values(json!({"mcp_exposure.mode": "tailnet", "mcp_exposure.port": port}));
+        Exposure::from_values(&map)
     });
     assert_eq!(observed, expected);
 }
