@@ -183,7 +183,11 @@ impl ToolFamily for FixtureFamily {
                         "schema": {"examples": [1e20, 1e-7], "description": "café"}
                     })))
                 }),
-                self.tool("native_panic", |_| panic!("fixture raises")),
+                // Panics with the `message` argument, or a fixed message without one.
+                self.tool("native_panic", |arguments| {
+                    let message = arguments.get("message").and_then(Value::as_str);
+                    panic!("{}", message.unwrap_or("fixture raises"))
+                }),
                 self.tool("native_failing", |_| {
                     Some(Err(ToolError::Failed {
                         code: "FIXTURE_FAILED".into(),
@@ -308,9 +312,10 @@ impl CallerSessions for FixtureSessions {
     }
 }
 
-/// A post-dispatch hook that records the tool of every call it sees.
+/// A post-dispatch hook that records the tool and the result of every call it sees.
 struct FixtureHook {
     seen: Shared<Vec<String>>,
+    results: Shared<Vec<Value>>,
 }
 
 impl PostDispatch for FixtureHook {
@@ -318,13 +323,17 @@ impl PostDispatch for FixtureHook {
         &'a self,
         _ctx: &'a CallContext,
         call: &'a CanonicalCall,
-        _result: &'a Value,
+        result: &'a Value,
     ) -> BoxFut<'a, ()> {
         Box::pin(async move {
             self.seen
                 .lock()
                 .expect("hook calls")
                 .push(call.tool.clone());
+            self.results
+                .lock()
+                .expect("hook results")
+                .push(result.clone());
         })
     }
 }
@@ -532,6 +541,7 @@ struct Gateway {
     passes: Shared<Vec<(CallContext, CanonicalCall)>>,
     dispatched: Shared<Vec<Dispatched>>,
     hooked: Shared<Vec<String>>,
+    hook_results: Shared<Vec<Value>>,
     home: tempfile::TempDir,
 }
 
@@ -561,6 +571,7 @@ impl Gateway {
         });
         let dispatched: Shared<Vec<Dispatched>> = Arc::default();
         let hooked: Shared<Vec<String>> = Arc::default();
+        let hook_results: Shared<Vec<Value>> = Arc::default();
         let registry = ToolRegistry::new(vec![Box::new(FixtureFamily {
             dispatched: Arc::clone(&dispatched),
         })])
@@ -574,6 +585,7 @@ impl Gateway {
         let tools = NativeTools::new(registry, table, Arc::new(FixtureSessions))
             .with_post_dispatch(Arc::new(FixtureHook {
                 seen: Arc::clone(&hooked),
+                results: Arc::clone(&hook_results),
             }));
         let mut extensions = ContextExtensions::new();
         extensions.insert(Arc::clone(&internal) as Arc<dyn InternalCall>);
@@ -605,6 +617,7 @@ impl Gateway {
             passes,
             dispatched,
             hooked,
+            hook_results,
             home,
         }
     }
@@ -1774,4 +1787,57 @@ async fn a_panicking_tool_gets_pythons_wrapper_answer_with_or_without_the_wait_g
             Some(native(3, "Error: fixture raises", true)),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_panicking_tool_answers_the_error_code_pythons_classifier_gives_its_message() {
+    let gateway = Gateway::new().await;
+    gateway.ensure_entry(api_key_owner("key-1"));
+    // Python answers a raised tool error with classify_error's code for its message
+    // (tool_execution.py:743-763, argument_validation.py:225-248), checked in this order:
+    // "server" with "not found" or "not configured", "tool" with "not found", an argument
+    // keyword (argument_validation.py:202-222), then a connection keyword, else
+    // EXECUTION_ERROR. An argument error also gets the schema guidance
+    // (tool_execution.py:767-783, schema_guidance.py:68-96).
+    let rows = [
+        ("fixture backend connection refused", "CONNECTION_ERROR"),
+        ("Circuit open on the fixture backend", "CONNECTION_ERROR"),
+        ("fixture timeout, backend unreachable", "CONNECTION_ERROR"),
+        ("fixture rejects the missing value", "INVALID_ARGUMENTS"),
+        ("connection parameter refused", "INVALID_ARGUMENTS"),
+        ("fixture tool not found", "TOOL_NOT_FOUND"),
+        ("fixture server not found", "SERVER_NOT_FOUND"),
+        ("fixture server not configured", "SERVER_NOT_CONFIGURED"),
+        ("fixture raises", "EXECUTION_ERROR"),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (id, (message, code)) in (2..).zip(rows) {
+        let door = gateway.door(GatewayMount::Native, "key-1");
+        let probe = Probe::call(id, "native_panic", json!({"message": message}));
+        let answered = tokio::spawn(async move { send(&door, &probe).await.status })
+            .await
+            .ok();
+        let mut result = take(&gateway.hook_results).pop().unwrap_or(Value::Null);
+        let schema = result
+            .as_object_mut()
+            .and_then(|map| map.remove("schema"))
+            .is_some_and(|schema| schema.is_object());
+        observed.push((message, answered, result, schema));
+        let mut want = json!({
+            "success": false,
+            "error": message,
+            "error_code": code,
+            "server_name": SERVER,
+            "tool_name": "native_panic",
+            "fallback_suggestions": [],
+        });
+        let guided = code == "INVALID_ARGUMENTS";
+        if guided {
+            want["validation_errors"] = json!([message]);
+            want["hint"] = json!("Review the schema for the accepted arguments.");
+        }
+        expected.push((message, Some(200), want, guided));
+    }
+    assert_eq!(observed, expected);
 }
