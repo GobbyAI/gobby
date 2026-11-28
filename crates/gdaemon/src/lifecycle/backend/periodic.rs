@@ -11,17 +11,28 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::Result;
 use gobby_core::bootstrap::{RunMode, read_hub_database_bootstrap_file};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Duration, Instant, timeout_at};
 
 use super::{BackendSupervisor, SupervisorExit};
+use crate::lifecycle::stop::budget::StopBudget;
 use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
+use crate::periodic::driver::NATIVE_STOP_BOUND;
 use crate::periodic::natives::NATIVE_STEPS;
 use crate::periodic::{self, AdmissionDeps, Attachment, DriverHandle, Registry, steps};
 
 /// The daemon's bootstrap file under its home.
 const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
+
+/// J13d's margin: the cut comes this long after a native step's stop bound, and this long
+/// before the reap's latest end.
+const CUT_MARGIN: Duration = Duration::from_millis(250);
+
+/// T1: how long past the cut the lifetime's end waits for the aborted tasks to join.
+const T1_JOBS: Duration = Duration::from_millis(250);
 
 type BuildRegistry = Arc<dyn Fn() -> Arc<Registry> + Send + Sync>;
 
@@ -55,6 +66,8 @@ pub(super) struct LeaseWork {
     pub(super) retires: tokio::sync::Mutex<mpsc::UnboundedReceiver<Retire>>,
     /// This lease's periodic driver, in Rust mode between the lease work's start and end.
     driver: Mutex<Option<DriverHandle>>,
+    /// A stop's periodic cut, from its W0: the driver's drain task and the cut's deadline.
+    cut: Mutex<Option<(JoinHandle<()>, Instant)>>,
     /// The attached generation's exchange driver.
     attached: Mutex<Option<ExchangeDriver>>,
 }
@@ -69,6 +82,7 @@ impl LeaseWork {
             retire,
             retires: tokio::sync::Mutex::new(retires),
             driver: Mutex::new(None),
+            cut: Mutex::new(None),
             attached: Mutex::new(None),
         }
     }
@@ -244,6 +258,19 @@ impl BackendSupervisor {
         }
     }
 
+    /// A Stop's W0 (J7, J13d): fences the lease's periodic work and starts its drain, cut at
+    /// `min(t0 + NATIVE_STOP_BOUND + 250 ms, reap_end(sigterm_cap) - 250 ms)`. The lifetime's
+    /// end awaits it under T1. A restart keeps the work, which serves the next generation.
+    pub(super) fn begin_periodic_cut(&self, budget: &StopBudget) {
+        let Some(driver) = lock(&self.lease_work.driver).take() else {
+            return;
+        };
+        let deadline = (budget.t0 + NATIVE_STOP_BOUND + CUT_MARGIN)
+            .min(budget.reap_end(budget.sigterm_cap) - CUT_MARGIN);
+        let handle = tokio::spawn(driver.drain_by(deadline));
+        *lock(&self.lease_work.cut) = Some((handle, deadline));
+    }
+
     /// Ends this lease's work while the lease is still held (`exit` is None for an error). On
     /// a lost lease it retires the link and aborts both drivers, joined within 5 s; on any
     /// other end it drains and joins them within 35 s. The current-client watch reads `None`
@@ -255,8 +282,29 @@ impl BackendSupervisor {
     pub async fn end_lease_work(&self, exit: Option<SupervisorExit>) {
         let exchange = lock(&self.lease_work.attached).take();
         let driver = lock(&self.lease_work.driver).take();
+        let cut = lock(&self.lease_work.cut).take();
         self.lease_work.exchange.send_replace(None);
         self.lease_work.ops.send_replace(None);
+        // A stop's W0 already cut the periodic work: wait for it until T1, then go on. A task
+        // whose abort blocks its thread is left behind.
+        if let Some((handle, deadline)) = cut {
+            tokio::join!(
+                async {
+                    if let Some(exchange) = exchange {
+                        exchange.drain().await;
+                    }
+                },
+                async {
+                    if timeout_at(deadline + T1_JOBS, handle).await.is_err() {
+                        tracing::warn!(
+                            target: "gobby.lifecycle",
+                            "periodic tasks did not finish aborting inside T1; exiting without them"
+                        );
+                    }
+                },
+            );
+            return;
+        }
         // The two ends run together, so the whole end keeps the one bound.
         if exit == Some(SupervisorExit::LeaseLost) {
             tokio::join!(

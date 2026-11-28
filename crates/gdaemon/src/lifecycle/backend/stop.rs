@@ -140,6 +140,10 @@ impl BackendSupervisor {
         // W0: `begin` fenced the generation; its exchange driver drains through W2 and W3.
         let exchange = self.take_for_stop();
         let generation = exchange.as_ref().map(ExchangeDriver::generation);
+        // A Stop always exits, so its periodic work is cut from here, before the marker write.
+        if request.intent == StopIntent::Stop {
+            self.begin_periodic_cut(&budget);
+        }
         phase("admission_closed");
         // W1: an HTTP stop's marker, bounded by its deadline.
         let late = match &request.marker {

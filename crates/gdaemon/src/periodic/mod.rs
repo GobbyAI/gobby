@@ -6,6 +6,7 @@
 
 mod admission;
 pub mod driver;
+mod native_tasks;
 pub mod natives;
 pub mod registry;
 pub mod steps;

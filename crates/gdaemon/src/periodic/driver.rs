@@ -19,6 +19,7 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::periodic::AdmissionDeps;
 use crate::periodic::admission::{Admission, AdmittedGroup, PlanSegment, admit_generation};
+use crate::periodic::native_tasks::NativeTasks;
 use crate::periodic::registry::{GroupSpec, LastResult, NativeStop, Registry, SegmentSpec};
 
 /// The first busy retry and the first poll wait after a start.
@@ -223,9 +224,7 @@ struct Lease {
     deps: AdmissionDeps,
     mode: watch::Sender<Mode>,
     native_stop: watch::Sender<bool>,
-    natives: JoinSet<()>,
-    /// Each native task's group name, by task id.
-    native_names: HashMap<Id, String>,
+    natives: NativeTasks,
     current: Option<Generation>,
     admitted: mpsc::UnboundedSender<Admission>,
 }
@@ -251,8 +250,7 @@ async fn command_loop(
         deps,
         mode,
         native_stop,
-        natives: JoinSet::new(),
-        native_names: HashMap::new(),
+        natives: NativeTasks::new(),
         current: None,
         admitted,
     };
@@ -316,8 +314,7 @@ impl Lease {
                 .update(index, None, |status| status.enabled = true);
             let first_run = task.spec.cadence.first_run;
             let name = task.spec.group.clone();
-            let spawned = self.natives.spawn(task.run(None, first_run, plan));
-            self.native_names.insert(spawned.id(), name);
+            self.natives.spawn(name, task.run(None, first_run, plan));
         }
     }
 
@@ -436,14 +433,12 @@ impl Lease {
         if let Some(deadline) = deadline {
             end = end.min(deadline);
         }
-        let mut names = std::mem::take(&mut self.native_names);
-        let mut groups = match self.current.take() {
+        let (mut groups, mut names) = match self.current.take() {
             Some(current) => {
                 current.admission.abort();
-                names.extend(current.names);
-                current.groups
+                (current.groups, current.names)
             }
-            None => JoinSet::new(),
+            None => (JoinSet::new(), HashMap::new()),
         };
         // Replaces an early Drain fence too, so a lease loss is never read as a drain.
         self.mode.send_replace(mode);
@@ -451,9 +446,7 @@ impl Lease {
         let natives = &mut self.natives;
         let running = &mut names;
         let joined = timeout_at(end, async {
-            while let Some(joined) = natives.join_next_with_id().await {
-                running.remove(&joined_id(&joined));
-            }
+            natives.join().await;
             while let Some(joined) = groups.join_next_with_id().await {
                 running.remove(&joined_id(&joined));
             }
@@ -461,13 +454,11 @@ impl Lease {
         .await;
         if joined.is_err() {
             // The native join may have kept groups that already ended from being joined.
-            while let Some(joined) = self.natives.try_join_next_with_id() {
-                names.remove(&joined_id(&joined));
-            }
             while let Some(joined) = groups.try_join_next_with_id() {
                 names.remove(&joined_id(&joined));
             }
-            let mut pending: Vec<&str> = names.values().map(String::as_str).collect();
+            let mut pending = self.natives.running();
+            pending.extend(names.into_values());
             pending.sort_unstable();
             tracing::warn!(
                 ?mode,
@@ -475,9 +466,11 @@ impl Lease {
                 "periodic tasks outlived their stop bound; aborting them"
             );
         }
-        self.natives.abort_all();
+        // A native's thread drops its future there; the join below waits for that, and a
+        // caller's own bound (T1) detaches a drop that blocks.
+        self.natives.cancel();
         groups.abort_all();
-        while self.natives.join_next().await.is_some() {}
+        self.natives.join().await;
         while groups.join_next().await.is_some() {}
     }
 }

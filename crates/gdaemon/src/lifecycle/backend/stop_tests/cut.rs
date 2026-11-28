@@ -404,6 +404,15 @@ mod detach {
     use super::*;
     use crate::startup::gate::tests::hub::hub_case;
 
+    /// Opens the probe's gate when the case ends, however it ends.
+    struct OpenOnDrop(Arc<Probe>);
+
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.gate.open();
+        }
+    }
+
     /// What the test saw around T1 and T2, with the native step held on its gate throughout.
     struct Detached {
         exit: anyhow::Result<SupervisorExit>,
@@ -423,6 +432,9 @@ mod detach {
             let tempdir = tempfile::tempdir()?;
             let home = tempdir.path();
             let probe = Probe::new(hold);
+            // Armed before the step can run, so a panic anywhere in the case opens the gate as
+            // it unwinds and no held step outlives the case's runtime.
+            let _release = OpenOnDrop(Arc::clone(&probe));
             let mut supervisor = cut_supervisor(home, &probe, Some(lease));
             let control = supervisor.stop_control();
             let ops = supervisor.worker_ops();
