@@ -26,12 +26,14 @@ use std::time::Duration;
 
 use axum::http::Request;
 use axum::http::request::Parts;
+use gobby_core::mcp::ToolRegistry;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_daemon::mcp::caller_sessions::HubCallerSessions;
 use gobby_daemon::mcp::dispatch::CallContext;
-use gobby_daemon::mcp::intercept::CallerSessions;
+use gobby_daemon::mcp::intercept::NativeTools;
+use gobby_daemon::mcp::routing::BackendTable;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
@@ -151,11 +153,20 @@ fn resolve_rows(rows: &[Row]) -> (Resolved, Resolved) {
             },
         )
         .expect("a run database pool");
-        let sessions = HubCallerSessions::new(Arc::new(pool));
+        let registry = ToolRegistry::new(Vec::new()).expect("an empty registry composes");
+        let table = BackendTable::new(Vec::new(), None).expect("an empty table builds");
+        let tools = NativeTools::new(
+            registry,
+            table,
+            Arc::new(HubCallerSessions::new(Arc::new(pool))),
+        );
         let mut observed = Vec::new();
         for row in rows {
             let parts = inbound(row.headers);
-            let context = sessions.resolve(&parts, row.reference, row.project).await;
+            let context = tools
+                .sessions()
+                .resolve(&parts, row.reference, row.project)
+                .await;
             observed.push((row.label, context));
         }
         observed
