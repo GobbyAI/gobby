@@ -42,8 +42,17 @@ const READY: &str = "recovery.restart_recovery_ready";
 const SESSION: &str = "recovery.restart_session_reconciliation";
 const HANDOFF: &str = "recovery.dead_handoff_resume";
 const WAKE: &str = "recovery.wake_replay_open";
+const WORKTREE: &str = "recovery.worktree_delete_recovery";
+const AGENT_RUN: &str = "recovery.agent_run_reconciliation";
+const SANDBOX: &str = "recovery.sandbox_reaping";
+const COMPLETION: &str = "recovery.completion_subscriber_recovery";
+const MONITOR: &str = "recovery.agent_lifecycle_monitor";
+const PIPELINE: &str = "recovery.pipeline_recovery";
 /// The worker ops of the order at this head, in order.
-const ORDER_OPS: [&str; 6] = [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY];
+const ORDER_OPS: [&str; 14] = [
+    FEEDBACK, DREAM, WORKTREE, DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, AGENT_RUN, SANDBOX,
+    COMPLETION, MONITOR, PIPELINE, READY,
+];
 /// The five initialize phases, in order, as the fixture records them.
 const PHASES: [&str; 5] = [
     "storage_and_config",
@@ -705,7 +714,7 @@ async fn python_mode_runs_no_recovery_step() {
     assert_eq!(progress.current().spawn, 0, "no attempt began");
 }
 
-/// A Rust-mode supervisor runs the order's three worker ops after the five phases.
+/// A Rust-mode supervisor runs the order's worker ops after the five phases.
 #[tokio::test]
 async fn rust_mode_runs_the_order_after_the_phases() {
     let mut rig = Rig::rust(json!({}));
@@ -808,9 +817,12 @@ async fn a_failed_drain_reaches_readiness_with_the_failure_and_replaces_the_work
     assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
     assert_eq!(
         spawn_ops(&home, 1),
-        [DRAIN, SESSION, HANDOFF, READY],
-        "spawn 1 skips the classification and withholds the wake after the failed drain, and \
-         still reaches readiness"
+        [
+            FEEDBACK, DREAM, WORKTREE, DRAIN, SESSION, HANDOFF, AGENT_RUN, SANDBOX, MONITOR,
+            PIPELINE, READY,
+        ],
+        "spawn 1 skips the classification and withholds the wake and completion steps after \
+         the failed drain, and still reaches readiness"
     );
     assert_eq!(failed_steps(&home, 1), Some(json!(["hook_inbox_drain"])));
     let first = spawn_pid(&home, 1).expect("spawn 1 recorded its pid");

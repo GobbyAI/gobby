@@ -79,11 +79,19 @@ const fn reserved(
 /// `task:restart-recovery`.
 pub static RECOVERY_ORDER: &[SlotSpec] = &[
     r3(RecoverySlot::PendingInteractionExpire, None, &[]),
-    r3(RecoverySlot::FeedbackOrphanMark, None, &[]),
-    r3(RecoverySlot::MemoryDreamReconcile, None, &[]),
+    r3(
+        RecoverySlot::FeedbackOrphanMark,
+        Some("recovery.feedback_orphan_mark"),
+        &[],
+    ),
+    r3(
+        RecoverySlot::MemoryDreamReconcile,
+        Some("recovery.memory_dream_reconcile"),
+        &[],
+    ),
     r3(
         RecoverySlot::WorktreeDeleteRecovery,
-        None,
+        Some("recovery.worktree_delete_recovery"),
         &["task:worktree-delete-recovery"],
     ),
     reserved(
@@ -120,17 +128,17 @@ pub static RECOVERY_ORDER: &[SlotSpec] = &[
     ),
     r3(
         RecoverySlot::AgentRunReconciliation,
-        None,
+        Some("recovery.agent_run_reconciliation"),
         &["phase:agent_run_reconciliation"],
     ),
     r3(
         RecoverySlot::SandboxReaping,
-        None,
+        Some("recovery.sandbox_reaping"),
         &["phase:sandbox_reaping", "task:sandbox-run-root-sweep"],
     ),
     r3(
         RecoverySlot::CompletionSubscriberRecovery,
-        None,
+        Some("recovery.completion_subscriber_recovery"),
         &["phase:completion_subscriber_recovery"],
     ),
     reserved(
@@ -149,7 +157,7 @@ pub static RECOVERY_ORDER: &[SlotSpec] = &[
     ),
     r3(
         RecoverySlot::AgentLifecycleMonitor,
-        None,
+        Some("recovery.agent_lifecycle_monitor"),
         &[
             "phase:agent_lifecycle_monitor",
             "service:agent_lifecycle_monitor",
@@ -164,7 +172,7 @@ pub static RECOVERY_ORDER: &[SlotSpec] = &[
     ),
     SlotSpec {
         slot: RecoverySlot::PipelineRecovery,
-        python_op: None,
+        python_op: Some("recovery.pipeline_recovery"),
         owner: SlotOwner::R3,
         census: &["phase:pipeline_recovery"],
         hub_only: true,

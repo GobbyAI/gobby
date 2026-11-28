@@ -330,6 +330,16 @@ fn invoke(op: &str) -> Request<FakeWorker> {
     Request::Invoke {
         op: op.to_owned(),
         params: json!({"probe": true}),
+        not_after: None,
+    }
+}
+
+/// An invoke of `op` whose frame may be written only until `not_after`.
+fn invoke_until(op: &str, not_after: Instant) -> Request<FakeWorker> {
+    Request::Invoke {
+        op: op.to_owned(),
+        params: json!({"probe": true}),
+        not_after: Some(not_after),
     }
 }
 
@@ -1512,5 +1522,86 @@ async fn dropping_a_drained_driver_sends_no_retire() {
     assert!(
         retires(&mut rig.retires).is_empty(),
         "a drained driver's drop retires nothing"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn invoke_past_its_not_after_sends_no_frame_and_answers_expired() {
+    let worker = FakeWorker::new(GENERATION);
+    let mut rig = rig(&worker);
+    let passed = Instant::now();
+    tokio::time::advance(SECOND).await;
+    let expired = spawn_reply(accept(
+        &rig.client,
+        invoke_until(PROBE_OP, passed),
+        "an invoke whose not_after has passed",
+    ));
+    let after = spawn_reply(accept(&rig.client, invoke(PROBE_OP), "a later invoke"));
+
+    let (outcome, _) = settled(expired).await;
+    assert_eq!(
+        outcome.err(),
+        Some(ExchangeError::Expired),
+        "an invoke whose not_after has passed is Expired"
+    );
+    let (later, _) = settled(after).await;
+    assert!(later.is_ok(), "an Expired invoke keeps the exchange open");
+    assert_eq!(
+        worker.ops(),
+        [PROBE_OP],
+        "the expired invoke writes no frame, so only the later invoke reached the worker"
+    );
+    assert_eq!(worker.effects(), 1, "only the later invoke ran");
+    assert!(retires(&mut rig.retires).is_empty());
+    assert_eq!(rig.driver.state(), ExchangeState::Open);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_invoke_whose_not_after_passes_while_waiting_is_never_written() {
+    let worker = FakeWorker::new(GENERATION);
+    worker.delay(PROBE_OP, 3 * SECOND);
+    let mut rig = rig(&worker);
+    let origin = Instant::now();
+    let blocker = spawn_reply(accept(&rig.client, invoke(PROBE_OP), "the blocking invoke"));
+    assert!(began(&worker, 1).await, "the blocking invoke is in flight");
+    let waiting = spawn_reply(accept(
+        &rig.client,
+        invoke_until("probe.late", origin + 2 * SECOND),
+        "an invoke whose not_after passes while it waits",
+    ));
+
+    assert!(
+        settled(blocker).await.0.is_ok(),
+        "the blocking invoke is answered"
+    );
+    let (outcome, _) = settled(waiting).await;
+    assert_eq!(
+        outcome.err(),
+        Some(ExchangeError::Expired),
+        "the queued invoke's not_after passed before its frame could be written"
+    );
+    assert_eq!(
+        worker.ops(),
+        [PROBE_OP],
+        "the queued invoke is never written"
+    );
+    assert_eq!(worker.effects(), 1, "the queued op never ran");
+    assert!(retires(&mut rig.retires).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_reports_the_generation_its_exchange_serves() {
+    let worker = FakeWorker::new(GENERATION);
+    let rig = rig(&worker);
+    assert_eq!(rig.driver.generation(), GENERATION);
+    assert_eq!(
+        rig.client.generation(),
+        GENERATION,
+        "the client names the generation it is bound to"
+    );
+    assert_eq!(
+        rig.client.clone().generation(),
+        GENERATION,
+        "a cloned client is bound to the same generation"
     );
 }

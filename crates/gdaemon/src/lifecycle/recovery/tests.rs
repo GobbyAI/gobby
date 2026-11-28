@@ -22,7 +22,7 @@ use tracing_subscriber::Registry;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::carry::{decode_outcome, hold_params, queued_hold_params, session_params};
-use super::driver::{HorizonRule, OrderReport, RecoveryDriver, RecoveryRow, Round};
+use super::driver::{HorizonRule, OrderReport, RecoveryDriver, RecoveryRow, Round, has_no_work};
 use super::{RECOVERY_ORDER, SlotSpec};
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::{
@@ -523,19 +523,9 @@ pub(super) async fn capturing<F: Future>(work: F) -> (F::Output, Vec<String>) {
 async fn drain_then_classification_then_ready_in_order() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, []));
     let result = fx.run(&mut channel, first_round(), &row).await;
-    assert_eq!(
-        ops(&channel),
-        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
-    );
+    assert_eq!(ops(&channel), CLEAN_ORDER_OPS);
     assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
 }
 
@@ -543,14 +533,7 @@ async fn drain_then_classification_then_ready_in_order() {
 async fn classification_receives_the_drain_fields_verbatim() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, []));
     fx.run(&mut channel, first_round(), &row).await.ok();
     assert_eq!(
         params(&channel, CLASSIFY),
@@ -596,15 +579,16 @@ fn classification_reply_decodes_to_the_outcome() {
 async fn a_lookup_failure_fails_the_classification_slot_and_keeps_readiness_closed() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        classified(false, false, &["s1"]),
-        idled(&[]),
-        nothing(),
-        ready(false),
-    ]);
+    let sent = incomplete_order(false);
+    let mut channel = fx.channel(replies(
+        &sent,
+        [
+            (CLASSIFY, classified(false, false, &["s1"])),
+            (READY, ready(false)),
+        ],
+    ));
     let result = fx.run(&mut channel, first_round(), &row).await;
-    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, SESSION, HANDOFF, READY]);
+    assert_eq!(ops(&channel), sent);
     assert_eq!(
         failed_steps(&channel),
         Some(json!(["hook_barrier_classification"]))
@@ -630,20 +614,19 @@ async fn a_lookup_failure_fails_the_classification_slot_and_keeps_readiness_clos
 async fn a_queued_run_keeps_the_barrier_complete() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        Answer::Result(json!({
-            "settled": false,
-            "session_recovery_safe": true,
-            "excluded_session_ids": ["c1"],
-            "queued_run_ids": ["r1"],
-            "queued_session_ids": ["c1"],
-        })),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = fx.channel(replies(
+        &CLEAN_ORDER_OPS,
+        [(
+            CLASSIFY,
+            Answer::Result(json!({
+                "settled": false,
+                "session_recovery_safe": true,
+                "excluded_session_ids": ["c1"],
+                "queued_run_ids": ["r1"],
+                "queued_session_ids": ["c1"],
+            })),
+        )],
+    ));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(failed_steps(&channel), Some(json!([])));
     assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
@@ -660,64 +643,50 @@ async fn a_queued_run_keeps_the_barrier_complete() {
 async fn an_incomplete_barrier_marks_the_barrier_degraded_and_a_complete_one_clears_it() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut lookup = fx.channel([
-        drain_reply(),
-        classified(false, false, &["s1"]),
-        idled(&[]),
-        nothing(),
-        ready(false),
-    ]);
+    let mut lookup = fx.channel(replies(
+        &incomplete_order(false),
+        [
+            (CLASSIFY, classified(false, false, &["s1"])),
+            (READY, ready(false)),
+        ],
+    ));
     fx.attempt(&mut lookup, &row).await.ok();
     assert!(
         fx.ctx.degraded().contains(BARRIER_DEGRADED),
         "a lookup failure marks the barrier: {:?}",
         fx.ctx.degraded().names()
     );
-    let mut raised = fx.channel([
-        drain_reply(),
-        Answer::OpFailed,
-        idled(&[]),
-        nothing(),
-        ready(false),
-    ]);
+    let mut raised = fx.channel(replies(
+        &incomplete_order(false),
+        [(CLASSIFY, Answer::OpFailed), (READY, ready(false))],
+    ));
     fx.attempt(&mut raised, &row).await.ok();
     assert!(
         fx.ctx.degraded().contains(BARRIER_DEGRADED),
         "a failed classification marks the barrier"
     );
-    let mut complete = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut complete = fx.channel(replies(&CLEAN_ORDER_OPS, []));
     fx.attempt(&mut complete, &row).await.ok();
     assert!(
         !fx.ctx.degraded().contains(BARRIER_DEGRADED),
         "the replacement's complete barrier clears the mark"
     );
-    assert_eq!(
-        ops(&complete),
-        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
-    );
+    assert_eq!(ops(&complete), CLEAN_ORDER_OPS);
 
     let control = Fixture::compiled();
-    let mut queued = control.channel([
-        drain_reply(),
-        Answer::Result(json!({
-            "settled": false,
-            "session_recovery_safe": true,
-            "excluded_session_ids": ["c1"],
-            "queued_run_ids": ["r1"],
-            "queued_session_ids": ["c1"],
-        })),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut queued = control.channel(replies(
+        &CLEAN_ORDER_OPS,
+        [(
+            CLASSIFY,
+            Answer::Result(json!({
+                "settled": false,
+                "session_recovery_safe": true,
+                "excluded_session_ids": ["c1"],
+                "queued_run_ids": ["r1"],
+                "queued_session_ids": ["c1"],
+            })),
+        )],
+    ));
     control.attempt(&mut queued, &row).await.ok();
     assert!(!control.ctx.degraded().contains(BARRIER_DEGRADED));
 }
@@ -733,24 +702,10 @@ async fn a_first_start_drains_with_the_bind_instant_and_a_respawn_with_the_phase
         kind: SpawnKind::FirstStart,
         horizon: HorizonRule::Bind(BIND_MS),
     };
-    let mut first = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut first = fx.channel(replies(&CLEAN_ORDER_OPS, []));
     fx.run(&mut first, bind, &row).await.ok();
     assert_eq!(drained_horizon(&first), Some(json!(BIND_MS)));
-    let mut second = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut second = fx.channel(replies(&CLEAN_ORDER_OPS, []));
     fx.run(&mut second, respawn_round(2), &row).await.ok();
     assert_eq!(drained_horizon(&second), Some(json!(PHASES_MS)));
 }
@@ -763,28 +718,14 @@ async fn a_round_begun_before_the_spawn_keeps_first_start_and_the_bind_instant_a
     fx.driver.begin_round(&row);
     fx.driver.note_spawned();
     assert_eq!(fx.driver.round(), first_round());
-    let mut first = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut first = fx.channel(replies(&CLEAN_ORDER_OPS, []));
     fx.run(&mut first, fx.driver.round(), &row).await.ok();
     assert_eq!(drained_horizon(&first), Some(json!(BIND_MS)));
 
     fx.driver.begin_round(&row);
     fx.driver.note_spawned();
     assert_eq!(fx.driver.round(), respawn_round(2));
-    let mut second = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut second = fx.channel(replies(&CLEAN_ORDER_OPS, []));
     fx.run(&mut second, fx.driver.round(), &row).await.ok();
     assert_eq!(drained_horizon(&second), Some(json!(PHASES_MS)));
 }
@@ -819,14 +760,7 @@ async fn a_round_retried_without_a_child_starts_with_no_failures() {
     fx.progress
         .fail(fx.driver.round().n, RecoverySlot::PendingInteractionExpire);
     fx.driver.begin_round(&row);
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, []));
     let result = fx.run(&mut channel, fx.driver.round(), &row).await;
     assert_eq!(failed_steps(&channel), Some(json!([])));
     assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
@@ -840,19 +774,9 @@ async fn run_order_carries_this_attempts_pre_spawn_failures() {
     fx.driver.begin_round(&row);
     fx.progress
         .fail(fx.driver.round().n, RecoverySlot::PendingInteractionExpire);
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(false),
-    ]);
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, [(READY, ready(false))]));
     let result = fx.run(&mut channel, fx.driver.round(), &row).await;
-    assert_eq!(
-        ops(&channel),
-        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
-    );
+    assert_eq!(ops(&channel), CLEAN_ORDER_OPS);
     assert_eq!(
         failed_steps(&channel),
         Some(json!(["pending_interaction_expire"]))
@@ -869,9 +793,9 @@ async fn run_order_carries_this_attempts_pre_spawn_failures() {
 
 // Provenance and the fail-closed outcome.
 
-/// Runs the compiled order with a recording consumer in the session slot. The handoff request
-/// is answered, and so is the wake request when `complete` says the classification completes
-/// the barrier; an incomplete barrier withholds it.
+/// Runs the compiled order with a recording consumer in the session slot. Every other request
+/// is answered, the wake and completion requests only when `complete` says the classification
+/// completes the barrier; an incomplete barrier withholds them.
 async fn consumer_after(classification: Answer, complete: bool) -> (Option<Seen>, OrderResult) {
     let fx = Fixture::new(
         RECOVERY_ORDER,
@@ -879,12 +803,15 @@ async fn consumer_after(classification: Answer, complete: bool) -> (Option<Seen>
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut answers = vec![drain_reply(), classification, nothing()];
-    if complete {
-        answers.push(nothing());
-    }
-    answers.push(ready(false));
-    let mut channel = fx.channel(answers);
+    let sent = if complete {
+        order_without(&[SESSION])
+    } else {
+        order_without(&[SESSION, WAKE, COMPLETION])
+    };
+    let mut channel = fx.channel(replies(
+        &sent,
+        [(CLASSIFY, classification), (READY, ready(false))],
+    ));
     let result = fx.run(&mut channel, first_round(), &row).await;
     (
         fx.probe(RecoverySlot::RestartSessionReconciliation)
@@ -959,7 +886,8 @@ async fn after_a_failed_drain(drain: Answer) -> AfterFailedDrain {
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain, nothing(), ready(false)]);
+    let sent = order_without(&[CLASSIFY, SESSION, WAKE, COMPLETION]);
+    let mut channel = fx.channel(replies(&sent, [(DRAIN, drain), (READY, ready(false))]));
     let result = fx.run(&mut channel, first_round(), &row).await;
     let reached = fx.progress.current();
     AfterFailedDrain {
@@ -976,11 +904,14 @@ async fn after_a_failed_drain(drain: Answer) -> AfterFailedDrain {
 }
 
 /// No classification is sent, the consumer gets the fail-closed outcome, the handoff request
-/// follows but no wake request, readiness stays closed, progress completes with the drain
-/// failed, and the attempt ends at the drain.
+/// follows but no wake or completion request, readiness stays closed, progress completes with
+/// the drain failed, and the attempt ends at the drain.
 fn the_fail_closed_outcome_handed_on() -> AfterFailedDrain {
     AfterFailedDrain {
-        ops: vec![DRAIN.to_owned(), HANDOFF.to_owned(), READY.to_owned()],
+        ops: order_without(&[CLASSIFY, SESSION, WAKE, COMPLETION])
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         failed_steps: Some(json!(["hook_inbox_drain"])),
         ready_calls: 0,
         failed: vec![RecoverySlot::HookInboxDrain],
@@ -1028,15 +959,13 @@ async fn an_op_failed_classification_hands_the_fail_closed_outcome_on() {
     );
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        Answer::OpFailed,
-        idled(&[]),
-        nothing(),
-        ready(false),
-    ]);
+    let sent = incomplete_order(false);
+    let mut channel = fx.channel(replies(
+        &sent,
+        [(CLASSIFY, Answer::OpFailed), (READY, ready(false))],
+    ));
     fx.run(&mut channel, first_round(), &row).await.ok();
-    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, SESSION, HANDOFF, READY]);
+    assert_eq!(ops(&channel), sent);
     assert_eq!(
         failed_steps(&channel),
         Some(json!(["hook_barrier_classification"]))
@@ -1137,14 +1066,10 @@ async fn a_native_ordinary_error_fails_its_slot_and_degrades_the_family() {
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(false),
-    ]);
+    let mut channel = fx.channel(replies(
+        &order_without(&[WORKTREE]),
+        [(READY, ready(false))],
+    ));
     fx.run(&mut channel, first_round(), &row).await.ok();
     assert_eq!(
         fx.progress.current().failed,
@@ -1168,12 +1093,13 @@ async fn a_wrong_native_output_fails_its_slot() {
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([nothing(), ready(false)]);
+    let sent = order_without(&[DRAIN, CLASSIFY, SESSION, WAKE, COMPLETION]);
+    let mut channel = fx.channel(replies(&sent, [(READY, ready(false))]));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(
         ops(&channel),
-        [HANDOFF, READY],
-        "no classification follows the drain, and the wake request is withheld"
+        sent,
+        "no classification follows the drain, and the wake and completion requests are withheld"
     );
     assert_eq!(fx.progress.current().failed, [RecoverySlot::HookInboxDrain]);
     assert_eq!(
@@ -1199,14 +1125,10 @@ async fn ready_with_a_failed_slot_keeps_the_row_pending_and_sends_the_failures()
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(false),
-    ]);
+    let mut channel = fx.channel(replies(
+        &order_without(&[WORKTREE]),
+        [(READY, ready(false))],
+    ));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(
         failed_steps(&channel),
@@ -1227,14 +1149,7 @@ async fn ready_with_a_failed_slot_keeps_the_row_pending_and_sends_the_failures()
 async fn ready_marks_the_row_ready_and_completes_progress() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, []));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(failed_steps(&channel), Some(json!([])));
     assert_eq!(row.count("ready"), 1, "{:?}", row.calls());
@@ -1246,19 +1161,9 @@ async fn ready_marks_the_row_ready_and_completes_progress() {
 async fn a_raising_ready_op_leaves_the_row_pending_and_still_completes_progress() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        Answer::OpFailed,
-    ]);
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, [(READY, Answer::OpFailed)]));
     let result = fx.run(&mut channel, first_round(), &row).await;
-    assert_eq!(
-        ops(&channel),
-        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
-    );
+    assert_eq!(ops(&channel), CLEAN_ORDER_OPS);
     assert_eq!(row.count("ready"), 0, "{:?}", row.calls());
     assert_eq!(
         result.ok(),
@@ -1275,14 +1180,7 @@ async fn a_raising_ready_op_leaves_the_row_pending_and_still_completes_progress(
 async fn a_ready_op_that_set_no_flag_leaves_the_row_pending() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(false),
-    ]);
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, [(READY, ready(false))]));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(failed_steps(&channel), Some(json!([])));
     assert_eq!(row.count("ready"), 0, "{:?}", row.calls());
@@ -1294,51 +1192,40 @@ async fn a_ready_op_that_set_no_flag_leaves_the_row_pending() {
 async fn ready_is_succeeded_only_when_the_row_is_marked_ready() {
     let marked = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = marked.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = marked.channel(replies(&CLEAN_ORDER_OPS, []));
     marked.run(&mut channel, first_round(), &row).await.ok();
-    assert_eq!(
-        marked.progress.current().succeeded,
-        [
-            RecoverySlot::HookInboxDrain,
-            RecoverySlot::HookBarrierClassification,
-            RecoverySlot::RestartSessionReconciliation,
-            RecoverySlot::DeadHandoffResume,
-            RecoverySlot::WakeReplayOpen,
-            RecoverySlot::RecoveryReady,
-        ]
-    );
+    let mut all_run = ORDER_STEPS.to_vec();
+    all_run.push(RecoverySlot::RecoveryReady);
+    assert_eq!(marked.progress.current().succeeded, all_run);
 
     let unmarked = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = unmarked.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(false),
-    ]);
+    let mut channel = unmarked.channel(replies(&CLEAN_ORDER_OPS, [(READY, ready(false))]));
     unmarked.run(&mut channel, first_round(), &row).await.ok();
     let reached = unmarked.progress.current();
-    assert_eq!(
-        reached.succeeded,
-        [
-            RecoverySlot::HookInboxDrain,
-            RecoverySlot::HookBarrierClassification,
-            RecoverySlot::RestartSessionReconciliation,
-            RecoverySlot::DeadHandoffResume,
-            RecoverySlot::WakeReplayOpen,
-        ]
-    );
+    assert_eq!(reached.succeeded, ORDER_STEPS);
     assert_eq!(reached.last, Some(RecoverySlot::RecoveryReady));
 }
+
+/// Every filled or no-work worker slot before the readiness slot, in order: what a clean
+/// standalone order succeeds before readiness.
+const ORDER_STEPS: [RecoverySlot; 15] = [
+    RecoverySlot::FeedbackOrphanMark,
+    RecoverySlot::MemoryDreamReconcile,
+    RecoverySlot::WorktreeDeleteRecovery,
+    RecoverySlot::HookInboxDrain,
+    RecoverySlot::HookBarrierClassification,
+    RecoverySlot::RestartSessionReconciliation,
+    RecoverySlot::DeadHandoffResume,
+    RecoverySlot::WakeReplayOpen,
+    RecoverySlot::AgentRunReconciliation,
+    RecoverySlot::SandboxReaping,
+    RecoverySlot::CompletionSubscriberRecovery,
+    RecoverySlot::CoreServices,
+    RecoverySlot::AgentLifecycleMonitor,
+    RecoverySlot::PipelineRecovery,
+    RecoverySlot::SystemAutomationStart,
+];
 
 // Crash classes.
 
@@ -1346,14 +1233,10 @@ async fn ready_is_succeeded_only_when_the_row_is_marked_ready() {
 async fn an_undecodable_ready_reply_is_a_recovery_crash() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        Answer::Result(Value::Null),
-    ]);
+    let mut channel = fx.channel(replies(
+        &CLEAN_ORDER_OPS,
+        [(READY, Answer::Result(Value::Null))],
+    ));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert!(
         matches!(
@@ -1374,7 +1257,8 @@ async fn an_undecodable_ready_reply_is_a_recovery_crash() {
 async fn a_lost_reply_is_a_recovery_crash() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([Answer::Lost]);
+    let sent = [FEEDBACK, DREAM, WORKTREE, DRAIN];
+    let mut channel = fx.channel(replies(&sent, [(DRAIN, Answer::Lost)]));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert!(
         matches!(
@@ -1386,7 +1270,7 @@ async fn a_lost_reply_is_a_recovery_crash() {
         ),
         "{result:?}"
     );
-    assert_eq!(ops(&channel), [DRAIN], "nothing follows the crash");
+    assert_eq!(ops(&channel), sent, "nothing follows the crash");
 }
 
 #[tokio::test]
@@ -1400,7 +1284,8 @@ async fn a_native_fatal_error_ends_the_spawn_with_its_failure() {
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([]);
+    let before = [FEEDBACK, DREAM];
+    let mut channel = fx.channel(replies(&before, []));
     let result = fx.run(&mut channel, first_round(), &row).await;
     let failure = match &result {
         Err(WorkerStartError::Recovery {
@@ -1418,7 +1303,11 @@ async fn a_native_fatal_error_ends_the_spawn_with_its_failure() {
         }),
         "a fatal native error ends the spawn: {result:?}"
     );
-    assert_eq!(ops(&channel), Vec::<String>::new(), "no later slot runs");
+    assert_eq!(
+        ops(&channel),
+        before,
+        "only the slots before the fatal one ran; no later slot runs"
+    );
     assert_eq!(fx.probe(RecoverySlot::SandboxReaping).calls(), 0);
 }
 
@@ -1426,7 +1315,11 @@ async fn a_native_fatal_error_ends_the_spawn_with_its_failure() {
 async fn an_undecodable_drain_reply_is_a_recovery_crash() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([Answer::Result(json!({"replayed": "two"}))]);
+    let sent = [FEEDBACK, DREAM, WORKTREE, DRAIN];
+    let mut channel = fx.channel(replies(
+        &sent,
+        [(DRAIN, Answer::Result(json!({"replayed": "two"})))],
+    ));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert!(
         matches!(
@@ -1440,7 +1333,7 @@ async fn an_undecodable_drain_reply_is_a_recovery_crash() {
         ),
         "{result:?}"
     );
-    assert_eq!(ops(&channel), [DRAIN], "nothing follows the crash");
+    assert_eq!(ops(&channel), sent, "nothing follows the crash");
 }
 
 // Native registrations, skips and publication.
@@ -1448,37 +1341,19 @@ async fn an_undecodable_drain_reply_is_a_recovery_crash() {
 #[tokio::test]
 async fn a_native_registration_runs_in_its_slot_and_suppresses_the_python_op() {
     let cases = [
-        (
-            RecoverySlot::HookInboxDrain,
-            [CLASSIFY, SESSION, HANDOFF, WAKE, READY],
-        ),
-        (
-            RecoverySlot::HookBarrierClassification,
-            [DRAIN, SESSION, HANDOFF, WAKE, READY],
-        ),
-        (
-            RecoverySlot::RecoveryReady,
-            [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE],
-        ),
+        (RecoverySlot::HookInboxDrain, DRAIN),
+        (RecoverySlot::HookBarrierClassification, CLASSIFY),
+        (RecoverySlot::RecoveryReady, READY),
     ];
-    for (slot, remaining) in cases {
+    for (slot, suppressed) in cases {
         let fx = Fixture::new(
             RECOVERY_ORDER,
             &[(slot, Gives::required(slot))],
             RunMode::Standalone,
         );
         let row = FakeRow::default();
-        let answers: Vec<Answer> = remaining
-            .iter()
-            .map(|&op| match op {
-                DRAIN => drain_reply(),
-                CLASSIFY => clean(),
-                SESSION => idled(&[]),
-                HANDOFF | WAKE => nothing(),
-                _ => ready(true),
-            })
-            .collect();
-        let mut channel = fx.channel(answers);
+        let remaining = order_without(&[suppressed]);
+        let mut channel = fx.channel(replies(&remaining, []));
         fx.run(&mut channel, first_round(), &row).await.ok();
         assert_eq!(
             fx.probe(slot).calls(),
@@ -1497,9 +1372,10 @@ async fn a_native_drain_feeds_the_python_classification() {
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([clean(), idled(&[]), nothing(), nothing(), ready(true)]);
+    let sent = order_without(&[DRAIN]);
+    let mut channel = fx.channel(replies(&sent, []));
     fx.run(&mut channel, first_round(), &row).await.ok();
-    assert_eq!(ops(&channel), [CLASSIFY, SESSION, HANDOFF, WAKE, READY]);
+    assert_eq!(ops(&channel), sent);
     assert_eq!(params(&channel, CLASSIFY), Some(drain_params()));
 }
 
@@ -1510,9 +1386,12 @@ async fn unfilled_and_reserved_slots_are_skipped_and_published() {
         RecoverySlot::HookBarrierClassification,
         RecoverySlot::RecoveryReady,
     ];
+    // A no-work slot succeeds with no call, so it is not one of the skipped slots here.
     let unfilled: Vec<RecoverySlot> = RECOVERY_ORDER
         .iter()
-        .filter(|entry| entry.python_op.is_none() && !entry.slot.pre_spawn())
+        .filter(|entry| {
+            entry.python_op.is_none() && !entry.slot.pre_spawn() && !has_no_work(entry.slot)
+        })
         .map(|entry| entry.slot)
         .collect();
     for slot in unfilled {
@@ -1563,20 +1442,9 @@ async fn a_pre_spawn_registration_is_not_run_in_the_worker_order() {
     );
     let row = FakeRow::default();
     for n in 1..=3 {
-        let mut channel = fx.channel([
-            drain_reply(),
-            clean(),
-            idled(&[]),
-            nothing(),
-            nothing(),
-            ready(true),
-        ]);
+        let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, []));
         fx.run(&mut channel, respawn_round(n), &row).await.ok();
-        assert_eq!(
-            ops(&channel),
-            [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY],
-            "order {n} runs"
-        );
+        assert_eq!(ops(&channel), CLEAN_ORDER_OPS, "order {n} runs");
         assert!(
             channel
                 .seen
@@ -1603,15 +1471,19 @@ async fn mode_fixture(mode: RunMode) -> Fixture {
         mode,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
-    fx.run(&mut channel, first_round(), &row).await.ok();
+    let sent = if mode == RunMode::Node {
+        order_without(&[SANDBOX, PIPELINE])
+    } else {
+        order_without(&[SANDBOX])
+    };
+    let mut channel = fx.channel(replies(&sent, []));
+    let result = fx.run(&mut channel, first_round(), &row).await;
+    assert_eq!(ops(&channel), sent, "{mode:?}");
+    assert_eq!(
+        result.ok(),
+        Some(OrderReport { failed: vec![] }),
+        "{mode:?}"
+    );
     fx
 }
 
@@ -1654,17 +1526,11 @@ async fn drain_runs_after_its_prerequisite_slots() {
     let natives = prerequisites.map(|slot| (slot, Gives::Done));
     let fx = Fixture::new(RECOVERY_ORDER, &natives, RunMode::Hub);
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let sent = order_without(&[FEEDBACK, DREAM, WORKTREE]);
+    let mut channel = fx.channel(replies(&sent, []));
     fx.run(&mut channel, first_round(), &row).await.ok();
     let mut expected: Vec<String> = prerequisites.into_iter().map(native_event).collect();
-    expected.extend([DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY].map(op_event));
+    expected.extend(sent.into_iter().map(op_event));
     assert_eq!(fx.events.list(), expected);
 }
 
@@ -1679,27 +1545,32 @@ async fn an_incomplete_barrier_ends_the_attempt_after_every_slot_ran() {
     ];
     let cases = [
         (
-            vec![drain_reply(), lookup_failed(), nothing(), ready(false)],
+            (CLASSIFY, lookup_failed()),
             "hook_barrier_classification",
             vec![DRAIN, CLASSIFY],
         ),
-        (
-            vec![Answer::OpFailed, nothing(), ready(false)],
-            "hook_inbox_drain",
-            vec![DRAIN],
-        ),
+        ((DRAIN, Answer::OpFailed), "hook_inbox_drain", vec![DRAIN]),
     ];
-    for (answers, step, barrier_ops) in cases {
+    for (barrier, step, barrier_ops) in cases {
         let fx = Fixture::new(RECOVERY_ORDER, &natives, RunMode::Standalone);
         let row = FakeRow::default();
-        let mut channel = fx.channel(answers);
+        let mut sent = incomplete_order(!barrier_ops.contains(&CLASSIFY));
+        sent.retain(|op| ![WORKTREE, SESSION, SANDBOX].contains(op));
+        let mut channel = fx.channel(replies(&sent, [barrier, (READY, ready(false))]));
         let result = fx.run(&mut channel, first_round(), &row).await;
-        let mut expected = vec![native_event(RecoverySlot::WorktreeDeleteRecovery)];
+        let mut expected = vec![
+            op_event(FEEDBACK),
+            op_event(DREAM),
+            native_event(RecoverySlot::WorktreeDeleteRecovery),
+        ];
         expected.extend(barrier_ops.into_iter().map(op_event));
         expected.extend([
             native_event(RecoverySlot::RestartSessionReconciliation),
             op_event(HANDOFF),
+            op_event(AGENT_RUN),
             native_event(RecoverySlot::SandboxReaping),
+            op_event(MONITOR),
+            op_event(PIPELINE),
             op_event(READY),
         ]);
         assert_eq!(fx.events.list(), expected, "{step}");
@@ -1723,9 +1594,10 @@ async fn an_incomplete_barrier_ends_the_attempt_after_every_slot_ran() {
 
     let fx = Fixture::new(RECOVERY_ORDER, &natives, RunMode::Standalone);
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), nothing(), nothing(), ready(true)]);
+    let sent = order_without(&[WORKTREE, SESSION, SANDBOX]);
+    let mut channel = fx.channel(replies(&sent, []));
     let result = fx.run(&mut channel, first_round(), &row).await;
-    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, HANDOFF, WAKE, READY]);
+    assert_eq!(ops(&channel), sent);
     assert_eq!(result.ok(), Some(OrderReport { failed: vec![] }));
 }
 
@@ -1749,24 +1621,18 @@ async fn an_incomplete_barrier_withholds_the_wake_delivering_slots() {
     ];
     let cases = [
         (
-            vec![
-                drain_reply(),
-                lookup_failed(),
-                idled(&[]),
-                nothing(),
-                ready(false),
-            ],
+            (CLASSIFY, lookup_failed()),
+            false,
             "hook_barrier_classification",
         ),
-        (
-            vec![Answer::OpFailed, idled(&[]), nothing(), ready(false)],
-            "hook_inbox_drain",
-        ),
+        ((DRAIN, Answer::OpFailed), true, "hook_inbox_drain"),
     ];
-    for (answers, step) in cases {
+    for (barrier, drain_failed, step) in cases {
         let fx = Fixture::new(RECOVERY_ORDER, &natives, RunMode::Standalone);
         let row = FakeRow::default();
-        let mut channel = fx.channel(answers);
+        let mut sent = incomplete_order(drain_failed);
+        sent.retain(|op| *op != SANDBOX);
+        let mut channel = fx.channel(replies(&sent, [barrier, (READY, ready(false))]));
         let (result, warnings) = capturing(fx.run(&mut channel, first_round(), &row)).await;
         assert_eq!(
             fx.probe(RecoverySlot::SandboxReaping)
@@ -1791,9 +1657,10 @@ async fn an_incomplete_barrier_withholds_the_wake_delivering_slots() {
 
     let fx = Fixture::new(RECOVERY_ORDER, &natives, RunMode::Standalone);
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), clean(), idled(&[]), nothing(), ready(true)]);
+    let sent = order_without(&[WAKE, SANDBOX, COMPLETION]);
+    let mut channel = fx.channel(replies(&sent, []));
     let (result, warnings) = capturing(fx.run(&mut channel, first_round(), &row)).await;
-    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, SESSION, HANDOFF, READY]);
+    assert_eq!(ops(&channel), sent);
     let reached = fx.progress.current();
     for slot in wake_slots {
         assert_eq!(
@@ -1853,26 +1720,28 @@ fn wake_request(held: &[&str]) -> Value {
     json!({ "held_session_ids": held })
 }
 
-/// The two failed barriers, as scripts that answer the session and handoff requests and the
-/// ready request: a failed drain and a failed classification, each with the step that ends
-/// the attempt and the barrier requests it sends.
+/// The two failed barriers, as scripts that answer every request the order sends: a failed
+/// drain and a failed classification, each with the step that ends the attempt and the
+/// requests it sends.
 fn failed_barriers() -> [(Vec<Answer>, &'static str, Vec<&'static str>); 2] {
+    let drain_failed = incomplete_order(true);
+    let classification_failed = incomplete_order(false);
     [
         (
-            vec![Answer::OpFailed, idled(&[]), nothing(), ready(false)],
+            replies(
+                &drain_failed,
+                [(DRAIN, Answer::OpFailed), (READY, ready(false))],
+            ),
             "hook_inbox_drain",
-            vec![DRAIN],
+            drain_failed,
         ),
         (
-            vec![
-                drain_reply(),
-                Answer::OpFailed,
-                idled(&[]),
-                nothing(),
-                ready(false),
-            ],
+            replies(
+                &classification_failed,
+                [(CLASSIFY, Answer::OpFailed), (READY, ready(false))],
+            ),
             "hook_barrier_classification",
-            vec![DRAIN, CLASSIFY],
+            classification_failed,
         ),
     ]
 }
@@ -1942,14 +1811,10 @@ async fn session_step_receives_the_outcome_fields_and_the_horizon() {
     for (round, horizon) in [(first_round(), BIND_MS), (respawn_round(2), PHASES_MS)] {
         let fx = Fixture::compiled();
         let row = FakeRow::default();
-        let mut channel = fx.channel([
-            drain_reply(),
-            classified(false, true, &["s1"]),
-            idled(&[]),
-            nothing(),
-            nothing(),
-            ready(true),
-        ]);
+        let mut channel = fx.channel(replies(
+            &CLEAN_ORDER_OPS,
+            [(CLASSIFY, classified(false, true, &["s1"]))],
+        ));
         let result = fx.run(&mut channel, round, &row).await;
         assert_eq!(
             params(&channel, SESSION),
@@ -1973,14 +1838,7 @@ async fn session_step_receives_the_outcome_fields_and_the_horizon() {
 async fn a_settled_barrier_sends_recovery_safe_true() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, []));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(
         params(&channel, SESSION),
@@ -1997,7 +1855,7 @@ async fn a_native_classification_feeds_the_python_session_step() {
         RunMode::Standalone,
     );
     let row = FakeRow::default();
-    let mut channel = fx.channel([drain_reply(), idled(&[]), nothing(), nothing(), ready(true)]);
+    let mut channel = fx.channel(replies(&order_without(&[CLASSIFY]), []));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(
         params(&channel, SESSION),
@@ -2038,19 +1896,12 @@ async fn a_failed_barrier_sends_the_session_step_recovery_safe_false_and_no_excl
 async fn an_op_failed_session_step_still_runs_the_handoff_and_wake_slots() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        Answer::OpFailed,
-        nothing(),
-        nothing(),
-        ready(false),
-    ]);
+    let mut channel = fx.channel(replies(
+        &CLEAN_ORDER_OPS,
+        [(SESSION, Answer::OpFailed), (READY, ready(false))],
+    ));
     let result = fx.run(&mut channel, first_round(), &row).await;
-    assert_eq!(
-        ops(&channel),
-        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
-    );
+    assert_eq!(ops(&channel), CLEAN_ORDER_OPS);
     assert_eq!(
         failed_steps(&channel),
         Some(json!(["restart_session_reconciliation"]))
@@ -2066,7 +1917,7 @@ async fn an_op_failed_session_step_still_runs_the_handoff_and_wake_slots() {
 
 #[tokio::test]
 async fn a_failed_barrier_sends_the_handoff_op_barrier_complete_false_and_withholds_the_wake_op() {
-    for (answers, step, barrier_ops) in failed_barriers() {
+    for (answers, step, expected) in failed_barriers() {
         let fx = Fixture::compiled();
         let row = FakeRow::default();
         let mut channel = fx.channel(answers);
@@ -2076,8 +1927,10 @@ async fn a_failed_barrier_sends_the_handoff_op_barrier_complete_false_and_withho
             Some(handoff_request(false, &[])),
             "{step}"
         );
-        let mut expected = barrier_ops;
-        expected.extend([SESSION, HANDOFF, READY]);
+        assert!(
+            !expected.contains(&WAKE),
+            "{step}: the expected requests hold no wake request"
+        );
         assert_eq!(ops(&channel), expected, "{step}: no wake request is sent");
         let reached = fx.progress.current();
         assert!(
@@ -2093,20 +1946,21 @@ async fn a_failed_barrier_sends_the_handoff_op_barrier_complete_false_and_withho
 async fn a_lookup_failure_sends_the_handoff_op_barrier_complete_false_and_withholds_the_wake_op() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        classified(false, false, &["s1"]),
-        idled(&[]),
-        nothing(),
-        ready(false),
-    ]);
+    let sent = incomplete_order(false);
+    let mut channel = fx.channel(replies(
+        &sent,
+        [
+            (CLASSIFY, classified(false, false, &["s1"])),
+            (READY, ready(false)),
+        ],
+    ));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(
         params(&channel, HANDOFF),
         Some(handoff_request(false, &[])),
         "a returned classification whose lookup failed"
     );
-    assert_eq!(ops(&channel), [DRAIN, CLASSIFY, SESSION, HANDOFF, READY]);
+    assert_eq!(ops(&channel), sent);
     assert_eq!(
         params(&channel, SESSION),
         Some(session_request(BIND_MS, &["s1"], false))
@@ -2122,14 +1976,7 @@ async fn a_lookup_failure_sends_the_handoff_op_barrier_complete_false_and_withho
 async fn a_queued_run_sends_the_session_step_recovery_safe_true_with_its_child_excluded() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        queued_child(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, [(CLASSIFY, queued_child())]));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(
         params(&channel, SESSION),
@@ -2148,14 +1995,10 @@ async fn a_complete_classification_sends_the_handoff_op_barrier_complete_true_an
  {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        classified(false, true, &["s1"]),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = fx.channel(replies(
+        &CLEAN_ORDER_OPS,
+        [(CLASSIFY, classified(false, true, &["s1"]))],
+    ));
     let result = fx.run(&mut channel, first_round(), &row).await;
     assert_eq!(params(&channel, HANDOFF), Some(handoff_request(true, &[])));
     assert_eq!(params(&channel, WAKE), Some(wake_request(&[])));
@@ -2172,19 +2015,9 @@ async fn a_complete_classification_sends_the_handoff_op_barrier_complete_true_an
 async fn handoff_and_wake_run_in_order_after_the_session_step() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
-    let mut channel = fx.channel([
-        drain_reply(),
-        clean(),
-        idled(&["s2"]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = fx.channel(replies(&CLEAN_ORDER_OPS, [(SESSION, idled(&["s2"]))]));
     let result = fx.run(&mut channel, first_round(), &row).await;
-    assert_eq!(
-        ops(&channel),
-        [DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, READY]
-    );
+    assert_eq!(ops(&channel), CLEAN_ORDER_OPS);
     let succeeded = fx.progress.current().succeeded;
     for slot in [
         RecoverySlot::RestartSessionReconciliation,
@@ -2230,6 +2063,60 @@ fn step_records(completed: &[&str], errors: &[(&str, &str)]) -> Answer {
         .map(|(name, text)| json!([name, text]))
         .collect();
     Answer::Result(json!({ "completed": completed, "errors": errors }))
+}
+
+/// The requests of a clean order without `skipped`, in order.
+fn order_without(skipped: &[&str]) -> Vec<&'static str> {
+    CLEAN_ORDER_OPS
+        .into_iter()
+        .filter(|op| !skipped.contains(op))
+        .collect()
+}
+
+/// The requests of an order whose barrier is incomplete: the wake and completion requests are
+/// withheld, and the classification is not sent when the drain failed.
+fn incomplete_order(drain_failed: bool) -> Vec<&'static str> {
+    if drain_failed {
+        order_without(&[CLASSIFY, WAKE, COMPLETION])
+    } else {
+        order_without(&[WAKE, COMPLETION])
+    }
+}
+
+/// What the scripted worker answers to `op` unless a test says otherwise: each step returns,
+/// the classification completes the barrier, the monitor and pipeline steps record nothing,
+/// and the readiness op sets the flag.
+fn default_reply(op: &str) -> Answer {
+    match op {
+        DREAM | SESSION => idled(&[]),
+        DRAIN => drain_reply(),
+        CLASSIFY => clean(),
+        MONITOR | PIPELINE => step_records(&[], &[]),
+        READY => ready(true),
+        FEEDBACK | AGENT_RUN | SANDBOX | COMPLETION => count(0),
+        _ => nothing(),
+    }
+}
+
+/// One reply per request of `ops`, in order: the first override that names the op, or else
+/// its default reply.
+fn replies<'a>(
+    ops: &[&str],
+    overrides: impl IntoIterator<Item = (&'a str, Answer)>,
+) -> Vec<Answer> {
+    let mut overrides: Vec<(&str, Option<Answer>)> = overrides
+        .into_iter()
+        .map(|(op, answer)| (op, Some(answer)))
+        .collect();
+    ops.iter()
+        .map(|op| {
+            overrides
+                .iter_mut()
+                .find(|(named, answer)| named == op && answer.is_some())
+                .and_then(|(_, answer)| answer.take())
+                .unwrap_or_else(|| default_reply(op))
+        })
+        .collect()
 }
 
 /// One order's replies over the compiled table, which the script answers in request order.
@@ -2730,14 +2617,7 @@ async fn the_order_future_is_send() {
     let fx = Fixture::compiled();
     let row = FakeRow::default();
     let row: &dyn RecoveryRow = &row;
-    let mut channel = script([
-        drain_reply(),
-        clean(),
-        idled(&[]),
-        nothing(),
-        nothing(),
-        ready(true),
-    ]);
+    let mut channel = script(replies(&CLEAN_ORDER_OPS, []));
     let mut session = WorkerSession::new(GENERATION).expect("a nonzero generation");
     let order =
         assert_send(

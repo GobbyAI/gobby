@@ -1,0 +1,1505 @@
+//! The backend's lease work: the periodic driver started once per lease in Rust mode, the
+//! exchange driver created and attached at each generation's `Ready` arm, the current-client
+//! watch, the supervise loop's Retire arm, and the bounded ends of both drivers. Python mode
+//! starts neither. The recovery order's three no-work slots succeed.
+//!
+//! The real-supervisor tests run the fixture worker `tests/fixtures/periodic_recovery_worker.py`:
+//! the recovery fixture worker with the three `periodic.*` ops added, so every periodic frame
+//! the daemon writes is recorded under the home. Each lease's registry is synthetic: one native
+//! group whose step counts its runs, and op groups named for the slot that gates them. The
+//! startup row is the process's shared row; nextest runs each test in its own process.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use gobby_core::bootstrap::RunMode;
+use gobby_core::family::FamilyContext;
+use gobby_core::family::lifecycle::HookError;
+use gobby_core::recovery_step::{
+    NativeRecoveryStep, RecoveryProgress, RecoveryRegistry, RecoverySlot, Registration, StepInput,
+    StepOutput, StepTiming,
+};
+use gobby_core::route_family::BoxFut;
+use gobby_core::startup_step::StepOutcome;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
+use crate::lifecycle::pid_file::{Role, claim_pid_file};
+use crate::lifecycle::recovery::RECOVERY_ORDER;
+use crate::lifecycle::recovery::driver::{HorizonRule, RecoveryDriver, RecoveryRow, Round};
+use crate::lifecycle::test_channel::ScriptedChannel;
+use crate::lifecycle::worker_channel::WorkerLink;
+use crate::lifecycle::worker_exchange::{ExchangeError, LendFuture, Request, Retire, lend};
+use crate::lifecycle::worker_handshake::{
+    ProtocolViolation, RunnerMode, WORKER_PROTOCOL_VERSION, WorkerCallError, WorkerSession,
+};
+use crate::periodic::{
+    AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
+    Registry, SegmentSpec, Statuses,
+};
+use crate::startup::progress::shared;
+use gobby_core::family::lifecycle::SpawnKind;
+
+const DRAIN: &str = "recovery.hook_inbox_drain";
+const CLASSIFY: &str = "recovery.hook_barrier_classification";
+const READY: &str = "recovery.restart_recovery_ready";
+const MONITOR: &str = "recovery.agent_lifecycle_monitor";
+const PIPELINE: &str = "recovery.pipeline_recovery";
+const SCHEDULE: &str = "periodic.schedule";
+const START: &str = "periodic.start";
+/// The synthetic native-only group and its counting step.
+const NATIVE_GROUP: &str = "probe-native";
+const NATIVE_STEP: &str = "probe-native-step";
+/// Two op groups no slot gates.
+const FREE_A: &str = "probe-free-a";
+const FREE_B: &str = "probe-free-b";
+/// The synthetic family the recovery probes register under.
+const FAMILY: &str = "probe_family";
+/// The four slots whose failure withholds the op groups they gate.
+const PREREQUISITES: [RecoverySlot; 4] = [
+    RecoverySlot::CronScheduler,
+    RecoverySlot::AgentLifecycleMonitor,
+    RecoverySlot::SystemAutomationStart,
+    RecoverySlot::CoreServices,
+];
+/// Every lease here admits on a hub.
+const HUB: AdmissionDeps = AdmissionDeps { hub: true };
+/// The bind instant every driver here is built with.
+const BIND_MS: i64 = 1_000;
+/// The longest a test waits for the fixture to reach a point: the harness's readiness ceiling,
+/// because a loaded machine can take most of a minute to boot each fixture worker.
+const SPAWN_WAIT: Duration = Duration::from_secs(300);
+/// Once a spawn's readiness op ran, how long its admission and first group starts may take.
+const ADMIT_WAIT: Duration = Duration::from_secs(15);
+/// How long a test watches for something that must not happen.
+const QUIET: Duration = Duration::from_secs(3);
+const POLL_EVERY: Duration = Duration::from_millis(50);
+/// The drain and lease-loss bounds of the lease work's end.
+const DRAIN_BOUND: Duration = Duration::from_secs(35);
+const LEASE_LOSS_BOUND: Duration = Duration::from_secs(5);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The op groups gated on `slot`: two of them, so a withhold that misses any group of the slot
+/// is caught.
+fn gated(slot: RecoverySlot) -> BTreeSet<String> {
+    ["a", "b"]
+        .into_iter()
+        .map(|part| format!("probe-{}-{part}", slot.name()))
+        .collect()
+}
+
+fn python_group(name: &str, slots: Vec<RecoverySlot>) -> GroupSpec {
+    GroupSpec {
+        group: name.to_owned(),
+        segments: vec![SegmentSpec::Python {
+            steps: vec![format!("{name}-step")],
+        }],
+        slots,
+        node_slots: None,
+        hub_only: false,
+        iteration_timeout: None,
+        cadence: Cadence {
+            first_run: Duration::ZERO,
+            next: Duration::from_secs(3600),
+        },
+    }
+}
+
+fn native_group() -> GroupSpec {
+    GroupSpec {
+        group: NATIVE_GROUP.to_owned(),
+        segments: vec![SegmentSpec::Native {
+            step: NATIVE_STEP.to_owned(),
+            skip_rest_on_error: false,
+        }],
+        slots: Vec::new(),
+        node_slots: None,
+        hub_only: false,
+        iteration_timeout: None,
+        cadence: Cadence {
+            first_run: Duration::ZERO,
+            next: Duration::from_secs(3600),
+        },
+    }
+}
+
+/// The native group and the two ungated op groups.
+fn free_groups() -> Vec<GroupSpec> {
+    vec![
+        native_group(),
+        python_group(FREE_A, Vec::new()),
+        python_group(FREE_B, Vec::new()),
+    ]
+}
+
+/// The native group, one ungated op group and two op groups per prerequisite slot.
+fn gated_groups() -> Vec<GroupSpec> {
+    let mut groups = vec![native_group(), python_group(FREE_A, Vec::new())];
+    groups.extend(PREREQUISITES.iter().flat_map(|slot| {
+        gated(*slot)
+            .into_iter()
+            .map(|name| python_group(&name, vec![*slot]))
+    }));
+    groups
+}
+
+/// The op groups of `groups`, by name.
+fn op_groups(groups: &[GroupSpec]) -> Vec<String> {
+    groups
+        .iter()
+        .filter(|group| !group.is_native_only())
+        .map(|group| group.group.clone())
+        .collect()
+}
+
+/// Sets its flag when dropped: the native run that held it was ended.
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The synthetic native step. It counts its runs; a stubborn one never finishes and ignores
+/// its stop signal, so only an abort ends it.
+struct ProbeNative {
+    runs: Arc<AtomicUsize>,
+    stubborn: bool,
+    ended: Arc<AtomicBool>,
+}
+
+impl NativeStep for ProbeNative {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        if self.stubborn {
+            let flag = DropFlag(Arc::clone(&self.ended));
+            Box::pin(async move {
+                let _flag = flag;
+                std::future::pending::<NativeOutcome>().await
+            })
+        } else {
+            Box::pin(async {
+                NativeOutcome {
+                    ok: true,
+                    error: None,
+                }
+            })
+        }
+    }
+}
+
+/// Builds each lease's registry over `groups` and counts what the leases did with it.
+struct LeaseProbe {
+    groups: Vec<GroupSpec>,
+    stubborn: bool,
+    builds: AtomicUsize,
+    runs: Arc<AtomicUsize>,
+    ended: Arc<AtomicBool>,
+    registries: Mutex<Vec<Arc<Registry>>>,
+}
+
+impl LeaseProbe {
+    fn new(groups: Vec<GroupSpec>) -> Arc<Self> {
+        Self::with(groups, false)
+    }
+
+    fn with(groups: Vec<GroupSpec>, stubborn: bool) -> Arc<Self> {
+        Arc::new(Self {
+            groups,
+            stubborn,
+            builds: AtomicUsize::new(0),
+            runs: Arc::default(),
+            ended: Arc::default(),
+            registries: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The registry builder a supervisor takes.
+    fn builder(self: &Arc<Self>) -> impl Fn() -> Arc<Registry> + Send + Sync + 'static {
+        let probe = Arc::clone(self);
+        move || probe.build()
+    }
+
+    fn build(&self) -> Arc<Registry> {
+        self.builds.fetch_add(1, Ordering::SeqCst);
+        let registry = Arc::new(Registry::new(self.groups.clone()));
+        registry
+            .bind_native(
+                NATIVE_STEP,
+                Arc::new(ProbeNative {
+                    runs: Arc::clone(&self.runs),
+                    stubborn: self.stubborn,
+                    ended: Arc::clone(&self.ended),
+                }),
+            )
+            .expect("the native step binds before the lease's driver starts");
+        lock(&self.registries).push(Arc::clone(&registry));
+        registry
+    }
+
+    fn builds(&self) -> usize {
+        self.builds.load(Ordering::SeqCst)
+    }
+
+    fn runs(&self) -> usize {
+        self.runs.load(Ordering::SeqCst)
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// The latest lease's group statuses.
+    fn statuses(&self) -> Option<Statuses> {
+        lock(&self.registries)
+            .last()
+            .map(|registry| registry.statuses())
+    }
+}
+
+/// A backend config whose child is the periodic fixture worker on the checkout's interpreter.
+fn fixture_config(home: &Path, script: &Value) -> BackendConfig {
+    let repo_root = repo_root();
+    let python = repo_root.join(".venv/bin/python");
+    assert!(
+        python.is_file(),
+        "the backend periodic tests need the checkout's interpreter at {}",
+        python.display()
+    );
+    let worker =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/periodic_recovery_worker.py");
+    std::fs::write(home.join("fixture.json"), script.to_string())
+        .expect("write the fixture script");
+    let command =
+        serde_json::to_string(&[python.display().to_string(), worker.display().to_string()])
+            .expect("the argv serializes");
+    let mut config =
+        BackendConfig::from_command_json(home, Some(&command)).expect("the fixture config");
+    config
+        .environment
+        .insert("PYTHONPATH".into(), repo_root.join("src").into_os_string());
+    config
+        .environment
+        .insert("GOBBY_TEST_PROTECT".into(), "1".into());
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        config.environment.insert("DATABASE_URL".into(), url.into());
+    }
+    config.drain_timeout = Duration::from_secs(5);
+    config
+}
+
+/// A recovery driver over the compiled order with `native` registrations.
+fn recovery_driver(native: Vec<Registration>) -> Arc<RecoveryDriver> {
+    Arc::new(RecoveryDriver::new(
+        RECOVERY_ORDER,
+        native,
+        Vec::new(),
+        FamilyContext::unconfigured(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        BIND_MS,
+    ))
+}
+
+fn claim(home: &Path) -> crate::lifecycle::pid_file::PidFileClaim {
+    claim_pid_file(&home.join("gobby.pid"), Role::Daemon)
+        .expect("pid file is writable")
+        .expect("fresh pid file is claimable")
+}
+
+/// A supervisor of `mode` over the fixture worker, whose leases build their registries
+/// with `probe`.
+fn fixture_supervisor(
+    home: &Path,
+    script: &Value,
+    mode: RunnerMode,
+    probe: &Arc<LeaseProbe>,
+    native: Vec<Registration>,
+) -> BackendSupervisor {
+    BackendSupervisor::with_runner(None, claim(home), fixture_config(home, script), mode)
+        .with_recovery(recovery_driver(native))
+        .with_periodic(probe.builder(), HUB)
+}
+
+/// A supervisor of `mode` that is never run, for the lease work's own calls.
+fn idle_supervisor(home: &Path, mode: RunnerMode, probe: &Arc<LeaseProbe>) -> BackendSupervisor {
+    let config = BackendConfig::from_command_json(home, None).expect("the default config");
+    BackendSupervisor::with_runner(None, claim(home), config, mode)
+        .with_periodic(probe.builder(), HUB)
+}
+
+/// Runs the supervisor's lifetime until `observe` returns, then stops it and returns what was
+/// observed. The lifetime must end cleanly.
+async fn supervise<T>(supervisor: &mut BackendSupervisor, observe: impl Future<Output = T>) -> T {
+    let (stop, stop_rx) = watch::channel(false);
+    let observed = async {
+        let value = observe.await;
+        let _ = stop.send(true);
+        value
+    };
+    let (exit, value) = tokio::join!(supervisor.run(stop_rx), observed);
+    exit.expect("the supervisor's lifetime ends cleanly");
+    value
+}
+
+/// Every status the supervisor published, in order, each with the startup row's
+/// `restart_recovery_pending` read as it was seen.
+#[derive(Clone, Default)]
+struct Published(Arc<Mutex<Vec<(BackendStatus, bool)>>>);
+
+impl Published {
+    fn collect(supervisor: &BackendSupervisor) -> (Self, JoinHandle<()>) {
+        let published = Self::default();
+        let sink = published.clone();
+        let mut states = supervisor.subscribe();
+        let collector = tokio::spawn(async move {
+            loop {
+                let status = states.borrow_and_update().clone();
+                lock(&sink.0).push((status, recovery_pending()));
+                if states.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        (published, collector)
+    }
+
+    fn list(&self) -> Vec<(BackendStatus, bool)> {
+        lock(&self.0).clone()
+    }
+
+    fn starts(&self) -> usize {
+        self.list()
+            .iter()
+            .filter(|(status, _)| matches!(status, BackendStatus::Starting { .. }))
+            .count()
+    }
+
+    /// The pid of the latest worker the supervisor reported starting.
+    fn current_pid(&self) -> Option<u32> {
+        self.list()
+            .iter()
+            .rev()
+            .find_map(|(status, _)| match status {
+                BackendStatus::Starting { pid } => Some(*pid),
+                _ => None,
+            })
+    }
+
+    /// The backoffs published between the first and the second start, each with whether the
+    /// row read pending when it was published.
+    fn backoffs_between_starts(&self) -> Vec<bool> {
+        let list = self.list();
+        let starts: Vec<usize> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, (status, _))| matches!(status, BackendStatus::Starting { .. }))
+            .map(|(at, _)| at)
+            .collect();
+        let (Some(first), Some(second)) = (starts.first(), starts.get(1)) else {
+            return Vec::new();
+        };
+        list[*first..*second]
+            .iter()
+            .filter(|(status, _)| matches!(status, BackendStatus::Backoff { .. }))
+            .map(|(_, pending)| *pending)
+            .collect()
+    }
+}
+
+/// Every value the current-client watch read, in order, as the generation of its client.
+#[derive(Clone, Default)]
+struct Clients(Arc<Mutex<Vec<Option<u64>>>>);
+
+impl Clients {
+    fn collect(supervisor: &BackendSupervisor) -> (Self, JoinHandle<()>) {
+        let clients = Self::default();
+        let sink = clients.clone();
+        let mut current = supervisor.exchange_watch();
+        let collector = tokio::spawn(async move {
+            loop {
+                let generation = current
+                    .borrow_and_update()
+                    .as_ref()
+                    .map(|client| client.generation());
+                lock(&sink.0).push(generation);
+                if current.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        (clients, collector)
+    }
+
+    fn list(&self) -> Vec<Option<u64>> {
+        lock(&self.0).clone()
+    }
+
+    /// The generations the watch published a client for.
+    fn published(&self) -> BTreeSet<u64> {
+        self.list().into_iter().flatten().collect()
+    }
+
+    /// The readings with each run of equal readings collapsed to one.
+    fn transitions(&self) -> Vec<Option<u64>> {
+        let mut transitions = self.list();
+        transitions.dedup();
+        transitions
+    }
+}
+
+/// The fixture's records: each finished phase and each op call, in order.
+fn records(home: &Path) -> Vec<Value> {
+    std::fs::read_to_string(home.join("ops.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// The op calls of spawn `spawn`.
+fn spawn_ops(home: &Path, spawn: u64) -> Vec<Value> {
+    records(home)
+        .into_iter()
+        .filter(|record| record["spawn"] == json!(spawn) && record["kind"] == json!("op"))
+        .collect()
+}
+
+/// Spawn `spawn`'s first call of `op`.
+fn op_call(home: &Path, spawn: u64, op: &str) -> Option<Value> {
+    spawn_ops(home, spawn)
+        .into_iter()
+        .find(|record| record["name"] == json!(op))
+}
+
+/// Spawn `spawn`'s `periodic.*` calls.
+fn periodic_calls(home: &Path, spawn: u64) -> Vec<Value> {
+    spawn_ops(home, spawn)
+        .into_iter()
+        .filter(|record| {
+            record["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("periodic."))
+        })
+        .collect()
+}
+
+/// The groups spawn `spawn` was sent a `periodic.start` for.
+fn started_groups(home: &Path, spawn: u64) -> BTreeSet<String> {
+    spawn_ops(home, spawn)
+        .into_iter()
+        .filter(|record| record["name"] == json!(START))
+        .filter_map(|record| record["params"]["group"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Whether any spawn after `spawn` recorded its boot.
+fn booted_after(home: &Path, spawn: u64) -> bool {
+    std::fs::read_to_string(home.join("boots.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|boot| boot["spawn"].as_u64().is_some_and(|seen| seen > spawn))
+}
+
+/// The pid spawn `spawn` recorded at its boot.
+fn boot_pid(home: &Path, spawn: u64) -> Option<u32> {
+    std::fs::read_to_string(home.join("boots.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|boot| boot["spawn"] == json!(spawn))
+        .and_then(|boot| boot["pid"].as_u64())
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
+/// Whether a process with `pid` is still alive.
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the pid exists and may be signalled; nothing is sent.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// The boots the fixture recorded, each as whether it was a marked worker.
+fn boots(home: &Path) -> Vec<bool> {
+    std::fs::read_to_string(home.join("boots.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .map(|boot| boot["marked"].as_bool().unwrap_or(false))
+        .collect()
+}
+
+/// The shared startup row's `restart_recovery_pending`.
+fn recovery_pending() -> bool {
+    let body: Value = serde_json::from_slice(&shared().body()).expect("the row body is JSON");
+    body["restart_recovery_pending"]
+        .as_bool()
+        .expect("the row carries restart_recovery_pending")
+}
+
+/// Polls `probe` until it holds or `ceiling` passes; returns whether it held.
+async fn wait_until(ceiling: Duration, mut probe: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + ceiling;
+    loop {
+        if probe() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(POLL_EVERY).await;
+    }
+}
+
+/// Waits for spawn `spawn`'s readiness op: the positive control that the fixture booted and
+/// the supervisor drove that spawn's order to its end.
+async fn ready_ran(home: &Path, spawn: u64) -> bool {
+    wait_until(SPAWN_WAIT, || op_call(home, spawn, READY).is_some()).await
+}
+
+/// A sequence lent to the exchange that ends ambiguously, so the exchange retires.
+fn ambiguous_lend() -> Request<WorkerLink> {
+    Request::Lend(lend(
+        |_link: &mut WorkerLink, _session: &mut WorkerSession| -> LendFuture<'_> {
+            Box::pin(async { Err(WorkerCallError::Protocol(ProtocolViolation::Malformed)) })
+        },
+    ))
+}
+
+/// A recovery probe that succeeds, or fails its slot when `fails`.
+struct SlotProbe {
+    fails: bool,
+}
+
+impl NativeRecoveryStep for SlotProbe {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        _input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        let fails = self.fails;
+        Box::pin(async move {
+            if fails {
+                Err(HookError::Ordinary {
+                    message: "probe".into(),
+                })
+            } else {
+                Ok(StepOutput::Done)
+            }
+        })
+    }
+}
+
+/// A recovery probe for each prerequisite slot; `failing` fails and the others succeed.
+fn prerequisite_probes(failing: RecoverySlot) -> Vec<Registration> {
+    let registry = RecoveryRegistry::default();
+    for slot in PREREQUISITES {
+        registry
+            .register(
+                FAMILY,
+                slot,
+                StepTiming::EveryStart,
+                Arc::new(SlotProbe {
+                    fails: slot == failing,
+                }),
+            )
+            .expect("each slot takes one registration");
+    }
+    registry.freeze()
+}
+
+// The lease work's own calls.
+
+#[tokio::test(start_paused = true)]
+async fn rust_mode_starts_the_periodic_driver_once_per_lease() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let supervisor = idle_supervisor(home.path(), RunnerMode::Rust, &probe);
+    for lease in 1..=2usize {
+        supervisor
+            .start_lease_work()
+            .expect("the lease work starts");
+        let ran = wait_until(Duration::from_secs(1), || probe.runs() >= lease).await;
+        assert_eq!(
+            probe.builds(),
+            lease,
+            "lease {lease} builds its own registry once"
+        );
+        assert!(
+            ran,
+            "lease {lease}'s driver runs the native group at its start"
+        );
+        tokio::time::timeout(
+            DRAIN_BOUND,
+            supervisor.end_lease_work(Some(SupervisorExit::Stopped)),
+        )
+        .await
+        .expect("the lease work ends within the drain bound");
+    }
+    assert_eq!(
+        probe.runs(),
+        2,
+        "each lease runs its native group once at its start and not again within the hour"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_joins_the_drivers_within_thirty_five_seconds() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::with(free_groups(), true);
+    let supervisor = idle_supervisor(home.path(), RunnerMode::Rust, &probe);
+    supervisor
+        .start_lease_work()
+        .expect("the lease work starts");
+    let running = wait_until(Duration::from_secs(1), || probe.runs() == 1).await;
+    assert!(
+        running,
+        "the stubborn native step is running when the drain begins"
+    );
+    let began = Instant::now();
+    tokio::time::timeout(
+        DRAIN_BOUND + Duration::from_secs(1),
+        supervisor.end_lease_work(Some(SupervisorExit::Stopped)),
+    )
+    .await
+    .expect("the drain ends");
+    assert!(
+        began.elapsed() <= DRAIN_BOUND,
+        "the drain joined within 35 s, took {:?}",
+        began.elapsed()
+    );
+    assert!(probe.ended(), "the step that ignored its stop was aborted");
+    assert!(
+        supervisor.exchange_watch().borrow().is_none(),
+        "no client is current after the lease work ends"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_loss_joins_the_drivers_within_five_seconds() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::with(free_groups(), true);
+    let supervisor = idle_supervisor(home.path(), RunnerMode::Rust, &probe);
+    supervisor
+        .start_lease_work()
+        .expect("the lease work starts");
+    let running = wait_until(Duration::from_secs(1), || probe.runs() == 1).await;
+    assert!(
+        running,
+        "the stubborn native step is running when the lease is lost"
+    );
+    let began = Instant::now();
+    tokio::time::timeout(
+        LEASE_LOSS_BOUND + Duration::from_secs(1),
+        supervisor.end_lease_work(Some(SupervisorExit::LeaseLost)),
+    )
+    .await
+    .expect("the lease-loss end returns");
+    assert!(
+        began.elapsed() <= LEASE_LOSS_BOUND,
+        "the lease-loss end joined within 5 s, took {:?}",
+        began.elapsed()
+    );
+    assert!(probe.ended(), "the running native step was aborted");
+    assert!(
+        supervisor.exchange_watch().borrow().is_none(),
+        "no client is current after a lost lease"
+    );
+}
+
+// The real supervisor over the fixture worker.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_mode_starts_neither_driver_binds_no_native_and_sends_no_periodic_frame() {
+    let python_home = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut python = fixture_supervisor(
+        python_home.path(),
+        &script,
+        RunnerMode::Python,
+        &probe,
+        Vec::new(),
+    );
+    let (clients, client_collector) = Clients::collect(&python);
+    let home = python_home.path().to_path_buf();
+    let (booted, any_op) = supervise(&mut python, async {
+        let booted = wait_until(SPAWN_WAIT, || !boots(&home).is_empty()).await;
+        let any_op = wait_until(QUIET, || !records(&home).is_empty()).await;
+        (booted, any_op)
+    })
+    .await;
+    client_collector.abort();
+    assert!(booted, "the Python-mode backend booted");
+    assert!(
+        !any_op,
+        "nothing was sent to the Python-mode backend while it ran"
+    );
+    assert_eq!(
+        boots(&home),
+        [false],
+        "a Python-mode backend serves no worker"
+    );
+    assert!(
+        records(&home).is_empty(),
+        "no op of any kind reached the backend"
+    );
+    assert_eq!(
+        probe.builds(),
+        0,
+        "Python mode builds no registry and binds no native"
+    );
+    assert_eq!(probe.runs(), 0, "Python mode starts no periodic driver");
+    assert!(
+        clients.published().is_empty(),
+        "Python mode creates no exchange driver: {:?}",
+        clients.list()
+    );
+
+    // The positive control: the same probe under a Rust-mode supervisor.
+    let rust_home = tempfile::tempdir().expect("a temporary home");
+    let mut rust = fixture_supervisor(
+        rust_home.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let home = rust_home.path().to_path_buf();
+    let (ready, admitted) = supervise(&mut rust, async {
+        let ready = ready_ran(&home, 1).await;
+        let admitted = wait_until(ADMIT_WAIT, || op_call(&home, 1, SCHEDULE).is_some()).await;
+        (ready, admitted)
+    })
+    .await;
+    assert!(ready, "the Rust-mode control's order ran");
+    assert_eq!(
+        probe.builds(),
+        1,
+        "the Rust-mode control builds its lease's registry"
+    );
+    assert!(admitted, "the Rust-mode control sends periodic.schedule");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_arm_creates_an_exchange_driver_and_attaches_it() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let (clients, client_collector) = Clients::collect(&supervisor);
+    let home = tempdir.path().to_path_buf();
+    let expected: BTreeSet<String> = op_groups(&probe.groups).into_iter().collect();
+    let (ready, admitted) = supervise(&mut supervisor, async {
+        let ready = ready_ran(&home, 1).await;
+        let admitted = wait_until(ADMIT_WAIT, || started_groups(&home, 1) == expected).await;
+        (ready, admitted)
+    })
+    .await;
+    let generation = supervisor.issued_generations();
+    client_collector.abort();
+    assert!(ready, "spawn 1's order ran");
+    assert_eq!(generation, 1, "one worker was spawned");
+    assert!(
+        clients.published().contains(&generation),
+        "the Ready arm published the generation's client: {:?}",
+        clients.list()
+    );
+    let schedule = op_call(&home, 1, SCHEDULE).expect("admission sent periodic.schedule");
+    assert_eq!(schedule["params"]["generation"], json!(generation));
+    assert_eq!(
+        schedule["params"]["bound_natives"],
+        json!([NATIVE_STEP]),
+        "the schedule names the lease's bound native step"
+    );
+    assert!(
+        admitted,
+        "every built op group was started: {:?}",
+        started_groups(&home, 1)
+    );
+    for call in spawn_ops(&home, 1)
+        .into_iter()
+        .filter(|record| record["name"] == json!(START))
+    {
+        let attempt = call["params"]["attempt"].as_str().unwrap_or_default();
+        let group = call["params"]["group"].as_str().unwrap_or_default();
+        assert_eq!(
+            attempt,
+            format!("{generation}:{group}:1"),
+            "the first attempt id"
+        );
+    }
+    assert!(probe.runs() >= 1, "the lease's native group ran");
+}
+
+/// What a supervisor whose spawn 1 ended on an incomplete barrier showed.
+struct IncompleteRun {
+    /// Whether spawn 1 called its readiness op, and spawn 2 after it.
+    first: bool,
+    second: bool,
+    /// Spawn 1's `periodic.*` calls.
+    first_periodic: Vec<Value>,
+    /// Every reading of the current-client watch.
+    clients: Clients,
+    /// The native group's runs when spawn 2 booted.
+    native_runs_before_spawn_two: usize,
+    /// Whether spawn 2 started every built op group, and the groups it started.
+    admitted: bool,
+    second_started: BTreeSet<String>,
+}
+
+/// Every check of an [`IncompleteRun`]: the incomplete barrier attached nothing and sent no
+/// periodic frame while the native group ran, and the replacement admitted every built group.
+macro_rules! assert_incomplete_barrier_attached_nothing {
+    ($run:expr, $cause:expr) => {{
+        let run: &IncompleteRun = &$run;
+        let cause: &str = $cause;
+        assert!(
+            run.first,
+            "{cause}: spawn 1's order ran to its readiness op"
+        );
+        assert!(
+            run.second,
+            "{cause}: the incomplete barrier replaced the worker"
+        );
+        assert!(
+            run.first_periodic.is_empty(),
+            "{cause}: no periodic frame reached the generation with the incomplete barrier: {:?}",
+            run.first_periodic
+        );
+        assert!(
+            !run.clients.published().contains(&1),
+            "{cause}: no exchange driver was attached for generation 1: {:?}",
+            run.clients.list()
+        );
+        assert!(
+            run.native_runs_before_spawn_two >= 1,
+            "{cause}: the native group ran while the generation with the incomplete barrier lived"
+        );
+        assert!(
+            run.clients.published().contains(&2),
+            "{cause}: the replacement's client was published: {:?}",
+            run.clients.list()
+        );
+        assert!(
+            run.admitted,
+            "{cause}: the replacement admitted every built op group: {:?}",
+            run.second_started
+        );
+    }};
+}
+
+/// Runs a supervisor whose spawn 1 takes `spawn_one` and whose spawn 2 is clean.
+async fn run_incomplete_barrier(spawn_one: Value) -> IncompleteRun {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({
+        "periodic_groups": [FREE_A, FREE_B],
+        "by_spawn": { "1": spawn_one },
+    });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let (clients, client_collector) = Clients::collect(&supervisor);
+    let home = tempdir.path().to_path_buf();
+    let expected: BTreeSet<String> = op_groups(&probe.groups).into_iter().collect();
+    let native_runs_before_spawn_two = Arc::new(AtomicUsize::new(usize::MAX));
+    let (first, second, admitted) = supervise(&mut supervisor, async {
+        let first = ready_ran(&home, 1).await;
+        let replaced = wait_until(SPAWN_WAIT, || booted_after(&home, 1)).await;
+        native_runs_before_spawn_two.store(probe.runs(), Ordering::SeqCst);
+        let second = replaced && ready_ran(&home, 2).await;
+        let admitted = wait_until(ADMIT_WAIT, || started_groups(&home, 2) == expected).await;
+        (first, second, admitted)
+    })
+    .await;
+    client_collector.abort();
+    IncompleteRun {
+        first,
+        second,
+        first_periodic: periodic_calls(&home, 1),
+        clients,
+        native_runs_before_spawn_two: native_runs_before_spawn_two.load(Ordering::SeqCst),
+        admitted,
+        second_started: started_groups(&home, 2),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_that_raised_attaches_nothing_while_the_native_group_runs() {
+    let run = run_incomplete_barrier(json!({ DRAIN: { "op_failed": "probe drain raised" } })).await;
+    assert_incomplete_barrier_attached_nothing!(run, "a raised drain");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lookup_failure_attaches_nothing_while_the_native_group_runs() {
+    let run = run_incomplete_barrier(json!({ CLASSIFY: { "reply": {
+        "settled": false,
+        "session_recovery_safe": false,
+        "excluded_session_ids": [],
+        "queued_run_ids": [],
+        "queued_session_ids": [],
+    } } }))
+    .await;
+    assert_incomplete_barrier_attached_nothing!(run, "a lookup failure");
+}
+
+/// What one spawn whose prerequisite slot `failing` failed showed.
+struct WithheldRun {
+    failing: RecoverySlot,
+    /// Whether the spawn called its readiness op, and the failed steps it sent it.
+    ready: bool,
+    failed_steps: Option<Value>,
+    /// Every op group of the table, and the ones `failing` gates.
+    all: Vec<String>,
+    withheld_groups: BTreeSet<String>,
+    /// The lease's group statuses after admission.
+    statuses: Option<Statuses>,
+    /// Whether every other op group was started, and the groups that were.
+    admitted: bool,
+    started: BTreeSet<String>,
+}
+
+/// Every check of a [`WithheldRun`]: exactly the groups the failed slot gates, every one of
+/// them, are withheld and never started, and every other op group runs.
+macro_rules! assert_withheld_exactly_its_groups {
+    ($run:expr) => {{
+        let run: &WithheldRun = &$run;
+        let failing = run.failing;
+        assert!(run.ready, "{failing:?}: spawn 1's order ran");
+        assert_eq!(
+            run.failed_steps,
+            Some(json!([failing.name()])),
+            "{failing:?}: the order failed exactly that slot"
+        );
+        assert_eq!(
+            run.withheld_groups.len(),
+            2,
+            "{failing:?}: the slot gates two groups"
+        );
+        assert!(
+            run.started.is_disjoint(&run.withheld_groups),
+            "{failing:?}: no withheld group was started: {:?}",
+            run.started
+        );
+        assert!(
+            run.statuses.is_some(),
+            "{failing:?}: the lease built its registry and the generation was admitted"
+        );
+        let statuses = run.statuses.clone().unwrap_or_default();
+        for group in &run.all {
+            let status = statuses.group(group).expect("the table has the group");
+            let expected = run
+                .withheld_groups
+                .contains(group)
+                .then(|| format!("withheld:{failing:?}"));
+            assert_eq!(
+                status.withheld, expected,
+                "{failing:?}: {group}'s withheld status"
+            );
+        }
+        assert!(
+            run.admitted,
+            "{failing:?}: every other op group ran: {:?}",
+            run.started
+        );
+    }};
+}
+
+/// Runs one spawn whose prerequisite slot `failing` fails and the other three succeed.
+async fn run_with_failed_slot(failing: RecoverySlot) -> WithheldRun {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(gated_groups());
+    let all = op_groups(&probe.groups);
+    let script = json!({ "periodic_groups": all });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        prerequisite_probes(failing),
+    );
+    let home = tempdir.path().to_path_buf();
+    let withheld_groups = gated(failing);
+    let expected: BTreeSet<String> = all
+        .iter()
+        .filter(|group| !withheld_groups.contains(*group))
+        .cloned()
+        .collect();
+    let (ready, admitted) = supervise(&mut supervisor, async {
+        let ready = ready_ran(&home, 1).await;
+        let admitted = wait_until(ADMIT_WAIT, || started_groups(&home, 1) == expected).await;
+        (ready, admitted)
+    })
+    .await;
+    WithheldRun {
+        failing,
+        ready,
+        failed_steps: op_call(&home, 1, READY).map(|call| call["params"]["failed_steps"].clone()),
+        all,
+        withheld_groups,
+        statuses: probe.statuses(),
+        admitted,
+        started: started_groups(&home, 1),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_cron_scheduler_slot_withholds_exactly_its_groups() {
+    assert_withheld_exactly_its_groups!(run_with_failed_slot(RecoverySlot::CronScheduler).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_agent_lifecycle_monitor_slot_withholds_exactly_its_groups() {
+    assert_withheld_exactly_its_groups!(
+        run_with_failed_slot(RecoverySlot::AgentLifecycleMonitor).await
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_system_automation_start_slot_withholds_exactly_its_groups() {
+    assert_withheld_exactly_its_groups!(
+        run_with_failed_slot(RecoverySlot::SystemAutomationStart).await
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_core_services_slot_withholds_exactly_its_groups() {
+    assert_withheld_exactly_its_groups!(run_with_failed_slot(RecoverySlot::CoreServices).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retire_arm_marks_recovery_pending_before_backoff_and_respawns() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let (published, status_collector) = Published::collect(&supervisor);
+    let (clients, client_collector) = Clients::collect(&supervisor);
+    let home = tempdir.path().to_path_buf();
+    let expected: BTreeSet<String> = op_groups(&probe.groups).into_iter().collect();
+    let probe_clients = clients.clone();
+    let current = supervisor.exchange_watch();
+    let outcome = supervise(&mut supervisor, async move {
+        let first = ready_ran(&home, 1).await;
+        let attached = wait_until(ADMIT_WAIT, || probe_clients.published().contains(&1)).await;
+        let first_client = current.borrow().clone();
+        let answer = match first_client.map(|client| client.try_request(ambiguous_lend())) {
+            Some(Ok(reply)) => reply.await.err(),
+            Some(Err(error)) => Some(error),
+            None => None,
+        };
+        // Without a retire there is no replacement to wait for.
+        let second = answer.is_some() && ready_ran(&home, 2).await;
+        let admitted = second
+            && wait_until(ADMIT_WAIT, || {
+                probe_clients.published().contains(&2) && started_groups(&home, 2) == expected
+            })
+            .await;
+        (first, attached, answer, second, admitted, home)
+    })
+    .await;
+    status_collector.abort();
+    client_collector.abort();
+    let (first, attached, answer, second, admitted, home) = outcome;
+    assert!(first, "spawn 1's order ran");
+    assert!(
+        attached,
+        "generation 1's client was published: {:?}",
+        clients.list()
+    );
+    assert_eq!(
+        answer,
+        Some(ExchangeError::Unknown),
+        "the ambiguous lend is Unknown, which retires the generation"
+    );
+    assert!(second, "the Retire arm respawned the worker");
+    let backoffs = published.backoffs_between_starts();
+    assert!(
+        !backoffs.is_empty(),
+        "a crash backoff came between the two spawns: {:?}",
+        published.list()
+    );
+    assert!(
+        backoffs.iter().all(|pending| *pending),
+        "the row was pending before the backoff was published: {backoffs:?}"
+    );
+    let transitions = clients.transitions();
+    let first_some = transitions.iter().position(|seen| *seen == Some(1));
+    let second_some = transitions.iter().position(|seen| *seen == Some(2));
+    assert!(
+        matches!((first_some, second_some), (Some(one), Some(two))
+            if one < two && transitions[one + 1..two].contains(&None)),
+        "the watch read generation 1, then None, then generation 2: {transitions:?}"
+    );
+    assert!(
+        admitted,
+        "the replacement generation admitted every built op group: {:?}",
+        started_groups(&home, 2)
+    );
+}
+
+/// What the supervisor showed a quiet window after a Retire naming a replaced generation.
+struct StaleRetire {
+    /// The worker starts it had reported, and whether any later spawn booted.
+    starts: usize,
+    booted: bool,
+    /// The current worker's pid from its own boot record, and the latest pid the supervisor
+    /// reported starting.
+    serving_pid: Option<u32>,
+    current_pid: Option<u32>,
+    /// Whether the current worker's process still runs.
+    serving_alive: bool,
+    /// The generation of the client the watch reads.
+    current_client: Option<u64>,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retire_arm_ignores_a_stale_generation_and_the_current_worker_keeps_serving() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let (published, status_collector) = Published::collect(&supervisor);
+    let (clients, client_collector) = Clients::collect(&supervisor);
+    let retire = supervisor.retire_sender();
+    let current = supervisor.exchange_watch();
+    let home = tempdir.path().to_path_buf();
+    let probe_clients = clients.clone();
+    let (attached, replaced, stale, control) = supervise(&mut supervisor, async move {
+        let attached = ready_ran(&home, 1).await
+            && wait_until(ADMIT_WAIT, || probe_clients.published().contains(&1)).await;
+        // Generation 1 is replaced through its own exchange, so it becomes the stale one.
+        let first_client = current.borrow().clone();
+        if let Some(client) = first_client
+            && let Ok(reply) = client.try_request(ambiguous_lend())
+        {
+            let _ = reply.await;
+        }
+        // Without generation 1's client there is no replacement to wait for.
+        let replaced = attached
+            && ready_ran(&home, 2).await
+            && wait_until(ADMIT_WAIT, || probe_clients.published().contains(&2)).await;
+        let serving_pid = boot_pid(&home, 2);
+        let _ = retire.send(Retire { generation: 1 });
+        let booted = wait_until(QUIET, || booted_after(&home, 2)).await;
+        let stale = StaleRetire {
+            starts: published.starts(),
+            booted,
+            serving_pid,
+            current_pid: published.current_pid(),
+            serving_alive: serving_pid.is_some_and(alive),
+            current_client: current.borrow().as_ref().map(|client| client.generation()),
+        };
+        // The control: a Retire that names the current generation replaces it.
+        let _ = retire.send(Retire { generation: 2 });
+        let control = replaced && ready_ran(&home, 3).await;
+        (attached, replaced, stale, control)
+    })
+    .await;
+    status_collector.abort();
+    client_collector.abort();
+    assert!(
+        attached,
+        "generation 1's client was published: {:?}",
+        clients.list()
+    );
+    assert!(replaced, "generation 2 replaced generation 1");
+    assert_eq!(stale.starts, 2, "the stale Retire spawned nothing");
+    assert!(
+        !stale.booted,
+        "no third worker booted after the stale Retire"
+    );
+    assert!(
+        stale.serving_pid.is_some(),
+        "generation 2's worker recorded its pid"
+    );
+    assert_eq!(
+        stale.current_pid, stale.serving_pid,
+        "the current worker's pid is unchanged after the stale Retire"
+    );
+    assert!(
+        stale.serving_alive,
+        "generation 2's worker process still runs after the stale Retire"
+    );
+    assert_eq!(
+        stale.current_client,
+        Some(2),
+        "generation 2's client stays current after the stale Retire"
+    );
+    assert!(
+        control,
+        "a Retire naming the current generation replaces it"
+    );
+}
+
+/// What the supervisor showed a quiet window after a second Retire for a generation that the
+/// first Retire already replaced.
+struct DuplicateRetire {
+    /// The statuses and watch readings published before and after the second Retire.
+    statuses_before: Vec<(BackendStatus, bool)>,
+    statuses_after: Vec<(BackendStatus, bool)>,
+    clients_before: Vec<Option<u64>>,
+    clients_after: Vec<Option<u64>>,
+    /// Whether any spawn after the replacement booted.
+    booted: bool,
+    /// The replacement's pid from its boot record, and whether its process still runs.
+    serving_pid: Option<u32>,
+    serving_alive: bool,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_retire_for_a_replaced_generation_through_the_public_sender_is_ignored() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let (published, status_collector) = Published::collect(&supervisor);
+    let (clients, client_collector) = Clients::collect(&supervisor);
+    let retire = supervisor.retire_sender();
+    let home = tempdir.path().to_path_buf();
+    let probe_clients = clients.clone();
+    let (attached, replaced, duplicate) = supervise(&mut supervisor, async move {
+        let attached = ready_ran(&home, 1).await
+            && wait_until(ADMIT_WAIT, || probe_clients.published().contains(&1)).await;
+        // The first Retire, from a holder other than the exchange, replaces generation 1.
+        let _ = retire.send(Retire { generation: 1 });
+        let replaced = attached
+            && ready_ran(&home, 2).await
+            && wait_until(ADMIT_WAIT, || probe_clients.published().contains(&2)).await;
+        let statuses_before = published.list();
+        let clients_before = probe_clients.list();
+        let serving_pid = boot_pid(&home, 2);
+        // The second Retire for the same generation arrives after the respawn.
+        let _ = retire.send(Retire { generation: 1 });
+        let booted = wait_until(QUIET, || booted_after(&home, 2)).await;
+        let duplicate = DuplicateRetire {
+            statuses_before,
+            statuses_after: published.list(),
+            clients_before,
+            clients_after: probe_clients.list(),
+            booted,
+            serving_pid,
+            serving_alive: serving_pid.is_some_and(alive),
+        };
+        (attached, replaced, duplicate)
+    })
+    .await;
+    status_collector.abort();
+    client_collector.abort();
+    assert!(
+        attached,
+        "generation 1's client was published: {:?}",
+        clients.list()
+    );
+    assert!(
+        replaced,
+        "the first Retire through the public sender replaced generation 1: {:?}",
+        clients.list()
+    );
+    assert!(
+        !duplicate.booted,
+        "the second Retire spawned no third worker"
+    );
+    assert_eq!(
+        duplicate.statuses_after, duplicate.statuses_before,
+        "the second Retire published no status"
+    );
+    assert_eq!(
+        duplicate.clients_after, duplicate.clients_before,
+        "the second Retire left the current client alone"
+    );
+    assert_eq!(
+        duplicate.clients_after.last(),
+        Some(&Some(2)),
+        "the replacement's client stays current"
+    );
+    assert!(
+        duplicate.serving_pid.is_some() && duplicate.serving_alive,
+        "the replacement's worker still runs: {:?}",
+        duplicate.serving_pid
+    );
+}
+
+// The recovery order's no-work slots.
+
+/// A startup row that keeps nothing.
+struct QuietRow;
+
+impl RecoveryRow for QuietRow {
+    fn pending(&self) {}
+    fn ready(&self) {}
+    fn record(&self, _name: &'static str, _outcome: StepOutcome) {}
+}
+
+/// The default reply of each worker op of the order.
+fn default_reply(op: &str) -> Value {
+    match op {
+        DRAIN => json!({
+            "_type": "HookInboxBarrierResult",
+            "replayed": 0,
+            "timed_out": false,
+            "unresolved_run_ids": [],
+            "unresolved_session_ids": [],
+            "residue_hook_count": 0,
+            "live_hook_count": 0,
+            "receipt_count": 0,
+        }),
+        CLASSIFY => json!({
+            "settled": true,
+            "session_recovery_safe": true,
+            "excluded_session_ids": [],
+            "queued_run_ids": [],
+            "queued_session_ids": [],
+        }),
+        READY => json!(true),
+        // The two ops whose replies carry step records for the startup row: none here.
+        MONITOR | PIPELINE => json!({ "completed": [], "errors": [] }),
+        _ => Value::Null,
+    }
+}
+
+/// One clean reply for each worker op the compiled order runs in `mode`, in order, numbered
+/// as the session numbers its invokes.
+fn clean_order_channel(generation: u64, mode: RunMode) -> ScriptedChannel {
+    let node = mode == RunMode::Node;
+    let ops: Vec<&str> = RECOVERY_ORDER
+        .iter()
+        .filter(|entry| !entry.slot.pre_spawn())
+        .filter(|entry| !((entry.hub_only && node) || (entry.node_only && !node)))
+        .filter_map(|entry| entry.python_op)
+        .collect();
+    ScriptedChannel::replying(ops.into_iter().enumerate().map(|(index, op)| {
+        Ok(json!({
+            "protocol_version": WORKER_PROTOCOL_VERSION,
+            "generation": generation,
+            "operation_id": format!("{generation}:{}", index + 1),
+            "result": default_reply(op),
+        })
+        .to_string()
+        .into_bytes())
+    }))
+}
+
+/// Runs one clean order of the compiled table in `mode` and returns its succeeded and failed
+/// slots, with whether the order completed.
+async fn clean_order(mode: RunMode) -> (Vec<RecoverySlot>, Vec<RecoverySlot>, bool) {
+    const GENERATION: u64 = 3;
+    let progress = RecoveryProgress::new();
+    let driver = RecoveryDriver::new(
+        RECOVERY_ORDER,
+        Vec::new(),
+        Vec::new(),
+        FamilyContext::unconfigured(),
+        progress.clone(),
+        mode,
+        BIND_MS,
+    );
+    let mut channel = clean_order_channel(GENERATION, mode);
+    let mut session = WorkerSession::new(GENERATION).expect("a nonzero generation");
+    let round = Round {
+        n: 1,
+        kind: SpawnKind::FirstStart,
+        horizon: HorizonRule::Bind(BIND_MS),
+    };
+    let report = driver
+        .run_order(&mut channel, &mut session, round, BIND_MS, &QuietRow)
+        .await
+        .expect("a clean order ends Ok");
+    let reached = progress.current();
+    assert_eq!(report.failed, reached.failed);
+    (reached.succeeded, reached.failed, reached.complete)
+}
+
+#[tokio::test]
+async fn the_core_services_and_system_automation_slots_succeed_on_a_hub() {
+    let (succeeded, failed, complete) = clean_order(RunMode::Hub).await;
+    assert!(complete, "the order completed");
+    assert!(failed.is_empty(), "nothing failed: {failed:?}");
+    assert!(
+        succeeded.contains(&RecoverySlot::RecoveryReady),
+        "the readiness op ran: {succeeded:?}"
+    );
+    for slot in [
+        RecoverySlot::CoreServices,
+        RecoverySlot::SystemAutomationStart,
+    ] {
+        assert!(
+            succeeded.contains(&slot),
+            "the no-work slot {slot:?} succeeds on a hub: {succeeded:?}"
+        );
+    }
+    assert!(
+        !succeeded.contains(&RecoverySlot::NodeMachineLocalLifecycle),
+        "the node-only slot is skipped on a hub"
+    );
+}
+
+#[tokio::test]
+async fn the_node_machine_local_lifecycle_slot_succeeds_on_a_node() {
+    let (succeeded, failed, complete) = clean_order(RunMode::Node).await;
+    assert!(complete, "the order completed");
+    assert!(failed.is_empty(), "nothing failed: {failed:?}");
+    assert!(
+        succeeded.contains(&RecoverySlot::RecoveryReady),
+        "the readiness op ran: {succeeded:?}"
+    );
+    assert!(
+        succeeded.contains(&RecoverySlot::NodeMachineLocalLifecycle),
+        "the no-work slot succeeds on a node: {succeeded:?}"
+    );
+    for slot in [
+        RecoverySlot::CoreServices,
+        RecoverySlot::SystemAutomationStart,
+    ] {
+        assert!(
+            !succeeded.contains(&slot),
+            "the hub-only slot {slot:?} is skipped on a node"
+        );
+    }
+}

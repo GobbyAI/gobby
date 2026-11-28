@@ -7,6 +7,7 @@
 //! native fatal error ends the order at once; an incomplete barrier ends the attempt only
 //! after every slot was processed.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,15 +26,16 @@ use serde_json::{Value, json};
 
 use super::SlotSpec;
 use super::carry::{
-    CallClass, classification_params, classify, decode_drain, decode_outcome, decode_ready,
-    hold_params, queued_hold_params, session_params,
+    CallClass, StepRecords, agent_run_params, barrier_complete_params, classification_params,
+    classify, decode_drain, decode_outcome, decode_ready, decode_records, hold_params,
+    queued_hold_params, session_params,
 };
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
 };
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
-use crate::startup::progress::StartupProgress;
+use crate::startup::progress::{PUBLIC_STEP_NAMES, StartupProgress, UNNAMED_STEP};
 
 /// The degraded-set name an incomplete barrier marks, until a complete barrier clears it.
 const BARRIER_DEGRADED: &str = "hook_replay_barrier";
@@ -108,8 +110,7 @@ pub trait RecoveryRow: Sync {
     fn record(&self, name: &'static str, outcome: StepOutcome);
 }
 
-/// The process's startup row. A recovery record is a process record here, not yet its final
-/// spawn-scoped shape.
+/// The process's startup row. A recovery record is a spawn record, which each spawn clears.
 impl RecoveryRow for StartupProgress {
     fn pending(&self) {
         self.mark_recovery_pending();
@@ -120,7 +121,7 @@ impl RecoveryRow for StartupProgress {
     }
 
     fn record(&self, name: &'static str, outcome: StepOutcome) {
-        gobby_core::startup_step::record(self, "recovery", name, outcome);
+        self.record_recovery_step(name, outcome);
     }
 }
 
@@ -183,10 +184,11 @@ impl OrderState {
         self.carry.as_ref().is_some_and(|carry| carry.complete)
     }
 
-    /// The params of a slot past the barrier. The session, handoff and wake steps take the
-    /// carried outcome, the one completeness value and the restart horizon; any other slot
-    /// takes none. The classification slot always sets the carry before these slots, so the
-    /// fail-closed outcome only stands in for a carry that is not there.
+    /// The params of a slot past the barrier. Each barrier consumer takes the carried
+    /// outcome's lists, the one completeness value and, for the session step, the restart
+    /// horizon; any other slot takes none. The classification slot always sets the carry
+    /// before these slots, so the fail-closed outcome only stands in for a carry that is not
+    /// there.
     fn carried_params(&self, slot: RecoverySlot) -> Value {
         let complete = self.carry.as_ref().map(|carry| carry.complete);
         let fail_closed;
@@ -201,8 +203,16 @@ impl OrderState {
             RecoverySlot::RestartSessionReconciliation => {
                 session_params(outcome, complete, self.horizon)
             }
-            RecoverySlot::DeadHandoffResume => hold_params(complete, &outcome.queued_session_ids),
-            RecoverySlot::WakeReplayOpen => queued_hold_params(&outcome.queued_session_ids),
+            RecoverySlot::DeadHandoffResume | RecoverySlot::PipelineRecovery => {
+                hold_params(complete, &outcome.queued_session_ids)
+            }
+            RecoverySlot::WakeReplayOpen | RecoverySlot::CompletionSubscriberRecovery => {
+                queued_hold_params(&outcome.queued_session_ids)
+            }
+            RecoverySlot::AgentRunReconciliation => {
+                agent_run_params(complete, &outcome.queued_run_ids)
+            }
+            RecoverySlot::AgentLifecycleMonitor => barrier_complete_params(complete),
             _ => json!({}),
         }
     }
@@ -237,6 +247,55 @@ fn delivers_wakes(slot: RecoverySlot) -> bool {
         slot,
         RecoverySlot::WakeReplayOpen | RecoverySlot::CompletionSubscriberRecovery
     )
+}
+
+/// The two slots whose replies carry the worker tracker's records for the startup row.
+fn reports_records(slot: RecoverySlot) -> bool {
+    matches!(
+        slot,
+        RecoverySlot::AgentLifecycleMonitor | RecoverySlot::PipelineRecovery
+    )
+}
+
+/// The slots whose start work no longer runs at recovery time: the periodic driver runs their
+/// recurring work after admission. With no native step registered, each succeeds with no call,
+/// so the groups it gates are admitted.
+pub(crate) fn has_no_work(slot: RecoverySlot) -> bool {
+    matches!(
+        slot,
+        RecoverySlot::CoreServices
+            | RecoverySlot::SystemAutomationStart
+            | RecoverySlot::NodeMachineLocalLifecycle
+    )
+}
+
+/// The row name of a reported record: the public name it is, or whose per-project form
+/// `<name> (<project>)` it is. Any other name is unnamed.
+fn row_name(name: &str) -> &'static str {
+    let base = name
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" ("))
+        .map_or(name, |(base, _)| base);
+    PUBLIC_STEP_NAMES
+        .iter()
+        .find(|public| **public == name || **public == base)
+        .copied()
+        .unwrap_or(UNNAMED_STEP)
+}
+
+/// Records a reply's completed names, then its failed ones, each failure after a warn line
+/// with the Python text, which the row never carries.
+fn record_on_row(row: &dyn RecoveryRow, records: &StepRecords) {
+    for name in &records.completed {
+        row.record(row_name(name), StepOutcome::Completed);
+    }
+    for (name, text) in &records.errors {
+        tracing::warn!(
+            target: "gobby.lifecycle",
+            "recovery record {name} failed: {text}"
+        );
+        row.record(row_name(name), StepOutcome::Failed);
+    }
 }
 
 /// The step an op's crash names: the op without its prefix.
@@ -325,6 +384,16 @@ impl RecoveryDriver {
     /// The stored round.
     pub fn round(&self) -> Round {
         *self.round.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The slots the stored round's spawn has succeeded so far; empty when the published
+    /// progress belongs to another spawn.
+    pub fn succeeded(&self) -> BTreeSet<RecoverySlot> {
+        let reached = self.progress.current();
+        if reached.spawn != self.round().n {
+            return BTreeSet::new();
+        }
+        reached.succeeded.into_iter().collect()
     }
 
     /// Counts a spawned child; the stored round is not touched.
@@ -461,7 +530,14 @@ impl RecoveryDriver {
                         .run_slot(entry, channel, session, order.input(), params)
                         .await?;
                     match ran {
-                        Ran::Native(StepOutput::Done) | Ran::Python(_) => {
+                        Ran::Native(StepOutput::Done) => self.progress.succeed(order.n, slot),
+                        Ran::Python(value) => {
+                            if reports_records(slot) {
+                                let op = entry.python_op.unwrap_or(slot.name());
+                                let records = decode_records(&value)
+                                    .map_err(|violation| undecodable(op, violation))?;
+                                record_on_row(row, &records);
+                            }
                             self.progress.succeed(order.n, slot);
                         }
                         Ran::Native(_) => self.fail(&mut order, slot, WRONG_OUTPUT),
@@ -673,7 +749,11 @@ impl RecoveryDriver {
             };
         }
         let Some(op) = entry.python_op else {
-            return Ok(Ran::Skipped);
+            return Ok(if has_no_work(slot) {
+                Ran::Native(StepOutput::Done)
+            } else {
+                Ran::Skipped
+            });
         };
         match perform_recovery_invoke(channel, session, op, params).await {
             Ok(value) => Ok(Ran::Python(value)),
