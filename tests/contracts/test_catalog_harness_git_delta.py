@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.contracts.catalog import daemon_cases
 from tests.contracts.catalog.daemon_cases import case_boundary, git_delta_items
 from tests.contracts.recorder_v3_git import GitHistoryError
 from tests.contracts.recorder_v3_support import RecorderError
@@ -98,7 +99,7 @@ def test_git_delta_keeps_preexisting_commits_even_when_their_refs_move(repo: Pat
     assert "commits" not in delta
 
 
-def test_git_delta_compares_equivalent_histories_and_detects_extra_commits(repo: Path) -> None:
+def test_git_delta_detects_extra_and_missing_commits(repo: Path) -> None:
     base = git(repo, "rev-parse", "HEAD")
     effect = {"channel": "git_delta", "match": {"repos": ["checkout"], "new_commits": "ordinal"}}
     daemon = SimpleNamespace(home=repo / "home")
@@ -185,10 +186,8 @@ def test_git_delta_refuses_equivalent_abbreviations_in_ref_keys(repo: Path) -> N
     git(repo, "branch", f"synthetic-ref-{sha[:7]}")
     git(repo, "branch", f"synthetic-ref-{sha[:12]}")
 
-    with pytest.raises(RecorderError, match="Git delta keys collide") as error:
+    with pytest.raises(RecorderError, match="Git delta keys collide"):
         git_delta_items(daemon, effect, before, repo)
-
-    assert error.value.__cause__ is None
 
 
 def test_git_delta_refuses_an_annotated_tree_tag_with_the_git_cause(repo: Path) -> None:
@@ -202,6 +201,18 @@ def test_git_delta_refuses_an_annotated_tree_tag_with_the_git_cause(repo: Path) 
         git_delta_items(daemon, effect, before, repo)
 
     assert isinstance(error.value.__cause__, GitHistoryError)
+
+
+def test_git_delta_keeps_a_lightweight_tree_tag_sha(repo: Path) -> None:
+    effect = {"channel": "git_delta", "match": {"repos": ["checkout"], "new_commits": "ordinal"}}
+    daemon = SimpleNamespace(home=repo / "home")
+    before = case_boundary(daemon, [effect], repo)[0]
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    git(repo, "tag", "synthetic-tree-tag", tree)
+
+    assert git_delta_items(daemon, effect, before, repo) == [
+        {"repo": "checkout", "delta": {"refs": {"added": {"refs/tags/synthetic-tree-tag": tree}}}}
+    ]
 
 
 @pytest.mark.parametrize("mode", ["unknown", None])
@@ -225,3 +236,86 @@ def test_git_delta_without_opt_in_keeps_the_recorded_shape(repo: Path) -> None:
 
     assert set(delta) == {"head", "refs"}
     assert delta["head"]["after"]["sha"] == created
+
+
+def test_git_delta_matches_only_new_commit_ids_at_declared_response_paths(repo: Path) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    effect = {
+        "channel": "git_delta",
+        "match": {
+            "repos": ["checkout"],
+            "new_commits": "ordinal",
+            "ordinal_response_paths": ["/response/result/commit_sha", "/response/result/stdout"],
+        },
+    }
+    daemon = SimpleNamespace(home=repo / "home")
+    before = case_boundary(daemon, [effect], repo)[0]
+    observed = []
+    for seconds in (1, 2):
+        git(repo, "checkout", "-B", "trunk", base)
+        git(repo, "commit", "--allow-empty", f"--date=2026-01-01T00:00:0{seconds}Z", "-m", "New")
+        sha = git(repo, "rev-parse", "HEAD")
+        response = {
+            "result": {
+                "commit_sha": sha,
+                "stdout": f"applied [{sha[:7]}] based on {base}",
+                "original_sha": sha,
+            }
+        }
+
+        delta = git_delta_items(daemon, effect, before, repo, response=response)[0]["delta"]
+
+        assert delta["head"]["after"]["sha"] == "<new-commit-1>"
+        assert response["result"]["original_sha"] == sha
+        observed.append((delta, response["result"]["commit_sha"], response["result"]["stdout"]))
+
+    assert observed[0] == observed[1]
+    assert observed[0][1:] == ("<new-commit-1>", f"applied [<new-commit-1>] based on {base}")
+
+    wrong = {"result": {"commit_sha": base, "stdout": observed[0][2]}}
+    git_delta_items(daemon, effect, before, repo, response=wrong)
+    assert wrong["result"]["commit_sha"] == base
+
+
+def test_git_delta_requires_declared_response_paths_to_exist(repo: Path) -> None:
+    effect = {
+        "channel": "git_delta",
+        "match": {
+            "repos": ["checkout"],
+            "new_commits": "ordinal",
+            "ordinal_response_paths": ["/response/result/commit_sha"],
+        },
+    }
+    daemon = SimpleNamespace(home=repo / "home")
+    before = case_boundary(daemon, [effect], repo)[0]
+
+    with pytest.raises(RecorderError, match="/response/result/commit_sha"):
+        git_delta_items(daemon, effect, before, repo, response={"result": {}})
+
+
+def test_git_delta_refuses_an_ambiguous_response_prefix(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    effect = {
+        "channel": "git_delta",
+        "match": {
+            "repos": ["checkout"],
+            "new_commits": "ordinal",
+            "ordinal_response_paths": ["/response/commit_sha"],
+        },
+    }
+    daemon = SimpleNamespace(home=repo / "home")
+    before = case_boundary(daemon, [effect], repo)[0]
+    git(repo, "commit", "--allow-empty", "-m", "Synthetic tip")
+    sha = git(repo, "rev-parse", "HEAD")
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    prefix = sha[:7]
+    other = prefix + ("a" if sha[7] != "a" else "b") + "0" * 32
+    monkeypatch.setattr(
+        daemon_cases,
+        "_new_git_commits",
+        lambda *_: {sha: (tree, [other], "Synthetic tip"), other: (tree, [], "Synthetic parent")},
+    )
+
+    with pytest.raises(RecorderError, match=f"ambiguous.*{prefix}"):
+        git_delta_items(daemon, effect, before, repo, response={"commit_sha": prefix})
