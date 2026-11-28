@@ -91,6 +91,10 @@ mod mcp_guards;
 #[path = "mcp_hosts.rs"]
 mod mcp_hosts;
 
+#[path = "mcp_intercept.rs"]
+#[cfg(unix)]
+mod mcp_intercept;
+
 #[path = "mcp_mount.rs"]
 #[cfg(unix)]
 mod mcp_mount;

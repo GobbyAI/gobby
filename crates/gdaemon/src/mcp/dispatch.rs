@@ -61,3 +61,30 @@ pub trait PreDispatch: Send + Sync {
         call: &'a CanonicalCall,
     ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>>;
 }
+
+/// The hook point after a native dispatch: called once per dispatched call with the call
+/// as dispatched and the tool's raw result, before that result is shaped for the client.
+pub trait PostDispatch: Send + Sync {
+    /// Observes one dispatched call and its result.
+    fn after<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        call: &'a CanonicalCall,
+        result: &'a Value,
+    ) -> BoxFut<'a, ()>;
+}
+
+/// The post-dispatch hook that does nothing, the one every native dispatch runs while no
+/// other is bound.
+pub struct NoPostDispatch;
+
+impl PostDispatch for NoPostDispatch {
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: &'a CanonicalCall,
+        _result: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+}

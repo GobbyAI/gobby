@@ -3,6 +3,7 @@
 
 pub mod dispatch;
 pub mod guards;
+pub mod intercept;
 pub mod routing;
 pub mod runtime;
 pub mod session;

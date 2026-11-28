@@ -1,0 +1,1674 @@
+//! Native `/mcp` interception through the real front door.
+//!
+//! Only a request meeting every interception condition is served natively: an API key or
+//! class A cookie, a POST in a handshake era, an Open session entry owned by the request's
+//! credential, a body passing every SDK check that ends in one `tools/call` of `call_tool`,
+//! a Native inner tool with a resolved caller session, and a passing liveness probe. A
+//! request failing any of them is relayed whole and Python answers it. A served call runs
+//! the policy pass once, dispatches only on its outcome, and answers in Python's `/mcp`
+//! shapes: the wrapper refusals, the wait cap, failure flattening and the stripped success
+//! field.
+//!
+//! Every door here starts its gateway state through the native runtime start: the context
+//! the runtime is started over holds the fake internal caller, the effect barrier and the
+//! fixture's native tools, and the host policy and the session table come only from it.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response};
+use bytes::Bytes;
+use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
+use gobby_core::api_key_format;
+use gobby_core::family::{
+    BackendStatus, ConfigEpoch, Extensions as ContextExtensions, FamilyContext,
+};
+use gobby_core::mcp::{
+    ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer,
+};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::cookie::{
+    BROWSER_COOKIE_PREFIX, SessionCookieVerifier, token_hash,
+};
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
+use gobby_daemon::front_door::cors::CorsPolicy;
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::dispatch::{
+    CallContext, CanonicalCall, PolicyError, PolicyOutcome, PostDispatch, PreDispatch,
+};
+use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::runtime::NativeRuntime;
+use gobby_daemon::mcp::session::{
+    DeleteAnswer, EffectBarrier, OwnerKey, SessionTable, Ticket, session_not_found,
+};
+use gobby_daemon::mcp::surface::GatewayMount;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde_json::{Map, Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+use crate::mcp_mount::{CLASS_A_USER, class_a_database};
+use crate::mcp_runtime::{ContextHandles, no_node_name};
+
+/// The MCP session every fixture entry is held under.
+const SESSION: &str = "fixture-session-1";
+
+/// The caller session reference every served call names, and what it resolves to.
+const CALLER_REF: &str = "#7";
+const CALLER_SESSION: &str = "4b000000-0000-4000-8000-0000000000aa";
+const CALLER_PROJECT: &str = "4b000000-0000-4000-8000-0000000000bb";
+
+const PROTOCOL: &str = "2025-06-18";
+const ORIGIN: &str = "http://localhost:5173";
+const HOST: &str = "127.0.0.1:60887";
+const PEER: &str = "127.0.0.1:4000";
+const BREAK_GLASS: &str = "fixture-break-glass-credential";
+
+/// The synthetic server every fixture tool is registered on.
+const SERVER: &str = "fixture-gw";
+
+/// The wait tools and the wrapper's timeouts, from the wrapper contract gmcp shares with
+/// Python.
+const WRAPPER_CONTRACT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../gmcp/contracts/mcp_wrapper.v1.json"
+));
+
+/// The first wait tool the wrapper contract names.
+fn wait_tool() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let contract: Value = serde_json::from_str(WRAPPER_CONTRACT).expect("the wrapper contract");
+        contract["wait_tool_names"][0]
+            .as_str()
+            .expect("a wait tool name")
+            .to_owned()
+    })
+}
+
+// The fixture's native tools.
+
+/// One native dispatch, as the tool saw it.
+#[derive(Clone, Debug, PartialEq)]
+struct Dispatched {
+    tool: String,
+    arguments: Value,
+    session: Option<String>,
+    project: Option<String>,
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+fn take<T>(shared: &Shared<Vec<T>>) -> Vec<T> {
+    std::mem::take(&mut *shared.lock().expect("a fixture log"))
+}
+
+/// The fixture family: tools with fixed answers, each recording what it was dispatched
+/// with.
+struct FixtureFamily {
+    dispatched: Shared<Vec<Dispatched>>,
+}
+
+/// The result `native_echo` answers.
+fn echo_result() -> Value {
+    json!({"success": true, "text": "caf\u{e9}", "seconds": 300.0, "n": 2})
+}
+
+impl FixtureFamily {
+    fn tool<F>(&self, name: &'static str, answer: F) -> ToolDefinition
+    where
+        F: Fn(&Value) -> Option<Result<Value, ToolError>> + Send + Sync + 'static,
+    {
+        let dispatched = Arc::clone(&self.dispatched);
+        let answer = Arc::new(answer);
+        ToolDefinition::new(
+            name,
+            "Fixture tool",
+            move |ctx: ToolContext, arguments: Value| {
+                dispatched.lock().expect("dispatches").push(Dispatched {
+                    tool: name.to_owned(),
+                    arguments: arguments.clone(),
+                    session: ctx.session_id.clone(),
+                    project: ctx.project_id.clone(),
+                });
+                let answer = Arc::clone(&answer);
+                async move {
+                    match answer(&arguments) {
+                        Some(result) => result,
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+        )
+    }
+}
+
+impl ToolFamily for FixtureFamily {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            SERVER,
+            "Fixture gateway server",
+            vec![
+                self.tool("native_echo", |_| Some(Ok(echo_result()))),
+                self.tool("native_refused", |_| {
+                    Some(Ok(json!({
+                        "success": false,
+                        "error": "bad input",
+                        "hint": "try again",
+                        "schema": {"type": "object", "description": "caf\u{e9}", "default": 300.0}
+                    })))
+                }),
+                self.tool("native_failing", |_| {
+                    Some(Err(ToolError::Failed {
+                        code: "FIXTURE_FAILED".into(),
+                        message: "fixture failure".into(),
+                    }))
+                }),
+                self.tool("rewrite_target", |_| {
+                    Some(Ok(json!({"success": true, "rewritten": true})))
+                }),
+                self.tool("proxy_tool", |_| Some(Ok(json!({"success": true})))),
+                self.tool("compare_tool", |_| Some(Ok(json!({"success": true})))),
+                // A wait tool that answers, or never answers when asked to stall.
+                self.tool(wait_tool(), |arguments| {
+                    (arguments.get("stall") != Some(&Value::Bool(true)))
+                        .then(|| Ok(json!({"success": true, "output": "done"})))
+                }),
+            ],
+        )
+    }
+}
+
+fn backend_of(tool: &str) -> Backend {
+    match tool {
+        "proxy_tool" => Backend::Proxy,
+        "compare_tool" => Backend::Compare,
+        _ => Backend::Native,
+    }
+}
+
+/// What the fixture policy decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decide {
+    Allow,
+    Deny,
+    RewriteToNative,
+    RewriteToProxy,
+    Refuse,
+    Fail,
+    Stall,
+}
+
+/// A policy that answers its scripted decision and records every pass.
+struct FixturePolicy {
+    decide: Mutex<Decide>,
+    passes: Shared<Vec<(CallContext, CanonicalCall)>>,
+}
+
+/// How long the gateway waits for the fixture policy.
+const POLICY_DEADLINE: Duration = Duration::from_millis(200);
+
+impl PreDispatch for FixturePolicy {
+    fn deadline(&self) -> Duration {
+        POLICY_DEADLINE
+    }
+
+    fn before<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        Box::pin(async move {
+            self.passes
+                .lock()
+                .expect("policy passes")
+                .push((ctx.clone(), call.clone()));
+            let decide = *self.decide.lock().expect("a decision");
+            let arguments = |value: Value| match value {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            };
+            match decide {
+                Decide::Allow => Ok(PolicyOutcome::Allow),
+                Decide::Deny => Ok(PolicyOutcome::Deny(json!({
+                    "success": false,
+                    "error": "denied by the fixture policy",
+                    "error_code": "TOOL_BLOCKED",
+                    "server_name": call.server,
+                    "tool_name": call.tool,
+                }))),
+                Decide::RewriteToNative => Ok(PolicyOutcome::Rewrite {
+                    server: SERVER.into(),
+                    tool: "rewrite_target".into(),
+                    arguments: arguments(json!({"b": 3, "c": 4})),
+                }),
+                Decide::RewriteToProxy => Ok(PolicyOutcome::Rewrite {
+                    server: SERVER.into(),
+                    tool: "proxy_tool".into(),
+                    arguments: Map::new(),
+                }),
+                Decide::Refuse => Err(PolicyError::Refused),
+                Decide::Fail => Err(PolicyError::Unavailable),
+                Decide::Stall => std::future::pending().await,
+            }
+        })
+    }
+}
+
+/// Resolves [`CALLER_REF`] and [`CALLER_SESSION`] to the fixture caller, in its own project
+/// or the one the call names; any other reference resolves to nothing.
+struct FixtureSessions;
+
+impl CallerSessions for FixtureSessions {
+    fn resolve<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        reference: &'a str,
+        project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>> {
+        Box::pin(async move {
+            let known = reference == CALLER_REF || reference == CALLER_SESSION;
+            (known && project.is_none_or(|project| project == CALLER_PROJECT)).then(|| {
+                CallContext {
+                    session_id: CALLER_SESSION.into(),
+                    project_id: Some(CALLER_PROJECT.into()),
+                }
+            })
+        })
+    }
+}
+
+/// A post-dispatch hook that records the tool of every call it sees.
+struct FixtureHook {
+    seen: Shared<Vec<String>>,
+}
+
+impl PostDispatch for FixtureHook {
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        call: &'a CanonicalCall,
+        _result: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.seen
+                .lock()
+                .expect("hook calls")
+                .push(call.tool.clone());
+        })
+    }
+}
+
+// The probe and the relay target.
+
+/// How the fake internal caller answers a probe's `ping`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ping {
+    Result,
+    NotFound,
+    Error,
+}
+
+/// An in-memory internal caller that answers every probe with its scripted [`Ping`] and
+/// counts the probes.
+struct FakeInternal {
+    ping: Mutex<Ping>,
+    probes: Mutex<usize>,
+}
+
+fn json_response(status: u16, body: &Value) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("a response")
+}
+
+impl InternalCall for FakeInternal {
+    fn forward<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        outbound: OutboundRequest,
+    ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>> {
+        Box::pin(async move {
+            *self.probes.lock().expect("probes") += 1;
+            let bytes = outbound
+                .body
+                .collect()
+                .await
+                .map(|body| body.to_bytes())
+                .unwrap_or_default();
+            let message: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            let ping = *self.ping.lock().expect("ping");
+            Ok(match ping {
+                Ping::Result => {
+                    json_response(200, &json!({"jsonrpc": "2.0", "id": id, "result": {}}))
+                }
+                Ping::NotFound => json_response(
+                    404,
+                    &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Session not found"}}),
+                ),
+                Ping::Error => json_response(
+                    200,
+                    &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}),
+                ),
+            })
+        })
+    }
+}
+
+/// Runs an armed action once, in the gap between probe and commit.
+#[derive(Default)]
+struct Gap {
+    action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Gap {
+    fn arm(&self, action: impl FnOnce() + Send + 'static) {
+        *self.action.lock().expect("gap") = Some(Box::new(action));
+    }
+}
+
+impl EffectBarrier for Gap {
+    fn between<'a>(&'a self, _ticket: &'a Ticket) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let action = self.action.lock().expect("gap").take();
+            if let Some(action) = action {
+                action();
+            }
+        })
+    }
+}
+
+/// The body the stub backend answers a relayed request with: Python's stand-in. A POST
+/// carrying a JSON-RPC id gets a result naming that id as an SSE event, any other POST and
+/// every GET or DELETE an empty body.
+fn stub_body(method: &Method, body: &[u8]) -> String {
+    if *method != Method::POST {
+        return String::new();
+    }
+    let message: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    match message.get("id") {
+        Some(id) if !id.is_null() => {
+            let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": "relayed"}], "isError": false}});
+            format!("event: message\r\ndata: {reply}\r\n\r\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// One request the stub backend received.
+#[derive(Clone, Debug, PartialEq)]
+struct Relayed {
+    method: Method,
+    target: String,
+}
+
+/// A backend standing in for Python: it answers by [`stub_body`], a DELETE with its
+/// scripted status, and records what it received.
+async fn stub_backend(delete: Shared<u16>) -> (SocketAddr, Shared<Vec<Relayed>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("stub backend");
+    let addr = listener.local_addr().expect("stub backend address");
+    let received: Shared<Vec<Relayed>> = Arc::default();
+    let log = Arc::clone(&received);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let delete = Arc::clone(&delete);
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let delete = Arc::clone(&delete);
+                    let log = Arc::clone(&log);
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let body = body
+                            .collect()
+                            .await
+                            .map(|body| body.to_bytes())
+                            .unwrap_or_default();
+                        log.lock().expect("relayed").push(Relayed {
+                            method: parts.method.clone(),
+                            target: parts.uri.to_string(),
+                        });
+                        let status = if parts.method == Method::DELETE {
+                            *delete.lock().expect("delete status")
+                        } else {
+                            200
+                        };
+                        let text = stub_body(&parts.method, &body);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(status)
+                                .header("content-type", "text/event-stream")
+                                .body(Full::new(Bytes::from(text)).boxed())
+                                .expect("a reply"),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, received)
+}
+
+// The doors.
+
+/// Accepts any well-formed key and names one fixed key of `user-1`.
+struct FixedKey(&'static str);
+
+impl KeyResolver for FixedKey {
+    fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
+        let key_id = self.0;
+        Box::pin(async move {
+            Ok(Some(KeyIdentity {
+                user_id: "user-1".into(),
+                machine_id: "machine-1".into(),
+                key_id: key_id.into(),
+            }))
+        })
+    }
+}
+
+fn api_key_owner(key_id: &str) -> OwnerKey {
+    OwnerKey::ApiKey {
+        user_id: "user-1".into(),
+        machine_id: "machine-1".into(),
+        key_id: key_id.into(),
+    }
+}
+
+fn auth(resolver: Arc<dyn KeyResolver>) -> Arc<AuthState> {
+    Arc::new(
+        AuthState::new("boot-secret".into(), Some(resolver), PathBuf::new()).expect("auth state"),
+    )
+}
+
+/// What one fixture's doors share: one stub backend, one fake internal caller, one runtime.
+struct Gateway {
+    context: Arc<FamilyContext>,
+    backend: SocketAddr,
+    relayed: Shared<Vec<Relayed>>,
+    delete: Shared<u16>,
+    internal: Arc<FakeInternal>,
+    gap: Arc<Gap>,
+    status: Arc<watch::Sender<BackendStatus>>,
+    policy: Arc<FixturePolicy>,
+    passes: Shared<Vec<(CallContext, CanonicalCall)>>,
+    dispatched: Shared<Vec<Dispatched>>,
+    hooked: Shared<Vec<String>>,
+    home: tempfile::TempDir,
+}
+
+/// What a fixture observed for one request, beyond its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Effects {
+    probes: usize,
+    passes: usize,
+    dispatched: usize,
+    relayed: usize,
+}
+
+impl Gateway {
+    async fn new() -> Self {
+        let delete = Arc::new(Mutex::new(200));
+        let (backend, relayed) = stub_backend(Arc::clone(&delete)).await;
+        let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
+        let internal = Arc::new(FakeInternal {
+            ping: Mutex::new(Ping::Result),
+            probes: Mutex::new(0),
+        });
+        let gap = Arc::new(Gap::default());
+        let passes: Shared<Vec<(CallContext, CanonicalCall)>> = Arc::default();
+        let policy = Arc::new(FixturePolicy {
+            decide: Mutex::new(Decide::Allow),
+            passes: Arc::clone(&passes),
+        });
+        let dispatched: Shared<Vec<Dispatched>> = Arc::default();
+        let hooked: Shared<Vec<String>> = Arc::default();
+        let registry = ToolRegistry::new(vec![Box::new(FixtureFamily {
+            dispatched: Arc::clone(&dispatched),
+        })])
+        .expect("the fixture family composes");
+        let entries: Vec<(ToolKey, Backend)> = registry
+            .tools(SERVER)
+            .map(|tool| (ToolKey::new(SERVER, tool.name()), backend_of(tool.name())))
+            .collect();
+        let table = BackendTable::new(entries, Some(Arc::clone(&policy) as Arc<dyn PreDispatch>))
+            .expect("Native entries with a bound policy build");
+        let tools = NativeTools::new(registry, table, Arc::new(FixtureSessions))
+            .with_post_dispatch(Arc::new(FixtureHook {
+                seen: Arc::clone(&hooked),
+            }));
+        let mut extensions = ContextExtensions::new();
+        extensions.insert(Arc::clone(&internal) as Arc<dyn InternalCall>);
+        extensions.insert(Arc::clone(&gap) as Arc<dyn EffectBarrier>);
+        extensions.insert(tools);
+        let context = Arc::new(
+            ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
+                .install(extensions, GatewayMount::Native, no_node_name())
+                .await,
+        );
+        let home = tempfile::tempdir().expect("a temporary gobby home");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(home.path().join("break_glass"))
+            .expect("create the credential file");
+        file.write_all(BREAK_GLASS.as_bytes())
+            .expect("write the credential file");
+        Self {
+            context,
+            backend,
+            relayed,
+            delete,
+            internal,
+            gap,
+            status: Arc::new(status),
+            policy,
+            passes,
+            dispatched,
+            hooked,
+            home,
+        }
+    }
+
+    /// The session table of the runtime the context holds.
+    fn sessions(&self) -> Option<Arc<SessionTable>> {
+        self.context
+            .extension::<NativeRuntime>()
+            .and_then(|runtime| runtime.sessions().cloned())
+    }
+
+    /// Opens the fixture entry for `owner` unless one is held: whether one is held after.
+    fn ensure_entry(&self, owner: OwnerKey) -> bool {
+        let Some(sessions) = self.sessions() else {
+            return false;
+        };
+        if sessions.entry(SESSION).is_none() {
+            let snapshot = sessions.snapshot();
+            sessions.admit(SESSION, owner, &snapshot);
+        }
+        sessions.entry(SESSION).is_some()
+    }
+
+    fn door(&self, mount: GatewayMount, key: &'static str) -> FrontDoor {
+        self.door_with(mount, key, None)
+    }
+
+    fn door_with(
+        &self,
+        mount: GatewayMount,
+        key: &'static str,
+        cookies: Option<Arc<SessionCookieVerifier>>,
+    ) -> FrontDoor {
+        let mut state = FrontDoorState {
+            context: Arc::clone(&self.context),
+            ..FrontDoorState::new(
+                self.backend,
+                BackendState::Down,
+                auth(Arc::new(FixedKey(key))),
+            )
+        }
+        .with_credential_home(self.home.path().to_owned());
+        if let Some(cookies) = cookies {
+            state = state.with_session_cookies(cookies);
+        }
+        let table = RouteTable::new(&mount.families(FAMILIES), &BTreeMap::new(), &state);
+        FrontDoor::new(state, table)
+    }
+
+    fn decide(&self, decide: Decide) {
+        *self.policy.decide.lock().expect("a decision") = decide;
+    }
+
+    fn ping(&self, ping: Ping) {
+        *self.internal.ping.lock().expect("ping") = ping;
+    }
+
+    /// Takes what was observed since the last call.
+    fn effects(&self) -> Effects {
+        Effects {
+            probes: std::mem::take(&mut *self.internal.probes.lock().expect("probes")),
+            passes: take(&self.passes).len(),
+            dispatched: take(&self.dispatched).len(),
+            relayed: take(&self.relayed).len(),
+        }
+    }
+}
+
+// Requests and answers.
+
+/// A `/mcp` request under construction: by default a POST in [`SESSION`] from an API key,
+/// with every SDK header the native mount checks.
+struct Probe {
+    method: Method,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn bearer_key() -> String {
+    format!("Bearer {}", api_key_format::generate())
+}
+
+/// The `tools/call` of `call_tool` with these wrapper arguments.
+fn call_tool(id: u64, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "call_tool", "arguments": arguments}})
+}
+
+/// The wrapper arguments of a call to `tool` with `arguments`, as the fixture caller.
+fn wrapper(tool: &str, arguments: Value) -> Value {
+    json!({"server_name": SERVER, "tool_name": tool, "arguments": arguments, "session_id": CALLER_REF})
+}
+
+impl Probe {
+    fn post(body: &Value) -> Self {
+        Self {
+            method: Method::POST,
+            target: "/mcp".into(),
+            headers: [
+                ("host", HOST),
+                ("origin", ORIGIN),
+                ("accept", "application/json, text/event-stream"),
+                ("content-type", "application/json"),
+                ("mcp-session-id", SESSION),
+                ("mcp-protocol-version", PROTOCOL),
+            ]
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .chain([("authorization".to_owned(), bearer_key())])
+            .collect(),
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    /// A call to `tool` with `arguments`.
+    fn call(id: u64, tool: &str, arguments: Value) -> Self {
+        Self::post(&call_tool(id, wrapper(tool, arguments)))
+    }
+
+    fn method(mut self, method: Method) -> Self {
+        self.method = method;
+        self
+    }
+
+    fn target(mut self, target: &str) -> Self {
+        self.target = target.into();
+        self
+    }
+
+    fn set(mut self, name: &str, value: &str) -> Self {
+        self.headers.retain(|(header, _)| header != name);
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    fn without(mut self, name: &str) -> Self {
+        self.headers.retain(|(header, _)| header != name);
+        self
+    }
+
+    fn raw(mut self, body: &[u8]) -> Self {
+        self.body = body.to_vec();
+        self
+    }
+
+    /// The body Python's stand-in answers this request with.
+    fn relayed(&self) -> String {
+        stub_body(&self.method, &self.body)
+    }
+
+    fn build(&self) -> Request<Body> {
+        let mut headers = HeaderMap::new();
+        for (name, value) in &self.headers {
+            headers.append(
+                HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+                HeaderValue::from_str(value).expect("a header value"),
+            );
+        }
+        if !self.body.is_empty() {
+            headers.insert("content-length", HeaderValue::from(self.body.len()));
+        }
+        let mut request = Request::builder()
+            .method(self.method.clone())
+            .uri(self.target.as_str())
+            .body(Body::from(self.body.clone()))
+            .expect("a request");
+        *request.headers_mut() = headers;
+        request
+    }
+}
+
+/// An answer: status, header pairs sorted, and body. A door that gave no answer within 30
+/// seconds reads as status 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+async fn send(door: &FrontDoor, probe: &Probe) -> Answer {
+    let peer: SocketAddr = PEER.parse().expect("a fixture peer");
+    let Ok(response) = tokio::time::timeout(
+        Duration::from_secs(30),
+        door.handle(probe.build(), peer, false),
+    )
+    .await
+    else {
+        return Answer {
+            status: 0,
+            headers: Vec::new(),
+            body: String::new(),
+        };
+    };
+    let status = response.status().as_u16();
+    let headers = header_pairs(response.headers());
+    let body = match response.into_body().collect().await {
+        Ok(body) => String::from_utf8_lossy(&body.to_bytes()).into_owned(),
+        Err(_) => "<the body broke>".into(),
+    };
+    Answer {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// Python's `/mcp` answer to a `tools/call` with request id `id` whose result text is
+/// `text`: one SSE event, framed and keyed as the SDK frames and keys it.
+fn native(id: u64, text: &str, is_error: bool) -> String {
+    let text = serde_json::to_string(text).expect("a JSON string");
+    format!(
+        "event: message\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"text\":{text},\"type\":\"text\"}}],\"isError\":{is_error}}}}}\r\n\r\n"
+    )
+}
+
+/// The text Python's `call_tool` answers for [`echo_result`]: the result without its
+/// `success` field, pretty-printed as the SDK prints it.
+const ECHO_TEXT: &str = "{\n  \"text\": \"caf\u{e9}\",\n  \"seconds\": 300.0,\n  \"n\": 2\n}";
+
+/// The headers the front door's CORS layer adds to an answer it makes for [`ORIGIN`].
+fn decoration() -> Vec<(String, String)> {
+    let mut response = Response::new(Body::empty());
+    CorsPolicy::default().decorate(Some(&HeaderValue::from_static(ORIGIN)), &mut response);
+    header_pairs(response.headers())
+}
+
+/// The headers of a native SSE answer in [`SESSION`]: the SDK's own, less `connection`,
+/// which the front door strips from every relayed answer, plus the CORS decoration.
+fn native_headers() -> Vec<(String, String)> {
+    let mut headers = decoration();
+    headers.extend(
+        [
+            ("cache-control", "no-cache, no-transform"),
+            ("content-type", "text/event-stream"),
+            ("mcp-session-id", SESSION),
+            ("x-accel-buffering", "no"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned())),
+    );
+    headers.sort();
+    headers
+}
+
+/// What a row expects: a native answer with this text, or a relay of the request whole,
+/// before or after a probe.
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    Native(&'static str),
+    Relay,
+    RelayAfterProbe,
+}
+
+/// The answer body and effects `expect` means for `probe`.
+fn expected(probe: &Probe, id: u64, expect: Expect) -> (String, Effects) {
+    match expect {
+        Expect::Native(text) => (
+            native(id, text, false),
+            Effects {
+                probes: 1,
+                passes: 1,
+                dispatched: 1,
+                relayed: 0,
+            },
+        ),
+        Expect::Relay | Expect::RelayAfterProbe => (
+            probe.relayed(),
+            Effects {
+                probes: usize::from(matches!(expect, Expect::RelayAfterProbe)),
+                passes: 0,
+                dispatched: 0,
+                relayed: 1,
+            },
+        ),
+    }
+}
+
+/// A body naming request id `id` for `tools/call` of `call_tool`, carrying an error member
+/// with `code` beside the request members.
+fn with_error_member(id: u64, code: &str) -> Vec<u8> {
+    let params = json!({"name": "call_tool", "arguments": wrapper("native_echo", json!({}))});
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{params},\"error\":{{\"code\":{code},\"message\":\"x\"}}}}"
+    )
+    .into_bytes()
+}
+
+/// How a row prepares the fixture before its request.
+#[derive(Clone, Copy, Debug)]
+enum Prep {
+    None,
+    /// The entry is held by an unsettled DELETE from its owner.
+    Closing,
+    /// The probe's `ping` is answered 404.
+    PingNotFound,
+    /// The probe's `ping` is answered with a JSON-RPC error.
+    PingError,
+    /// The request comes from another key of the entry owner's user.
+    ForeignKey,
+}
+
+/// A request is served natively only when it meets every interception condition. Each
+/// failing condition relays the request whole, with no probe when the failure is found
+/// before it and exactly one when the probe itself fails; the relayed answer is Python's,
+/// and nothing is dispatched or passed to the policy.
+#[tokio::test]
+async fn only_a_request_meeting_every_interception_condition_is_served_natively() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let foreign = gateway.door(GatewayMount::Native, "key-2");
+    let echo = |id| Probe::call(id, "native_echo", json!({}));
+    let class_b = format!("gobby_session={BROWSER_COOKIE_PREFIX}fixture.token");
+    let rows: Vec<(&str, Prep, Probe, u64, Expect)> = vec![
+        ("every condition holds", Prep::None, echo(2), 2, Expect::Native(ECHO_TEXT)),
+        ("query string", Prep::None, echo(3).target("/mcp?x=1"), 3, Expect::Native(ECHO_TEXT)),
+        ("percent-encoded path", Prep::None, echo(4).target("/%6Dcp"), 4, Expect::Native(ECHO_TEXT)),
+        (
+            "break-glass",
+            Prep::None,
+            echo(5).without("authorization").set("x-gobby-break-glass", BREAK_GLASS),
+            5,
+            Expect::Relay,
+        ),
+        (
+            "class B cookie",
+            Prep::None,
+            echo(6).without("authorization").set("cookie", &class_b),
+            6,
+            Expect::Relay,
+        ),
+        ("GET", Prep::None, echo(7).method(Method::GET).raw(b""), 7, Expect::Relay),
+        (
+            "envelope protocol version",
+            Prep::None,
+            echo(8).set("mcp-protocol-version", "1999-01-01"),
+            8,
+            Expect::Relay,
+        ),
+        ("no session", Prep::None, echo(9).without("mcp-session-id"), 9, Expect::Relay),
+        (
+            "unknown session",
+            Prep::None,
+            echo(10).set("mcp-session-id", "fixture-session-unknown"),
+            10,
+            Expect::Relay,
+        ),
+        ("another key of the owner's user", Prep::ForeignKey, echo(11), 11, Expect::Relay),
+        ("entry closing", Prep::Closing, echo(12), 12, Expect::Relay),
+        ("unlisted host", Prep::None, echo(13).set("host", "evil.example.test"), 13, Expect::Relay),
+        (
+            "unlisted origin",
+            Prep::None,
+            echo(14).set("origin", "https://evil.example.test"),
+            14,
+            Expect::Relay,
+        ),
+        ("accept without SSE", Prep::None, echo(15).set("accept", "application/json"), 15, Expect::Relay),
+        ("content type not JSON", Prep::None, echo(16).set("content-type", "text/plain"), 16, Expect::Relay),
+        (
+            "media type not lowercase",
+            Prep::None,
+            echo(17).set("content-type", "Application/JSON"),
+            17,
+            Expect::Relay,
+        ),
+        ("parse error", Prep::None, echo(18).raw(b"{not json"), 18, Expect::Relay),
+        (
+            "batch",
+            Prep::None,
+            echo(19).raw(format!("[{}]", call_tool(19, wrapper("native_echo", json!({})))).as_bytes()),
+            19,
+            Expect::Relay,
+        ),
+        (
+            "notification",
+            Prep::None,
+            echo(20).raw(
+                json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "call_tool", "arguments": wrapper("native_echo", json!({}))}})
+                    .to_string()
+                    .as_bytes(),
+            ),
+            20,
+            Expect::Relay,
+        ),
+        (
+            "error member with a zero-fraction code",
+            Prep::None,
+            echo(21).raw(&with_error_member(21, "\"1.0\"")),
+            21,
+            Expect::Relay,
+        ),
+        (
+            "error member with a float code beyond 64 bits",
+            Prep::None,
+            echo(22).raw(&with_error_member(22, "1e20")),
+            22,
+            Expect::Native(ECHO_TEXT),
+        ),
+        (
+            "another outer tool",
+            Prep::None,
+            echo(23).raw(
+                json!({"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": "unlisted_tool", "arguments": {}}})
+                    .to_string()
+                    .as_bytes(),
+            ),
+            23,
+            Expect::Relay,
+        ),
+        (
+            "tools/list",
+            Prep::None,
+            echo(24).raw(json!({"jsonrpc": "2.0", "id": 24, "method": "tools/list"}).to_string().as_bytes()),
+            24,
+            Expect::Relay,
+        ),
+        ("Proxy inner tool", Prep::None, Probe::call(25, "proxy_tool", json!({})), 25, Expect::Relay),
+        ("Compare inner tool", Prep::None, Probe::call(26, "compare_tool", json!({})), 26, Expect::Relay),
+        ("unregistered inner tool", Prep::None, Probe::call(27, "missing_tool", json!({})), 27, Expect::Relay),
+        (
+            "no caller session",
+            Prep::None,
+            Probe::post(&call_tool(28, json!({"server_name": SERVER, "tool_name": "native_echo", "arguments": {}}))),
+            28,
+            Expect::Relay,
+        ),
+        (
+            "unresolved caller session",
+            Prep::None,
+            Probe::post(&call_tool(
+                29,
+                json!({"server_name": SERVER, "tool_name": "native_echo", "arguments": {}, "session_id": "#99"}),
+            )),
+            29,
+            Expect::Relay,
+        ),
+        ("probe answered 404", Prep::PingNotFound, echo(30), 30, Expect::RelayAfterProbe),
+        ("probe answered an error", Prep::PingError, echo(31), 31, Expect::RelayAfterProbe),
+        ("every condition holds, again", Prep::None, echo(32), 32, Expect::Native(ECHO_TEXT)),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (label, prep, probe, id, expect) in rows {
+        let held = gateway.ensure_entry(api_key_owner("key-1"));
+        let closing = match prep {
+            Prep::Closing => gateway
+                .sessions()
+                .and_then(|sessions| sessions.begin_delete(SESSION, &api_key_owner("key-1"))),
+            _ => None,
+        };
+        gateway.ping(match prep {
+            Prep::PingNotFound => Ping::NotFound,
+            Prep::PingError => Ping::Error,
+            _ => Ping::Result,
+        });
+        let answer = send(
+            if matches!(prep, Prep::ForeignKey) {
+                &foreign
+            } else {
+                &door
+            },
+            &probe,
+        )
+        .await;
+        if let (Some(token), Some(sessions)) = (closing, gateway.sessions()) {
+            sessions.settle_delete(
+                token,
+                DeleteAnswer::Status(axum::http::StatusCode::FORBIDDEN),
+            );
+        }
+        let entry = gateway
+            .sessions()
+            .is_some_and(|sessions| sessions.entry(SESSION).is_some());
+        observed.push((
+            label,
+            held,
+            answer.status,
+            answer.body,
+            gateway.effects(),
+            entry,
+        ));
+        let (body, effects) = expected(&probe, id, expect);
+        wanted.push((
+            label,
+            true,
+            200,
+            body,
+            effects,
+            !matches!(prep, Prep::PingNotFound),
+        ));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// One native call: the answer body, the policy passes, what was dispatched and relayed,
+/// and the post-dispatch hook calls.
+type Served = (
+    String,
+    Vec<(CallContext, CanonicalCall)>,
+    Vec<Dispatched>,
+    usize,
+    Vec<String>,
+);
+
+async fn serve(gateway: &Gateway, door: &FrontDoor, probe: &Probe) -> Served {
+    gateway.ensure_entry(api_key_owner("key-1"));
+    let answer = send(door, probe).await;
+    (
+        answer.body,
+        take(&gateway.passes),
+        take(&gateway.dispatched),
+        take(&gateway.relayed).len(),
+        take(&gateway.hooked),
+    )
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+/// The context every served call is seeded with: the resolved caller session and its
+/// project.
+fn caller() -> CallContext {
+    CallContext {
+        session_id: CALLER_SESSION.into(),
+        project_id: Some(CALLER_PROJECT.into()),
+    }
+}
+
+fn dispatched(tool: &str, arguments: Value) -> Dispatched {
+    Dispatched {
+        tool: tool.into(),
+        arguments,
+        session: Some(CALLER_SESSION.into()),
+        project: Some(CALLER_PROJECT.into()),
+    }
+}
+
+/// Each native call passes the policy exactly once, in the caller's seeded context, and
+/// its outcome decides the dispatch: an allowed call is dispatched as given; a denied one
+/// is not, and answers the denial; a rewrite to a Native tool merges its arguments over the
+/// call's and dispatches that tool without a second pass; a rewrite to a tool that is not
+/// Native, and a policy that refuses, fails or misses its deadline, each end the call once
+/// with the ordinary failure, with nothing dispatched or relayed.
+#[tokio::test]
+async fn the_policy_pass_runs_once_and_its_outcome_decides_the_dispatch() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let given = json!({"a": 1, "b": 2});
+    let pass = vec![(
+        caller(),
+        CanonicalCall {
+            server: SERVER.into(),
+            tool: "native_echo".into(),
+            arguments: object(given.clone()),
+        },
+    )];
+    let rows = [
+        (
+            Decide::Allow,
+            native(2, ECHO_TEXT, false),
+            vec![dispatched("native_echo", given.clone())],
+        ),
+        (
+            Decide::Deny,
+            native(3, "Error: denied by the fixture policy", true),
+            vec![],
+        ),
+        (
+            Decide::RewriteToNative,
+            native(4, "{\n  \"rewritten\": true\n}", false),
+            vec![dispatched(
+                "rewrite_target",
+                json!({"a": 1, "b": 3, "c": 4}),
+            )],
+        ),
+        (
+            Decide::RewriteToProxy,
+            native(
+                5,
+                &format!(
+                    "Error: policy rewrote the call to {SERVER}:proxy_tool, which is not served natively"
+                ),
+                true,
+            ),
+            vec![],
+        ),
+        (
+            Decide::Refuse,
+            native(6, "Error: policy evaluation refused", true),
+            vec![],
+        ),
+        (
+            Decide::Fail,
+            native(7, "Error: policy evaluation unavailable", true),
+            vec![],
+        ),
+        (
+            Decide::Stall,
+            native(8, "Error: policy evaluation unavailable", true),
+            vec![],
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (decide, body, dispatches)) in (2..).zip(rows) {
+        gateway.decide(decide);
+        let probe = Probe::call(id, "native_echo", given.clone());
+        observed.push((decide, serve(&gateway, &door, &probe).await));
+        let hooked = dispatches.iter().map(|call| call.tool.clone()).collect();
+        wanted.push((decide, (body, pass.clone(), dispatches, 0, hooked)));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A natively served wrapper row: the answer text, the policy passes and the dispatches.
+type ServedAs = (&'static str, usize, Vec<Dispatched>);
+
+/// The `call_tool` wrapper reads its arguments as Python's `/mcp` tool does: a nested
+/// route with both `arguments` and `args` is refused before the policy pass, a top-level
+/// `args` is not a parameter and is ignored, and a JSON object string or a nested route is
+/// unwrapped and dispatched. Arguments only Python's own readers can settle (an invalid
+/// JSON string kept for target validation, a legacy escape, a list) and a call with no
+/// tool are relayed.
+#[tokio::test]
+async fn the_wrapper_reads_its_arguments_as_pythons_mcp_tool_does() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let route = |extra: Value| {
+        let mut wrapper = object(
+            json!({"server_name": SERVER, "tool_name": "native_echo", "session_id": CALLER_REF}),
+        );
+        wrapper.extend(object(extra));
+        Value::Object(wrapper)
+    };
+    let ambiguous = "Error: Ambiguous call_tool input in 'arguments.arguments,arguments.args': both 'arguments' and 'args' were provided; pass exactly one.";
+    let rows: Vec<(&str, Value, Option<ServedAs>)> = vec![
+        (
+            "nested route with arguments and args",
+            json!({"session_id": CALLER_REF, "arguments": {"server_name": SERVER, "tool_name": "native_echo", "arguments": {}, "args": {"b": 2}}}),
+            Some((ambiguous, 0, vec![])),
+        ),
+        (
+            "top-level args beside arguments",
+            route(json!({"arguments": {"a": 1}, "args": {"b": 2}})),
+            Some((
+                ECHO_TEXT,
+                1,
+                vec![dispatched("native_echo", json!({"a": 1}))],
+            )),
+        ),
+        (
+            "a JSON object string",
+            route(json!({"arguments": "{\"a\": 1}"})),
+            Some((
+                ECHO_TEXT,
+                1,
+                vec![dispatched("native_echo", json!({"a": 1}))],
+            )),
+        ),
+        (
+            "nested route",
+            json!({"session_id": CALLER_REF, "arguments": {"server_name": SERVER, "tool_name": "native_echo", "arguments": {"a": 1}}}),
+            Some((
+                ECHO_TEXT,
+                1,
+                vec![dispatched("native_echo", json!({"a": 1}))],
+            )),
+        ),
+        (
+            "invalid JSON kept for the target",
+            route(json!({"arguments": "{not-json"})),
+            None,
+        ),
+        (
+            "a legacy escape",
+            route(json!({"arguments": "{\\\"a\\\":\\x31}"})),
+            None,
+        ),
+        ("a list", route(json!({"arguments": [1]})), None),
+        (
+            "no tool",
+            json!({"server_name": SERVER, "arguments": {}, "session_id": CALLER_REF}),
+            None,
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (label, arguments, expect)) in (2..).zip(rows) {
+        let probe = Probe::post(&call_tool(id, arguments));
+        let (body, passes, calls, relayed, _) = serve(&gateway, &door, &probe).await;
+        let probes = std::mem::take(&mut *gateway.internal.probes.lock().expect("probes"));
+        observed.push((label, body, probes, passes.len(), calls, relayed));
+        wanted.push(match expect {
+            Some((text, passes, calls)) => {
+                let is_error = text.starts_with("Error: ");
+                (label, native(id, text, is_error), 1, passes, calls, 0)
+            }
+            None => (label, probe.relayed(), 0, 0, vec![], 1),
+        });
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A wait tool's timeout above the wrapper limit is capped before dispatch, and the cap is
+/// reported under `_mcp_metadata`; a timeout within the limit passes unchanged; a timeout
+/// that is not positive is refused after the policy pass, with nothing dispatched.
+#[tokio::test]
+async fn a_wait_timeout_is_capped_or_refused_as_the_wrapper_contract_says() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let wait = wait_tool();
+    let capped = "{\n  \"output\": \"done\",\n  \"_mcp_metadata\": {\n    \"requested_timeout_seconds\": 900.0,\n    \"effective_timeout_seconds\": 300.0,\n    \"wait_timeout_capped_by_mcp_wrapper\": true\n  }\n}";
+    let rows = [
+        (
+            json!({"timeout": 900}),
+            native(2, capped, false),
+            vec![dispatched(wait, json!({"timeout": 300.0}))],
+        ),
+        (
+            json!({"timeout": 120}),
+            native(3, "{\n  \"output\": \"done\"\n}", false),
+            vec![dispatched(wait, json!({"timeout": 120}))],
+        ),
+        (
+            json!({"timeout": -10}),
+            native(4, "Error: Invalid wait timeout: -10", true),
+            vec![],
+        ),
+        (
+            json!({"timeout": 0}),
+            native(5, "Error: Invalid wait timeout: 0", true),
+            vec![],
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (arguments, body, calls)) in (2..).zip(rows) {
+        let probe = Probe::call(id, wait, arguments.clone());
+        let (answer, passes, seen, relayed, _) = serve(&gateway, &door, &probe).await;
+        observed.push((arguments.clone(), answer, passes.len(), seen, relayed));
+        wanted.push((arguments, body, 1, calls, 0));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A wait tool that has not answered by its timeout plus the wrapper's grace is answered
+/// with the wrapper's timeout payload, less its `success` field, while the call itself is
+/// left running. The request does no socket I/O, so the clock is paused.
+#[tokio::test(start_paused = true)]
+async fn a_wait_tool_past_its_guard_gets_the_wrapper_timeout_payload() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let wait = wait_tool();
+    let timed_out = format!(
+        "{{\n  \"completed\": false,\n  \"timeout_seconds\": 1.0,\n  \"effective_timeout_seconds\": 1.0,\n  \"mcp_wrapper_timeout\": true,\n  \"background_call_continues\": true,\n  \"tool_name\": \"{wait}\"\n}}"
+    );
+    let probe = Probe::call(2, wait, json!({"timeout": 1, "stall": true}));
+    let held = gateway.ensure_entry(api_key_owner("key-1"));
+    let answer = send(&door, &probe).await;
+    assert_eq!(
+        (
+            held,
+            answer.status,
+            answer.body,
+            take(&gateway.dispatched),
+            take(&gateway.relayed).len()
+        ),
+        (
+            true,
+            200,
+            native(2, &timed_out, false),
+            vec![dispatched(wait, json!({"timeout": 1, "stall": true}))],
+            0
+        )
+    );
+}
+
+/// A native answer has Python's `/mcp` shape: a success loses its `success` field and is
+/// pretty-printed as the SDK prints it; a returned failure is flattened to its error, hint
+/// and schema; a handler error is flattened to its message. Each is one SSE event with the
+/// SDK's headers and the front door's CORS decoration, and nothing else, and each runs the
+/// post-dispatch hook once.
+#[tokio::test]
+async fn native_answers_have_pythons_mcp_shapes_and_headers() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let flattened = "Error: bad input\n\ntry again\n\nCorrect schema:\n{\n  \"type\": \"object\",\n  \"description\": \"caf\\u00e9\",\n  \"default\": 300.0\n}";
+    let rows = [
+        ("native_echo", native(2, ECHO_TEXT, false)),
+        ("native_refused", native(3, flattened, true)),
+        ("native_failing", native(4, "Error: fixture failure", true)),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (tool, body)) in (2..).zip(rows) {
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let answer = send(&door, &Probe::call(id, tool, json!({}))).await;
+        observed.push((tool, answer, take(&gateway.hooked)));
+        wanted.push((
+            tool,
+            Answer {
+                status: 200,
+                headers: native_headers(),
+                body,
+            },
+            vec![tool.to_owned()],
+        ));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// What arms the gap between probe and commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InGap {
+    Nothing,
+    OwnersDelete,
+    Publish,
+    CoalescedPair,
+}
+
+/// A session that dies between the probe and the commit, after the policy pass, ends the
+/// call once with the SDK's 404 for a dead session: a DELETE from its owner, a backend
+/// publish, and two publishes that coalesce back to the first value each leave nothing
+/// dispatched and nothing relayed.
+#[tokio::test]
+async fn a_session_dying_after_the_policy_pass_answers_one_404_and_dispatches_nothing() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let dead = session_not_found();
+    let mut dead_headers = decoration();
+    dead_headers.extend(header_pairs(dead.headers()));
+    dead_headers.sort();
+    let dead_body = dead
+        .into_body()
+        .collect()
+        .await
+        .map(|body| String::from_utf8_lossy(&body.to_bytes()).into_owned())
+        .unwrap_or_default();
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, gap) in (2..).zip([
+        InGap::Nothing,
+        InGap::OwnersDelete,
+        InGap::Publish,
+        InGap::CoalescedPair,
+    ]) {
+        let held = gateway.ensure_entry(api_key_owner("key-1"));
+        let sessions = gateway.sessions();
+        let status = Arc::clone(&gateway.status);
+        match gap {
+            InGap::Nothing => {}
+            InGap::OwnersDelete => gateway.gap.arm(move || {
+                if let Some(sessions) = sessions {
+                    sessions.begin_delete(SESSION, &api_key_owner("key-1"));
+                }
+            }),
+            InGap::Publish => gateway.gap.arm(move || {
+                let _ = status.send(BackendStatus::Stopped);
+            }),
+            InGap::CoalescedPair => gateway.gap.arm(move || {
+                let _ = status.send(BackendStatus::Stopped);
+                let _ = status.send(BackendStatus::Starting { pid: 100 });
+            }),
+        }
+        let answer = send(&door, &Probe::call(id, "native_echo", json!({}))).await;
+        observed.push((gap, held, answer, gateway.effects()));
+        let answer = match gap {
+            InGap::Nothing => Answer {
+                status: 200,
+                headers: native_headers(),
+                body: native(id, ECHO_TEXT, false),
+            },
+            _ => Answer {
+                status: 404,
+                headers: dead_headers.clone(),
+                body: dead_body.clone(),
+            },
+        };
+        let dispatched = usize::from(gap == InGap::Nothing);
+        wanted.push((
+            gap,
+            true,
+            answer,
+            Effects {
+                probes: 1,
+                passes: 1,
+                dispatched,
+                relayed: 0,
+            },
+        ));
+        if let Some(sessions) = gateway.sessions() {
+            sessions.relayed_not_found(SESSION);
+        }
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// After a DELETE Python rejected, the next call on the still-live session is served
+/// natively once; after a DELETE whose outcome is unknown, a call whose probe meets a dead
+/// session relays and the entry is dropped.
+#[tokio::test]
+async fn a_rejected_delete_leaves_the_session_served_and_an_ambiguous_one_revalidates() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let delete = Probe::post(&json!({})).method(Method::DELETE).raw(b"");
+    let mut observed = Vec::new();
+    for (id, (status, ping)) in (2..).zip([(403, Ping::Result), (503, Ping::NotFound)]) {
+        let held = gateway.ensure_entry(api_key_owner("key-1"));
+        *gateway.delete.lock().expect("delete status") = status;
+        let deleted = send(&door, &delete).await.status;
+        let _ = gateway.effects();
+        gateway.ping(ping);
+        let probe = Probe::call(id, "native_echo", json!({}));
+        let answer = send(&door, &probe).await;
+        let entry = gateway
+            .sessions()
+            .is_some_and(|sessions| sessions.entry(SESSION).is_some());
+        observed.push((held, deleted, answer.body, gateway.effects(), entry));
+        gateway.ping(Ping::Result);
+    }
+    let relayed_call = Probe::call(3, "native_echo", json!({})).relayed();
+    assert_eq!(
+        observed,
+        vec![
+            (
+                true,
+                403,
+                native(2, ECHO_TEXT, false),
+                Effects {
+                    probes: 1,
+                    passes: 1,
+                    dispatched: 1,
+                    relayed: 0
+                },
+                true
+            ),
+            (
+                true,
+                503,
+                relayed_call,
+                Effects {
+                    probes: 1,
+                    passes: 0,
+                    dispatched: 0,
+                    relayed: 1
+                },
+                false
+            ),
+        ]
+    );
+}
+
+/// With a live session and a Native tool, the spellings that are not the `/mcp` endpoint
+/// and an upgrade on `/mcp` each answer exactly as the compiled default door does, with no
+/// probe and nothing dispatched; the endpoint itself is served natively.
+#[tokio::test]
+async fn fall_through_spellings_and_upgrades_are_never_served_natively() {
+    let gateway = Gateway::new().await;
+    let native_door = gateway.door(GatewayMount::Native, "key-1");
+    let default_door = gateway.door(GatewayMount::Proxy, "key-1");
+    let echo = |id| Probe::call(id, "native_echo", json!({}));
+    let upgrade = |id| {
+        echo(id)
+            .method(Method::GET)
+            .raw(b"")
+            .set("connection", "upgrade")
+            .set("upgrade", "websocket")
+            .set("sec-websocket-version", "13")
+            .set("sec-websocket-key", "AAAAAAAAAAAAAAAAAAAAAA==")
+    };
+    let rows = [
+        ("/mcp", echo(2)),
+        ("/mcp/", echo(3).target("/mcp/")),
+        ("/mcp/x", echo(4).target("/mcp/x")),
+        ("upgrade on /mcp", upgrade(5)),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (label, probe) in rows {
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let fallback = send(&default_door, &probe).await;
+        let _ = gateway.effects();
+        let answer = send(&native_door, &probe).await;
+        let effects = gateway.effects();
+        observed.push((
+            label,
+            answer.status,
+            answer.body,
+            effects.probes,
+            effects.dispatched,
+        ));
+        if label == "/mcp" {
+            wanted.push((label, 200, native(2, ECHO_TEXT, false), 1, 1));
+        } else {
+            wanted.push((label, fallback.status, fallback.body, 0, 0));
+        }
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A class A cookie meeting every condition is served natively in the session its cookie
+/// session opened; an API key naming that session is relayed. The class A session lives in
+/// a run database on the test hub.
+#[test]
+fn a_class_a_cookie_meeting_every_condition_is_served_natively() {
+    // A fixed fixture value with no secret in it.
+    let token = "class-a-intercept-fixture-".repeat(3);
+    let Some(run) = class_a_database(&token) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-intercept-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let verifier = Arc::new(SessionCookieVerifier::new(Arc::new(pool)));
+        let gateway = Gateway::new().await;
+        let door = gateway.door_with(GatewayMount::Native, "key-1", Some(verifier));
+        let owner = OwnerKey::Browser {
+            user_id: CLASS_A_USER.into(),
+            cookie_session: token_hash(&token),
+        };
+        let held = gateway.ensure_entry(owner);
+        let cookie = Probe::call(2, "native_echo", json!({}))
+            .without("authorization")
+            .set("cookie", &format!("gobby_session={token}"));
+        let by_cookie = send(&door, &cookie).await.body;
+        let cookie_effects = gateway.effects();
+        let key = Probe::call(3, "native_echo", json!({}));
+        let by_key = send(&door, &key).await.body;
+        assert_eq!(
+            (held, by_cookie, cookie_effects, by_key, gateway.effects()),
+            (
+                true,
+                native(2, ECHO_TEXT, false),
+                Effects {
+                    probes: 1,
+                    passes: 1,
+                    dispatched: 1,
+                    relayed: 0
+                },
+                key.relayed(),
+                Effects {
+                    probes: 0,
+                    passes: 0,
+                    dispatched: 0,
+                    relayed: 1
+                }
+            )
+        );
+    });
+}

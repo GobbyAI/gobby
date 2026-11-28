@@ -11,7 +11,8 @@
 //! cleanup task stops when the runtime is dropped.
 //!
 //! The context supplies the seams the runtime is built over: the backend status watch, the
-//! internal caller (an `Arc<dyn InternalCall>` extension) and, in tests only, an
+//! internal caller (an `Arc<dyn InternalCall>` extension), the native tools the gateway
+//! dispatches to (a [`NativeTools`] extension) and, in tests only, an
 //! `Arc<dyn EffectBarrier>` extension. A mount that serves nothing natively builds nothing.
 
 use std::path::Path;
@@ -24,6 +25,7 @@ use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 
 use super::guards::{Exposure, ExposureMode, HostPolicy, listener_hosts};
+use super::intercept::NativeTools;
 use super::session::{EffectBarrier, SessionTable};
 use super::surface::GatewayMount;
 
@@ -41,10 +43,17 @@ pub fn tailscale_node_name() -> NodeNameRead {
 pub struct NativeRuntime {
     host_policy: Option<HostPolicy>,
     sessions: Option<Arc<SessionTable>>,
+    tools: Option<Arc<NativeTools>>,
     cleanup: Option<JoinHandle<()>>,
 }
 
 impl NativeRuntime {
+    /// The native tools the gateway dispatches to, or none when the mount serves nothing
+    /// natively; with none, every request is relayed.
+    pub fn tools(&self) -> Option<&Arc<NativeTools>> {
+        self.tools.as_ref()
+    }
+
     /// The Host and Origin allowance read at start, or none when the mount serves nothing
     /// natively or the bind is not loopback.
     pub fn host_policy(&self) -> Option<&HostPolicy> {
@@ -80,6 +89,7 @@ pub async fn start(
         return NativeRuntime {
             host_policy: None,
             sessions: None,
+            tools: None,
             cleanup: None,
         };
     }
@@ -101,6 +111,7 @@ pub async fn start(
     NativeRuntime {
         host_policy,
         sessions,
+        tools: None,
         cleanup,
     }
 }
