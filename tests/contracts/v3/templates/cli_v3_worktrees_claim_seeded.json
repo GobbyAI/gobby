@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_claim_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby worktrees claim",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "claim",
+      "a3110000-0000-4000-8000-000000000003",
+      "a3110000-0000-4000-8000-000000000001"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "branch_name"
+      ],
+      "columns": [
+        "branch_name",
+        "base_branch",
+        "status",
+        "agent_session_id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

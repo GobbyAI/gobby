@@ -1251,9 +1251,10 @@
     "closure_nodefault": {"parity": "proxy", "origin": "python"},
     "gateway": {"parity": "proxy", "origin": "python"},
     "callers": {"parity": "proxy", "origin": "python"},
-    "cli_v2": {"parity": "proxy", "origin": "python"}
+    "cli_v2": {"parity": "proxy", "origin": "python"},
+    "cli_v3": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "cli_v2"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "cli_v2", "cli_v3"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -1517,6 +1518,19 @@
       },
       "git_histories": {
         "plan_checkout": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"]}
+      }
+    },
+    "cli_v3": {
+      "synthetic_only": true,
+      "definitions": {
+        "agents": [{
+          "name": "synthetic-checkout-agent",
+          "definition": {
+            "name": "synthetic-checkout-agent",
+            "description": "Synthetic agent for CLI definitions.",
+            "prompts": {"agent": "Inspect the synthetic checkout."}
+          }
+        }]
       }
     }
   },

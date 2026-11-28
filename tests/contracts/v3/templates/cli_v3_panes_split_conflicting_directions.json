@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_panes_split_conflicting_directions",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby panes split",
+  "invocation": {
+    "argv": [
+      "panes",
+      "split",
+      "synthetic-pane",
+      "--right",
+      "--left",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

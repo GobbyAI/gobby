@@ -5,6 +5,7 @@ The family modules are written by the recorder's ``--pins``; ``ALL`` is the mani
 
 from tests.contracts.v3_pins.callers import CALLERS as CALLERS
 from tests.contracts.v3_pins.cli_v2 import CLI_V2 as CLI_V2
+from tests.contracts.v3_pins.cli_v3 import CLI_V3 as CLI_V3
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
 from tests.contracts.v3_pins.gateway import GATEWAY as GATEWAY
 from tests.contracts.v3_pins.hooks import HOOKS as HOOKS
@@ -21,4 +22,5 @@ ALL: tuple[str, ...] = (
     *GATEWAY,
     *CALLERS,
     *CLI_V2,
+    *CLI_V3,
 )

@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_show_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby sessions show",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "show",
+      "a3110000-0000-4000-8000-000000000001",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "mask": []
+}

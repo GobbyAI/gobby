@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_workspaces_create_empty",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby workspaces create",
+  "invocation": {
+    "argv": [
+      "workspaces",
+      "create",
+      "synthetic-workspace",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

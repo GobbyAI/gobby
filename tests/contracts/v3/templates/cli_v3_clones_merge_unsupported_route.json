@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_clones_merge_unsupported_route",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby clones merge",
+  "invocation": {
+    "argv": [
+      "clones",
+      "merge",
+      "a3110000-0000-4000-8000-000000000004",
+      "--target",
+      "main",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "mask": []
+}

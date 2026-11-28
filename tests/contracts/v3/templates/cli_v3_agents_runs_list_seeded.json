@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_runs_list_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby agents runs list",
+  "invocation": {
+    "argv": [
+      "agents",
+      "runs",
+      "list",
+      "--session",
+      "a3110000-0000-4000-8000-000000000001",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "mask": []
+}

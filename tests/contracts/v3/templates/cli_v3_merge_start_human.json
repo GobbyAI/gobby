@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_start_human",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby merge start",
+  "invocation": {
+    "argv": [
+      "merge",
+      "start",
+      "synthetic-branch",
+      "--strategy",
+      "human"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "source_branch"
+      ],
+      "columns": [
+        "source_branch",
+        "target_branch",
+        "status"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

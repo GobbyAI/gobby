@@ -1,0 +1,16 @@
+{
+  "family": "cli_v3",
+  "cannot_record": [
+    {
+      "item": "CLI gobby sessions approve-dirty-paths",
+      "reason": "The path approval command requires the bootstrap operator credential.",
+      "owner": "Claude recording lane"
+    },
+    {
+      "item": "CLI gobby sessions restore success path",
+      "reason": "The sealed CLI home needs the synthetic transcript archive fixture.",
+      "owner": "REC-CLI engine and lane B"
+    }
+  ],
+  "admits": []
+}

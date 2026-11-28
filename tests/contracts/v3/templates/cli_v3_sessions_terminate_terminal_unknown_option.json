@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_terminate_terminal_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby sessions terminate-terminal",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "terminate-terminal",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_cleanup_dry_run",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby worktrees cleanup",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "cleanup",
+      "--dry-run"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "mask": []
+}

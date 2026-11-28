@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_restore_missing_archive",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby sessions restore",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "restore",
+      "a3110000-0000-4000-8000-000000000001",
+      "--path",
+      "@root:home@/restored.jsonl",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "mask": []
+}
