@@ -85,9 +85,16 @@ impl ToolFamily for Family {
                 let definition = ToolDefinition::new(
                     name,
                     description,
-                    move |_ctx: ToolContext, _arguments: Value| {
+                    move |_ctx: ToolContext, arguments: Value| {
                         *dispatched.lock().expect("dispatches") += 1;
-                        async { Ok(json!({"success": true})) }
+                        async move {
+                            if arguments["invalid"] == true {
+                                return Err(gobby_core::mcp::ToolError::InvalidArguments(
+                                    "invalid fixture arguments".into(),
+                                ));
+                            }
+                            Ok(json!({"success": true}))
+                        }
                     },
                 );
                 let definition = if *name == "second_tool" {
@@ -1113,6 +1120,56 @@ fn a_native_schema_lookup_writes_the_lease_row_python_reads_and_a_relayed_one_wr
             })),
             1,
         )
+    );
+}
+
+#[test]
+fn invalid_arguments_latches_the_native_schema_lease_without_recording_relayed_calls() {
+    let run = lease_database();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-latch-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let gateway = Discovery::new(Arc::new(HubLeases::new(pool))).await;
+        let door = gateway.door("key-1");
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let invalid = |id, server, tool| {
+            discovery_call(
+                id,
+                "call_tool",
+                json!({
+                    "server_name": server,
+                    "tool_name": tool,
+                    "session_id": CALLER_REF,
+                    "arguments": {"invalid": true},
+                }),
+            )
+        };
+        let relay = invalid(2, MIXED, "proxy_tool");
+        assert_eq!(send(&door, &relay).await.body, relay.relayed());
+
+        for id in [3, 4] {
+            let answer = send(&door, &invalid(id, NATIVE, "first_tool")).await;
+            assert_eq!(answer.status, 200);
+            assert!(answer.body.contains("invalid fixture arguments"));
+            assert!(answer.body.contains(r#""isError":true"#));
+        }
+    });
+    assert_eq!(
+        stored_variables(&run),
+        Some(json!({"unlocked_tools": ["fixture-native:first_tool"]})),
+        "native validation grants one lease and relay leaves the row alone"
     );
 }
 
