@@ -13,13 +13,13 @@
 //! supervise loop's exit path.
 
 use std::process::ExitStatus;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{io, path::Path, sync::Arc};
 
 use anyhow::Result;
 use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{BackendChild, BackendStatus, BackendSupervisor, Pulse, SupervisorExit};
 use crate::lifecycle::shutdown_intent::{
@@ -32,6 +32,10 @@ use crate::lifecycle::stop::control::{
 };
 use crate::lifecycle::worker_exchange::ExchangeDriver;
 use crate::startup::progress::shared;
+
+/// How long a stop with no worker waits for a writer its close found inside its renames. One
+/// still there after it is on a stalled file system, and its stop never respawns.
+const SLOT_SETTLE: Duration = Duration::from_millis(50);
 
 /// How W1 publishes a committed stop's marker. Production's binding calls `publish_intent`; a
 /// test binding can delay, fail or stall the write.
@@ -111,7 +115,7 @@ impl BackendSupervisor {
     /// `budget::WORKER_WAIT`, so a test can run the deadline in real time. It replaces the stop
     /// control, so it comes before any `stop_control` call.
     #[cfg(test)]
-    pub(crate) fn with_worker_wait(mut self, wait: std::time::Duration) -> Self {
+    pub(crate) fn with_worker_wait(mut self, wait: Duration) -> Self {
         let (stop, requests) = crate::lifecycle::stop::control::StopControl::waiting(wait);
         self.stop = stop;
         self.stop_requests = tokio::sync::Mutex::new(requests);
@@ -203,12 +207,21 @@ impl BackendSupervisor {
         } = stop;
         let mut pending = false;
         if let Some(spec) = &request.marker {
-            // A writer that missed its deadline is left to finish or find the slot closed.
-            drop(
-                self.write_marker(spec, budget, stop_id, driver_start, pulse)
-                    .await,
-            );
+            let late = self
+                .write_marker(spec, budget, stop_id, driver_start, pulse)
+                .await;
             pending = self.close_marker_slot(stop_id);
+            // A writer inside its renames at the close gets SLOT_SETTLE to finish them; only one
+            // still there after it is stalled. Past the bound it is left to finish.
+            if pending && let Some(writer) = late {
+                pending = pulse
+                    .through(None, timeout(SLOT_SETTLE, writer))
+                    .await
+                    .is_err();
+            }
+            if pending {
+                tracing::warn!(target: "gobby.daemon", "stop marker pending: file system stalled");
+            }
         }
         match request.intent {
             StopIntent::Restart if !pending => None,
@@ -348,13 +361,10 @@ impl BackendSupervisor {
     }
 
     /// Closes the marker slot at once, so a writer still running publishes nothing. Returns
-    /// whether this stop's writer was already inside its renames (pending).
+    /// whether this stop's writer was already inside its renames (pending): the caller settles
+    /// it under its own bound before a pending writer suppresses a respawn.
     fn close_marker_slot(&self, stop_id: u64) -> bool {
-        let pending = close_slot(self.stop.marker_slot(), stop_id);
-        if pending {
-            tracing::warn!(target: "gobby.daemon", "stop marker pending: file system stalled");
-        }
-        pending
+        close_slot(self.stop.marker_slot(), stop_id)
     }
 }
 

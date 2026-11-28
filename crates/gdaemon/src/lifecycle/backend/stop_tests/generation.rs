@@ -351,11 +351,17 @@ impl MarkerPublish for FinishesAfterClose {
         _details: Option<Map<String, Value>>,
     ) -> std::io::Result<Published> {
         let _held = slot.hold_publishing(stop_id);
-        let bound = std::time::Instant::now() + Duration::from_secs(10);
-        while !slot.revoked(stop_id) && std::time::Instant::now() < bound {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        std::thread::sleep(self.after);
+        // Spins rather than sleeps: on a loaded host a timed sleep overshoots by far more than
+        // the close allowance, and the writer must end a set time after the close.
+        let spin_until = |done: &dyn Fn() -> bool, bound: std::time::Instant| {
+            while !done() && std::time::Instant::now() < bound {
+                std::thread::yield_now();
+            }
+        };
+        let start = std::time::Instant::now();
+        spin_until(&|| slot.revoked(stop_id), start + Duration::from_secs(10));
+        let revoked_at = std::time::Instant::now();
+        spin_until(&|| false, revoked_at + self.after);
         self.finished.store(true, Ordering::SeqCst);
         Ok(Published::Renamed)
     }
@@ -363,6 +369,7 @@ impl MarkerPublish for FinishesAfterClose {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_in_backoff_respawns_when_the_rename_ends_inside_the_close_allowance() {
+    let lines = logs();
     let tempdir = tempfile::tempdir().expect("a temporary home");
     let home = tempdir.path();
     let script = json!({
@@ -398,7 +405,8 @@ async fn restart_in_backoff_respawns_when_the_rename_ends_inside_the_close_allow
     assert!(
         respawned,
         "the restart respawned: a rename ending inside the close allowance is not pending: \
-         {exit:?}"
+         {exit:?}; warnings {:?}",
+        lines.daemon(tracing::Level::WARN)
     );
     assert!(exit.is_ok(), "the lifetime ends cleanly: {exit:?}");
 }
