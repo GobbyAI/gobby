@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plans_review_evidence_json",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby plans review-evidence",
+  "invocation": {
+    "argv": [
+      "plans",
+      "review-evidence",
+      "--json"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_plans.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"evidence\": []\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

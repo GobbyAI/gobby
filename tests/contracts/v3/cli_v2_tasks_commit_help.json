@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_commit_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks commit",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "commit",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby tasks commit [OPTIONS] COMMAND [ARGS]...\n\n  Manage commit links for tasks.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  auto    Auto-link commits that mention task IDs.\n  link    Link a commit to a task.\n  list    List commits linked to a task.\n  unlink  Unlink a commit from a task.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

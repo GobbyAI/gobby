@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_search_keyword",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks search",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "search",
+      "Synthetic"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Found 6 task(s) matching 'Synthetic':\n\n#      Score   State        Pri  Title\n----------------------------------------------------------------------\n#1     1.000   open         1    Synthetic parent epic\n#2     1.000   blocked      2    Synthetic child task\n#3     1.000   open         2    Synthetic blocker task\n#4     1.000   closed       3    Synthetic closed task\n#5     1.000   escalated    2    Synthetic escalated task\n#6     1.000   open         3    Synthetic standalone task\n",
+    "stderr": ""
+  },
+  "mask": []
+}

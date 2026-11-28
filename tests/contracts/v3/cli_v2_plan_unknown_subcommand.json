@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plan_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby plan",
+  "invocation": {
+    "argv": [
+      "plan",
+      "synthetic-absent"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby plan [OPTIONS] COMMAND [ARGS]...\nTry 'gobby plan --help' for help.\n\nError: No such command 'synthetic-absent'.\n"
+  },
+  "mask": []
+}

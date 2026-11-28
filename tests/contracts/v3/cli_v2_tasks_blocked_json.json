@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_blocked_json",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks blocked",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "blocked",
+      "--json"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "[\n  {\n    \"task\": {\n      \"ref\": \"#2\",\n      \"project_id\": \"@uuid:1@\",\n      \"title\": \"Synthetic child task\",\n      \"state\": {\n        \"name\": \"blocked\",\n        \"hold_state\": null,\n        \"follow_up_at\": null,\n        \"owner_session_id\": null,\n        \"is_claimed\": false,\n        \"is_closed\": false,\n        \"is_escalated\": false,\n        \"is_blocked\": true,\n        \"closed_at\": null,\n        \"closed_reason\": null,\n        \"closed_in_session_id\": null,\n        \"closed_commit_sha\": null,\n        \"escalated_at\": null,\n        \"escalation_reason\": null,\n        \"assigned_agent\": null,\n        \"implementation_domain\": null,\n        \"additional_skills\": null\n      },\n      \"priority\": 2,\n      \"task_type\": \"task\",\n      \"created_at\": \"@ts:1@\",\n      \"updated_at\": \"@ts:1@\",\n      \"description\": null,\n      \"parent_task_id\": \"@uuid:2@\",\n      \"created_in_session_id\": null,\n      \"claimed_by_session_id\": null,\n      \"delegated_to_session_id\": null,\n      \"delegated_by_session_id\": null,\n      \"delegation_reason\": null,\n      \"delegated_at\": null,\n      \"closed_in_session_id\": null,\n      \"closed_commit_sha\": null,\n      \"closed_at\": null,\n      \"labels\": [\n        \"synthetic-label\"\n      ],\n      \"closed_reason\": null,\n      \"review_status\": \"pending\",\n      \"review_feedback\": null,\n      \"category\": \"code\",\n      \"validation_criteria\": null,\n      \"review_fail_count\": 0,\n      \"review_epoch\": 1,\n      \"validation_override_reason\": null,\n      \"merge_in_progress\": false,\n      \"blocked_by_merge\": false,\n      \"commits\": null,\n      \"escalated_at\": null,\n      \"escalation_reason\": null,\n      \"is_escalated\": false,\n      \"seq_num\": 2,\n      \"path_cache\": \"1.2\",\n      \"start_date\": null,\n      \"due_date\": null,\n      \"assigned_agent\": null,\n      \"implementation_domain\": null,\n      \"additional_skills\": null,\n      \"id\": \"@uuid:3@\"\n    },\n    \"blocked_by\": [\n      {\n        \"id\": \"@uuid:4@\"\n      }\n    ]\n  }\n]\n",
+    "stderr": ""
+  },
+  "mask": []
+}

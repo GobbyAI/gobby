@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_label_add_new_label",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks label add",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "label",
+      "add",
+      "#3",
+      "synthetic-urgent"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Added label 'synthetic-urgent' to task @uuid:1@\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "seq_num"
+      ],
+      "columns": [
+        "seq_num",
+        "title",
+        "priority",
+        "task_type",
+        "state_bucket",
+        "labels"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "seq_num": 3
+            },
+            "column": "labels",
+            "before": [],
+            "after": [
+              "synthetic-urgent"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

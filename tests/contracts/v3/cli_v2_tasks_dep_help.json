@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_dep_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks dep",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "dep",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby tasks dep [OPTIONS] COMMAND [ARGS]...\n\n  Manage task dependencies.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  add     Add a dependency: BLOCKER blocks TASK.\n  cycles  Check for dependency cycles.\n  remove  Remove a dependency between tasks.\n  tree    Show dependency tree for a task.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

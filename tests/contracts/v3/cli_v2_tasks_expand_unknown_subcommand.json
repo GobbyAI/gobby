@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks expand",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "synthetic-absent"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby tasks expand [OPTIONS] COMMAND [ARGS]...\nTry 'gobby tasks expand --help' for help.\n\nError: No such command 'synthetic-absent'.\n"
+  },
+  "mask": []
+}

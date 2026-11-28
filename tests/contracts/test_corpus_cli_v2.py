@@ -215,6 +215,24 @@ def test_every_v2_leaf_records_a_run_of_the_verb_and_an_exit_zero_answer() -> No
     assert not missing, f"V2 leaf rows without a run of the verb or an exit-0 answer: {missing}"
 
 
+def test_task_source_expansion_compile_records_the_provider_and_stored_result() -> None:
+    cases = _row_cases(_cases(), "CLI gobby tasks expand compile")
+    compiled = [
+        case
+        for case in cases
+        if any(
+            effect["channel"] == "provider_loopback" and effect["recorded"]
+            for effect in case.get("side_effects", [])
+        )
+    ]
+    assert len(compiled) == 1, "expected one CLI compile that reaches a scripted provider"
+    (case,) = compiled
+    assert "--plan-file" not in _argv(case)
+    (delta,) = case["db_delta"]
+    (run,) = delta["recorded"]["added"]
+    assert (run["input_source"], run["status"]) == ("task", "compiled")
+
+
 def test_cli_v2_cases_are_pinned_in_manifest_order() -> None:
     files = pilot_family.case_file_names(_cases())
     pinned = pilot_family.pin(*PIN)

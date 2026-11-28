@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_resume_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks expand resume",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "resume",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby tasks expand resume [OPTIONS] RUN_ID\n\n  Resume a compiled or failed expansion run.\n\nOptions:\n  --session-id TEXT  Optional session ref to attribute created tasks.\n  --json-output      Emit JSON.\n  --help             Show this message and exit.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

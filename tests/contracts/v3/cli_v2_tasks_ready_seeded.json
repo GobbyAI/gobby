@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_ready_seeded",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks ready",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "ready"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Found 3 ready tasks:\n🔴O    #1      Synthetic parent epic                                           \n🟡O    #3      Synthetic blocker task                                          \n🔵O    #6      Synthetic standalone task                                       \n",
+    "stderr": ""
+  },
+  "mask": []
+}

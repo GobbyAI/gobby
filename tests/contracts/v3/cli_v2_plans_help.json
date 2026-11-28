@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plans_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby plans",
+  "invocation": {
+    "argv": [
+      "plans",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby plans [OPTIONS] COMMAND [ARGS]...\n\n  Manage DB-backed plan records.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  archive          Archive a plan and remove its managed coverage manifest.\n  list             List plans.\n  register         Register a plan and emit its managed coverage manifest.\n  review-evidence  List recent plan-review evidence.\n  review-runs      Show the plan expansion review-runs handoff surface.\n  show             Show one plan.\n  validate         Validate a plan file.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

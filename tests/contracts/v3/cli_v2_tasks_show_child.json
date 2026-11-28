@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_show_child",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks show",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "show",
+      "#2"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Task: Synthetic child task\nID: @uuid:1@\nRef: #2\nOwner Session: -\nBlocked: yes\nEscalated: no\nClosed: no\nPriority: 2\nType: task\nCreated: @ts:1@\nUpdated: @ts:1@\nLabels: synthetic-label\nBlocked By: #3\n",
+    "stderr": ""
+  },
+  "mask": []
+}

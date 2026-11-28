@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_compile_seeded",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166",
+    "known_bad_candidate:cli-expand-compile-rejects-compiled-status"
+  ],
+  "ledger_key": "CLI gobby tasks expand compile",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "compile",
+      "#1"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_expansion_prompts.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: Expansion compile failed: run finished with status compiled\n"
+  },
+  "db_delta": [
+    {
+      "table": "expansion_runs",
+      "key": [
+        "parent_task_id"
+      ],
+      "columns": [
+        "parent_task_id",
+        "status",
+        "input_source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "parent_task_id": "c2000000-0000-4000-8000-000000000001",
+            "status": "compiled",
+            "input_source": "task"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "synthetic_expansion"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "synthetic_expansion",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "Return a structured expansion for the fixture."
+              },
+              {
+                "role": "user",
+                "content": "Compile the synthetic task."
+              }
+            ],
+            "model": "synthetic-expansion",
+            "max_tokens": 8000,
+            "response_format": {
+              "type": "json_object"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_apply_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks expand apply",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "apply",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "mask": []
+}

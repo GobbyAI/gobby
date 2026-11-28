@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_status_completed",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks expand status",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "status",
+      "c2000000-0000-4000-8000-0000000000e2"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_expansion.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Run: @uuid:1@\nStatus: completed\nCompiled tasks: 0\nCreated tasks: 0\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_suggest_seeded",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks suggest",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "suggest"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Suggested next task:\n\n  @uuid:1@\n  Synthetic blocker task\n  Priority: 2 | State: open\n\n  Selected because: actionable leaf task, has category (code)\n\nAlternatives:\n  c2000000-000: Synthetic standalone task\n  c2000000-000: Synthetic parent epic\n",
+    "stderr": ""
+  },
+  "mask": []
+}

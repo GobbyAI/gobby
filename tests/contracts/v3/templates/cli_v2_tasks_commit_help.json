@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_commit_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks commit",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "commit",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "mask": []
+}

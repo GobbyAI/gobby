@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_compile_seeded",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks expand compile",
+  "invocation": {
+    "argv": ["tasks", "expand", "compile", "#1"],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [{"sql": "cli_v2_tasks.sql"}, {"sql": "cli_v2_expansion_prompts.sql"}],
+  "db_delta": [{
+    "table": "expansion_runs",
+    "key": ["parent_task_id"],
+    "columns": ["parent_task_id", "status", "input_source"],
+    "order": "set"
+  }],
+  "side_effects": [{
+    "channel": "provider_loopback",
+    "match": {"fakes": ["synthetic_expansion"]}
+  }],
+  "mask": [],
+  "tags": ["known_bad_candidate:cli-expand-compile-rejects-compiled-status"]
+}

@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plan_coverage_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby plan coverage",
+  "invocation": {
+    "argv": [
+      "plan",
+      "coverage",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby plan coverage [OPTIONS]\n\n  Evaluate plan coverage.\n\n  Writes a coverage manifest and prints its path.\n\nOptions:\n  --plan FILE                   [required]\n  --plan-id TEXT                [required]\n  --plan-hash TEXT              [required]\n  --task-tree [db|matrix-file]  db reads live tasks; matrix-file reads\n                                --matrix-file.  [required]\n  --root-task TEXT              Root task ref (required for db mode).\n  --project-id TEXT             Project UUID (required for db mode).\n  --matrix-file FILE            Coverage matrix YAML/JSON (required for\n                                matrix-file mode).\n  --evidence TEXT\n  --manifest FILE               Coverage manifest output path (defaults under\n                                .gobby/plans/coverage).\n  --regenerate\n  --help                        Show this message and exit.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

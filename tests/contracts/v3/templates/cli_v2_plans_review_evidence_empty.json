@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plans_review_evidence_empty",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby plans review-evidence",
+  "invocation": {
+    "argv": [
+      "plans",
+      "review-evidence"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_plans.sql"
+    }
+  ],
+  "mask": []
+}

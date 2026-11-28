@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_create_bug",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks create",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "create",
+      "Synthetic new bug",
+      "-p",
+      "1",
+      "-t",
+      "bug"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Created task E2E Test Project-#7: Synthetic new bug\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "seq_num"
+      ],
+      "columns": [
+        "seq_num",
+        "title",
+        "priority",
+        "task_type",
+        "state_bucket",
+        "labels"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [
+          {
+            "seq_num": 7,
+            "title": "Synthetic new bug",
+            "priority": 1,
+            "task_type": "bug",
+            "state_bucket": "open",
+            "labels": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_dep_add_blocks",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks dep add",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "dep",
+      "add",
+      "#6",
+      "#3"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Added dependency: c2000000 blocks c2000000\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "task_id": "c2000000-0000-4000-8000-000000000006",
+            "depends_on": "c2000000-0000-4000-8000-000000000003",
+            "dep_type": "blocks"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

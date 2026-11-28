@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plans_review_evidence_bad_limit",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby plans review-evidence",
+  "invocation": {
+    "argv": [
+      "plans",
+      "review-evidence",
+      "--limit",
+      "0"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_plans.sql"
+    }
+  ],
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby plans review-evidence [OPTIONS]\nTry 'gobby plans review-evidence --help' for help.\n\nError: Invalid value for '--limit': 0 is not in the range 1<=x<=500.\n"
+  },
+  "mask": []
+}

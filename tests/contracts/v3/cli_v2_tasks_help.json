@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_help",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby tasks [OPTIONS] COMMAND [ARGS]...\n\n  Manage development tasks.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  backup              Write current project tasks to a deterministic...\n  blocked             List blocked tasks with what blocks them.\n  clean               Fix data integrity issues (remove orphans).\n  close               Close one or more tasks.\n  commit              Manage commit links for tasks.\n  compact             Task compaction commands.\n  create              Create a new task.\n  de-escalate         Return an escalated task to ready.\n  delete              Delete one or more tasks.\n  dep                 Manage task dependencies.\n  diff                Show diff for all commits linked to a task.\n  doctor              Validate task data integrity.\n  expand              Compile and apply task expansion runs.\n  label               Manage task labels.\n  list                List tasks.\n  ready               List tasks with no unresolved blocking dependencies.\n  reindex             Rebuild the task search index.\n  reopen              Reopen a task.\n  restore             Non-destructively restore tasks from a JSONL backup.\n  search              Search tasks using keyword search.\n  show                Show details for a task.\n  stats               Show task statistics.\n  suggest             Suggest the next task to work on based on priority...\n  update              Update a task.\n  validation-history  View historical validation records for a task.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

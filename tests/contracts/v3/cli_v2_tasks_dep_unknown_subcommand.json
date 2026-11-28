@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_dep_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks dep",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "dep",
+      "synthetic-absent"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby tasks dep [OPTIONS] COMMAND [ARGS]...\nTry 'gobby tasks dep --help' for help.\n\nError: No such command 'synthetic-absent'.\n"
+  },
+  "mask": []
+}

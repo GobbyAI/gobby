@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_apply_compiled",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks expand apply",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "apply",
+      "c2000000-0000-4000-8000-0000000000e1"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_expansion.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Run: @uuid:1@\nStatus: completed\nCreated tasks: 1\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "seq_num"
+      ],
+      "columns": [
+        "seq_num",
+        "title",
+        "priority",
+        "task_type",
+        "state_bucket",
+        "labels"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [
+          {
+            "seq_num": 7,
+            "title": "Synthetic expanded child",
+            "priority": 2,
+            "task_type": "task",
+            "state_bucket": "open",
+            "labels": [
+              "expansion-run:c2000000-0000-4000-8000-0000000000e1"
+            ]
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_ready_bad_limit",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks ready",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "ready",
+      "--limit",
+      "synthetic-absent"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby tasks ready [OPTIONS]\nTry 'gobby tasks ready --help' for help.\n\nError: Invalid value for '--limit' / '-n': 'synthetic-absent' is not a valid integer.\n"
+  },
+  "mask": []
+}

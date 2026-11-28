@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_reset_no_output",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks expand reset",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "reset",
+      "#1"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_expansion.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Task: @uuid:1@\nRun: none\nDeleted tasks: 0\n",
+    "stderr": ""
+  },
+  "mask": []
+}

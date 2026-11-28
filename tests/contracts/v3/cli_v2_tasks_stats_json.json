@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_stats_json",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+  ],
+  "ledger_key": "CLI gobby tasks stats",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "stats",
+      "--json"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"total\": 6,\n  \"by_state\": {\n    \"blocked\": 1,\n    \"closed\": 1,\n    \"deferred\": 0,\n    \"escalated\": 1,\n    \"in_progress\": 0,\n    \"needs_human\": 0,\n    \"open\": 3\n  },\n  \"by_priority\": {\n    \"critical\": 0,\n    \"high\": 1,\n    \"medium\": 3,\n    \"low\": 2,\n    \"backlog\": 0,\n    \"other\": 0\n  },\n  \"by_type\": {\n    \"epic\": 1,\n    \"task\": 2,\n    \"bug\": 1,\n    \"feature\": 1,\n    \"chore\": 1\n  },\n  \"claimed\": 0,\n  \"unclaimed\": 5,\n  \"closed\": 1,\n  \"escalated\": 1,\n  \"ready\": 3,\n  \"blocked\": 1\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

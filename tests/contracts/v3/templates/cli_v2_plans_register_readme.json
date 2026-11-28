@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_plans_register_readme",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby plans register",
+  "invocation": {
+    "argv": [
+      "plans",
+      "register",
+      "README.md",
+      "--plan-id",
+      "cli-v2-readme",
+      "--kind",
+      "strategy",
+      "--root-task-ref",
+      "#1"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_plans.sql"
+    },
+    {
+      "sql": "cli_v2_checkout.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "plans",
+      "key": [
+        "plan_id"
+      ],
+      "columns": [
+        "plan_id",
+        "plan_path",
+        "plan_kind",
+        "state",
+        "root_task_ref"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}
