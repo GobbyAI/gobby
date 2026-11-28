@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -273,7 +273,12 @@ async def test_send_identify(adapter: DiscordAdapter) -> None:
     identify_data = json.loads(sent_messages[0])
     assert identify_data["op"] == 2
     assert identify_data["d"]["token"] == "test-token"
-    assert identify_data["d"]["intents"] == 37376
+    intents = identify_data["d"]["intents"]
+    assert intents & (1 << 10), "GUILD_MESSAGE_REACTIONS intent is missing"
+    assert intents & (1 << 13), "DIRECT_MESSAGE_REACTIONS intent is missing"
+    assert intents & (1 << 9)
+    assert intents & (1 << 12)
+    assert intents & (1 << 15)
 
 
 @pytest.mark.asyncio
@@ -355,6 +360,76 @@ async def test_gateway_message_create_forwards_to_manager(adapter: DiscordAdapte
     assert len(messages) == 1
     assert messages[0].content == "Hello from gateway"
     assert messages[0].metadata_json["platform_channel_id"] == "channel_123"
+
+
+@pytest.mark.asyncio
+async def test_gateway_reaction_add_forwards_to_manager(adapter: DiscordAdapter) -> None:
+    inbound_callback = AsyncMock(return_value=[])
+    adapter.set_inbound_callback(inbound_callback)
+
+    await adapter._handle_gateway_dispatch(
+        "MESSAGE_REACTION_ADD",
+        {
+            "user_id": "user_789",
+            "channel_id": "channel_123",
+            "message_id": "msg_456",
+            "emoji": {"name": "👍"},
+        },
+    )
+
+    assert inbound_callback.await_count == 1, "Gateway reaction did not reach the inbound handler"
+    (reaction,) = inbound_callback.await_args_list[0].args[0]
+    assert reaction.content_type == "reaction"
+    assert reaction.content == "👍"
+    assert reaction.metadata_json["reaction_target_message_id"] == "msg_456"
+    assert reaction.platform_message_id == "reaction:added:channel_123:msg_456:user_789:👍"
+
+
+@pytest.mark.asyncio
+async def test_gateway_reaction_keys_include_session_and_sequence(adapter: DiscordAdapter) -> None:
+    reaction = {
+        "op": 0,
+        "t": "MESSAGE_REACTION_ADD",
+        "d": {
+            "user_id": "user_789",
+            "channel_id": "channel_123",
+            "message_id": "msg_456",
+            "emoji": {"name": "👍"},
+        },
+    }
+
+    async def frames() -> AsyncIterator[str]:
+        yield json.dumps({"op": 0, "t": "READY", "s": 1, "d": {"session_id": "session-1"}})
+        yield json.dumps({**reaction, "s": 2})
+        yield json.dumps({**reaction, "s": 3})
+        yield json.dumps({"op": 0, "t": "RESUMED", "d": {}})
+        yield json.dumps({**reaction, "s": 3})
+        raise ConnectionClosedError(Close(4004, "stop test gateway"), None)
+
+    inbound_callback = AsyncMock(return_value=[])
+    adapter.set_inbound_callback(inbound_callback)
+    socket = MagicMock()
+    socket.send = AsyncMock()
+    socket.__aenter__.return_value = socket
+    socket.__aiter__.side_effect = frames
+    with patch("gobby.communications.adapters.discord.websockets.connect", return_value=socket):
+        await adapter._run_gateway()
+
+    keys = [
+        message.platform_message_id
+        for call in inbound_callback.await_args_list
+        for message in call.args[0]
+    ]
+    assert keys == [
+        "reaction-event:added:session-1:2",
+        "reaction-event:added:session-1:3",
+        "reaction-event:added:session-1:3",
+    ], "Gateway reaction keys must preserve new additions and deduplicate a resumed replay"
+    assert [len(call.args[0]) for call in inbound_callback.await_args_list] == [1, 1, 1]
+    assert all(
+        call.args[0][0].metadata_json["reaction_target_message_id"] == "msg_456"
+        for call in inbound_callback.await_args_list
+    )
 
 
 @pytest.mark.asyncio
@@ -759,7 +834,9 @@ async def test_send_message_chunking(
 
 
 def test_parse_webhook_reaction_added(adapter: DiscordAdapter) -> None:
-    """parse_webhook() parses MESSAGE_REACTION_ADD into reaction CommsMessage."""
+    """Webhook reactions keep their fallback key during a gateway session."""
+    adapter._session_id = "unrelated-session"
+    adapter._sequence = 5
     payload = {
         "t": "MESSAGE_REACTION_ADD",
         "d": {
