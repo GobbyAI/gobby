@@ -39,6 +39,7 @@ use crate::lifecycle::worker_exchange::{ExchangeError, LendFuture, Request, Reti
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, RunnerMode, WORKER_PROTOCOL_VERSION, WorkerCallError, WorkerSession,
 };
+use crate::lifecycle::worker_ops::OpError;
 use crate::periodic::{
     AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
     Registry, SegmentSpec, Statuses,
@@ -1502,4 +1503,142 @@ async fn the_node_machine_local_lifecycle_slot_succeeds_on_a_node() {
             "the hub-only slot {slot:?} is skipped on a node"
         );
     }
+}
+
+// The lifecycle op handle.
+
+/// A recovery op the fixture serves with no params; its default reply is 0.
+const SANDBOX: &str = "recovery.sandbox_reaping";
+/// How long one call through the op handle may take.
+const OP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How many times spawn `spawn` was called with `op`.
+fn op_calls(home: &Path, spawn: u64, op: &str) -> usize {
+    spawn_ops(home, spawn)
+        .iter()
+        .filter(|record| record["name"] == json!(op))
+        .count()
+}
+
+/// What the op handle answered across one supervised lifetime.
+struct OpsRun {
+    /// Whether generation 1 attached, and the handle's generation then.
+    attached: bool,
+    first_generation: Option<u64>,
+    /// The first call's answer, and whether it reached spawn 1.
+    first: Result<Value, OpError>,
+    first_reached: bool,
+    /// The answer once generation 1's stop flag was set, and whether a frame followed it.
+    stopped: Result<Value, OpError>,
+    stopped_wrote: bool,
+    /// Whether generation 2 replaced it on the handle, and the call that followed.
+    replaced: bool,
+    fresh: Result<Value, OpError>,
+    fresh_reached: bool,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_worker_ops_handle_follows_each_generation_with_a_fresh_stop_flag() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let ops = supervisor.worker_ops();
+    let unattached = ops
+        .invoke(SANDBOX, json!({}), Instant::now() + OP_DEADLINE)
+        .await;
+    let (clients, client_collector) = Clients::collect(&supervisor);
+    let retire = supervisor.retire_sender();
+    let home = tempdir.path().to_path_buf();
+    let handle = ops.clone();
+    let run = supervise(&mut supervisor, async move {
+        let attached = ready_ran(&home, 1).await
+            && wait_until(ADMIT_WAIT, || clients.published().contains(&1)).await;
+        let first_generation = handle.current().map(|client| client.generation());
+        let before = op_calls(&home, 1, SANDBOX);
+        let first = handle
+            .invoke(SANDBOX, json!({}), Instant::now() + OP_DEADLINE)
+            .await;
+        let first_reached = op_calls(&home, 1, SANDBOX) == before + 1;
+        if let Some(client) = handle.current() {
+            client.stop_flag().set();
+        }
+        let stopped = handle
+            .invoke(SANDBOX, json!({}), Instant::now() + OP_DEADLINE)
+            .await;
+        let stopped_wrote = op_calls(&home, 1, SANDBOX) > before + 1;
+        let _ = retire.send(Retire { generation: 1 });
+        let replaced = ready_ran(&home, 2).await
+            && wait_until(ADMIT_WAIT, || {
+                handle
+                    .current()
+                    .is_some_and(|client| client.generation() == 2)
+            })
+            .await;
+        let before = op_calls(&home, 2, SANDBOX);
+        let fresh = handle
+            .invoke(SANDBOX, json!({}), Instant::now() + OP_DEADLINE)
+            .await;
+        let fresh_reached = op_calls(&home, 2, SANDBOX) == before + 1;
+        OpsRun {
+            attached,
+            first_generation,
+            first,
+            first_reached,
+            stopped,
+            stopped_wrote,
+            replaced,
+            fresh,
+            fresh_reached,
+        }
+    })
+    .await;
+    client_collector.abort();
+    let ended = ops
+        .invoke(SANDBOX, json!({}), Instant::now() + OP_DEADLINE)
+        .await;
+    assert_eq!(
+        unattached,
+        Err(OpError::NotServing),
+        "before any Ready the handle serves nothing"
+    );
+    assert!(run.attached, "generation 1 attached");
+    assert_eq!(
+        run.first_generation,
+        Some(1),
+        "the Ready arm published generation 1's op client"
+    );
+    assert_eq!(
+        run.first,
+        Ok(json!(0)),
+        "the call returned the worker's reply"
+    );
+    assert!(run.first_reached, "the call reached generation 1's worker");
+    assert_eq!(
+        run.stopped,
+        Err(OpError::Channel),
+        "generation 1's stop flag refuses its calls"
+    );
+    assert!(!run.stopped_wrote, "no frame followed the stop");
+    assert!(
+        run.replaced,
+        "generation 2 replaced generation 1 on the handle"
+    );
+    assert_eq!(
+        run.fresh,
+        Ok(json!(0)),
+        "generation 2's own flag is unset after generation 1 stopped"
+    );
+    assert!(run.fresh_reached, "the call reached generation 2's worker");
+    assert_eq!(
+        ended,
+        Err(OpError::NotServing),
+        "after the lease work ends the handle serves nothing"
+    );
 }

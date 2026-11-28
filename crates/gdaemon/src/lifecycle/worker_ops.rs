@@ -94,6 +94,11 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         self.generation
     }
 
+    /// This generation's stop flag.
+    pub fn stop_flag(&self) -> &StopFlag {
+        &self.stop
+    }
+
     /// Invokes `op` with `params`, answering by `deadline`.
     ///
     /// A call refused before its frame was written (a stop, a full or closed exchange, a
@@ -221,6 +226,11 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
         Self(current)
     }
 
+    /// The attached generation's client, if any.
+    pub fn current(&self) -> Option<WorkerOpClient<C>> {
+        self.0.borrow().clone()
+    }
+
     /// Invokes `op` on the attached generation; with none attached, answers
     /// [`OpError::NotServing`] without queueing anything.
     pub async fn invoke(
@@ -229,8 +239,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, OpError> {
-        let current = self.0.borrow().clone();
-        match current {
+        match self.current() {
             Some(client) => client.invoke(op, params, deadline).await,
             None => Err(OpError::NotServing),
         }

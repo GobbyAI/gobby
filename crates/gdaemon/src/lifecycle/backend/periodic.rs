@@ -16,6 +16,7 @@ use super::{BackendSupervisor, SupervisorExit};
 use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
 use crate::lifecycle::worker_handshake::RunnerMode;
+use crate::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
 use crate::periodic::natives::NATIVE_STEPS;
 use crate::periodic::{self, AdmissionDeps, Attachment, DriverHandle, Registry, steps};
 
@@ -46,6 +47,8 @@ pub(super) struct LeaseWork {
     source: LeaseSource,
     /// The current generation's exchange client.
     exchange: watch::Sender<Option<ExchangeClient>>,
+    /// The current generation's lifecycle op client, published beside `exchange`.
+    ops: watch::Sender<Option<WorkerOpClient>>,
     /// Every exchange's Retire goes here, as does any other holder's, for the supervise loop.
     retire: mpsc::UnboundedSender<Retire>,
     /// The supervise loop's end of `retire`.
@@ -62,6 +65,7 @@ impl LeaseWork {
         Self {
             source: LeaseSource::Daemon,
             exchange: watch::channel(None).0,
+            ops: watch::channel(None).0,
             retire,
             retires: tokio::sync::Mutex::new(retires),
             driver: Mutex::new(None),
@@ -257,6 +261,12 @@ impl BackendSupervisor {
     /// `None` after its Retire, after a lost lease and after the lease work ends.
     pub fn exchange_watch(&self) -> watch::Receiver<Option<ExchangeClient>> {
         self.lease_work.exchange.subscribe()
+    }
+
+    /// The handle lifecycle callers invoke worker ops through: the current generation's op
+    /// client, with that generation's own stop flag, or none while no generation is attached.
+    pub fn worker_ops(&self) -> WorkerOps {
+        WorkerOps::new(self.lease_work.ops.subscribe())
     }
 
     /// A sender into the supervise loop's Retire arm. A `Retire` sent here for the attached
