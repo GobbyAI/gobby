@@ -229,6 +229,20 @@ def test_target_key_and_backend_twin_and_coverage_label(tmp_path: Path) -> None:
     assert pilot_scan.covered_ledger_keys([twin, backend]) == {"HTTP GET /api/auth/status"}
 
 
+def test_ledger_path_converter_matches_nested_request_path(tmp_path: Path) -> None:
+    nested = _case("synthetic_nested_path", ledger_key="HTTP GET /api/probe/{name:path}")
+    nested["request"]["path"] = "/api/probe/alpha/beta"
+    _loads(tmp_path / "nested", [nested], "a path converter with two segments")
+
+    single = {**nested, "ledger_key": "HTTP GET /api/probe/{name}"}
+    refused = _load(tmp_path / "single", [single])
+    assert isinstance(refused, str) and "ledger_key route" in refused
+
+    empty = {**nested, "request": {**nested["request"], "path": "/api/probe/"}}
+    refused = _load(tmp_path / "empty", [empty])
+    assert isinstance(refused, str) and "ledger_key route" in refused
+
+
 def test_simulated_peer_backend_case_loads_without_a_twin(tmp_path: Path) -> None:
     forwarded = {"X-Forwarded-For": "203.0.113.9"}
     request = {"method": "GET", "path": "/api/auth/status", "query": {}, "headers": forwarded}
