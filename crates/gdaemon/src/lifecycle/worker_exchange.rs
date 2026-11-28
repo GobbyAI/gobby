@@ -188,8 +188,23 @@ fn read(state: &SharedState) -> ExchangeState {
     *state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Sets the exchange to `next`. Retired is terminal: a task's poll can outlive the abort that
+/// abandoned its generation, and its later writes must not undo the abandon.
 fn write(state: &SharedState, next: ExchangeState) {
-    *state.lock().unwrap_or_else(PoisonError::into_inner) = next;
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if *state != ExchangeState::Retired {
+        *state = next;
+    }
+}
+
+/// Moves the exchange from `from` to `to` under one lock. Returns whether it moved.
+fn advance(state: &SharedState, from: ExchangeState, to: ExchangeState) -> bool {
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let moved = *state == from;
+    if moved {
+        *state = to;
+    }
+    moved
 }
 
 /// Marks the exchange retired. Returns whether this call did it, so the generation's one
@@ -376,6 +391,11 @@ impl<C> Core<C> {
     /// Closes admission at `next` and answers every unbegun request `Closed`.
     fn close_admission(&mut self, next: ExchangeState) {
         write(&self.state, next);
+        self.close_queue();
+    }
+
+    /// Closes the queue and answers every unbegun request `Closed`.
+    fn close_queue(&mut self) {
         self.queue.close();
         while let Ok(item) = self.queue.try_recv() {
             // An unbegun item's reply answers `Closed` as it drops.
@@ -419,8 +439,9 @@ impl<C> Core<C> {
                     match mode {
                         Control::LeaseLost => return Flight::LeaseLost,
                         Control::Drain(by) => {
-                            if read(&self.state) == ExchangeState::Open {
-                                self.close_admission(ExchangeState::Draining);
+                            if advance(&self.state, ExchangeState::Open, ExchangeState::Draining)
+                            {
+                                self.close_queue();
                             }
                             cut = cut.min(Instant::now() + DRAIN_BOUND);
                             if let Some(by) = by {
@@ -538,8 +559,7 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
         };
         let end = if ambiguous {
             Some(core.retire_generation())
-        } else if read(&core.state) == ExchangeState::Draining {
-            write(&core.state, ExchangeState::Closed);
+        } else if advance(&core.state, ExchangeState::Draining, ExchangeState::Closed) {
             Some(ExchangeState::Closed)
         } else {
             None
