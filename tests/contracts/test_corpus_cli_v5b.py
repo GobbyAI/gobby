@@ -12,8 +12,8 @@ The family startup is synthetic-only and declares only synthetic MCP servers, th
 fixture server among them, so every mcp-proxy case that names a server or a template names one
 of the family's own, and the tool listing is filtered to one of them. The comms cases name the
 startup's channels, and the startup turns communications on. Each successful write records the
-state it changes, and each row or channel a successful write changes is named by that case
-alone, because the family shares one daemon. Every case passes the CLI send policy and names no
+state it changes, and each row or channel a successful write names in its argv is named by that
+case alone, because the family shares one daemon. Every case passes the CLI send policy and names no
 bundled definition, and the family's pin module lists its case files.
 
 Each test first requires the family's recorded cases, so none passes on an absent corpus.
@@ -94,6 +94,7 @@ WRITE_EFFECTS = {
     "CLI gobby files migrate": ("side_effects", "cli_files_write"),
     "CLI gobby mcp-proxy add-server": ("db_delta", "mcp_servers"),
     "CLI gobby mcp-proxy import-server": ("db_delta", "mcp_servers"),
+    "CLI gobby mcp-proxy refresh": ("db_delta", "tool_schema_hashes"),
     "CLI gobby mcp-proxy remove-server": ("db_delta", "mcp_servers"),
     "CLI gobby projects delete": ("db_delta", "projects"),
     "CLI gobby projects purge": ("db_delta", "projects"),

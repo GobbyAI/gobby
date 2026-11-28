@@ -17,5 +17,22 @@
     "sandbox": "test_hub",
     "cwd": "project"
   },
+  "db_delta": [
+    {
+      "table": "tool_schema_hashes",
+      "key": [
+        "project_id",
+        "server_name",
+        "tool_name"
+      ],
+      "columns": [
+        "project_id",
+        "server_name",
+        "tool_name",
+        "schema_hash"
+      ],
+      "order": "set"
+    }
+  ],
   "mask": []
 }
