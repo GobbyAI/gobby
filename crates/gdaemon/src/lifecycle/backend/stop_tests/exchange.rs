@@ -209,6 +209,63 @@ async fn in_flight_op_at_sigterm_gets_aborted_reply_and_worker_exits_inside_dead
     );
 }
 
+/// A lent sequence that marks `entered` and then holds its reply until `gate` opens: an
+/// outcome the exchange has in hand but has not yet delivered.
+fn gated_lend(entered: Arc<AtomicBool>, gate: tokio::sync::oneshot::Receiver<()>) -> Request {
+    Request::Lend(lend(
+        move |_link: &mut WorkerLink, _session: &mut WorkerSession| -> LendFuture<'_> {
+            Box::pin(async move {
+                entered.store(true, Ordering::SeqCst);
+                let _ = gate.await;
+                Ok(json!({ "held": true }))
+            })
+        },
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_reply_reaches_its_caller_after_an_early_reap() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path().to_path_buf();
+    let wait = Duration::from_secs(5);
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = stop_supervisor(&home, &script).with_worker_wait(wait);
+    let control = supervisor.stop_control();
+    let ops = supervisor.worker_ops();
+    let current = supervisor.exchange_watch();
+    let life = Lifetime::new();
+    let (exit, (gone, reply)) = life
+        .run(&mut supervisor, async {
+            assert!(attached(&ops, &home).await, "generation 1 attached");
+            let pid = boot_pid(&home, 1).expect("spawn 1 recorded its pid");
+            let entered = Arc::new(AtomicBool::new(false));
+            let (open, gate) = tokio::sync::oneshot::channel();
+            let client = current.borrow().clone().expect("generation 1's client");
+            let reply = client
+                .try_request(gated_lend(Arc::clone(&entered), gate))
+                .expect("generation 1 admits the lend");
+            let reply = tokio::spawn(reply);
+            assert!(
+                wait_until(ADMIT_WAIT, || entered.load(Ordering::SeqCst)).await,
+                "the lend began before the stop"
+            );
+            commit(&control, http_stop());
+            // The worker exits at SIGTERM; its reap comes long before the worker deadline.
+            let gone = wait_until(DRAIN_BOUND, || !alive(pid)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = open.send(());
+            (gone, reply.await.expect("the caller's task finishes"))
+        })
+        .await;
+    assert!(exit.is_ok(), "the lifetime ends cleanly: {exit:?}");
+    assert!(gone, "the worker exited at SIGTERM");
+    assert_eq!(
+        reply.map(|delivered| delivered.reply),
+        Ok(json!({ "held": true })),
+        "the reply held across the reap reaches its caller"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_flight_op_ends_with_channel_at_worker_eof() {
     let tempdir = tempfile::tempdir().expect("a temporary home");

@@ -89,6 +89,13 @@ impl BackendSupervisor {
         self
     }
 
+    /// The supervisor whose W2 SIGTERM fails with `errno`.
+    #[cfg(test)]
+    pub(crate) fn with_failing_sigterm(mut self, errno: i32) -> Self {
+        self.sigterm_error = Some(errno);
+        self
+    }
+
     /// The supervisor whose stops wait `wait` for the worker after SIGTERM, in place of
     /// `budget::WORKER_WAIT`, so a test can run the deadline in real time. It replaces the stop
     /// control, so it comes before any `stop_control` call.
@@ -129,9 +136,9 @@ impl BackendSupervisor {
         };
         phase("marker_written");
         // W2: SIGTERM whatever the write's outcome, without waiting for the exchange.
-        let signalled = backend.signal_owned_group(libc::SIGTERM)?;
+        let signalled = self.sigterm(backend)?;
         let sigterm_at = Instant::now();
-        let pending = request.marker.is_some() && self.close_marker_slot(pulse).await;
+        let pending = request.marker.is_some() && self.close_marker_slot(stop_id, pulse).await;
         let worker_deadline = budget.worker_deadline(sigterm_at);
         let reap_end = budget.reap_end(sigterm_at);
         {
@@ -206,13 +213,22 @@ impl BackendSupervisor {
                 self.write_marker(spec, budget, stop_id, driver_start, pulse)
                     .await,
             );
-            pending = self.close_marker_slot(pulse).await;
+            pending = self.close_marker_slot(stop_id, pulse).await;
         }
         match request.intent {
             StopIntent::Restart if !pending => None,
             StopIntent::Stop if request.drain_terminals => Some(SupervisorExit::StopTerminals),
             _ => Some(SupervisorExit::Stopped),
         }
+    }
+
+    /// W2's SIGTERM to the worker's group, or a test's injected failure.
+    fn sigterm(&self, backend: &mut BackendChild) -> io::Result<bool> {
+        #[cfg(test)]
+        if let Some(errno) = self.sigterm_error {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        backend.signal_owned_group(libc::SIGTERM)
     }
 
     /// The interim Rust-mode signal path: reserves a stop where the signal is seen and commits
@@ -283,9 +299,9 @@ impl BackendSupervisor {
 
     /// Closes the marker slot, so a writer still running publishes nothing. Returns whether
     /// the close missed its bound, with the writer still inside its renames.
-    async fn close_marker_slot(&self, pulse: &mut Pulse<'_>) -> bool {
+    async fn close_marker_slot(&self, stop_id: u64, pulse: &mut Pulse<'_>) -> bool {
         let slot = Arc::clone(self.stop.marker_slot());
-        let close = tokio::task::spawn_blocking(move || close_slot(&slot));
+        let close = tokio::task::spawn_blocking(move || close_slot(&slot, stop_id));
         if pulse
             .through(None, timeout(SLOT_CLOSE, close))
             .await

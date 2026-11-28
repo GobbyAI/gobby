@@ -227,7 +227,7 @@ pub fn open_slot(slot: &MarkerSlot, stop_id: u64) {
 
 /// Closes `slot`, so a writer still running publishes nothing. Blocking: it waits for a writer
 /// that is inside its renames.
-pub fn close_slot(slot: &MarkerSlot) {
+pub fn close_slot(slot: &MarkerSlot, _stop_id: u64) {
     *slot.lock() = SlotState::Closed;
 }
 

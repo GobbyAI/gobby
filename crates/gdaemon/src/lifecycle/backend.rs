@@ -165,6 +165,9 @@ pub struct BackendSupervisor {
     stop_requests: tokio::sync::Mutex<StopRequests>,
     /// How W1 writes each HTTP stop's marker.
     marker_publish: Arc<dyn MarkerPublish>,
+    /// A test's injected W2 SIGTERM failure, as this errno; production sets none.
+    #[cfg(test)]
+    sigterm_error: Option<i32>,
 }
 
 impl BackendSupervisor {
@@ -207,6 +210,8 @@ impl BackendSupervisor {
             stop,
             stop_requests: tokio::sync::Mutex::new(stop_requests),
             marker_publish: Arc::new(stop::FsMarkerPublish),
+            #[cfg(test)]
+            sigterm_error: None,
         }
     }
 

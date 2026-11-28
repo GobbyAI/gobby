@@ -156,7 +156,7 @@ fn closed_slot_removes_its_temps_and_publishes_nothing() -> io::Result<()> {
         SlotState::Open(3),
         "the slot opened for this stop"
     );
-    close_slot(&slot);
+    close_slot(&slot, 3);
     assert_eq!(slot.state(), SlotState::Closed);
     let published = publish_intent(
         home.path(),
@@ -200,6 +200,37 @@ fn slot_open_for_another_stop_publishes_nothing() -> io::Result<()> {
         "a stale stop's writer publishes nothing"
     );
     assert!(names(home.path()).is_empty(), "nothing is left behind");
+    Ok(())
+}
+
+#[test]
+fn stale_close_leaves_the_successors_slot_open() -> io::Result<()> {
+    // A stop's closer that missed its bound runs after a respawn, once the next stop opened.
+    let home = tempfile::tempdir()?;
+    let slot = MarkerSlot::new();
+    open_slot(&slot, 1);
+    open_slot(&slot, 2);
+    close_slot(&slot, 1);
+    assert_eq!(
+        slot.state(),
+        SlotState::Open(2),
+        "the stale close leaves the successor's slot open"
+    );
+    let published = publish_intent(
+        home.path(),
+        &slot,
+        2,
+        "http_restart",
+        MarkerIntent::Restart,
+        None,
+    )?;
+    assert_eq!(
+        published,
+        Published::Renamed,
+        "the successor's writer still publishes"
+    );
+    close_slot(&slot, 2);
+    assert_eq!(slot.state(), SlotState::Closed, "its own close closes it");
     Ok(())
 }
 
