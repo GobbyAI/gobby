@@ -630,9 +630,10 @@ def _run_case(
                 window_start=window_start if context is not None else None,
             )
             # A declared wait polls its condition after the answer, before captures drain.
-            post_answer_wait.settle_case(
-                case, run_url=run.url, run_root=daemon.home.parent, seeded=prepared.seeded
-            )
+            if post_answer_wait.WAIT_KEY in case:
+                post_answer_wait.settle_case(
+                    case, run_url=run.url, run_root=daemon.home.parent, seeded=prepared.seeded
+                )
             drained = {index: capture.drain() for index, capture in captures.items()}
         finished = datetime.now(UTC)
         assert collected.window is not None
