@@ -467,7 +467,8 @@ def test_http_ledger_path_converter_spans_nonempty_segments(tmp_path: Path) -> N
 
     plain = _routed_http(template.replace(":path", ""), path)
     empty = _routed_http(template, "/api/synthetic/branches//commits")
-    for directory, invalid in (("plain", plain), ("empty", empty)):
+    missing = _routed_http(template, "/api/synthetic/branches/commits")
+    for directory, invalid in (("plain", plain), ("empty", empty), ("missing", missing)):
         corpus = _write_corpus(tmp_path / directory, version=3, cases=[invalid])
         with pytest.raises(CorpusError, match="does not match request path"):
             corpus_v3.load_cases(corpus)

@@ -137,6 +137,21 @@ fn r1_credential_shapes() {
     assert!(refused.is_err(), "an unknown credential kind is accepted");
 }
 
+/// The expired-run recipe's credential, which names a seeded live run, is a known kind.
+#[test]
+fn the_expired_run_credential_is_a_known_kind() {
+    let name = "agent_run_expired:seat";
+    assert!(
+        is_known_credential(name),
+        "{name} is not a known credential"
+    );
+    let parsed = parse_case(&case("pilot_probe_expired_run", name, &[]));
+    assert!(
+        parsed.is_ok(),
+        "a case declaring {name} is refused: {parsed:?}"
+    );
+}
+
 #[test]
 fn r2_target_key() {
     let backend = case(
@@ -1004,6 +1019,20 @@ fn a_catalog_case_may_seed_files_and_symlinks_with_mtimes() {
     assert!(
         refusal.is_none(),
         "the loader refused file and symlink seeds: {refusal:?}"
+    );
+}
+
+#[test]
+fn a_catalog_case_may_wait_for_held_seed_requests() {
+    let seeds = json!([
+        {"wait_held": {"fake": "synthetic-model", "count": 2, "timeout_seconds": 5}}
+    ]);
+    let refusal = parse_case(&seeded_case("catalog_probe_wait_held", seeds))
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        refusal.is_none(),
+        "the loader refused the held wait: {refusal:?}"
     );
 }
 
