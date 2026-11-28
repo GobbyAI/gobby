@@ -25,6 +25,7 @@ use crate::lifecycle::worker_ops::WorkerOps;
 mod exchange;
 mod generation;
 mod marker;
+mod retire;
 mod signal;
 
 /// The worker phases' log lines, in order (plan 3.3).
