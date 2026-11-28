@@ -798,10 +798,24 @@ fn readiness_failure_prints_fatal_error_and_the_message_on_stderr_and_exits_1() 
     Ok(())
 }
 
-/// Runs the checkout's `_poll_startup_progress` against `port` with `max_wait=20`.
-const POLL_SCRIPT: &str = "import sys\n\
+/// Runs the checkout's `_poll_startup_progress` against `port` with `max_wait=20`, and prints
+/// the seconds the poll call alone took on stdout, so interpreter start and import time on a
+/// loaded host do not count against the fail-fast bound.
+const POLL_SCRIPT: &str = "import sys, time\n\
 from gobby.cli.daemon_start import _poll_startup_progress\n\
-sys.exit(0 if _poll_startup_progress(int(sys.argv[1]), max_wait=20) else 1)\n";
+started = time.monotonic()\n\
+ok = _poll_startup_progress(int(sys.argv[1]), max_wait=20)\n\
+print(f'poll-seconds={time.monotonic() - started}')\n\
+sys.exit(0 if ok else 1)\n";
+
+/// The poll call's own duration, read from the `poll-seconds=` line `POLL_SCRIPT` prints.
+fn poll_seconds(stdout: &str) -> Option<Duration> {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("poll-seconds="))
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .map(Duration::from_secs_f64)
+}
 
 /// The checkout's interpreter, which the poll child runs.
 fn poll_python() -> PathBuf {
@@ -834,11 +848,12 @@ fn pythons_poll_fails_fast_on_the_live_typed_refusal() -> Result<()> {
     let mut boot = boot(&root, "boot");
     wait_accept(&mut boot, root.ports.http);
 
-    let started = Instant::now();
     let poll = run_poll(&python, &root)?;
-    let elapsed = started.elapsed();
 
     let stderr = String::from_utf8_lossy(&poll.stderr);
+    let stdout = String::from_utf8_lossy(&poll.stdout);
+    let elapsed = poll_seconds(&stdout)
+        .unwrap_or_else(|| panic!("the poll reports its own duration: {stdout}\n{stderr}"));
     let line = format!("  ! Backend unavailable: {NO_USER}");
     assert!(
         stderr.lines().any(|printed| printed == line),
