@@ -619,6 +619,7 @@ fn empty_drain() -> DrainFields {
 struct FailedPreSpawn {
     home: tempfile::TempDir,
     ctx: FamilyContext,
+    statuses: Statuses,
     /// Whether spawn 1 called its readiness op.
     reached: bool,
     /// The row's `restart_recovery_pending` after the order.
@@ -630,18 +631,21 @@ struct FailedPreSpawn {
 async fn run_with_failing_pre_spawn(step: Arc<dyn NativeRecoveryStep>) -> FailedPreSpawn {
     let mut rig = Rig::with(json!({}), pre_spawn_step(step), Vec::new());
     let home = rig.home.path().to_path_buf();
+    let (statuses, collector) = Statuses::collect(&rig.supervisor);
     let (reached, pending) = supervise(&mut rig.supervisor, async {
         let reached = wait_until(SPAWN_WAIT, || op_call(&home, 1, READY).is_some()).await;
         if reached {
-            wait_until(Duration::from_secs(3), || op_pids(&home).len() > 1).await;
+            wait_until(Duration::from_secs(3), || statuses.starts() > 1).await;
         }
         (reached, recovery_pending())
     })
     .await;
+    collector.abort();
     // The temporary home moves out of the rig, so the records stay readable.
     FailedPreSpawn {
         home: rig.home,
         ctx: rig.ctx.clone(),
+        statuses,
         reached,
         pending,
     }
@@ -1292,6 +1296,12 @@ async fn a_failed_pre_spawn_step_keeps_readiness_closed() {
     assert!(
         run.ctx.degraded().contains(FAMILY),
         "the ordinary failure degrades the family"
+    );
+    assert_eq!(
+        run.statuses.starts(),
+        1,
+        "the supervisor reports one worker start: {:?}",
+        run.statuses.list()
     );
     assert_eq!(
         op_pids(home).len(),
