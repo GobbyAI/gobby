@@ -1742,7 +1742,7 @@ async fn failure_text_and_wait_refusals_use_pythons_float_spelling() {
         (
             native(
                 2,
-                "Error: 1e+20\n1e-07\nCorrect schema:\n{\n  \"examples\": [\n    1e+20,\n    1e-07\n  ],\n  \"description\": \"caf\\u00e9\"\n}",
+                "Error: 1e+20\n\n1e-07\n\nCorrect schema:\n{\n  \"examples\": [\n    1e+20,\n    1e-07\n  ],\n  \"description\": \"caf\\u00e9\"\n}",
                 true,
             ),
             native(3, "Error: Invalid wait timeout: -1e-07", true),

@@ -1031,8 +1031,8 @@ fn all_native_list_records_the_servers_python_records() {
 
 /// On the hub, a native schema lookup appends its lease to the caller session's
 /// `unlocked_tools` row Python's schema gate reads, once and in first-seen order. A relayed
-/// lookup (a Proxy tool, an unresolved caller session), a native list, and a native lookup
-/// whose session went stale before the write add nothing, and the last is counted.
+/// lookup and a stale native lookup add no lease, and the latter is counted.
+/// The native list appends only the discovery observation.
 #[test]
 fn a_native_schema_lookup_writes_the_lease_row_python_reads_and_a_relayed_one_writes_none() {
     let run = lease_database();
@@ -1107,9 +1107,10 @@ fn a_native_schema_lookup_writes_the_lease_row_python_reads_and_a_relayed_one_wr
         (observed, stored_variables(&run), unrecorded),
         (
             wanted,
-            Some(
-                json!({"unlocked_tools": ["fixture-native:first_tool", "fixture-mixed:native_early"]})
-            ),
+            Some(json!({
+                "unlocked_tools": ["fixture-native:first_tool", "fixture-mixed:native_early"],
+                "listed_servers": [NATIVE]
+            })),
             1,
         )
     );

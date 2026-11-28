@@ -44,6 +44,15 @@ pub trait LeaseStore: Send + Sync {
         session_id: &'a str,
         entry: &'a str,
     ) -> BoxFut<'a, Result<(), LeaseError>>;
+
+    /// Observes a successful native list for a registered server.
+    fn observe_server<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _server: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// The lease store on the hub: the `session_variables` row Python reads.
@@ -66,6 +75,19 @@ impl LeaseStore for HubLeases {
         Box::pin(async move {
             let session = Uuid::parse_str(session_id).map_err(|_| LeaseError::NotASession)?;
             append_unlocked_tool(&self.pool, session, entry)
+                .await
+                .map_err(LeaseError::Write)
+        })
+    }
+
+    fn observe_server<'a>(
+        &'a self,
+        session_id: &'a str,
+        server: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async move {
+            let session = Uuid::parse_str(session_id).map_err(|_| LeaseError::NotASession)?;
+            super::listed_servers::append(&self.pool, session, server)
                 .await
                 .map_err(LeaseError::Write)
         })
@@ -93,6 +115,13 @@ impl Leases {
         if let Err(error) = self.store.append(session_id, &entry).await {
             self.unrecorded.fetch_add(1, Ordering::Relaxed);
             tracing::warn!("schema lease {entry} not recorded for session {session_id}: {error}");
+        }
+    }
+
+    /// Records that the caller listed a registered server's tools natively.
+    pub(super) async fn observe_server(&self, session_id: &str, server: &str) {
+        if self.store.observe_server(session_id, server).await.is_err() {
+            tracing::warn!(server, "native MCP list observation was not recorded");
         }
     }
 

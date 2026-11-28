@@ -24,12 +24,14 @@
 //! The listener's [`NativeRuntime`] holds the [`NativeTools`] the gateway dispatches to,
 //! with the host policy and the session table, all built once at start.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Request, Response};
+use futures_util::FutureExt;
 use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
@@ -362,7 +364,23 @@ async fn invoke(
     context: ToolContext,
     arguments: Value,
 ) -> Value {
-    match registry.call(server, tool, context, arguments).await {
+    let result = AssertUnwindSafe(registry.call(server, tool, context, arguments))
+        .catch_unwind()
+        .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .filter(|message| !message.is_empty())
+                .unwrap_or("RuntimeError");
+            tracing::warn!(server, tool, "native MCP tool panicked");
+            return failed(server, tool, "EXECUTION_ERROR", message.to_owned());
+        }
+    };
+    match result {
         Ok(result) => result,
         Err(ToolError::InvalidArguments(message)) => {
             let schema = registry

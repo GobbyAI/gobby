@@ -58,14 +58,17 @@ pub(super) async fn list_tools(
         return None;
     }
     let all_native = native.len() == call.tools.registry().tools(&server).count();
-    caller(call, parameters).await?;
-    let ProbeOutcome::Proceed(_ticket) = call.table.probe(call.parts, call.session).await else {
+    let context = caller(call, parameters).await?;
+    let ProbeOutcome::Proceed(ticket) = call.table.probe(call.parts, call.session).await else {
         return None;
     };
-    // A native list has no effect to fence; it counts on its entry while it is answered,
-    // and its end is the entry's last request time.
     let _request = call.table.request(call.session);
     let tools = if all_native {
+        if let Some(leases) = call.tools.leases()
+            && let Ok(_effect) = call.table.commit(&ticket)
+        {
+            leases.observe_server(&context.session_id, &server).await;
+        }
         native.iter().map(|tool| entry(tool)).collect()
     } else {
         overlay(&fetch(call, parameters).await?, &server, &native)?

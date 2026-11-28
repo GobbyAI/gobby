@@ -75,6 +75,7 @@ fn param(arguments: &Map<String, Value>, name: &str) -> Option<Param> {
             Ok(Value::Null) => Some(Param::Absent),
             Ok(Value::Object(map)) if object_allowed => Some(Param::Object(map)),
             Ok(Value::Object(_) | Value::Array(_)) => None,
+            Err(_) if !object_allowed && text.trim_start().starts_with(['[', '{']) => None,
             _ => Some(Param::Text(text.clone())),
         },
         Some(Value::Object(map)) if object_allowed => Some(Param::Object(map.clone())),
@@ -304,7 +305,7 @@ fn python_repr(value: &Value) -> String {
         Value::Null => "None".to_owned(),
         Value::Bool(true) => "True".to_owned(),
         Value::Bool(false) => "False".to_owned(),
-        Value::Number(number) => number.to_string(),
+        Value::Number(number) => python_number(number),
         Value::String(text) => string_repr(text),
         Value::Array(items) => {
             let items: Vec<String> = items.iter().map(python_repr).collect();
@@ -373,19 +374,56 @@ fn truthy(value: Option<&Value>) -> bool {
 /// `json.dumps(value, indent=2)`: two-space indentation, with every character outside
 /// printable ASCII escaped.
 fn python_dumps(value: &Value) -> String {
-    let pretty = serde_json::to_string_pretty(value).unwrap_or_default();
-    let mut escaped = String::with_capacity(pretty.len());
-    for character in pretty.chars() {
-        if (' '..='~').contains(&character) || character == '\n' {
-            escaped.push(character);
-            continue;
-        }
-        let mut units = [0u16; 2];
-        for unit in character.encode_utf16(&mut units) {
-            escaped.push_str(&format!("\\u{unit:04x}"));
-        }
+    let mut output = String::new();
+    write_pretty(value, 0, &mut output);
+    output
+}
+
+fn python_number(number: &serde_json::Number) -> String {
+    if number.is_f64()
+        && let Some(value) = number.as_f64()
+    {
+        return gobby_core::json::python_float_repr(value);
     }
-    escaped
+    number.to_string()
+}
+
+fn write_pretty(value: &Value, depth: usize, output: &mut String) {
+    match value {
+        Value::String(text) => output.push_str(&gobby_core::json::quote(text, true)),
+        Value::Number(number) => output.push_str(&python_number(number)),
+        Value::Array(items) if !items.is_empty() => {
+            output.push('[');
+            for (index, item) in items.iter().enumerate() {
+                write_pretty_prefix(index, depth + 1, output);
+                write_pretty(item, depth + 1, output);
+            }
+            write_pretty_prefix(0, depth, output);
+            output.push(']');
+        }
+        Value::Object(items) if !items.is_empty() => {
+            output.push('{');
+            for (index, (key, item)) in items.iter().enumerate() {
+                write_pretty_prefix(index, depth + 1, output);
+                output.push_str(&gobby_core::json::quote(key, true));
+                output.push_str(": ");
+                write_pretty(item, depth + 1, output);
+            }
+            write_pretty_prefix(0, depth, output);
+            output.push('}');
+        }
+        _ => output.push_str(&value.to_string()),
+    }
+}
+
+fn write_pretty_prefix(index: usize, depth: usize, output: &mut String) {
+    if index != 0 {
+        output.push(',');
+    }
+    output.push('\n');
+    for _ in 0..depth {
+        output.push_str("  ");
+    }
 }
 
 /// A result's content blocks, as the SDK converts a tool's return value: none for null,
