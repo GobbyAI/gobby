@@ -37,7 +37,7 @@
         "operationId": "get_loop",
         "responses": {
           "200": {
-            "description": "A schema whose allOf names itself, so repair recurses past the limit.",
+            "description": "A list whose items are lists of the same schema, so repair descends one level per nested list and falls open on a deep enough value.",
             "content": {
               "application/json": {"schema": {"$ref": "#/components/schemas/Loop"}}
             }
@@ -54,8 +54,8 @@
         "required": ["id", "label"]
       },
       "Loop": {
-        "type": "object",
-        "allOf": [{"$ref": "#/components/schemas/Loop"}]
+        "type": "array",
+        "items": {"$ref": "#/components/schemas/Loop"}
       }
     }
   }

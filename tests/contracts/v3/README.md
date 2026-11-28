@@ -162,3 +162,12 @@ refusals only, for a session-bound CLI (`route_not_permitted`) and an unbound on
 (`session_credential_unbound`), each tagged `known_bad_candidate`: the port admits them for an
 agent with a session. The network-bound github_url and query imports are `cannot_record` rows in
 `tests/contracts/family_policy/mux.json`.
+
+The `mux_gated_*` cases record output repair on `mux-gated` instances of the openapi template
+whose spec is `tests/contracts/fixtures/mcp/openapi_spec.json`: strict, repair and off, each with
+the drop and empty null policies, plus an error result that repair skips. In
+`mux_gated_repair_loop_falls_open` the tool's schema is a list of itself and the fixture answers
+with lists nested 1842 deep. The trigger is that value depth: repair descends one level per
+nested list, gives up, and the daemon answers the unrepaired text with no deviations. The exact
+depth at which repair gives up is implementation-defined, so a port must fall open on a value this
+deep and need not match the threshold.

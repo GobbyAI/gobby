@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+    "head:d653bc0b943040237c7dcc312d79eac3218b46f5"
   ],
   "ledger_key": "HTTP POST /api/mcp/tools/call",
   "request": {
