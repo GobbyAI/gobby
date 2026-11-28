@@ -1,0 +1,2 @@
+-- One seeded system job.
+INSERT INTO cron_jobs (id, project_id, name, display_name, description, schedule_type, cron_expr, interval_seconds, run_at, timezone, action_type, action_config, enabled, is_system, next_run_at, created_at, updated_at) VALUES ('f9707156-cc15-50f0-8792-1f7b46910466', 'f37717a0-a75f-5289-84ba-80142c747681', 'catalog-cron-http_update_system_row.job', NULL, NULL, 'cron', '0 2 * * *', NULL, NULL, 'UTC', 'shell', '{"args": ["ok"], "command": "printf"}'::jsonb, true, true, '2027-01-01T02:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');

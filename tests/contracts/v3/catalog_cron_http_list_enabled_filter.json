@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_list_enabled_filter",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP GET /api/cron/jobs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {
+      "project_id": "62df99c1-423f-5e60-9663-8549f42b13ae",
+      "enabled": "false"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_list_enabled_filter.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "jobs": [
+        {
+          "id": "281cae2b-9af4-5537-ba1d-291692435543",
+          "project_id": "62df99c1-423f-5e60-9663-8549f42b13ae",
+          "name": "catalog-cron-http_list_enabled_filter.off",
+          "display_name": "catalog-cron-http_list_enabled_filter.off",
+          "description": null,
+          "schedule_type": "cron",
+          "cron_expr": "0 2 * * *",
+          "interval_seconds": null,
+          "run_at": null,
+          "timezone": "UTC",
+          "action_type": "shell",
+          "action_config": {
+            "args": [
+              "ok"
+            ],
+            "command": "printf"
+          },
+          "enabled": false,
+          "is_system": false,
+          "next_run_at": null,
+          "last_run_at": null,
+          "last_status": null,
+          "consecutive_failures": 0,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00"
+        }
+      ],
+      "count": 1
+    }
+  },
+  "mask": []
+}

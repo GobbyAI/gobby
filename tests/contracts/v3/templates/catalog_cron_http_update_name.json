@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_update_name",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/cron/jobs/0b996b63-0168-5d26-ac75-8d4af4ac07b6",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "catalog-cron-http_update_name.renamed"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_update_name.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/body/job/updated_at": "timestamp"
+  },
+  "mask": []
+}

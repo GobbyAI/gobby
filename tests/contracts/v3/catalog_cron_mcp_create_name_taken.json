@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_create_name_taken",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:create_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "create_cron_job",
+    "arguments": {
+      "name": "catalog-cron-mcp_create_name_taken.job",
+      "action_type": "shell",
+      "action_config": {
+        "command": "printf",
+        "args": [
+          "ok"
+        ]
+      },
+      "project_id": "04f38d94-a48e-5daa-9dcc-1648f6487c1a",
+      "cron_expr": "0 3 * * *",
+      "timezone": "UTC"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_create_name_taken.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "duplicate key value violates unique constraint \"cron_jobs_name_key\"\nDETAIL:  Key (name)=(catalog-cron-mcp_create_name_taken.job) already exists."
+  },
+  "mask": []
+}

@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_delete_job_missing",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-cron:delete_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "delete_cron_job",
+    "arguments": {
+      "job_id": "8bf21aed-d628-5266-8a70-ce4007dc77f0"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

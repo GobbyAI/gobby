@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_toggle_enable_recomputes_next_run",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/cron/jobs/{job_id}/toggle",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs/9895cc84-4f79-5e71-a101-4a71f74a9a0b/toggle",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_toggle_enable_recomputes_next_run.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/body/job/updated_at": "timestamp"
+  },
+  "mask": [
+    "/response/body/job/next_run_at"
+  ]
+}

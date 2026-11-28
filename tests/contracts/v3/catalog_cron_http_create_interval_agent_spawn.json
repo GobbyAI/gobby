@@ -1,0 +1,119 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_create_interval_agent_spawn",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP POST /api/cron/jobs",
+  "request": {
+    "method": "POST",
+    "path": "/api/cron/jobs",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "catalog-cron-http_create_interval_agent_spawn.job",
+      "project_id": "02978dfd-c9fe-5b0a-8d8a-ded0d09d25d0",
+      "timezone": "UTC",
+      "schedule_type": "interval",
+      "interval_seconds": 3600,
+      "action_type": "agent_spawn",
+      "action_config": {
+        "prompt": "Synthetic prompt."
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "job": {
+        "id": "@uuid:1@",
+        "project_id": "02978dfd-c9fe-5b0a-8d8a-ded0d09d25d0",
+        "name": "catalog-cron-http_create_interval_agent_spawn.job",
+        "display_name": "catalog-cron-http_create_interval_agent_spawn.job",
+        "description": null,
+        "schedule_type": "interval",
+        "cron_expr": null,
+        "interval_seconds": 3600,
+        "run_at": null,
+        "timezone": "UTC",
+        "action_type": "agent_spawn",
+        "action_config": {
+          "prompt": "Synthetic prompt."
+        },
+        "enabled": true,
+        "is_system": false,
+        "next_run_at": "@mask@",
+        "last_run_at": null,
+        "last_status": null,
+        "consecutive_failures": 0,
+        "created_at": "@ts@",
+        "updated_at": "@ts@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "02978dfd-c9fe-5b0a-8d8a-ded0d09d25d0",
+            "name": "catalog-cron-http_create_interval_agent_spawn.job",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "interval",
+            "cron_expr": null,
+            "interval_seconds": 3600,
+            "action_type": "agent_spawn",
+            "enabled": true,
+            "is_system": false
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/job/id": "uuid_ordinal",
+    "/response/body/job/created_at": "timestamp",
+    "/response/body/job/updated_at": "timestamp"
+  },
+  "mask": [
+    "/response/body/job/next_run_at"
+  ]
+}

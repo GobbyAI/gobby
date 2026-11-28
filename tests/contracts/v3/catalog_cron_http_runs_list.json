@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_runs_list",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "HTTP GET /api/cron/jobs/{job_id}/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs/68cd599c-8ade-5cb7-b873-f0712f60b8a1/runs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_runs_list.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "runs": [
+        {
+          "id": "d17d1ff1-7b19-593f-887a-337a546e4394",
+          "cron_job_id": "68cd599c-8ade-5cb7-b873-f0712f60b8a1",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "triggered_at": "2026-01-02T00:00:00+00:00",
+          "started_at": "2026-01-02T00:00:00+00:00",
+          "completed_at": "2026-01-02T00:00:03+00:00",
+          "status": "failed",
+          "output": null,
+          "error": "exit status 1",
+          "agent_run_id": null,
+          "pipeline_execution_id": null,
+          "scheduler_owner": "catalog-cron-other-daemon",
+          "child": null,
+          "created_at": "2026-01-02T00:00:00+00:00"
+        },
+        {
+          "id": "63630827-e739-563d-9c2f-0be5f75e8cf8",
+          "cron_job_id": "68cd599c-8ade-5cb7-b873-f0712f60b8a1",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "triggered_at": "2026-01-01T00:00:00+00:00",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "completed_at": "2026-01-01T00:00:05+00:00",
+          "status": "completed",
+          "output": "ok",
+          "error": null,
+          "agent_run_id": null,
+          "pipeline_execution_id": null,
+          "scheduler_owner": "catalog-cron-other-daemon",
+          "child": null,
+          "created_at": "2026-01-01T00:00:00+00:00"
+        }
+      ],
+      "count": 2
+    }
+  },
+  "mask": []
+}

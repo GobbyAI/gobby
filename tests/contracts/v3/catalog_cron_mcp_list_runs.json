@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_list_runs",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:list_cron_runs",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "list_cron_runs",
+    "arguments": {
+      "job_id": "348737f2-6940-530b-88ad-c74510826d55"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_mcp_list_runs.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "runs": [
+        {
+          "id": "5e23ba1f-6d59-5d70-baa2-1dd17bfd2d8b",
+          "cron_job_id": "348737f2-6940-530b-88ad-c74510826d55",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "status": "failed",
+          "started_at": "2026-01-02T00:00:00+00:00",
+          "completed_at": "2026-01-02T00:00:03+00:00",
+          "error": "exit status 1",
+          "agent_run_id": null,
+          "pipeline_execution_id": null,
+          "scheduler_owner": "catalog-cron-other-daemon",
+          "child": null
+        },
+        {
+          "id": "0e1eada2-d5f5-5d42-9a12-fa65bfcaa3dd",
+          "cron_job_id": "348737f2-6940-530b-88ad-c74510826d55",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "status": "completed",
+          "started_at": "2026-01-01T00:00:00+00:00",
+          "completed_at": "2026-01-01T00:00:05+00:00",
+          "error": null,
+          "agent_run_id": null,
+          "pipeline_execution_id": null,
+          "scheduler_owner": "catalog-cron-other-daemon",
+          "child": null
+        }
+      ],
+      "count": 2
+    }
+  },
+  "mask": []
+}

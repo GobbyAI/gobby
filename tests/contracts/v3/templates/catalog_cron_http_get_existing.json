@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_http_get_existing",
+  "kind": "http",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/jobs/{job_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs/b4f7972e-1e23-5fc7-a1fc-2ecddec8355f",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_cron_http_get_existing.sql"
+    }
+  ],
+  "mask": []
+}

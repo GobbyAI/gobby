@@ -1,0 +1,33 @@
+{
+  "family": "catalog_cron",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "cron": [
+      {"method": "GET", "route": "/api/cron/jobs"},
+      {"method": "POST", "route": "/api/cron/jobs"},
+      {"method": "GET", "route": "/api/cron/jobs/{job_id}"},
+      {"method": "PATCH", "route": "/api/cron/jobs/{job_id}"},
+      {"method": "DELETE", "route": "/api/cron/jobs/{job_id}"},
+      {"method": "POST", "route": "/api/cron/jobs/{job_id}/toggle"},
+      {"method": "POST", "route": "/api/cron/jobs/{job_id}/run"},
+      {"method": "GET", "route": "/api/cron/jobs/{job_id}/runs"},
+      {"method": "GET", "route": "/api/cron/runs/{run_id}"}
+    ],
+    "cron_absent": [
+      {"method": "GET", "route": "/api/admin/cron/active-run-count"}
+    ]
+  },
+  "tools": {
+    "gobby-cron": [
+      {"server": "gobby-cron", "tool": "list_cron_jobs"},
+      {"server": "gobby-cron", "tool": "create_cron_job"},
+      {"server": "gobby-cron", "tool": "get_cron_job"},
+      {"server": "gobby-cron", "tool": "update_cron_job"},
+      {"server": "gobby-cron", "tool": "toggle_cron_job"},
+      {"server": "gobby-cron", "tool": "delete_cron_job"},
+      {"server": "gobby-cron", "tool": "run_cron_job"},
+      {"server": "gobby-cron", "tool": "list_cron_runs"}
+    ]
+  }
+}

@@ -1,0 +1,120 @@
+{
+  "schema_version": 3,
+  "name": "catalog_cron_mcp_create_agent_spawn_token_caller",
+  "kind": "mcp",
+  "family": "catalog_cron",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:ce2025dfd23dece9ac3734b6982fc5c2ad69c478"
+  ],
+  "ledger_key": "MCP gobby-cron:create_cron_job",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-cron",
+    "tool": "create_cron_job",
+    "arguments": {
+      "name": "catalog-cron-mcp_create_agent_spawn_token_caller.job",
+      "action_type": "agent_spawn",
+      "action_config": {
+        "prompt": "Synthetic prompt."
+      },
+      "project_id": "8b7e2aa3-c8ba-551c-883c-4e94bf4e1701",
+      "cron_expr": "0 3 * * *",
+      "timezone": "UTC"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-cron-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "job": {
+        "id": "@uuid:1@",
+        "project_id": "8b7e2aa3-c8ba-551c-883c-4e94bf4e1701",
+        "name": "catalog-cron-mcp_create_agent_spawn_token_caller.job",
+        "display_name": null,
+        "description": null,
+        "schedule_type": "cron",
+        "cron_expr": "0 3 * * *",
+        "interval_seconds": null,
+        "run_at": null,
+        "timezone": "UTC",
+        "action_type": "agent_spawn",
+        "action_config": {
+          "prompt": "Synthetic prompt."
+        },
+        "enabled": true,
+        "is_system": false,
+        "next_run_at": "@mask@",
+        "last_run_at": null,
+        "last_status": null,
+        "consecutive_failures": 0,
+        "created_at": "@ts@",
+        "updated_at": "@ts@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "cron_jobs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "display_name",
+        "description",
+        "schedule_type",
+        "cron_expr",
+        "interval_seconds",
+        "action_type",
+        "enabled",
+        "is_system"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "8b7e2aa3-c8ba-551c-883c-4e94bf4e1701",
+            "name": "catalog-cron-mcp_create_agent_spawn_token_caller.job",
+            "display_name": null,
+            "description": null,
+            "schedule_type": "cron",
+            "cron_expr": "0 3 * * *",
+            "interval_seconds": null,
+            "action_type": "agent_spawn",
+            "enabled": true,
+            "is_system": false
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/job/id": "uuid_ordinal",
+    "/response/result/job/created_at": "timestamp",
+    "/response/result/job/updated_at": "timestamp"
+  },
+  "mask": [
+    "/response/result/job/next_run_at"
+  ]
+}
