@@ -19,6 +19,7 @@ for any one segment, or ``*`` for every route.
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -48,6 +49,10 @@ _KIND_SEPARATORS = re.compile(r"[^a-z0-9]+")
 
 class SecretTooShortError(ValueError):
     """A value offered to the registry is shorter than the minimum secret length."""
+
+
+class ConfinedFieldMismatchError(ValueError):
+    """A listed confined place holds a value other than the confined value the run holds."""
 
 
 @dataclass(frozen=True)
@@ -159,6 +164,31 @@ class SecretRegistry:
             return [self.redact(item) for item in value]
         return value
 
+    def redact_confined(self, answer: Any, fields: Sequence[Mapping[str, Any]]) -> Any:
+        """Return a copy of ``answer`` with each listed confined place written as its placeholder.
+
+        ``fields`` are the declared confined entries (``kind`` and ``places``); a place is a JSON
+        pointer into the collected answer. An absent, null or empty place is left as it is, and a
+        place holding any other value raises ConfinedFieldMismatchError. The value anywhere else
+        is left for ``remaining_hits`` to refuse.
+        """
+        written = answer
+        for spec in fields:
+            kind = str(spec["kind"])
+            held = {entry.value for entry in self._confined if entry.kind == kind}
+            for place in spec.get("places", []):
+                value = _pointer(written, str(place))
+                if value is None or value == "":
+                    continue
+                if not isinstance(value, str) or value not in held:
+                    raise ConfinedFieldMismatchError(
+                        f"the confined {kind} place {place} holds another value"
+                    )
+                if written is answer:
+                    written = copy.deepcopy(answer)
+                _set_pointer(written, str(place), placeholder(kind))
+        return written
+
     def remaining_hits(self, text: str) -> list[str]:
         """The kind of each registered or confined value still present in ``text``."""
         hits: list[str] = []
@@ -179,6 +209,20 @@ def _pointer(document: Any, pointer: str) -> Any:
         else:
             return None
     return node
+
+
+def _set_pointer(document: Any, pointer: str, value: Any) -> None:
+    """Write ``value`` at a pointer that ``_pointer`` already resolved to a present value."""
+    *parents, last = [
+        raw.replace("~1", "/").replace("~0", "~") for raw in pointer.lstrip("/").split("/")
+    ]
+    node = document
+    for token in parents:
+        node = node[int(token)] if isinstance(node, list) else node[token]
+    if isinstance(node, list):
+        node[int(last)] = value
+    else:
+        node[last] = value
 
 
 def _register_field(registry: SecretRegistry, value: Any, kind: str) -> None:
@@ -242,6 +286,37 @@ def capture_response_secrets(
             found = parse_qs(urlsplit(value).query).get(str(spec["query"]), [])
             value = found[0] if found else None
         _register_field(registry, value, kind)
+
+
+def registry_places(
+    answer: Any,
+    *,
+    route: str,
+    fields: Sequence[Mapping[str, Any]],
+    confined: Sequence[Mapping[str, Any]],
+) -> frozenset[str]:
+    """The pointers of a redacted answer at which the registry wrote a declared placeholder.
+
+    A pointer field of ``route`` counts when its place is exactly the kind's placeholder, or, for
+    a component selector, holds it; a confined place counts when it is exactly the placeholder.
+    Name redaction leaves these places, so an absent, null or empty one is still name redacted.
+    """
+    places: set[str] = set()
+    for spec in fields:
+        if "pointer" not in spec or not _selects_route(str(spec.get("route", "")), route):
+            continue
+        pointer, _, part = str(spec["pointer"]).partition("#")
+        value, written = _pointer(answer, pointer), placeholder(str(spec["kind"]))
+        if isinstance(value, str) and (value == written or (part != "" and written in value)):
+            places.add(pointer)
+    for spec in confined:
+        written = placeholder(str(spec["kind"]))
+        places.update(
+            str(place)
+            for place in spec.get("places", [])
+            if _pointer(answer, str(place)) == written
+        )
+    return frozenset(places)
 
 
 def _selects_route(declared: str, route: str) -> bool:

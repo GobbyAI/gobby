@@ -28,6 +28,7 @@ from tests.contracts.recorder_v3_redact import (
     SecretRegistry,
     capture_grant_files,
     capture_response_secrets,
+    registry_places,
 )
 
 if TYPE_CHECKING:
@@ -248,6 +249,11 @@ def _grant_file_leaves() -> list[str]:
     return [str(leaf) for leaf in pilot_policy.load_policy()["GRANT_FILE_SECRET_LEAVES"]]
 
 
+def _confined_fields() -> list[Mapping[str, Any]]:
+    fields: list[Mapping[str, Any]] = pilot_policy.load_policy()["CONFINED_FIELDS"]
+    return fields
+
+
 def collect_redact_normalize(
     case: Mapping[str, Any],
     *,
@@ -302,11 +308,15 @@ def collect_redact_normalize(
     capture_grant_files(daemon.registry, daemon.run_home, leaves=_grant_file_leaves())
     # The sender expanded the case's large-body placeholders; every exact echo becomes one again.
     raw = pilot_large_body.contract(raw, pilot_large_body.sizes(case))
-    capture_response_secrets(
-        daemon.registry, raw, route=_route(case), fields=response_secret_fields or ()
-    )
-    redacted = daemon.registry.redact(raw)
-    return Collected(response=_normalize_response(case, redacted, window), tags=tags, window=window)
+    # The raw answer is not yet name redacted: declared fields are captured from their values, a
+    # listed confined place is written as its placeholder, and name redaction then leaves every
+    # place the registry wrote.
+    route, fields, confined = _route(case), response_secret_fields or (), _confined_fields()
+    capture_response_secrets(daemon.registry, raw, route=route, fields=fields)
+    redacted = daemon.registry.redact(daemon.registry.redact_confined(raw, confined))
+    keep = registry_places(redacted, route=route, fields=fields, confined=confined)
+    response = _normalize_response(case, redacted, window, keep)
+    return Collected(response=response, tags=tags, window=window)
 
 
 def _differing_pointers(left: Any, right: Any, prefix: str = "") -> list[str]:
