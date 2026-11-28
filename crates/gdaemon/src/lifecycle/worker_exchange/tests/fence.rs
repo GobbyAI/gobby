@@ -282,3 +282,107 @@ async fn dropped_drain_by_aborts_and_abandons_the_task() {
     let (outcome, _) = settled(in_flight).await;
     assert_eq!(outcome.err(), Some(ExchangeError::Unknown));
 }
+
+const MS: Duration = Duration::from_millis(1);
+/// Scheduling room on a real clock, on top of each bound under test.
+const MARGIN: Duration = Duration::from_millis(500);
+
+/// Shuts `worker`'s gate from another thread. The gate opens when the sender is used or
+/// dropped, so a failed assertion still frees the blocked worker thread.
+fn shut_gate(worker: &FakeWorker) -> std::sync::mpsc::Sender<()> {
+    let gate = Arc::clone(&worker.gate);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (shut, is_shut) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let _held = gate.write();
+        let _ = shut.send(());
+        let _ = released.recv();
+    });
+    is_shut.recv().expect("the gate is shut");
+    release
+}
+
+/// Waits on the real clock until the worker has read `count` frames.
+async fn read_frames(worker: &FakeWorker, count: usize) -> bool {
+    timeout(5 * SECOND, async {
+        while worker.frames().len() < count {
+            sleep(MS).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// A driver task blocked inside its poll, where an abort cannot reach it.
+async fn blocked_rig(worker: &FakeWorker) -> (Rig, std::sync::mpsc::Sender<()>) {
+    worker.script(PROBE_OP, &[Answer::Blocked]);
+    let gate = shut_gate(worker);
+    let rig = rig(worker);
+    drop(spawn_reply(accept(
+        &rig.client,
+        invoke(PROBE_OP),
+        "the blocked invoke",
+    )));
+    assert!(read_frames(worker, 1).await, "the invoke is in flight");
+    (rig, gate)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_by_leaves_a_task_its_abort_cannot_reach() {
+    let worker = FakeWorker::new(GENERATION);
+    let (mut rig, gate) = blocked_rig(&worker).await;
+
+    let cut = Instant::now() + 200 * MS;
+    let state = timeout(5 * SECOND, rig.driver.drain_by(cut)).await;
+    let returned = Instant::now();
+    drop(gate);
+    assert_eq!(
+        state.ok(),
+        Some(ExchangeState::Retired),
+        "drain_by returns without the blocked task"
+    );
+    assert!(
+        returned >= cut + 250 * MS,
+        "the task had its 250 ms past the cut"
+    );
+    assert!(
+        returned <= cut + 250 * MS + 250 * MS + MARGIN,
+        "the aborted task gets a bounded 250 ms to unwind: returned {:?} past the cut",
+        returned - cut
+    );
+    assert_eq!(
+        retires(&mut rig.retires),
+        [retire(GENERATION)],
+        "and is abandoned with one Retire"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lease_lost_leaves_a_task_its_abort_cannot_reach() {
+    let worker = FakeWorker::new(GENERATION);
+    let (mut rig, gate) = blocked_rig(&worker).await;
+
+    let lost_at = Instant::now();
+    let state = timeout(10 * SECOND, rig.driver.lease_lost()).await;
+    let returned = Instant::now();
+    drop(gate);
+    assert_eq!(
+        state.ok(),
+        Some(ExchangeState::Retired),
+        "lease_lost returns without the blocked task"
+    );
+    assert!(
+        returned >= lost_at + LEASE_LOSS_BOUND,
+        "the task had its lease-loss bound"
+    );
+    assert!(
+        returned <= lost_at + LEASE_LOSS_BOUND + 250 * MS + MARGIN,
+        "the aborted task gets a bounded 250 ms to unwind: returned {:?} after the loss",
+        returned - lost_at
+    );
+    assert_eq!(
+        retires(&mut rig.retires),
+        [retire(GENERATION)],
+        "and is abandoned with one Retire"
+    );
+}

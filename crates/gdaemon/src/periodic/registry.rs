@@ -287,6 +287,12 @@ impl Registry {
         }
     }
 
+    /// The attached generation whose op-group results are recorded.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.state().generation
+    }
+
     /// Edits group `index`'s status. With `generation`, the edit applies only while that
     /// generation is attached, so a detached generation's late result is dropped.
     pub(crate) fn update(

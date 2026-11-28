@@ -41,6 +41,9 @@ enum Answer {
     Lost,
     /// The frame is read and never answered.
     Wedged,
+    /// The frame is read, the poll blocks its thread until the worker's gate opens, and then
+    /// the frame is never answered: a task an abort cannot reach.
+    Blocked,
     /// The op runs and raises: `op_failed`.
     OpFailed,
     /// The worker refuses before the op runs: `not_ready`.
@@ -104,6 +107,8 @@ struct FakeWorker {
     state: Arc<Mutex<FakeState>>,
     effects: Arc<AtomicU32>,
     dropped: Arc<AtomicBool>,
+    /// A `Blocked` answer waits on a read of this lock; a test holds its write side.
+    gate: Arc<std::sync::RwLock<()>>,
 }
 
 impl FakeWorker {
@@ -115,6 +120,7 @@ impl FakeWorker {
             })),
             effects: Arc::default(),
             dropped: Arc::default(),
+            gate: Arc::default(),
         }
     }
 
@@ -274,7 +280,10 @@ impl WorkerChannel for FakeWorker {
                 .unwrap_or(Answer::Reply);
             (answer, state.delays.get(&op).copied().unwrap_or_default())
         });
-        if answer == Answer::Wedged {
+        if answer == Answer::Blocked {
+            drop(self.gate.read());
+        }
+        if matches!(answer, Answer::Wedged | Answer::Blocked) {
             let _flag = DropFlag(Arc::clone(&self.dropped));
             return std::future::pending().await;
         }

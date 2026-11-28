@@ -177,6 +177,43 @@ async fn outlived_warn_names_each_task_still_running() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn outlived_warn_omits_a_group_that_ended_behind_a_stuck_native() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let (warnings, _guard) = capture();
+    let stuck = ProbeNative::new("stuck-step", Duration::from_secs(86_400));
+    let registry = Arc::new(Registry::new(vec![
+        native_group("ticker", "stuck-step", 10 * SECOND),
+        group("alpha", vec![python("a")]),
+    ]));
+    let _ = registry.bind_native("stuck-step", Arc::new(stuck.clone()));
+    // Alpha's first run is far off, so its task ends as soon as the drain tells it.
+    let worker = FakeWorker::scheduling(&[("alpha", 100_000, &["python"])]);
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &worker);
+    sleep(SECOND).await;
+    assert_eq!(stuck.run_count(), 1, "the stuck step is running");
+    let status = registry.statuses().group("alpha").cloned();
+    assert_eq!(
+        status.map(|status| status.enabled),
+        Some(true),
+        "alpha is admitted and waiting for its first run"
+    );
+
+    handle.drain_by(Instant::now() + 3 * SECOND).await;
+    let outlived = warnings.outlived();
+    assert_eq!(outlived.len(), 1, "one warn line: {outlived:?}");
+    let pending = outlived[0].pending.as_deref().unwrap_or_default();
+    assert!(
+        pending.contains("ticker"),
+        "the stuck native is named: {pending}"
+    );
+    assert!(
+        !pending.contains("alpha"),
+        "an op group that ended while the native join waited is not named: {pending}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn drain_by_fences_the_lease_before_its_first_poll() {
     // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
     let ticker = ProbeNative::new("tick-step", Duration::ZERO);
@@ -213,8 +250,45 @@ async fn drain_by_fences_an_admission_still_pending_at_the_call() {
     let drain = handle.drain_by(Instant::now() + 30 * SECOND);
     sleep(20 * SECOND).await;
     assert!(
-        worker.starts("alpha").is_empty(),
-        "an admission still pending at the call starts no op group"
+        worker.frames().is_empty(),
+        "an attach still queued at the call sends no frame, not even periodic.schedule: {:?}",
+        worker.frames()
     );
+    assert_eq!(
+        registry.generation(),
+        None,
+        "an attach still queued at the call never becomes the registry's generation"
+    );
+    let status = registry.statuses().group("alpha").cloned();
+    assert_eq!(
+        status.map(|status| status.enabled),
+        Some(false),
+        "an attach still queued at the call enables no op group"
+    );
+    drain.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_by_ends_an_admission_in_flight_at_the_call() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let registry = Arc::new(Registry::new(vec![group("alpha", vec![python("a")])]));
+    let worker = FakeWorker::sealed();
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &worker);
+    sleep(SECOND).await;
+    assert_eq!(
+        worker.frames().len(),
+        1,
+        "admission sent periodic.schedule and waits on it"
+    );
+
+    // W0: the admission task ends at its next poll, before the drain's future is polled.
+    let drain = handle.drain_by(Instant::now() + 30 * SECOND);
+    sleep(SECOND).await;
+    assert!(
+        worker.schedule_dropped.load(Ordering::SeqCst),
+        "the call ended the admission task that was waiting"
+    );
+    assert_eq!(worker.frames().len(), 1, "no frame after the call");
     drain.await;
 }
