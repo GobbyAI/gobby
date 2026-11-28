@@ -21,6 +21,7 @@ import pytest
 from gobby.workflows.agent_models import AgentDefinitionBody
 from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_writer
 from tests.contracts.recorder_v3_case import SECRET_VALUE_BYTES
+from tests.contracts.recorder_v3_credentials import INVALID_FORMS
 from tests.contracts.recorder_v3_isolation import presents_grant, role_issuer_block
 from tests.contracts.recorder_v3_redact import (
     SecretRegistry,
@@ -411,6 +412,31 @@ def test_role_issuers_match_recorded_cases() -> None:
     assert not silent and not unlisted, (
         f"listed cases whose db_delta adds no {PRINCIPAL_TABLE} row: {silent}; "
         f"unlisted cases that add one outside the grant mint's role: {unlisted}"
+    )
+
+
+def _mint_principal_case(credential: str) -> dict[str, Any]:
+    """A synthetic case sending ``credential`` whose db_delta adds one grant mint principal."""
+    added = {"owner_kind": GRANT_MINT_OWNER_KIND}
+    return {
+        "name": "synthetic_mint_principal_status",
+        "credential": credential,
+        "db_delta": [{"table": f"synthetic.{PRINCIPAL_TABLE}", "recorded": {"added": [added]}}],
+    }
+
+
+def test_only_an_invalid_grant_form_case_issues_the_grant_mint_role() -> None:
+    assert _issues_grant_mint_role(_mint_principal_case("grant")), (
+        "a grant case that adds the mint's principal does not issue the mint's role"
+    )
+    issuing = {
+        credential
+        for credential in (f"invalid:{form}" for form in INVALID_FORMS)
+        if _issues_grant_mint_role(_mint_principal_case(credential))
+    }
+    assert issuing == pilot_policy.INVALID_GRANT_FORMS, (
+        "the invalid forms whose mint principal counts as the grant mint's role are "
+        f"{sorted(issuing)}, not exactly the invalid grant forms"
     )
 
 
