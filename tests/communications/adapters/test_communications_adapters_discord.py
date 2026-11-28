@@ -783,6 +783,30 @@ def test_parse_webhook_reaction_added(adapter: DiscordAdapter) -> None:
     assert msg.metadata_json["reaction_target_message_id"] == "msg_456"
 
 
+def test_parse_webhook_distinguishes_custom_emoji_with_the_same_name(
+    adapter: DiscordAdapter,
+) -> None:
+    dispatch = {"user_id": "123", "channel_id": "456", "message_id": "789"}
+    (first,) = adapter.parse_webhook(
+        {
+            "t": "MESSAGE_REACTION_ADD",
+            "d": {**dispatch, "emoji": {"name": "thumbsup", "id": "1001"}},
+        },
+        {},
+    )
+    (second,) = adapter.parse_webhook(
+        {
+            "t": "MESSAGE_REACTION_ADD",
+            "d": {**dispatch, "emoji": {"name": "thumbsup", "id": "1002"}},
+        },
+        {},
+    )
+
+    assert first.content == second.content == "thumbsup"
+    assert first.platform_message_id == "reaction:added:456:789:123:1001"
+    assert second.platform_message_id == "reaction:added:456:789:123:1002"
+
+
 def test_parse_webhook_extracts_thread_id(adapter: DiscordAdapter) -> None:
     """parse_webhook() extracts platform_thread_id from thread metadata."""
     payload = {
