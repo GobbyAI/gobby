@@ -576,15 +576,21 @@ def test_the_recorder_opens_an_edge_window_once_per_case_before_its_views(
     case = {
         "name": "two_edge_views_one_case",
         "kind": "http",
-        "request": {"method": "POST", "path": "/probe/two-views", "headers": {}, "body": {}},
+        "request": {
+            "method": "GET",
+            "path": "/api/health",
+            "query": {},
+            "headers": {},
+            "body": None,
+        },
         "response": {"ok": True},
         "side_effects": [
             {"channel": "provider_edge", "match": {"hosts": [SLACK_HOST]}},
             {"channel": "provider_edge", "match": {"hosts": [UPLOAD_HOST]}},
         ],
     }
-    # No seed or db_delta is declared and the send is substituted, so no database or daemon
-    # is reached.
+    # No seed or db_delta is declared, the send is substituted, and the request is on no
+    # activation route, so no database or daemon is reached.
     unreached = recorder_v3.RunDatabase(name="", url="", base_url="")
     daemon = SimpleNamespace(http_url="http://127.0.0.1:9", home=tmp_path)
     observation, _ = recorder_v3._run_case(

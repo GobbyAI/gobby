@@ -35,7 +35,7 @@ from gobby.runtime_grants.handshake import decode_grant_header, encode_grant_hea
 from gobby.runtime_grants.schema import GrantBundle
 from gobby.utils.daemon_url import resolve_daemon_url
 from scripts.parity_waivers import PASSED
-from tests.contracts import corpus_v3, http_corpus, normalizers_v3, recorder_v3
+from tests.contracts import corpus_v3, http_corpus, normalizers_v3, recorder_daemon_v3, recorder_v3
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
@@ -1069,7 +1069,7 @@ def test_each_template_records_in_its_own_run(
         return {"name": template["name"]}
 
     monkeypatch.setattr(recorder_v3, "open_run_database", counting_run)
-    monkeypatch.setattr(recorder_v3, "recorder_daemon", counting_daemon)
+    monkeypatch.setattr(recorder_daemon_v3, "recorder_daemon", counting_daemon)
     monkeypatch.setattr(recorder_v3, "record_template", record)
     monkeypatch.setattr(tempfile, "mkdtemp", lambda **_: str(tmp_path / "scratch"))
     assert recorder_v3.main(["--templates", str(templates), "--out", str(out)]) == 0

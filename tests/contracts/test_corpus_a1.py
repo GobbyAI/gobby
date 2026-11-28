@@ -1,7 +1,9 @@
 """The A1 corpus: runtime handshakes and grants, config and secrets, and publisher starts.
 
-Every test reads the committed corpus and the policy blocks of ``pilot_policy.json``. Each one
-first requires the families or the cases it reads to exist, so none passes on an absent corpus.
+Every corpus test reads the committed corpus and the policy blocks of ``pilot_policy.json``.
+Each one first requires the families or the cases it reads to exist, so none passes on an
+absent corpus. The test of where the role issuer block comes from reads a synthetic family
+file instead.
 """
 
 from __future__ import annotations
@@ -11,12 +13,15 @@ import json
 import re
 import secrets
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import pytest
+
 from gobby.workflows.agent_models import AgentDefinitionBody
 from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_writer
-from tests.contracts.recorder_v3_isolation import presents_grant
+from tests.contracts.recorder_v3_isolation import presents_grant, role_issuer_block
 from tests.contracts.recorder_v3_redact import (
     SecretRegistry,
     capture_response_secrets,
@@ -334,10 +339,39 @@ def test_a1_bundled_name_scan() -> None:
     assert not findings, f"A1 files name bundled definitions: {findings}"
 
 
-def test_role_issuers_match_recorded_cases() -> None:
-    issuers = {
-        str(name): str(role) for role, names in _policy()["role_issuers"].items() for name in names
+def _role_issuers() -> Mapping[str, list[str]]:
+    """The role issuer block the recorded cases are checked against: the pilot block united
+    with every family file's block, as the recorder reads it."""
+    return role_issuer_block()
+
+
+def test_role_issuer_block_unites_the_pilot_and_family_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "family_policy"
+    directory.mkdir()
+    family, role, issuer = "synthetic_alpha", "synthetic_role_", "synthetic_alpha_mint_ok"
+    document = {
+        "family": family,
+        "cannot_record": [],
+        "admits": [],
+        "role_issuers": {role: [issuer]},
     }
+    (directory / f"{family}.json").write_text(json.dumps(document))
+    monkeypatch.setattr(pilot_policy, "FAMILY_POLICY_DIR", directory)
+    block = _role_issuers()
+    assert issuer in block.get(role, []), (
+        f"the role issuer block holds no family file's issuer: classes {sorted(block)}"
+    )
+    pilot = _policy()["role_issuers"]
+    missing = sorted(
+        n for prefix, names in pilot.items() for n in names if n not in block.get(prefix, [])
+    )
+    assert not missing, f"the role issuer block lost pilot issuers: {missing}"
+
+
+def test_role_issuers_match_recorded_cases() -> None:
+    issuers = {str(name): str(role) for role, names in _role_issuers().items() for name in names}
     assert any(name.startswith(PREFIX) for name in issuers), (
         "the role_issuers block names no A1 case"
     )
