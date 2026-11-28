@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -107,9 +108,10 @@ def test_v4_groups_pin_help_and_unknown_commands(
     """Each group records both help and an unknown subcommand."""
     missing = []
     for group in sorted(GROUPS):
+        words = group.split()
         cases = cases_by_row.get(f"{PREFIX}{group}", [])
         if not any(
-            case["invocation"]["argv"][-1] == "--help" and case["response"]["exit"] == 0
+            case["invocation"]["argv"] == [*words, "--help"] and case["response"]["exit"] == 0
             for case in cases
         ):
             missing.append(f"{group}: help")
@@ -148,7 +150,9 @@ def test_v4_writers_pin_recorded_changes(
         row
         for row, table in WRITE_TABLES.items()
         if not any(
-            entry["table"] == table and pilot_family.has_recorded_delta({"db_delta": [entry]})
+            case["response"]["exit"] == 0
+            and entry["table"] == table
+            and pilot_family.has_recorded_delta({"db_delta": [entry]})
             for case in cases_by_row.get(f"{PREFIX}{row}", [])
             for entry in case.get("db_delta", [])
         )
@@ -167,6 +171,36 @@ def test_v4_writers_pin_recorded_changes(
     )
 
 
+def test_v4_invalidate_and_dream_apply_pin_memory_effects(
+    v4_cases: list[dict[str, Any]],
+) -> None:
+    """Require the observed link removal and the non-dry-run dream's memory stamp."""
+    cases = {case["name"]: case for case in v4_cases}
+    invalidate_name = "cli_v4_memory_invalidate_tracked_rebuild"
+    dream_name = "cli_v4_memory_dream_apply"
+    assert {invalidate_name, dream_name} <= cases.keys(), "Missing V4 memory writer goldens"
+
+    invalidate = cases[invalidate_name]
+    assert invalidate["invocation"]["argv"] == ["memory", "invalidate", "--yes"]
+    assert invalidate["response"]["exit"] == 0
+    assert any(
+        table == "memory_crossrefs"
+        for table, _ in pilot_family.recorded_rows(invalidate, "removed")
+    ), "Expected memory invalidate to remove the seeded cross-reference"
+
+    dream = cases[dream_name]
+    assert "--dry-run" not in dream["invocation"]["argv"]
+    assert dream["response"]["exit"] == 0
+    assert any(
+        table == "memory_dream_runs" and row["status"] == "completed" and row["dry_run"] is False
+        for table, row in pilot_family.recorded_rows(dream, "added")
+    ), "Expected a completed applying dream run"
+    assert any(
+        table == "memories" and row["column"] == "last_dreamed_at" and row["before"] is None
+        for table, row in pilot_family.recorded_rows(dream, "changed")
+    ), "Expected the applying dream to stamp the seeded memory"
+
+
 def test_v4_preserves_memory_baselines(v4_cases: list[dict[str, Any]]) -> None:
     """Pin the four Python baselines for comparison with the native memory commands."""
     actual = {case["name"]: case for case in v4_cases}
@@ -177,7 +211,9 @@ def test_v4_preserves_memory_baselines(v4_cases: list[dict[str, Any]]) -> None:
         assert actual[name].get("waiver") is None, name
     graph = actual["cli_v4_memory_rebuild_graph_unsupported_prompt_syntax"]
     assert graph["response"]["exit"] != 0
-    assert not graph.get("tags"), "The unconfigured graph response is expected Python behavior"
+    assert not any(tag.startswith("known_bad_candidate:") for tag in graph.get("tags", ())), (
+        "The unconfigured graph response is expected Python behavior"
+    )
 
 
 def test_v4_templates_and_goldens_pass_the_cli_send_policy(
@@ -191,7 +227,7 @@ def test_v4_templates_and_goldens_pass_the_cli_send_policy(
     home, cwd = tmp_path.resolve() / "home", tmp_path.resolve() / "cwd"
     home.mkdir()
     cwd.mkdir()
-    database = harness_database_name(os.getpid(), "0" * 12)
+    database = harness_database_name(os.getpid(), uuid4().hex[:12])
     database_url = f"postgresql://gobby_test:gobby_test@127.0.0.1:60892/{database}"
     for case in authored + v4_cases:
         check_cli_send(case, home=home, cwd=cwd, database_url=database_url)

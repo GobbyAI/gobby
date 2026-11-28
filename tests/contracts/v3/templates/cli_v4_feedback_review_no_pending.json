@@ -9,8 +9,7 @@
   "invocation": {
     "argv": [
       "feedback",
-      "review",
-      "--dry-run"
+      "review"
     ],
     "stdin": null,
     "sandbox": "test_hub"

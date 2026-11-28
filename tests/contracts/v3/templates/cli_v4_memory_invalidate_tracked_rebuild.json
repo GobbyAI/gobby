@@ -19,6 +19,24 @@
   "seed": [
     {
       "sql": "cli_v4_memories.sql"
+    },
+    {
+      "sql": "cli_v4_crossrefs.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "memory_crossrefs",
+      "key": [
+        "source_id",
+        "target_id"
+      ],
+      "columns": [
+        "source_id",
+        "target_id",
+        "similarity"
+      ],
+      "order": "set"
     }
   ],
   "mask": []
