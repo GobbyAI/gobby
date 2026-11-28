@@ -371,10 +371,24 @@ _MUTUALLY_REFERENCING_SPEC: dict[str, Any] = {
         }
     }
 }
+# Loop declares no type, so repair reaches Branch only through union branch selection, and
+# Branch's allOf names Loop again at the same path.
+_UNION_BRANCH_REFERENCING_SPEC: dict[str, Any] = {
+    "components": {
+        "schemas": {
+            "Loop": {"oneOf": [{"$ref": "#/components/schemas/Branch"}]},
+            "Branch": {**_COUNTED_LOOP, "allOf": [{"$ref": _LOOP_REF}]},
+        }
+    }
+}
 _RECURSIVE_SPECS = pytest.mark.parametrize(
     "document",
-    [_SELF_REFERENCING_SPEC, _MUTUALLY_REFERENCING_SPEC],
-    ids=["allof-names-itself", "allof-names-a-schema-that-names-it-back"],
+    [_SELF_REFERENCING_SPEC, _MUTUALLY_REFERENCING_SPEC, _UNION_BRANCH_REFERENCING_SPEC],
+    ids=[
+        "allof-names-itself",
+        "allof-names-a-schema-that-names-it-back",
+        "oneof-branch-whose-allof-names-the-union-back",
+    ],
 )
 
 

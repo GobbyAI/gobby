@@ -779,5 +779,7 @@ async def maybe_repair_output(
             dispatch_id=dispatch_id,
         )
     except Exception as exc:
+        # This includes the RecursionError a value nested deeper than the interpreter's stack
+        # raises inside repair: such a result falls open and is returned unrepaired.
         logger.warning("Output repair skipped for %s/%s: %s", server_name, tool_name, exc)
         return result

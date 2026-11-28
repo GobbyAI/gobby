@@ -807,21 +807,33 @@ def _subschemas(schema: Mapping[str, Any]) -> tuple[list[Any], list[Any]]:
     return branches, values
 
 
-def _reaches_itself_through_a_value(schema: Any, document: Mapping[str, Any]) -> bool:
-    """Whether a response schema reaches itself again only after descending into a value.
+def _reachable_schemas(schema: Any, document: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Every schema reachable from ``schema`` through its branches and its values' schemas."""
+    found: list[Mapping[str, Any]] = []
+    seen: set[int] = set()
+    pending: list[Any] = [_resolve(schema, document)]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, Mapping) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        found.append(node)
+        branches, values = _subschemas(node)
+        pending.extend(_resolve(child, document) for child in (*branches, *values))
+    return found
 
-    Such a schema recurses as deep as the value nests, so a deep enough value takes repair past
-    the interpreter's recursion limit. A schema that reaches itself through allOf or a union alone,
-    at the same path, is the cycle repair stops at and returns.
-    """
-    root = _resolve(schema, document)
-    pending: list[tuple[Any, bool]] = [(root, False)]
+
+def _returns_to_itself_through_a_value(
+    start: Mapping[str, Any], document: Mapping[str, Any]
+) -> bool:
+    """Whether ``start`` reaches itself again only after descending into a value."""
+    pending: list[tuple[Any, bool]] = [(start, False)]
     visited: set[tuple[int, bool]] = set()
     while pending:
         node, descended = pending.pop()
         if not isinstance(node, Mapping):
             continue
-        if descended and node is root:
+        if descended and node is start:
             return True
         if (id(node), descended) in visited:
             continue
@@ -830,6 +842,71 @@ def _reaches_itself_through_a_value(schema: Any, document: Mapping[str, Any]) ->
         pending.extend((_resolve(branch, document), descended) for branch in branches)
         pending.extend((_resolve(value, document), True) for value in values)
     return False
+
+
+def _reaches_itself_through_a_value(schema: Any, document: Mapping[str, Any]) -> bool:
+    """Whether some schema reachable from a response schema reaches itself through a value.
+
+    The response schema itself counts, and so does any schema under it, such as a component that
+    an inline root's property names. Such a schema recurses as deep as the value nests, so a deep
+    enough value takes repair past the interpreter's recursion limit. A schema that reaches itself
+    through allOf or a union alone, at the same path, is the cycle repair stops at and returns.
+    """
+    return any(
+        _returns_to_itself_through_a_value(node, document)
+        for node in _reachable_schemas(schema, document)
+    )
+
+
+_RECURSIVE_NODE_REF = "#/components/schemas/Node"
+_RECURSIVE_NODE: dict[str, Any] = {
+    "type": "object",
+    "properties": {"children": {"type": "array", "items": {"$ref": _RECURSIVE_NODE_REF}}},
+}
+
+
+@pytest.mark.parametrize(
+    ("root", "schemas", "expected"),
+    [
+        ({"$ref": _RECURSIVE_NODE_REF}, {"Node": _RECURSIVE_NODE}, True),
+        (
+            {"type": "object", "properties": {"tree": {"$ref": _RECURSIVE_NODE_REF}}},
+            {"Node": _RECURSIVE_NODE},
+            True,
+        ),
+        (
+            {"$ref": "#/components/schemas/Loop"},
+            {"Loop": {"type": "object", "allOf": [{"$ref": "#/components/schemas/Loop"}]}},
+            False,
+        ),
+        (
+            {"$ref": "#/components/schemas/Union"},
+            {
+                "Union": {"oneOf": [{"$ref": "#/components/schemas/Branch"}]},
+                "Branch": {"type": "object", "allOf": [{"$ref": "#/components/schemas/Union"}]},
+            },
+            False,
+        ),
+        (
+            {"type": "object", "properties": {"leaf": {"$ref": "#/components/schemas/Leaf"}}},
+            {"Leaf": {"type": "array", "items": {"type": "string"}}},
+            False,
+        ),
+    ],
+    ids=[
+        "ref-root-recursing-through-items",
+        "inline-root-whose-property-names-a-recursive-component",
+        "allof-naming-itself-at-the-same-path",
+        "oneof-branch-naming-the-union-at-the-same-path",
+        "acyclic",
+    ],
+)
+def test_recursion_detector_finds_a_value_cycle_anywhere_under_the_root(
+    root: dict[str, Any], schemas: dict[str, Any], expected: bool
+) -> None:
+    document = {"components": {"schemas": schemas}}
+
+    assert _reaches_itself_through_a_value(root, document) is expected
 
 
 def _nesting_depth(result: Mapping[str, Any]) -> int:
@@ -915,10 +992,10 @@ def test_strict_and_off_pass_a_nonconforming_result_unchanged(mode: str, policy:
 def test_repair_falls_open_on_a_result_that_makes_repair_raise() -> None:
     """The fall-open is driven by a value nested past the recursion limit.
 
-    The tool's schema reaches itself through an item or property, and the recorded value nests
-    deeper than the interpreter's recursion limit. Each level costs repair more than one frame, so
-    repair raises RecursionError inside output_repair whatever the caller's stack depth, in the
-    daemon as here.
+    A schema reachable from the tool's response schema reaches itself through an item or
+    property, and the recorded value nests deeper than the interpreter's recursion limit. Each
+    level costs repair more than one frame, so repair raises RecursionError inside output_repair
+    whatever the caller's stack depth, in the daemon as here.
     """
     index = _repair_index()
     nested_tools = sorted(
@@ -927,8 +1004,9 @@ def test_repair_falls_open_on_a_result_that_makes_repair_raise() -> None:
         if _reaches_itself_through_a_value(output.schema, index.document)
     )
     assert nested_tools, (
-        f"no tool in {REPAIR_SPEC.name} has a response schema that reaches itself through an item "
-        f"or property, so no recorded value can take repair past the recursion limit"
+        f"no tool in {REPAIR_SPEC.name} has a response schema from which a schema is reachable "
+        f"that reaches itself through an item or property, so no recorded value can take repair "
+        f"past the recursion limit"
     )
     repair_mode = [
         call
