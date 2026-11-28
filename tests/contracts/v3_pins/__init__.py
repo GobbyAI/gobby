@@ -8,6 +8,7 @@ from tests.contracts.v3_pins.callers import CALLERS as CALLERS
 from tests.contracts.v3_pins.catalog_cron import CATALOG_CRON as CATALOG_CRON
 from tests.contracts.v3_pins.catalog_plans import CATALOG_PLANS as CATALOG_PLANS
 from tests.contracts.v3_pins.catalog_skills import CATALOG_SKILLS as CATALOG_SKILLS
+from tests.contracts.v3_pins.catalog_src import CATALOG_SRC as CATALOG_SRC
 from tests.contracts.v3_pins.catalog_tpl import CATALOG_TPL as CATALOG_TPL
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
 from tests.contracts.v3_pins.gateway import GATEWAY as GATEWAY
@@ -29,4 +30,5 @@ ALL: tuple[str, ...] = (
     *A1,
     *CATALOG_TPL,
     *CATALOG_CRON,
+    *CATALOG_SRC,
 )

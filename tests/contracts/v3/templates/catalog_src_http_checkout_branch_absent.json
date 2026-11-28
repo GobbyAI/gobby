@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_checkout_branch_absent",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/source-control/branches/checkout",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/branches/checkout",
+    "query": {
+      "project_id": "dc6c4712-f3e0-5624-975f-dffdef837891"
+    },
+    "headers": {},
+    "body": {
+      "branch_name": "synthetic-missing"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

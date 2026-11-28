@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_http_commits_limit_zero",
+  "kind": "http",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:4facd9a4c730c5bcf25a571e3a6ff2cb8ea44582"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/branches/{branch_name:path}/commits",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/branches/trunk/commits",
+    "query": {
+      "project_id": "0c0a0c0a-5c50-4c0a-8c0a-0c0a0c0a0001",
+      "limit": "0"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "greater_than_equal",
+          "loc": [
+            "query",
+            "limit"
+          ],
+          "msg": "Input should be greater than or equal to 1",
+          "input": "0",
+          "ctx": {
+            "ge": 1
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}
