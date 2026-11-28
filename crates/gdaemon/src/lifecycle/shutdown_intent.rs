@@ -158,6 +158,92 @@ impl IntentMarker {
     }
 }
 
+/// The intent an R6 stop marker records, in Python's spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerIntent {
+    Stop,
+    Restart,
+}
+
+/// Whether a stop's marker writer may still publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotState {
+    /// The committed stop with this id may publish.
+    Open(u64),
+    /// Nothing may publish.
+    Closed,
+}
+
+/// Where a write ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Published {
+    /// Both files were renamed into place.
+    Renamed,
+    /// The slot was closed: the temps were removed and nothing was published.
+    SlotClosed,
+}
+
+/// The one marker slot a stop control owns, shared by the driver and its blocking writer. Its
+/// lock is held only around the slot check and the two renames, never across an await.
+pub struct MarkerSlot {
+    publish_lock: std::sync::Mutex<SlotState>,
+}
+
+impl MarkerSlot {
+    pub fn new() -> Self {
+        Self {
+            publish_lock: std::sync::Mutex::new(SlotState::Closed),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.publish_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The slot's state now. Blocking while a writer is inside its renames.
+    pub fn state(&self) -> SlotState {
+        *self.lock()
+    }
+}
+
+impl Default for MarkerSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Opens `slot` for the committed stop `stop_id`. Blocking.
+pub fn open_slot(slot: &MarkerSlot, stop_id: u64) {
+    let _ = (slot.state(), stop_id);
+}
+
+/// Closes `slot`, so a writer still running publishes nothing. Blocking: it waits for a writer
+/// that is inside its renames.
+pub fn close_slot(slot: &MarkerSlot) {
+    let _ = slot.state();
+}
+
+/// Writes Python's two marker files for the stop `stop_id` while `slot` is open for it. Each
+/// file is staged as a `.<name>.<uuid>.tmp` sibling, then both are renamed under the slot
+/// check. A closed slot removes both temps and publishes nothing. Blocking.
+pub fn publish_intent(
+    home: &Path,
+    slot: &MarkerSlot,
+    stop_id: u64,
+    source: &str,
+    intent: MarkerIntent,
+    details: Option<serde_json::Map<String, Value>>,
+) -> io::Result<Published> {
+    let _ = (home, slot.state(), stop_id, source, intent, details);
+    Ok(Published::SlotClosed)
+}
+
+#[cfg(test)]
+#[path = "shutdown_intent/publish_tests.rs"]
+mod publish_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,13 +9,14 @@
 //! worker.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout_at};
 
 use super::worker_channel::WorkerLink;
+pub use super::worker_exchange::StopFlag;
 use super::worker_exchange::{ExchangeClient, ExchangeError, LendFuture, Request, Retire, lend};
 use super::worker_handshake::{ErrorBody, WorkerCallError, WorkerChannel, perform_recovery_invoke};
 
@@ -32,25 +33,6 @@ pub enum OpError {
     Deadline,
     /// The exchange cannot take the call: a stop has begun, or it is closed, full or lost.
     Channel,
-}
-
-/// One exchange generation's stop signal. Set once, it refuses every later call of that
-/// generation; the next generation gets a fresh flag.
-#[derive(Debug, Clone, Default)]
-pub struct StopFlag(Arc<AtomicBool>);
-
-impl StopFlag {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn set(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
 }
 
 /// A typed client for one exchange generation.

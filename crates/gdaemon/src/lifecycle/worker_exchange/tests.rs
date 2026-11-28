@@ -1605,3 +1605,6 @@ async fn client_reports_the_generation_its_exchange_serves() {
         "a cloned client is bound to the same generation"
     );
 }
+
+#[path = "tests/fence.rs"]
+mod fence;

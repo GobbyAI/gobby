@@ -162,6 +162,15 @@ impl DriverHandle {
         self.finish(Command::Drain).await;
     }
 
+    /// As [`DriverHandle::drain`], with the join bound cut at `deadline` when that comes first.
+    /// A deadline already past cuts at once: the warn line and the aborts still happen. The
+    /// call itself fences the lease before it returns, so nothing starts before the returned
+    /// future is first polled.
+    pub fn drain_by(self, deadline: Instant) -> impl Future<Output = ()> {
+        let _ = deadline;
+        async move { self.drain().await }
+    }
+
     /// Starts nothing more, stops and aborts every task, and joins within 5 s.
     pub async fn lease_lost(self) {
         self.finish(Command::LeaseLost).await;

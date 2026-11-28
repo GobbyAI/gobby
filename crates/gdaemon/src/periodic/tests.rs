@@ -1234,3 +1234,5 @@ async fn lease_loss_starts_nothing_sends_nothing_and_joins_within_five_seconds()
     );
     assert_eq!(native.run_count(), 1, "no step starts after lease loss");
 }
+
+mod drain_by;

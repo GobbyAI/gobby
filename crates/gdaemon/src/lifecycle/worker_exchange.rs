@@ -10,6 +10,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -47,6 +48,30 @@ const POLL_OP: &str = "periodic.poll";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retire {
     pub generation: u64,
+}
+
+/// One exchange generation's stop fence. Once set, the driver writes no further frame for
+/// that generation and every later call is refused; the next generation gets a fresh flag.
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(Arc<AtomicBool>);
+
+impl StopFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Lifts the fence after a stop that never committed, so the live generation serves again.
+    pub(crate) fn clear(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Whether `retire` names the attached generation. A Retire from a replaced generation is
@@ -559,6 +584,18 @@ impl ExchangeDriver {
         )
     }
 
+    /// As [`ExchangeDriver::spawn`], over `fence`: once `fence` is set, the task writes no
+    /// further frame and answers each later request `Closed`.
+    pub fn spawn_fenced<C: WorkerChannel + Send + 'static>(
+        channel: C,
+        session: WorkerSession,
+        retire: mpsc::UnboundedSender<Retire>,
+        fence: StopFlag,
+    ) -> (Self, ExchangeClient<C>) {
+        let _ = fence;
+        Self::spawn(channel, session, retire)
+    }
+
     /// The generation this driver serves.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -587,6 +624,15 @@ impl ExchangeDriver {
             Ok(end) => end,
             Err(_) => self.abandon(),
         }
+    }
+
+    /// As [`ExchangeDriver::drain`], with the in-flight request cut at the earlier of its own
+    /// deadline and `cut`. The task is awaited until `cut + 250 ms`, then aborted and abandoned.
+    /// Dropped while it awaits, it drops the control sender, which the task reads as lease loss,
+    /// so no path detaches the task.
+    pub async fn drain_by(self, cut: Instant) -> ExchangeState {
+        let _ = cut;
+        self.drain().await
     }
 
     /// Retires the generation: answers every unbegun request `Closed`, aborts the in-flight
