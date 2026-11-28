@@ -1605,6 +1605,7 @@
     "comms_ext_webhook_message_received.json",
     "comms_ext_webhook_message_redelivered.json",
     "comms_ext_pipeline_compose_report.json",
+    "comms_ext_webhook_interaction_ping.json",
     "chat_history_get_full.json",
     "chat_history_get_page.json",
     "chat_history_get_out_of_range.json",
@@ -1934,9 +1935,17 @@
           "name": "corpus-telegram",
           "enabled": true,
           "config": {"bot_token": "$secret:corpus_telegram_bot_token", "allow_from": ["700001"]}
+        },
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0003",
+          "channel_type": "discord",
+          "name": "corpus-discord",
+          "enabled": true,
+          "config": {"bot_token": "$secret:corpus_discord_bot_token", "enable_gateway": false}
         }
       ],
-      "secrets": ["corpus_slack_bot_token", "corpus_slack_signing_secret", "corpus_telegram_bot_token"],
+      "secrets": ["corpus_slack_bot_token", "corpus_slack_signing_secret", "corpus_telegram_bot_token", "corpus_discord_bot_token", "corpus_discord_public_key"],
+      "sql": ["comms_ext_discord_public_key.sql"],
       "definitions": {
         "agents": [
           {"name": "synthetic-comms-seat", "definition": {"name": "synthetic-comms-seat", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}},

@@ -415,10 +415,18 @@ keeps the Telegram channel in webhook mode, so it never polls. Record it with
   any minute. The report path (the run's checkout and a random file suffix), the step input's
   checkout path and the report digest (its text holds the clock and the host load) are masked.
   No request reaches the Telegram edge.
-- Owed to a later commit, with no case and no cannot-record row: the Discord interaction ping (an
-  Ed25519-signed request), the decision-answer claim and block (a decision click carries a
-  callback token the daemon mints) and the `send_proactive_message` success (it needs a signed
-  Teams inbound).
+- `comms_ext_webhook_interaction_ping` records the Discord interaction ping: `{"type": 1}`
+  answered as JSON `{"type": 1}`, with no stored row and no push. The family startup holds a
+  `corpus-discord` channel with `enable_gateway: false`, so it opens no provider gateway, and the
+  startup sql `seeds/comms_ext_discord_public_key.sql` points its webhook secret at
+  `corpus_discord_public_key`. `family_policy/comms_ext.json` declares the `X-Signature-Ed25519`
+  and `X-Signature-Timestamp` headers on the webhook route; each run generates its Ed25519 key,
+  gives the daemon the raw public key in hex under that secret, and signs `{timestamp}{body}` as
+  the request leaves. Both declarations share the webhook route, so every webhook request carries
+  both signatures; each adapter reads only its own headers.
+- Owed to a later commit, with no case and no cannot-record row: the decision-answer claim and
+  block (a decision click carries a callback token the daemon mints) and the
+  `send_proactive_message` success (it needs a signed Teams inbound).
 - The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
   `../comms/retention_vectors.json`, not as cases.
 

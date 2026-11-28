@@ -6,8 +6,8 @@ surfaces, the success of each of those tools, the webhook's challenge, ping, acc
 redelivered branches, the attachment refusals, the operator-message recovery and decision-answer
 joins, and the WebSocket ``communications_event`` push for each event kind Python emits. State
 reaches each behaviour in ``MUST_RECORD`` (seeded channels, callers and identities, the loopback
-provider edge, Python-written mailbox rows, Slack webhook requests the recorder signs at send
-time with the run's own key), so each needs a recorded case, and a row in the family's
+provider edge, Python-written mailbox rows, Slack and Discord webhook requests the recorder signs
+at send time with the run's own keys), so each needs a recorded case, and a row in the family's
 cannot-record file never closes one.
 
 Only a daemon-run pipeline step may compose a status report, so its success is recorded through
@@ -15,8 +15,8 @@ the pipeline run route: one case runs a synthetic pipeline, declared in the fami
 single step composes the report. That case is the one family case off the comms surfaces.
 
 The behaviours in ``OWED`` follow in a later commit, because each needs a send the recorder
-does not build yet: an Ed25519-signed interaction ping, a decision click carrying the callback
-token the daemon minted, or a signed Teams inbound (send_proactive_message). Until then an owed
+does not build yet: a decision click carrying the callback token the daemon minted, or a signed
+Teams inbound (send_proactive_message). Until then an owed
 behaviour has no case and no cannot-record row, and the later commit moves it into
 ``MUST_RECORD``. ``MAY_INDEX``, the behaviours a cannot-record row may close, is empty. The
 compose_status_report forbidden refusal stays recorded. Every test
@@ -340,12 +340,11 @@ BEHAVIOURS = frozenset(
     }
 )
 # The behaviours a later commit records, each needing a send the recorder does not build yet: the
-# Ed25519-signed interaction ping, the decision click with its daemon-minted callback token (its
-# claim side runs an agent turn as well), and the signed Teams inbound that a proactive send
-# needs. Each has no case and no cannot-record row until that commit moves it to MUST_RECORD.
+# decision click with its daemon-minted callback token (its claim side runs an agent turn as
+# well), and the signed Teams inbound that a proactive send needs. Each has no case and no
+# cannot-record row until that commit moves it to MUST_RECORD.
 OWED = frozenset(
     {
-        f"{WEBHOOK_KEY} interaction_ping",
         _join_item("decision answer claim"),
         _join_item("decision answer block"),
         _success_item("send_proactive_message"),
@@ -583,6 +582,33 @@ def test_webhook_requests_are_signed_at_send_time_and_never_in_a_case() -> None:
         if names & {str(name).lower() for name in headers}
     ]
     assert not written, f"webhook cases write a signed header the sender computes: {written}"
+
+
+def test_interaction_ping_reaches_a_startup_discord_channel_through_an_ed25519_signer() -> None:
+    pings = [c for c in _keyed(_cases(), WEBHOOK_KEY, 200) if _is_ping(c)]
+    assert pings, "no case records the interaction ping"
+    startup = pilot_family.startup(FAMILY)
+    channels = {str(row["name"]): row for row in startup.get("channels", []) or []}
+    prefix = "/api/comms/webhooks/"
+    targets = [
+        str((case.get("request") or {}).get("path", "")).removeprefix(prefix) for case in pings
+    ]
+    wrong = [name for name in targets if channels.get(name, {}).get("channel_type") != "discord"]
+    assert not wrong, f"interaction pings sent to channels that are not startup Discord: {wrong}"
+    gateway_on = [
+        name for name in targets if channels[name]["config"].get("enable_gateway") is not False
+    ]
+    assert not gateway_on, f"startup Discord channels that open the provider gateway: {gateway_on}"
+    document = json.loads(FAMILY_POLICY.read_text(encoding="utf-8"))
+    route = WEBHOOK_KEY.removeprefix("HTTP ")
+    secrets = [
+        str(entry.get("secret"))
+        for entry in document.get("signed_headers", {}).values()
+        if entry.get("route") == route and entry.get("kind") == "ed25519"
+    ]
+    assert secrets, f"{FAMILY_POLICY.name} declares no Ed25519 signer on {route}"
+    declared = set(startup.get("secrets", []) or [])
+    assert set(secrets) <= declared, f"Ed25519 signer secrets the startup never seeds: {secrets}"
 
 
 def test_attachment_refusals_are_recorded() -> None:

@@ -21,4 +21,5 @@ COMMS_EXT: tuple[str, ...] = (
     "comms_ext_webhook_message_received.json",
     "comms_ext_webhook_message_redelivered.json",
     "comms_ext_pipeline_compose_report.json",
+    "comms_ext_webhook_interaction_ping.json",
 )
