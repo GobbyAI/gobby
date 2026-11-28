@@ -49,6 +49,10 @@ const GONE_NAME: &str = "synthetic-gone";
 /// An active project whose name holds a newline.
 const LINED: &str = "4d000000-0000-4000-8000-0000000000d0";
 const LINED_NAME: &str = "synthetic\nlined";
+/// An active project whose name is 32 characters Python's `uuid.UUID` reads through
+/// `int(hex, 16)`, underscore included, as 04d0a000-0000-4000-8000-000000000000.
+const DOUBT: &str = "4d000000-0000-4000-8000-0000000000e0";
+const DOUBT_NAME: &str = "4d0a_000000040008000000000000000";
 
 /// Session 3 of the home project, whose external id is [`HOME_THREE_EXTERNAL`].
 const HOME_THREE: &str = "4d1a0000-0000-4000-8000-000000000001";
@@ -68,6 +72,8 @@ const HOME_DIGITS: &str = "12345678-0000-4000-8000-000000000008";
 const AWAY_LONG_SEQ: &str = "4d3c0000-0000-4000-8000-000000000004";
 /// Session 1 of the project whose name holds a newline.
 const LINED_ONE: &str = "4d6f0000-0000-4000-8000-000000000006";
+/// Session 3 of the project whose name Python reads as a UUID.
+const DOUBT_THREE: &str = "4d8e0000-0000-4000-8000-00000000000e";
 
 const SESSION_HEADER: &str = "x-gobby-session-id";
 const PROJECT_HEADER: &str = "x-gobby-project-id";
@@ -96,6 +102,7 @@ fn caller_database() -> RunDatabase {
              INSERT INTO projects (id, name) VALUES ('{AWAY}', '{AWAY_NAME}'); \
              INSERT INTO projects (id, name, deleted_at) VALUES ('{GONE}', '{GONE_NAME}', now()); \
              INSERT INTO projects (id, name) VALUES ('{LINED}', '{LINED_NAME}'); \
+             INSERT INTO projects (id, name) VALUES ('{DOUBT}', '{DOUBT_NAME}'); \
              INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num) VALUES \
              ('{HOME_THREE}', '{HOME_THREE_EXTERNAL}', '{machine}', 'codex', '{HOME}', 3), \
              ('{HOME_FOUR}', 'twin-external', '{machine}', 'codex', '{HOME}', 4), \
@@ -103,7 +110,8 @@ fn caller_database() -> RunDatabase {
              ('{GONE_ONE}', 'gone-external', '{machine}', 'codex', '{GONE}', 1), \
              ('{HOME_DIGITS}', 'digits-external', '{machine}', 'codex', '{HOME}', 8), \
              ('{AWAY_LONG_SEQ}', 'long-seq-external', '{machine}', 'codex', '{AWAY}', 87654321), \
-             ('{LINED_ONE}', 'lined-external', '{machine}', 'codex', '{LINED}', 1);"
+             ('{LINED_ONE}', 'lined-external', '{machine}', 'codex', '{LINED}', 1), \
+             ('{DOUBT_THREE}', 'doubt-external', '{machine}', 'codex', '{DOUBT}', 3);"
         ))
         .expect("seed the projects and sessions");
     run
@@ -428,6 +436,26 @@ fn a_hash_number_takes_the_callers_project_as_python_seeds_it() {
             Some(AWAY),
             Some((AWAY_THREE, AWAY)),
         ),
+        // Python: `lstrip("#").isdigit()` on the text as written is false, so there is no
+        // caller project (server.py:423-425), and with no call project `#3` has no scope
+        // and is refused as not found (session_resolution.py:120-124, server.py:442-446).
+        row(
+            "hash number padded with control whitespace",
+            HOME_BY_ID,
+            "\x1f\t #3 \x0b",
+            None,
+            None,
+        ),
+        // Python: `str.strip` removes the unit separator, the tab, the space and the line
+        // tabulation (session_context.py:352), leaving `#3`, which the call's project scopes
+        // (session_context.py:342-347 and 365-374): session 3 of the away project.
+        row(
+            "hash number padded with control whitespace and the call's project",
+            HOME_BY_ID,
+            "\x1f\t #3 \x0b",
+            Some(AWAY),
+            Some((AWAY_THREE, AWAY)),
+        ),
     ]);
     assert_eq!(observed, wanted);
 }
@@ -550,7 +578,7 @@ fn a_long_plain_number_is_an_id_prefix_before_it_is_a_sequence_number() {
 /// project, or other than the one the caller's session header names, is therefore the call's
 /// context, not a refusal (server.py:447-452 never fires).
 #[test]
-fn an_admitted_caller_speaks_for_any_session_it_names() {
+fn the_resolver_answers_a_session_of_another_project_for_an_admitted_caller() {
     let (observed, wanted) = resolve_rows(&[
         // Python: a UUID resolves across every project (session_context.py:367-374,
         // session_resolution.py:138-144) and the caller speaks for it.
@@ -658,6 +686,58 @@ fn text_python_reads_beyond_this_resolver_relays() {
         ),
     ]);
     assert_eq!(observed, wanted);
+}
+
+/// 32 characters that Python's `uuid.UUID` reads only through `int(hex, 16)`'s looser
+/// syntax relay with no hub lookup and no warning, whether they arrive in the session
+/// header, in the project header or as the call's project. A project named by that text,
+/// with a session 3, would otherwise resolve by name. Each row's comment gives Python's
+/// answer.
+#[test]
+fn a_doubtful_uuid_in_a_header_or_the_call_project_relays_without_a_hub_lookup() {
+    let rows = [
+        // Python: `uuid.UUID` reads the sign (uuid_validation.py:8-15), so the session
+        // lookup passes the text to the hub, whose uuid input refuses it
+        // (_identity_crud.py:106-126). The middleware swallows that error
+        // (project_context.py:121-122) and the project header scopes `#3`
+        // (project_context.py:124-140, server.py:158-162 and 423-425): session 3 of the home
+        // project.
+        row(
+            "session header",
+            &[
+                (SESSION_HEADER, "+4d2b000000040008000000000000003"),
+                (PROJECT_HEADER, HOME),
+            ],
+            "#3",
+            None,
+            None,
+        ),
+        // Python: the project lookup passes the text to the hub, which refuses it
+        // (projects.py:393-398); the middleware swallows that and seeds the raw text
+        // (project_context.py:132-140), whose canonicalization raises on the hub again
+        // (projects.py:614-616, session_context.py:342-347), so the call fails
+        // (server.py:298).
+        row(
+            "project header",
+            &[(PROJECT_HEADER, DOUBT_NAME)],
+            "#3",
+            None,
+            None,
+        ),
+        // Python: the call's project is canonicalized through the same lookup, which raises
+        // on the hub (projects.py:393-398 and 614-616, session_context.py:342), so the call
+        // fails (server.py:298) before the name lookup is reached.
+        row(
+            "call project",
+            HOME_BY_ID,
+            HOME_THREE,
+            Some(DOUBT_NAME),
+            None,
+        ),
+    ];
+    let (observed, wanted, logs) = resolve_logged(None, &rows);
+    assert_eq!(observed, wanted);
+    assert_eq!(logs, Vec::<String>::new());
 }
 
 /// The warning line a hub or pool error leaves.
