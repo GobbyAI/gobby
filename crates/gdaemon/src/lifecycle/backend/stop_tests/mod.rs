@@ -334,12 +334,15 @@ async fn respawned(life: &Lifetime, ops: &WorkerOps, home: &Path) -> bool {
             .await
 }
 
-/// How many `op` frames reached spawn `spawn`. A held op also writes a `reply` record, which
-/// this leaves out.
+/// How many `op` frames reached spawn `spawn` after its readiness op. The recovery order calls
+/// some of the same ops before it, and the fixture holds none of those, so they are left out.
+/// A held op also writes a `reply` record, which this leaves out too.
 fn frames(home: &Path, spawn: u64, op: &str) -> usize {
     spawn_ops(home, spawn)
         .iter()
-        .filter(|record| record["kind"] == json!("op") && record["name"] == json!(op))
+        .filter(|record| record["kind"] == json!("op"))
+        .skip_while(|record| record["name"] != json!(READY))
+        .filter(|record| record["name"] == json!(op))
         .count()
 }
 
@@ -423,6 +426,14 @@ enum Write {
     Real,
     /// Sleeps, then the real write.
     Delay(Duration),
+    /// Both files written unsynced with the record Python's reader takes, then a sleep, so the
+    /// publication returns this long after it began. The real write's full syncs can pass
+    /// 0.4 s on a loaded host, so a test that needs the files on disk at a set instant writes
+    /// them this way.
+    Takes(Duration),
+    /// Sleeps, then reports a rename without touching the files: for a test that times the
+    /// write and reads no marker, so the real write's syncs cannot move its timing.
+    Sleep(Duration),
     /// An injected I/O error.
     Fail,
     /// The first call blocks before staging until released, then writes; later calls write.
@@ -514,6 +525,32 @@ impl MarkerPublish for TestPublish {
             Write::Delay(delay) => {
                 std::thread::sleep(*delay);
                 real(details)
+            }
+            Write::Takes(length) => {
+                let began = std::time::Instant::now();
+                let record = json!({
+                    "source": source,
+                    "intent": match intent {
+                        MarkerIntent::Stop => "stop",
+                        MarkerIntent::Restart => "restart",
+                    },
+                    "sender_pid": std::process::id(),
+                    "timestamp": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("the clock is after the epoch")
+                        .as_secs_f64(),
+                    "details": details.unwrap_or_default(),
+                });
+                let outcome = serde_json::to_vec(&record)
+                    .map_err(std::io::Error::other)
+                    .and_then(|bytes| replace_markers(home, &bytes))
+                    .map(|()| Published::Renamed);
+                std::thread::sleep(length.saturating_sub(began.elapsed()));
+                outcome
+            }
+            Write::Sleep(length) => {
+                std::thread::sleep(*length);
+                Ok(Published::Renamed)
             }
             Write::Fail => Err(std::io::Error::other("injected marker write failure")),
             Write::GateFirst => {

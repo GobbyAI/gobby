@@ -57,6 +57,7 @@ use tokio::process::Command;
 pub use gobby_core::family::BackendStatus;
 pub use monitor::{HEARTBEAT_LOCK_LIMIT, LeaseScoped};
 pub use stop::MarkerPublish;
+use stop::StopEnd;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupervisorExit {
@@ -162,6 +163,8 @@ pub struct BackendSupervisor {
     stop: StopControl,
     /// The committed stops, received by the supervise loop alone.
     stop_requests: tokio::sync::Mutex<StopRequests>,
+    /// How W1 writes each HTTP stop's marker.
+    marker_publish: Arc<dyn MarkerPublish>,
 }
 
 impl BackendSupervisor {
@@ -203,6 +206,7 @@ impl BackendSupervisor {
             lease_work: periodic::LeaseWork::new(),
             stop,
             stop_requests: tokio::sync::Mutex::new(stop_requests),
+            marker_publish: Arc::new(stop::FsMarkerPublish),
         }
     }
 
@@ -457,7 +461,7 @@ impl BackendSupervisor {
         let mut requests = (self.stop_requests.try_lock())
             .context("another supervise loop holds the stop requests")?;
         let mut crashes = 0u32;
-        loop {
+        'spawn: loop {
             tokio::select! { biased;
                 _ = shutdown_signal(shutdown) => return Ok(SupervisorExit::Stopped),
                 beaten = pulse.now() => {
@@ -495,7 +499,8 @@ impl BackendSupervisor {
                             let delay = crash_delay(crashes);
                             crashes = crashes.saturating_add(1);
                             self.state.send_replace(BackendStatus::Backoff { delay });
-                            if let Some(exit) = pulse.back_off(delay, shutdown).await {
+                            if let Some(exit) = pulse.back_off(delay, shutdown, &mut requests).await
+                            {
                                 return Ok(exit);
                             }
                             continue;
@@ -552,7 +557,7 @@ impl BackendSupervisor {
                         let delay = crash_delay(crashes);
                         crashes = crashes.saturating_add(1);
                         self.state.send_replace(BackendStatus::Backoff { delay });
-                        if let Some(exit) = pulse.back_off(delay, shutdown).await {
+                        if let Some(exit) = pulse.back_off(delay, shutdown, &mut requests).await {
                             return Ok(exit);
                         }
                         continue;
@@ -570,10 +575,31 @@ impl BackendSupervisor {
                 tokio::select! { biased;
                     // A committed stop runs its driver to the end inside this arm (Rust mode).
                     Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
-                        return self.stop_worker(stop, &mut backend, &mut markers, pulse).await;
+                        let ended = self
+                            .stop_worker(stop, &mut requests, &mut backend, &mut markers, pulse);
+                        match ended.await? {
+                            StopEnd::Exit(exit) => return Ok(exit),
+                            StopEnd::Respawn => {
+                                crashes = 0;
+                                continue 'spawn;
+                            }
+                        }
                     }
                     _ = shutdown_signal(shutdown) => {
-                        return self.drain_for_shutdown(&mut backend, &mut markers, pulse).await;
+                        if self.mode == RunnerMode::Python {
+                            return self.drain_for_shutdown(&mut backend, &mut markers, pulse).await;
+                        }
+                        // A Rust-mode signal runs the same driver, as a stop with no marker.
+                        let stop = pulse.through(None, self.signal_stop(&mut requests)).await;
+                        let ended = self
+                            .stop_worker(stop, &mut requests, &mut backend, &mut markers, pulse);
+                        match ended.await? {
+                            StopEnd::Exit(exit) => return Ok(exit),
+                            StopEnd::Respawn => {
+                                crashes = 0;
+                                continue 'spawn;
+                            }
+                        }
                     }
                     status = backend.wait_and_sweep() => break (status?, false),
                     beaten = pulse.next() => {
@@ -667,7 +693,7 @@ impl BackendSupervisor {
             let delay = crash_delay(crashes);
             crashes = crashes.saturating_add(1);
             self.state.send_replace(BackendStatus::Backoff { delay });
-            if let Some(exit) = pulse.back_off(delay, shutdown).await {
+            if let Some(exit) = pulse.back_off(delay, shutdown, &mut requests).await {
                 return Ok(exit);
             }
         }

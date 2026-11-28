@@ -121,6 +121,8 @@ struct Window {
     attached: bool,
     held_reply: Result<Value, OpError>,
     held_periodic: usize,
+    /// The sandbox frames that reached the worker before the release.
+    held_frames: usize,
     released_reply: Result<Value, OpError>,
     released_periodic: bool,
 }
@@ -149,6 +151,7 @@ async fn ready_in_the_window(home: &Path) -> Window {
             wait_until(QUIET, || !periodic_calls(home, 1).is_empty()).await;
             let held_periodic = periodic_calls(home, 1).len();
             let held_reply = call(&ops).await;
+            let held_frames = frames(home, 1, SANDBOX);
             drop(reservation);
             let released_reply = call(&ops).await;
             let released_periodic =
@@ -157,6 +160,7 @@ async fn ready_in_the_window(home: &Path) -> Window {
                 attached,
                 held_reply,
                 held_periodic,
+                held_frames,
                 released_reply,
                 released_periodic,
             }
@@ -182,11 +186,7 @@ async fn ready_after_begin_writes_no_frame() {
         Err(OpError::Channel),
         "a call inside the reservation is refused"
     );
-    assert_eq!(
-        frames(tempdir.path(), 1, SANDBOX),
-        0,
-        "the refused call wrote no frame"
-    );
+    assert_eq!(window.held_frames, 0, "the refused call wrote no frame");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -271,8 +271,7 @@ async fn periodic_request_queued_before_begin_writes_no_frame_during_held_w1() {
     let (exit, starts) = life
         .run(&mut supervisor, async {
             assert!(
-                life.wait(SPAWN_WAIT, || frames(home, 1, START) == 1)
-                    .await,
+                life.wait(SPAWN_WAIT, || frames(home, 1, START) == 1).await,
                 "the first group's start is in flight"
             );
             assert!(ops.current().is_some(), "generation 1 attached");

@@ -176,16 +176,24 @@ impl BackendSupervisor {
             return;
         };
         let generation = session.generation();
-        let (exchange, client) =
-            ExchangeDriver::spawn(link, session, self.lease_work.retire.clone());
+        // Each generation gets its own stop flag, so a stopped predecessor never refuses it. It
+        // is registered before the driver exists, so a stop already reserved fences the
+        // generation's first frame, and the driver and the op client share it.
+        let flag = StopFlag::new();
+        self.stop.attach(flag.clone());
+        let (exchange, client) = ExchangeDriver::spawn_fenced(
+            link,
+            session,
+            self.lease_work.retire.clone(),
+            flag.clone(),
+        );
         // A replaced generation's driver retires as it drops.
         drop(lock(&self.lease_work.attached).replace(exchange));
         self.lease_work.exchange.send_replace(Some(client.clone()));
-        // Each generation gets its own stop flag, so a stopped predecessor never refuses it.
         self.lease_work.ops.send_replace(Some(WorkerOpClient::new(
             client.clone(),
             generation,
-            StopFlag::new(),
+            flag,
             self.lease_work.retire.clone(),
         )));
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
@@ -212,15 +220,28 @@ impl BackendSupervisor {
     /// Ends the attached generation once its worker is gone or being replaced: the watch reads
     /// `None`, the periodic driver detaches it, and its exchange driver retires as it drops.
     pub(super) fn end_generation(&self) {
-        let Some(exchange) = lock(&self.lease_work.attached).take() else {
+        let Some(exchange) = self.take_for_stop() else {
             return;
         };
+        self.end_taken_generation(exchange.generation());
+        drop(exchange);
+    }
+
+    /// A stop's W0: takes the attached generation's exchange driver for the stop to drain,
+    /// and leaves both client watches published, so a call during the stop meets the fence.
+    /// A Retire for the taken generation is stale from here on.
+    pub(super) fn take_for_stop(&self) -> Option<ExchangeDriver> {
+        lock(&self.lease_work.attached).take()
+    }
+
+    /// Ends a generation taken by [`Self::take_for_stop`] once its worker is reaped: both
+    /// watches read `None` and the periodic driver detaches it.
+    pub(super) fn end_taken_generation(&self, generation: u64) {
         self.lease_work.exchange.send_replace(None);
         self.lease_work.ops.send_replace(None);
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
-            driver.detach(exchange.generation());
+            driver.detach(generation);
         }
-        drop(exchange);
     }
 
     /// Ends this lease's work while the lease is still held (`exit` is None for an error). On

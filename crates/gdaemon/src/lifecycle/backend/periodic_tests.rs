@@ -1054,10 +1054,12 @@ async fn run_with_failed_slot(failing: RecoverySlot) -> WithheldRun {
         .filter(|group| !withheld_groups.contains(*group))
         .cloned()
         .collect();
-    let (ready, admitted) = supervise(&mut supervisor, async {
+    // The statuses are read while the generation is attached: the stop that ends the run
+    // detaches it, and a detached generation withholds nothing.
+    let (ready, admitted, statuses) = supervise(&mut supervisor, async {
         let ready = ready_ran(&home, 1).await;
         let admitted = wait_until(ADMIT_WAIT, || started_groups(&home, 1) == expected).await;
-        (ready, admitted)
+        (ready, admitted, probe.statuses())
     })
     .await;
     WithheldRun {
@@ -1066,7 +1068,7 @@ async fn run_with_failed_slot(failing: RecoverySlot) -> WithheldRun {
         failed_steps: op_call(&home, 1, READY).map(|call| call["params"]["failed_steps"].clone()),
         all,
         withheld_groups,
-        statuses: probe.statuses(),
+        statuses,
         admitted,
         started: started_groups(&home, 1),
     }

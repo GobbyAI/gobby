@@ -131,7 +131,8 @@ async fn no_frame_reaches_the_worker_after_w0() {
     assert_eq!(
         frames(&home, 1, SANDBOX),
         1,
-        "no frame reached the worker after begin"
+        "no frame reached the worker after begin: {:?}",
+        spawn_ops(&home, 1)
     );
 }
 
@@ -236,6 +237,7 @@ async fn in_flight_op_ends_with_channel_at_worker_eof() {
 /// The driver's phase instants of one stop against a SIGTERM-ignoring worker.
 struct Deadline {
     t0: std::time::Instant,
+    closed: Option<std::time::Instant>,
     written: Option<std::time::Instant>,
     terminated: Option<std::time::Instant>,
     reaped: Option<std::time::Instant>,
@@ -246,7 +248,12 @@ async fn stop_ignoring_worker(publish: Option<Arc<TestPublish>>) -> Deadline {
     let lines = logs();
     let tempdir = tempfile::tempdir().expect("a temporary home");
     let home = tempdir.path().to_path_buf();
-    let script = json!({ "periodic_groups": [FREE_A, FREE_B], "on_sigterm": "ignore" });
+    // The drain closes the link early, so the worker must outlive EOF to reach its deadline.
+    let script = json!({
+        "periodic_groups": [FREE_A, FREE_B],
+        "on_sigterm": "ignore",
+        "linger_after_eof": true,
+    });
     let mut supervisor = stop_supervisor(&home, &script).with_worker_wait(Duration::from_secs(2));
     if let Some(publish) = publish {
         supervisor = supervisor.with_marker_publish(publish);
@@ -265,9 +272,22 @@ async fn stop_ignoring_worker(publish: Option<Arc<TestPublish>>) -> Deadline {
     assert!(exit.is_ok(), "the lifetime ends cleanly: {exit:?}");
     Deadline {
         t0: committed.t0.into_std(),
+        closed: lines.phase_at("stop phase admission_closed"),
         written: lines.phase_at("stop phase marker_written"),
         terminated: lines.phase_at("stop phase worker_terminated"),
         reaped: lines.phase_at("stop phase worker_reaped"),
+    }
+}
+
+impl Deadline {
+    /// From SIGTERM, as the budget counts it, to the worker wait's end. SIGTERM follows the
+    /// marker_written line at once, and is counted no later than its cap at t0 + 0.5 s.
+    fn worker_wait(&self) -> Option<Duration> {
+        let cap = self.t0 + budget::MARKER_IO + budget::SIGNAL_DISPATCH;
+        between(
+            self.written.map(|written| written.min(cap)),
+            self.terminated,
+        )
     }
 }
 
@@ -281,14 +301,18 @@ fn between(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_deadline_is_measured_from_sigterm() {
-    let publish = TestPublish::new(Write::Delay(Duration::from_millis(300)));
+    // 0.15 s, well inside the 0.4 s bound: a blocking sleep on a loaded macOS host can run
+    // 0.2 s long under timer coalescing.
+    let publish = TestPublish::new(Write::Sleep(Duration::from_millis(150)));
     let seen = stop_ignoring_worker(Some(publish)).await;
-    let sigterm = between(Some(seen.t0), seen.written);
-    let deadline = between(seen.written, seen.terminated);
+    // The write's deadline runs from the driver's start, which may trail t0 under load.
+    let sigterm = between(seen.closed, seen.written);
+    let deadline = seen.worker_wait();
     assert!(
         sigterm
-            .is_some_and(|after| (Duration::from_millis(300)..=budget::MARKER_IO).contains(&after)),
-        "the 0.3 s write moved SIGTERM by 0.3 s: {sigterm:?}"
+            .is_some_and(|after| (Duration::from_millis(150)..=budget::MARKER_IO).contains(&after)),
+        "the 0.15 s write moved SIGTERM by 0.15 s: {sigterm:?} (driver started at t0 + {:?})",
+        between(Some(seen.t0), seen.closed),
     );
     assert!(
         deadline.is_some_and(
@@ -301,13 +325,14 @@ async fn worker_deadline_is_measured_from_sigterm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn term_ignoring_worker_killed_at_worker_deadline() {
     let seen = stop_ignoring_worker(None).await;
-    let deadline = between(seen.written, seen.terminated);
+    let deadline = seen.worker_wait();
     let reap = between(seen.terminated, seen.reaped);
     assert!(
         deadline.is_some_and(
             |wait| (Duration::from_secs(2)..=Duration::from_millis(2250)).contains(&wait)
         ),
-        "W3 starts at SIGTERM plus the worker wait: {deadline:?}"
+        "W3 starts at SIGTERM plus the worker wait: {deadline:?} (written at t0 + {:?})",
+        between(Some(seen.t0), seen.written),
     );
     assert!(
         reap.is_some_and(|reap| reap <= budget::KILL_REAP),

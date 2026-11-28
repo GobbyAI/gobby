@@ -55,6 +55,8 @@ pub struct StopBudget {
     pub sigterm_cap: Instant,
     /// The end of the stop: t0 + TEARDOWN_END.
     pub teardown: Instant,
+    /// The worker wait from SIGTERM: WORKER_WAIT, or a test's shorter wait.
+    pub worker_wait: Duration,
 }
 
 impl StopBudget {
@@ -63,6 +65,7 @@ impl StopBudget {
             t0,
             sigterm_cap: t0 + MARKER_IO + SIGNAL_DISPATCH,
             teardown: t0 + TEARDOWN_END,
+            worker_wait: WORKER_WAIT,
         }
     }
 
@@ -77,10 +80,10 @@ impl StopBudget {
         }
     }
 
-    /// The worker wait's end: WORKER_WAIT from SIGTERM, with SIGTERM counted no later than
+    /// The worker wait's end: `worker_wait` from SIGTERM, with SIGTERM counted no later than
     /// `sigterm_cap`, so it is at most t0 + 28.5 s.
     pub fn worker_deadline(&self, sigterm_at: Instant) -> Instant {
-        sigterm_at.min(self.sigterm_cap) + WORKER_WAIT
+        sigterm_at.min(self.sigterm_cap) + self.worker_wait
     }
 
     /// The reap's end: KILL_REAP after the worker deadline.

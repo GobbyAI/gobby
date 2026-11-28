@@ -33,7 +33,7 @@ fn lend_probe() -> Request<FakeWorker> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn fenced_queued_requests_are_closed_with_no_frame() {
+async fn fenced_queued_requests_are_refused_with_no_frame() {
     let worker = FakeWorker::new(GENERATION);
     worker.delay(PROBE_OP, 5 * SECOND);
     let FencedRig { mut rig, fence } = fenced_rig(&worker, StopFlag::new());
@@ -67,8 +67,8 @@ async fn fenced_queued_requests_are_closed_with_no_frame() {
         let (outcome, _) = settled(reply).await;
         assert_eq!(
             outcome.err(),
-            Some(ExchangeError::Closed),
-            "a request dispatched after the fence is answered Closed"
+            Some(ExchangeError::Fenced),
+            "a request dispatched after the fence is answered Fenced"
         );
     }
     assert_eq!(
@@ -99,7 +99,7 @@ async fn generation_fenced_before_ready_writes_no_frame() {
     ];
     for reply in replies {
         let (outcome, _) = settled(reply).await;
-        assert_eq!(outcome.err(), Some(ExchangeError::Closed));
+        assert_eq!(outcome.err(), Some(ExchangeError::Fenced));
     }
     assert!(
         worker.frames().is_empty(),
@@ -116,7 +116,7 @@ async fn cleared_fence_serves_again() {
     let (refused, _) = settled(spawn_reply(accept(&rig.client, invoke(PROBE_OP), "a call"))).await;
     assert_eq!(
         refused.err(),
-        Some(ExchangeError::Closed),
+        Some(ExchangeError::Fenced),
         "the fenced call is refused"
     );
     fence.clear();
@@ -156,7 +156,7 @@ async fn stop_against_dispatch_either_completes_or_refuses_each_frame() {
             for outcome in sender.await.expect("the sender finishes") {
                 match outcome {
                     Ok(_) => answered += 1,
-                    Err(error) => assert_eq!(error, ExchangeError::Closed, "round {round}"),
+                    Err(error) => assert_eq!(error, ExchangeError::Fenced, "round {round}"),
                 }
             }
         }
@@ -172,7 +172,7 @@ async fn stop_against_dispatch_either_completes_or_refuses_each_frame() {
         };
         assert_eq!(
             refused,
-            Some(ExchangeError::Closed),
+            Some(ExchangeError::Fenced),
             "round {round}: a dispatch after the fence is refused"
         );
         assert_eq!(
@@ -359,50 +359,46 @@ async fn drain_by_leaves_a_task_its_abort_cannot_reach() {
     );
 }
 
-/// Drops `stop` 300 ms in, before any of its join deadlines, while the gate still holds the
-/// driver task inside its poll. The dropped stop must abort and abandon the task itself.
-async fn assert_dropped_stop_abandons(
-    worker: &FakeWorker,
-    stop: impl FnOnce(ExchangeDriver) -> std::pin::Pin<Box<dyn Future<Output = ExchangeState>>>,
-) {
-    let (mut rig, gate) = blocked_rig(worker).await;
-    let stopping = stop(rig.driver);
-    assert!(
-        timeout(300 * MS, stopping).await.is_err(),
-        "the caller drops the stop before its join deadline"
-    );
-    assert_eq!(
-        read(&rig.client.state),
-        ExchangeState::Retired,
-        "the dropped stop retired the generation while the task is still blocked"
-    );
-    assert_eq!(
-        retires(&mut rig.retires),
-        [retire(GENERATION)],
-        "and sent its one Retire"
-    );
-    drop(gate);
+/// Drops the stop `$stop` makes of the driver 300 ms in, before any of its join deadlines,
+/// while the gate still holds the driver task inside its poll. The dropped stop must abort and
+/// abandon the task itself.
+macro_rules! assert_dropped_stop_abandons {
+    ($stop:expr) => {{
+        let worker = FakeWorker::new(GENERATION);
+        let (mut rig, gate) = blocked_rig(&worker).await;
+        let stop: fn(ExchangeDriver) -> std::pin::Pin<Box<dyn Future<Output = ExchangeState>>> =
+            $stop;
+        assert!(
+            timeout(300 * MS, stop(rig.driver)).await.is_err(),
+            "the caller drops the stop before its join deadline"
+        );
+        assert_eq!(
+            read(&rig.client.state),
+            ExchangeState::Retired,
+            "the dropped stop retired the generation while the task is still blocked"
+        );
+        assert_eq!(
+            retires(&mut rig.retires),
+            [retire(GENERATION)],
+            "and sent its one Retire"
+        );
+        drop(gate);
+    }};
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drain_by_dropped_before_its_deadline_abandons_a_blocked_task() {
-    let worker = FakeWorker::new(GENERATION);
-    assert_dropped_stop_abandons(&worker, |driver| {
-        Box::pin(driver.drain_by(Instant::now() + 2 * SECOND))
-    })
-    .await;
+    assert_dropped_stop_abandons!(|driver| Box::pin(driver.drain_by(Instant::now() + 2 * SECOND)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drain_dropped_abandons_a_blocked_task() {
-    let worker = FakeWorker::new(GENERATION);
-    assert_dropped_stop_abandons(&worker, |driver| Box::pin(driver.drain())).await;
+    assert_dropped_stop_abandons!(|driver| Box::pin(driver.drain()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lease_lost_dropped_before_its_bound_abandons_a_blocked_task() {
-    let worker = FakeWorker::new(GENERATION);
-    assert_dropped_stop_abandons(&worker, |driver| Box::pin(driver.lease_lost())).await;
+    assert_dropped_stop_abandons!(|driver| Box::pin(driver.lease_lost()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

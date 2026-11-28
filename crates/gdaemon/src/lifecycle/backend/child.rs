@@ -247,16 +247,21 @@ impl BackendChild {
     ) -> Result<ExitStatus> {
         let signalled = self.signal_owned_group(libc::SIGTERM)?;
         let deadline = worker_deadline(Instant::now());
+        self.await_leader(signalled, deadline).await?;
+        self.sweep_and_reap(Instant::now() + KILL_REAP).await
+    }
+
+    /// The drain's wait (W2), after a SIGTERM that `signalled` the owned group: the leader is
+    /// polled until it exits or `deadline` passes. With no owned group the leader alone is
+    /// waited for, then killed at the deadline.
+    pub(super) async fn await_leader(&mut self, signalled: bool, deadline: Instant) -> Result<()> {
         let Some(leader) = self.group.filter(|_| signalled) else {
-            // No owned group: wait for the leader alone up to the deadline, then kill it.
             self.group = None;
-            if let Ok(status) = timeout_at(deadline, self.child.wait()).await {
-                let status = status?;
-                self.finish_stderr().await;
-                return Ok(status);
+            match timeout_at(deadline, self.child.wait()).await {
+                Ok(status) => drop(status?),
+                Err(_) => self.child.start_kill()?,
             }
-            self.child.start_kill()?;
-            return self.reap_by(Instant::now() + KILL_REAP).await;
+            return Ok(());
         };
         // Poll the leader without reaping it, so its PID still names the group at the sweep: a
         // descendant it leaves behind dies with the group even when the leader exits first.
@@ -267,8 +272,14 @@ impl BackendChild {
             }
             sleep_until(deadline.min(now + LEADER_POLL)).await;
         }
+        Ok(())
+    }
+
+    /// The drain's end (W3): always a sweep of the owned group, then the reap and the stderr
+    /// settle by `reap_end`.
+    pub(super) async fn sweep_and_reap(&mut self, reap_end: Instant) -> Result<ExitStatus> {
         self.kill_group()?;
-        self.reap_by(Instant::now() + KILL_REAP).await
+        self.reap_by(reap_end).await
     }
 
     pub(super) fn signal_owned_group(&mut self, signal: i32) -> io::Result<bool> {

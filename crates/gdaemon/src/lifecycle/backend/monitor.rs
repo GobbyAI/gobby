@@ -6,7 +6,9 @@
 use super::{BackendStatus, BackendSupervisor, SupervisorExit, shutdown_signal};
 use crate::lease::standby::RECOVERY_TIMEOUT;
 use crate::lifecycle::shutdown_intent::ExitReadHold;
-use anyhow::Result;
+use crate::lifecycle::stop::control::StopRequests;
+use crate::lifecycle::worker_handshake::RunnerMode;
+use anyhow::{Context, Result};
 use std::{future::Future, pin::Pin, pin::pin, time::Duration};
 use tokio::{
     sync::watch,
@@ -53,15 +55,24 @@ impl BackendSupervisor {
     }
 
     /// The lifetime of a supervisor without a child: it publishes `Stopped` once and then
-    /// only heartbeats the lease until a shutdown or a lost lease ends it.
+    /// only heartbeats the lease until a committed stop, a shutdown or a lost lease ends it.
     pub(super) async fn hold_without_child(
         &self,
         shutdown: &mut watch::Receiver<bool>,
         pulse: &mut Pulse<'_>,
     ) -> Result<SupervisorExit> {
+        let mut requests = (self.stop_requests.try_lock())
+            .context("another supervise loop holds the stop requests")?;
         self.state.send_replace(BackendStatus::Stopped);
         loop {
             tokio::select! { biased;
+                Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
+                    // A childless lifetime has no worker to respawn, so a restart stops it too.
+                    // The reservation stays held, so no later stop is admitted to an exiting
+                    // supervisor.
+                    let exit = self.stop_without_worker(stop, pulse).await;
+                    return Ok(exit.unwrap_or(SupervisorExit::Stopped));
+                }
                 _ = shutdown_signal(shutdown) => return Ok(SupervisorExit::Stopped),
                 beaten = pulse.next() => {
                     if let Err(error) = beaten {
@@ -209,16 +220,27 @@ impl<'a> Pulse<'a> {
         }
     }
 
-    /// Sleeps out a crash backoff while heartbeating. Returns the exit when a shutdown or a lost
-    /// lease ends the wait first, and None when the delay has passed.
+    /// Sleeps out a crash backoff while heartbeating. Returns the exit when a committed stop, a
+    /// shutdown or a lost lease ends the wait first, and None when the delay has passed or a
+    /// committed restart cut it short.
     pub(super) async fn back_off(
         &mut self,
         delay: Duration,
         shutdown: &mut watch::Receiver<bool>,
+        requests: &mut StopRequests,
     ) -> Option<SupervisorExit> {
         let deadline = Instant::now() + delay;
+        let supervisor = self.supervisor;
         loop {
             tokio::select! { biased;
+                Some(stop) = requests.recv(), if supervisor.mode == RunnerMode::Rust => {
+                    let exit = supervisor.stop_without_worker(stop, self).await;
+                    if exit.is_none() {
+                        // A restart: admission reopens for the generation spawned next.
+                        requests.finish_generation();
+                    }
+                    return exit;
+                }
                 _ = shutdown_signal(shutdown) => return Some(SupervisorExit::Stopped),
                 _ = sleep_until(deadline) => return None,
                 beaten = self.next() => {

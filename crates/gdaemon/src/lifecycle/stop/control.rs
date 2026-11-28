@@ -9,12 +9,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use super::budget::StopBudget;
+use super::budget::{self, StopBudget};
 use crate::lifecycle::shutdown_intent::{MarkerIntent, MarkerSlot};
 use crate::lifecycle::worker_ops::StopFlag;
 
@@ -76,6 +77,8 @@ struct Inner {
     exit_intent: watch::Sender<Option<StopBudget>>,
     marker_slot: Arc<MarkerSlot>,
     stop_ids: AtomicU64,
+    /// Each budget's worker wait from SIGTERM.
+    worker_wait: Duration,
 }
 
 /// The shared stop control. Clones share one reservation.
@@ -102,6 +105,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl StopControl {
     pub fn new() -> (Self, StopRequests) {
+        Self::waiting(budget::WORKER_WAIT)
+    }
+
+    /// A control whose stops wait `worker_wait` for the worker after SIGTERM.
+    pub(crate) fn waiting(worker_wait: Duration) -> (Self, StopRequests) {
         let (requests, rx) = mpsc::channel(1);
         let control = Self(Arc::new(Inner {
             reserved: Mutex::new(Reserved::default()),
@@ -110,6 +118,7 @@ impl StopControl {
             exit_intent: watch::channel(None).0,
             marker_slot: Arc::new(MarkerSlot::new()),
             stop_ids: AtomicU64::new(0),
+            worker_wait,
         }));
         let requests = StopRequests {
             rx,
@@ -152,7 +161,10 @@ impl StopControl {
         }
         self.0.started.send_replace(true);
         Ok(StopReservation {
-            budget: StopBudget::starting(t0),
+            budget: StopBudget {
+                worker_wait: self.0.worker_wait,
+                ..StopBudget::starting(t0)
+            },
             control: self.clone(),
             committed: false,
         })

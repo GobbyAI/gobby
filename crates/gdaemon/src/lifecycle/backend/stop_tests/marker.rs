@@ -269,7 +269,8 @@ async fn slow_marker_write_hits_its_bound_and_sigterm_still_goes_out() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publication_close_to_its_deadline_still_sigterms_by_half_a_second() {
     let tempdir = tempfile::tempdir().expect("a temporary home");
-    let publish = TestPublish::new(Write::Delay(Duration::from_millis(390)));
+    // 40 ms under the bound, which leaves the commit's hand-off to the writer its time.
+    let publish = TestPublish::new(Write::Takes(Duration::from_millis(360)));
     let run = run_stop(
         tempdir.path(),
         &free_script(),
@@ -292,8 +293,8 @@ async fn publication_close_to_its_deadline_still_sigterms_by_half_a_second() {
     );
     assert!(
         run.sigterm_after_commit()
-            .is_some_and(|after| (390..=bound).contains(&after)),
-        "SIGTERM followed the 0.39 s write and came by t0 + 0.5 s: {:?} ms",
+            .is_some_and(|after| (360..=bound).contains(&after)),
+        "SIGTERM followed the 0.36 s write and came by t0 + 0.5 s: {:?} ms",
         run.sigterm_after_commit()
     );
 }

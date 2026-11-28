@@ -71,7 +71,8 @@ pub struct Delivered {
 /// Why a request produced no reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortError {
-    /// The queue was full. Nothing was sent.
+    /// The queue was full, or the generation's stop fence was up. Nothing was sent; the
+    /// request is retried at the busy backoff.
     Busy,
     /// The exchange is draining or retired. Nothing was sent.
     Closed,

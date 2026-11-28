@@ -101,6 +101,10 @@ pub enum ExchangeError {
     /// The exchange is draining, closed or retired, and the request had not begun. Nothing was
     /// sent.
     Closed,
+    /// The generation's stop fence was up when the request would have dispatched. Nothing was
+    /// sent. Unlike `Closed` it may pass: an unhanded release lifts the fence, while a
+    /// committed stop goes on to close admission.
+    Fenced,
     /// A `periodic.start`'s iteration budget, or an invoke's `not_after`, was spent when its
     /// frame would have been written. Nothing was sent.
     Expired,
@@ -260,10 +264,12 @@ impl<C: WorkerChannel + Send + 'static> ExchangeClient<C> {
     }
 }
 
-/// The periodic driver's view of an exchange outcome. A raised periodic op is ambiguous.
+/// The periodic driver's view of an exchange outcome. A raised periodic op is ambiguous. A
+/// fenced request is retried as a full queue is: an unhanded release serves it again, and a
+/// committed stop closes admission or detaches the generation, which ends the retry.
 fn port_error(error: ExchangeError) -> PortError {
     match error {
-        ExchangeError::Busy => PortError::Busy,
+        ExchangeError::Busy | ExchangeError::Fenced => PortError::Busy,
         ExchangeError::Closed => PortError::Closed,
         ExchangeError::Expired => PortError::Expired,
         ExchangeError::Unsendable(reason) => PortError::Refused(reason),
@@ -502,9 +508,9 @@ impl<C: WorkerChannel + Send + 'static> Task<C> {
         let Item { request, reply } = item;
         let reply = reply.begin()?;
         // A fenced generation writes no frame: each request dispatched after the stop's `begin`
-        // is answered `Closed`. Admission stays as it is, so an unhanded release serves again.
+        // is answered `Fenced`. Admission stays as it is, so an unhanded release serves again.
         if core.fence.is_set() {
-            let _ = reply.send(Err(ExchangeError::Closed));
+            let _ = reply.send(Err(ExchangeError::Fenced));
             return None;
         }
         // The budget check and the frame's write share this instant, with no await between.

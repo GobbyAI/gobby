@@ -14,6 +14,8 @@ stop test sees what the worker saw when the stop's SIGTERM reached it:
 
 - ``"on_sigterm"``: ``"exit"`` (the default) exits at once after the record, ``"ignore"``
   keeps serving, and ``{"exit_after_ms": N}`` exits N ms after the record.
+- ``"linger_after_eof": true`` keeps the process alive after the link closes, so a worker
+  that ignores SIGTERM ends only by the supervisor's SIGKILL.
 - ``"<op name>": {"hold_ms": N}`` replies after N ms; ``{"abort_on_sigterm": true}`` waits for
   the SIGTERM and replies ``{"aborted": true}``. Both apply only to calls after the recovery
   order's READY op, so an op the order also calls never holds the startup.
@@ -143,6 +145,8 @@ async def serve(worker: base._Worker, channel_fd: int, credential: str) -> None:
         else:
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, worker.on_term)
     await _serve(worker, channel_fd, credential)
+    if worker.script.get("linger_after_eof"):
+        await asyncio.Event().wait()
 
 
 def main() -> None:
