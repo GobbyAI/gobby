@@ -27,13 +27,6 @@ HTTP_PREFIXES = (
     "/api/config/prompts",
     "/api/config/template",
 )
-# Deferred: the send policy cannot yet match a {path:path} route, so these
-# rows are recorded in a later commit and are not required here.
-DEFERRED_ROWS = (
-    "HTTP GET /api/config/prompts/{path:path}",
-    "HTTP PUT /api/config/prompts/{path:path}",
-    "HTTP DELETE /api/config/prompts/{path:path}",
-)
 AGENT_DEFINITION_PREFIX = "/api/agents/definitions"
 SERVER = "gobby-workflows"
 REGISTRY_TOOLS = (
@@ -88,14 +81,10 @@ def _family_policy() -> Mapping[str, Any]:
 
 def _registry_rows() -> list[str]:
     keys = pilot_family.ledger_keys()
-    stale = [key for key in DEFERRED_ROWS if key not in keys]
-    assert not stale, f"deferred rows absent from the ledger: {stale}"
     http = [
         key
         for key in keys
-        if key.startswith("HTTP ")
-        and key.split(" ", 2)[2].startswith(HTTP_PREFIXES)
-        and key not in DEFERRED_ROWS
+        if key.startswith("HTTP ") and key.split(" ", 2)[2].startswith(HTTP_PREFIXES)
     ]
     mcp = [f"MCP {SERVER}:{tool}" for tool in REGISTRY_TOOLS]
     missing = [key for key in mcp if key not in keys]

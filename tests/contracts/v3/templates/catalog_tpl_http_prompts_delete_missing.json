@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_prompts_delete_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "prompts",
+  "ledger_key": "HTTP DELETE /api/config/prompts/{path:path}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/config/prompts/synthetic/area/absent",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

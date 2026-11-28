@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_prompts_put_empty",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "prompts",
+  "ledger_key": "HTTP PUT /api/config/prompts/{path:path}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/prompts/synthetic/area/put-empty",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "---\ndescription: Synthetic\n---\n   "
+    }
+  },
+  "mask": []
+}

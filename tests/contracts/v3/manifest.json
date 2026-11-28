@@ -1135,6 +1135,12 @@
     "catalog_tpl_http_variables_restore_from_template_absent.json",
     "catalog_tpl_http_prompts_list_ok.json",
     "catalog_tpl_http_prompts_list_bad_limit.json",
+    "catalog_tpl_http_prompts_get_ok.json",
+    "catalog_tpl_http_prompts_get_missing.json",
+    "catalog_tpl_http_prompts_put_ok.json",
+    "catalog_tpl_http_prompts_put_empty.json",
+    "catalog_tpl_http_prompts_delete_ok.json",
+    "catalog_tpl_http_prompts_delete_missing.json",
     "catalog_tpl_http_template_get_ok.json",
     "catalog_tpl_http_template_get_none.json",
     "catalog_tpl_http_template_put_ok.json",
@@ -1651,7 +1657,8 @@
       "configured_origins": {"keep_cors_origins": true}
     },
     "catalog_tpl": {
-      "reads": {}
+      "reads": {},
+      "prompts": {}
     }
   }
 }

@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_prompts_get_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "prompts",
+  "tags": [
+    "head:770b07e536b8ee196048350ad4e0d29223e4ad34"
+  ],
+  "ledger_key": "HTTP GET /api/config/prompts/{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/prompts/synthetic/area/absent",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Prompt 'synthetic/area/absent' not found"
+    }
+  },
+  "mask": []
+}

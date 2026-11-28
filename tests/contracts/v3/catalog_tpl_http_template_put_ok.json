@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+    "head:770b07e536b8ee196048350ad4e0d29223e4ad34"
   ],
   "ledger_key": "HTTP PUT /api/config/template",
   "request": {
@@ -35,6 +35,8 @@
         "gobby-tasks.validation.enabled",
         "memory.dream.enabled",
         "provider_capabilities.refresh_enabled",
+        "session_lifecycle.expire_check_interval_minutes",
+        "terminal_host.health_interval_seconds",
         "terminal_host.socket_dir",
         "test_mode"
       ],
