@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_yaml11_sexagesimal",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/config/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/config/import",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "content": "code_index:\n  maintenance_interval_seconds: 1:30\n"
+    }
+  },
+  "seed": [],
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value",
+        "source",
+        "revision"
+      ],
+      "normalizers": {},
+      "order": "set"
+    }
+  ],
+  "mask": [],
+  "daemon": "own"
+}

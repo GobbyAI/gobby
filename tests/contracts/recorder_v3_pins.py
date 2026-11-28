@@ -17,7 +17,12 @@ from tests.contracts.recorder_v3_redact import SecretRegistry
 
 PIN_DIR = Path(__file__).resolve().parent / "v3_pins"
 # Families pinned in another family's module: family to module.
-PIN_MODULES = {"closure_nodefault": "closure"}
+PIN_MODULES = {
+    "a1_config": "a1",
+    "a1_publisher": "a1",
+    "a1_runtime": "a1",
+    "closure_nodefault": "closure",
+}
 
 
 class PinError(ValueError):
