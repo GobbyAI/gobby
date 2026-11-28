@@ -120,15 +120,10 @@ RENDER_MCP_CASES = (
     "render_synthetic_template_missing_variable",
     "render_synthetic_template_sandbox_refused",
 )
-# Every render case sends PUT /api/config/prompts/<prompt path>, which the send policy does
-# not yet match to its {path:path} inventory route, so it refuses the send. These cases are
-# recorded once the policy matches that route, and are not required until then.
-DEFERRED_CASES = (
-    *(f"{PREFIX}mcp_{case}" for case in RENDER_MCP_CASES),
+NAMED_CASES = (
+    *(f"{PREFIX}mcp_{case}" for case in (*REGISTRY_CASES, *EVIDENCE_CASES, *VALIDATION_CASES)),
     *(f"{PREFIX}http_{case}" for case in RENDER_HTTP_CASES),
-)
-NAMED_CASES = tuple(
-    f"{PREFIX}mcp_{case}" for case in (*REGISTRY_CASES, *EVIDENCE_CASES, *VALIDATION_CASES)
+    *(f"{PREFIX}mcp_{case}" for case in RENDER_MCP_CASES),
 )
 
 
@@ -169,12 +164,6 @@ def test_family_declared_in_manifest() -> None:
 def test_named_case_recorded(name: str) -> None:
     cases = {str(case["name"]): case for case in pilot_family.family_cases(FAMILY)}
     assert name in cases, f"{name} is not a recorded {FAMILY} case"
-
-
-@pytest.mark.parametrize("name", DEFERRED_CASES)
-def test_deferred_case_is_named_once_recorded(name: str) -> None:
-    cases = {str(case["name"]): case for case in pilot_family.family_cases(FAMILY)}
-    assert name not in cases, f"{name} is recorded, so it belongs in NAMED_CASES"
 
 
 def test_cases_carry_the_family_prefix() -> None:
