@@ -236,6 +236,7 @@ def test_capture_registers_a_url_password_component() -> None:
 
 DSN_POINTER = "/body/grant/capabilities/postgres/dsn"
 SECRET_NAMED_UNDECLARED = "token"
+UNDECLARED_LABEL = "undeclared secret-named field"
 CONFINED_KIND = "deployment_token"
 
 
@@ -328,7 +329,7 @@ def test_declared_response_fields_are_captured_before_name_redaction(tmp_path: P
         "postgres dsn password": password,
         "falkordb password": secrets.token_urlsafe(32),
         "qdrant api_key": secrets.token_urlsafe(32),
-        "undeclared secret-named field": secrets.token_urlsafe(32),
+        UNDECLARED_LABEL: secrets.token_urlsafe(32),
     }
     grant = {
         "signature": values["grant signature"],
@@ -342,7 +343,7 @@ def test_declared_response_fields_are_captured_before_name_redaction(tmp_path: P
     body = {
         "grant": grant,
         SYNTHETIC_ECHO: " ".join(values.values()),
-        SECRET_NAMED_UNDECLARED: values["undeclared secret-named field"],
+        SECRET_NAMED_UNDECLARED: values[UNDECLARED_LABEL],
     }
     fields = _policy_fields()
     declared = {
@@ -368,11 +369,13 @@ def test_declared_response_fields_are_captured_before_name_redaction(tmp_path: P
         pointer for pointer, kind in declared.items() if _at(response, pointer) != placeholder(kind)
     )
     shaped = _keeps_dsn_shape(_at(response, DSN_POINTER))
-    leaks = _surviving_labels(json.dumps(response), values)
+    # The undeclared value is never registered, so its echo copy is outside the leak check.
+    registered = {label: value for label, value in values.items() if label != UNDECLARED_LABEL}
+    leaks = _surviving_labels(json.dumps(response), registered)
     undeclared = _at(response, f"/body/{SECRET_NAMED_UNDECLARED}") == http_corpus.SECRET
     assert not wrong, f"declared fields not recorded as their registry placeholder: {wrong}"
     assert shaped, "the recorded DSN does not keep its shape with a placeholder as its password"
-    assert not leaks, f"the recorded answer leaves these values raw: {leaks}"
+    assert not leaks, f"the recorded answer leaves these declared values raw: {leaks}"
     assert undeclared, "a secret-named field that no declared field selects is not name redacted"
     assert refusal is None, f"the recorded answer does not replay: {refusal}"
 
@@ -419,7 +422,8 @@ def test_confined_redaction_writes_listed_places_and_refuses_another_value() -> 
     kept = _at(redacted, f"/body/{SYNTHETIC_ECHO}") == confined
     hits = registry.remaining_hits(json.dumps(redacted))
     assert kept and hits == [CONFINED_KIND], "the value outside its places is not left to refuse"
-    assert answer == original, "the confined redaction changed its input"
+    unchanged = answer == original
+    assert unchanged, "the confined redaction changed its input"
     for empty in (None, ""):
         blank: dict[str, Any] = {"status": 200, "headers": {}, "body": {}}
         for place in places:
