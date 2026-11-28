@@ -476,12 +476,15 @@ async fn assert_admission_resets_on_exit(
 
 #[tokio::test]
 async fn admission_resets_when_the_backend_drains() -> Result<()> {
-    assert_admission_resets_on_exit(None, SupervisorExit::Stopped).await
+    assert_admission_resets_on_exit(None, SupervisorExit::Stopped).await?;
+    Ok(())
 }
 
 /// What one observed stop drain showed: whether the worker was still alive when admission
 /// closed, and how long after the stop admission stayed Open.
 struct ObservedDrain {
+    /// The worker's pid, from its `Starting` status.
+    pid: u32,
     alive_at_close: bool,
     open_after_stop: Duration,
 }
@@ -522,6 +525,16 @@ async fn a_worker_that_exits_inside_the_grace_closes_admission_at_its_exit() -> 
 /// Opens a generation for `command`'s worker, stops the supervisor, and watches admission until
 /// it closes. The worker never answers its handshake, so only the stop drain ends it.
 async fn observe_stop_drain(command: &str, drain_timeout: Duration) -> Result<ObservedDrain> {
+    observe_armed_stop_drain(command, drain_timeout, None).await
+}
+
+/// [`observe_stop_drain`], stopping only once the worker has written `armed` under its home,
+/// so a worker that installs a signal trap first has it in place when the stop arrives.
+async fn observe_armed_stop_drain(
+    command: &str,
+    drain_timeout: Duration,
+    armed: Option<&str>,
+) -> Result<ObservedDrain> {
     use crate::front_door::admission::{AdmissionState, AdmissionWriter};
     use gobby_core::bootstrap::RunMode;
     use gobby_core::family::FamilyContext;
@@ -560,6 +573,13 @@ async fn observe_stop_drain(command: &str, drain_timeout: Duration) -> Result<Ob
         writer.bound(generation);
         writer.carry_set(generation, true, None);
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        if let Some(armed) = armed {
+            let armed = home.path().join(armed);
+            while !armed.exists() {
+                // test-quality: allow SLEEP_IN_TEST -- a poll for a file the worker writes; there is no change wait on it, and the call's 30 s timeout bounds it
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         let stopped_at = std::time::Instant::now();
         stop.send_replace(true);
         while admission.snapshot().state == AdmissionState::Open {
@@ -569,22 +589,119 @@ async fn observe_stop_drain(command: &str, drain_timeout: Duration) -> Result<Ob
         let open_after_stop = stopped_at.elapsed();
         // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
         let alive = unsafe { libc::kill(i32::try_from(pid)?, 0) } == 0;
-        Ok::<_, anyhow::Error>((generation, alive, open_after_stop))
+        Ok::<_, anyhow::Error>((pid, generation, alive, open_after_stop))
     };
     let (exit, observed) = timeout(Duration::from_secs(30), async {
         tokio::join!(supervisor.run(shutdown), observe)
     })
     .await?;
     assert_eq!(exit?, SupervisorExit::Stopped);
-    let (generation, alive_at_close, open_after_stop) = observed?;
+    let (pid, generation, alive_at_close, open_after_stop) = observed?;
     let snapshot = admission.snapshot();
     assert_eq!(snapshot.generation, generation);
     assert_eq!(snapshot.state, AdmissionState::Unbound);
     assert!(!snapshot.opened_worker_live);
     Ok(ObservedDrain {
+        pid,
         alive_at_close,
         open_after_stop,
     })
+}
+
+/// Every field of each info event on the lifecycle target, as `name=value` text.
+#[derive(Clone, Default)]
+struct LifecycleInfo(Arc<StdMutex<Vec<String>>>);
+
+#[derive(Default)]
+struct Fields(Vec<String>);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push(format!("{}={value:?}", field.name()));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LifecycleInfo {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let metadata = event.metadata();
+        if *metadata.level() != tracing::Level::INFO || metadata.target() != "gobby.lifecycle" {
+            return;
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(fields.0.join(" "));
+    }
+}
+
+/// Stops the supervisor over `command`'s worker and returns the drain's log line with the
+/// worker's pid.
+async fn drain_line(
+    command: &str,
+    drain_timeout: Duration,
+    armed: Option<&str>,
+) -> Result<(String, u32)> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let lines = LifecycleInfo::default();
+    let subscriber = tracing_subscriber::Registry::default().with(lines.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let observed = observe_armed_stop_drain(command, drain_timeout, armed).await?;
+    let lines = lines
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let drained: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("worker drained"))
+        .collect();
+    match drained.as_slice() {
+        [line] => Ok(((*line).clone(), observed.pid)),
+        _ => anyhow::bail!("one drain line was logged: {lines:?}"),
+    }
+}
+
+/// The stop drain logs the worker's pid, generation and how it exited: by its signal, by its
+/// own exit code, or with its leader killed at the drain bound.
+#[tokio::test]
+async fn the_stop_drain_logs_how_the_worker_exited() -> Result<()> {
+    let grace = Duration::from_secs(20);
+    let (signalled, pid) = drain_line(r#"["/bin/sleep","60"]"#, grace, None).await?;
+    let fields: Vec<&str> = signalled.split(' ').collect();
+    for field in [
+        format!("pid={pid}"),
+        "generation=1".to_owned(),
+        "signal=Some(15)".to_owned(),
+        "code=None".to_owned(),
+        "leader_killed=false".to_owned(),
+    ] {
+        assert!(fields.contains(&field.as_str()), "{field} in {signalled}");
+    }
+    let (clean, _) = drain_line(
+        r#"["/bin/sh","-c","trap 'exit 0' TERM; : > \"$GOBBY_HOME/armed\"; while :; do sleep 0.1; done"]"#,
+        grace,
+        Some("armed"),
+    )
+    .await?;
+    for field in ["code=Some(0)", "signal=None", "leader_killed=false"] {
+        assert!(clean.contains(field), "{field} in {clean}");
+    }
+    let (killed, _) = drain_line(
+        r#"["/bin/sh","-c","trap '' TERM; : > \"$GOBBY_HOME/armed\"; while :; do sleep 0.1; done"]"#,
+        Duration::from_secs(1),
+        Some("armed"),
+    )
+    .await?;
+    for field in ["signal=Some(9)", "leader_killed=true"] {
+        assert!(killed.contains(field), "{field} in {killed}");
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::Write as _,
+    os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::Arc,
@@ -524,6 +525,8 @@ impl BackendSupervisor {
                             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
                             if let Some(intent) = pulse.through(None, markers.pending(now)).await? {
                                 announced = Some((intent, Instant::now()));
+                                // The worker announced its own stop: it gets no further frame.
+                                self.stop_generation_frames();
                             }
                         }
                         // A backend that announced its own exit gets the grace to leave on its
@@ -532,7 +535,7 @@ impl BackendSupervisor {
                             && seen.elapsed() >= self.config.exit_grace
                         {
                             let drain = backend.drain(self.config.drain_timeout);
-                            break (pulse.through(None, drain).await?, true);
+                            break (pulse.through(None, drain).await?.status, true);
                         }
                     }
                     // A Retire for the attached generation replaces its worker as a crash; a
@@ -635,10 +638,22 @@ impl BackendSupervisor {
         // are forwarded; Python closes its own admission inside that grace. Admission closes once
         // the worker is reaped. A drain that fails returns to run_ending, whose
         // note_child_exited closes it.
+        // The worker gets no frame once its stop begins; its link stays open through the grace.
+        self.stop_generation_frames();
+        let pid = backend.child.id();
         // The lease keeps its heartbeat through the drain, as through the pre-release end.
-        pulse
+        let drained = pulse
             .through(None, backend.drain(self.config.drain_timeout))
             .await?;
+        tracing::info!(
+            target: "gobby.lifecycle",
+            pid,
+            generation = backend.worker_generation(),
+            code = ?drained.status.code(),
+            signal = ?drained.status.signal(),
+            leader_killed = drained.leader_killed,
+            "stop drain: worker drained"
+        );
         self.reset_admission();
         self.worker_reaped();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
