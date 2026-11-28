@@ -33,6 +33,11 @@
 //! aliases them, so the recording and the run compare equal. The child runs under
 //! `GOBBY_TEST_PROTECT=1` with no isolated-home marker, as the Python sandbox's child does, so the
 //! CLI's daemon stop never signals a process.
+//!
+//! The child's provider calls go through a provider edge (`cli_sandbox`'s `edge`), as the Python
+//! sandbox's go through the run's: its proxy and trust-root variables name the edge, and loopback
+//! stays direct. A replay scripts no provider reply, so its edge is a closed one the run owns, and
+//! a child that reached a provider host through it fails its case closed, naming both.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -49,8 +54,8 @@ mod cwd;
 mod cwd_tests;
 
 use super::cli_sandbox::{
-    CliEdge, CliRun, captured_argv, edge_env, host_roots, install_gdaemon, invocation_timeout,
-    run_with_timeout, stub_path, write_machine_id,
+    CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
+    invocation_timeout, run_with_timeout, stub_path, write_machine_id,
 };
 use super::cli_send_policy::{
     POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
@@ -151,22 +156,35 @@ fn missing_entry_point(binary: &Path, cwd: &Path) -> Option<PathBuf> {
     (!cwd.join(interpreter).exists()).then(|| interpreter.to_path_buf())
 }
 
-/// Run the case as [`run_sealed`] does, with its child's provider calls routed through `edge`:
-/// not yet routed.
+/// Run the case as [`run_sealed`] does, with its child's provider calls routed through `edge`,
+/// which answers them: what the child reached through it is the edge owner's to judge.
 pub(super) fn run_sealed_through(
     case: &Case,
     binary: &Path,
     url: &str,
     edge: &CliEdge,
 ) -> Result<CliRun, DriverError> {
-    let _ = edge_env(edge);
-    run_sealed(case, binary, url)
+    sealed(case, binary, url, Some(edge))
 }
 
 /// Run the case's argv in a sealed home bound to the daemon at `url`: its exit, stdout and
 /// stderr, whether its timeout expired, and the calls its stubbed tools captured, each aliased
 /// for the run and its account uid.
+///
+/// The child's provider calls go through a [`ClosedEdge`] the run owns, since a replay scripts no
+/// provider reply: a child that reached any provider host, whatever its exit, fails the case
+/// closed with a shape error naming the case and the hosts.
 pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun, DriverError> {
+    sealed(case, binary, url, None)
+}
+
+/// The sealed run, through `edge` when given, else through a closed edge of its own.
+fn sealed(
+    case: &Case,
+    binary: &Path,
+    url: &str,
+    edge: Option<&CliEdge>,
+) -> Result<CliRun, DriverError> {
     let invocation = case
         .invocation
         .as_ref()
@@ -236,6 +254,14 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
         .env("GOBBY_DAEMON_URL", url)
         .env("GOBBY_TEST_PROTECT", "1")
         .env("PATH", path);
+    let closed = match edge {
+        Some(_) => None,
+        None => Some(
+            ClosedEdge::start(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?,
+        ),
+    };
+    let routed = edge.or_else(|| closed.as_ref().map(ClosedEdge::edge));
+    command.envs(routed.into_iter().flat_map(edge_env));
     // A not-found spawn of a present entry point is an absent `#!` interpreter.
     let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -247,6 +273,14 @@ pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun
             DriverError::Io(error)
         }
     })?;
+    let reached = closed.map(ClosedEdge::finish).unwrap_or_default();
+    if !reached.is_empty() {
+        return Err(shape(format!(
+            "{}: the CLI child reached the provider host(s) {reached:?}, and a replay scripts no \
+             provider reply",
+            case.name
+        )));
+    }
     let calls = captured_argv(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The sandbox root was created by this run, so it is owned by the account the child ran as.
     let account_uid = std::fs::metadata(&root).map_err(DriverError::Io)?.uid();

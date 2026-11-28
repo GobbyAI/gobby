@@ -40,7 +40,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import yaml
@@ -53,6 +53,7 @@ from tests.contracts.cli_text_aliases import (
     run_text,
     with_run_database,
 )
+from tests.contracts.comms.fake_edge import EDGE_DIR
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.contracts.recorder_v3_isolation import real_home as real_home
@@ -91,6 +92,11 @@ ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
 MANAGED_BIN_DIR = Path(".gobby") / "bin"
 # The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too.
 SANDBOX_MACHINE_ID = "5a4db0c5-0000-4000-8000-00000000c11a"
+# The variables that route a CLI child through the run's provider edge, as the Rust sealed
+# observer's: the proxy and the loopback exemption in both spellings, and the trust root.
+EDGE_PROXY_VARIABLES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+EDGE_NO_PROXY_VARIABLES = ("NO_PROXY", "no_proxy")
+EDGE_TRUST_VARIABLES = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE")
 
 
 class CliSandboxError(RecorderError):
@@ -101,6 +107,7 @@ class CliProviderEdgeError(CliSandboxError):
     """A cli case's child reached a provider host that no script of the run's edge answers."""
 
 
+@runtime_checkable
 class CliProviderEdge(Protocol):
     """The run's provider edge as the CLI child meets it: its proxy, its test authority and log."""
 
@@ -110,6 +117,45 @@ class CliProviderEdge(Protocol):
     def ca_path(self) -> Path: ...
 
     def hits(self) -> list[dict[str, Any]]: ...
+
+
+@functools.cache
+def scripted_edge_hosts() -> frozenset[str]:
+    """Every host a script of the provider edge answers, read from the edge's script files."""
+    return frozenset(
+        str(host)
+        for path in sorted(EDGE_DIR.glob("*.json"))
+        for host in json.loads(path.read_text(encoding="utf-8")).get("hosts", [])
+    )
+
+
+def edge_env(edge: CliProviderEdge) -> dict[str, str]:
+    """The variables that route a CLI child through ``edge``, the Rust sealed observer's set.
+
+    Both proxy spellings name the edge, both loopback exemptions keep the run's daemon and the
+    test hub direct, and the trust root, as OpenSSL, httpx and requests read it, is the edge's
+    test authority.
+    """
+    host, port = edge.address
+    proxy = f"http://{host}:{port}"
+    ca = str(edge.ca_path())
+    loopback = ",".join(sorted(LOOPBACK_HOSTS))
+    return {
+        **dict.fromkeys(EDGE_PROXY_VARIABLES, proxy),
+        **dict.fromkeys(EDGE_NO_PROXY_VARIABLES, loopback),
+        **dict.fromkeys(EDGE_TRUST_VARIABLES, ca),
+    }
+
+
+def check_edge_hits(name: str, hits: Sequence[Mapping[str, Any]]) -> None:
+    """Refuse the case ``name`` when any of ``hits`` is to a host no edge script answers."""
+    scripted = scripted_edge_hosts()
+    unscripted = sorted({str(hit["host"]) for hit in hits} - scripted)
+    if unscripted:
+        raise CliProviderEdgeError(
+            f"{name}: the CLI child reached the provider host(s) {unscripted} through the run's "
+            "provider edge, and no edge script answers them"
+        )
 
 
 @dataclass(frozen=True)
@@ -421,7 +467,8 @@ def cli_env(sandbox: CliSandbox, *, edge: CliProviderEdge | None = None) -> dict
 
     PATH leads with the sandbox's stub directory, then the checkout's venv, then the isolation
     module's system directories. The database URL and the credential reach the child only
-    through the home's bootstrap.yaml. ``edge`` is the run's provider edge (not yet routed).
+    through the home's bootstrap.yaml. With the run's provider ``edge`` the child's provider
+    calls go through it (``edge_env``) and loopback stays direct; with none it names no proxy.
     """
     path = [str(stub_dir(sandbox)), str(CLI_ENTRY_POINT.parent), *SYSTEM_PATH_DIRS]
     return {
@@ -432,6 +479,7 @@ def cli_env(sandbox: CliSandbox, *, edge: CliProviderEdge | None = None) -> dict
         "GOBBY_DAEMON_URL": sandbox.daemon_url,
         "LANG": "C.UTF-8",
         "COLUMNS": "80",
+        **(edge_env(edge) if edge is not None else {}),
     }
 
 
@@ -453,6 +501,7 @@ def run_cli(
     timeout_s: float,
     binary: Path | None = None,
     shown_argv: Sequence[str] | None = None,
+    edge: CliProviderEdge | None = None,
 ) -> CliRun:
     """Run ``binary`` (the checkout's gobby entry point by default) in ``sandbox``.
 
@@ -461,9 +510,10 @@ def run_cli(
     ``shown_argv`` (by default ``argv``): a cli case passes its raw argv, so no run value a
     placeholder expands to, such as the run database URL, reaches the recorded stderr. A run is
     refused before its child starts when any stubbed external tool resolves outside the stub directory.
+    With the run's provider ``edge`` the child's provider calls go through it.
     """
     command = [str(binary if binary is not None else CLI_ENTRY_POINT), *argv]
-    env = cli_env(sandbox)
+    env = cli_env(sandbox, edge=edge)
     _check_stubs(sandbox, env["PATH"])
     with subprocess.Popen(
         command,
@@ -514,7 +564,10 @@ def send_cli_case(
     ``cli_files`` capture is armed once the sandbox and the cwd are open, before the child starts,
     and so is each open external argv capture view of the sandbox, with the same run text the
     response is aliased with. A timeout notice names the case's raw argv, never the expanded one.
-    ``edge`` is the run's provider edge (not yet routed).
+    With the run's provider ``edge`` the child's provider calls go through it, so a case's
+    ``provider_edge`` capture holds them as an HTTP case's holds its daemon's. A request the edge
+    logged while the child ran, to a host no edge script answers, fails the case closed
+    (``CliProviderEdgeError``, naming the case and the host).
     """
     from tests.contracts.recorder_v3_cli_fixtures import (
         archive_path,
@@ -540,11 +593,16 @@ def send_cli_case(
     run_roots = cli_run_text(sandbox, archive=archive_path(case, sandbox.cwd))
     for view in _OPEN_ARGV_CAPTURES.get(sandbox.root, ()):
         view.run = run_roots
+    # Read, never cleared: the case boundary owns the edge's generation and its capture views.
+    earlier = len(edge.hits()) if edge is not None else 0
     result = run_cli(
         sent.argv,
         sandbox=sandbox,
         stdin=invocation.get("stdin"),
         timeout_s=invocation_timeout(invocation),
         shown_argv=invocation["argv"],
+        edge=edge,
     )
+    if edge is not None:
+        check_edge_hits(str(case["name"]), edge.hits()[earlier:])
     return alias_cli_response(result.response, run_roots)

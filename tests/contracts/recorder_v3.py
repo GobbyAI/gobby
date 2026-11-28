@@ -650,6 +650,7 @@ def _run_case(
                     context=context,
                     run=run,
                     cli_files=cli_files,
+                    edge=edge,
                 )
 
             sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)
@@ -724,8 +725,8 @@ def _send(
 
     With a recipe ``context`` the case's declared credential sends its recipe's headers. A cli
     case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``,
-    and arms its ``cli_files`` captures just before its child starts. ``edge`` is the run's
-    provider edge (not yet passed to a cli case).
+    and arms its ``cli_files`` captures just before its child starts. A cli case's child goes
+    through ``edge``, the run's provider edge, as the run's daemon does.
     Each base64url-JSON and large-body placeholder is expanded here, just before the request
     leaves.
     """
@@ -773,11 +774,15 @@ def _send(
     if kind == "ws":
         return send_ws(f"ws://127.0.0.1:{daemon.ws_port}/", invocation["frames"], operator=operator)
     if kind == "cli":
-        from tests.contracts.recorder_v3_cli import send_cli_case
+        from tests.contracts.recorder_v3_cli import CliProviderEdge, send_cli_case
 
         if run is None:
             raise RecorderError("a cli case needs its run database")
-        return send_cli_case(case, run=run, daemon=daemon, scratch=scratch, cli_files=cli_files)
+        if edge is not None and not isinstance(edge, CliProviderEdge):
+            raise RecorderError("a cli case's provider edge names no proxy or test authority")
+        return send_cli_case(
+            case, run=run, daemon=daemon, scratch=scratch, cli_files=cli_files, edge=edge
+        )
     raise RecorderError(f"unknown kind {kind!r}")
 
 

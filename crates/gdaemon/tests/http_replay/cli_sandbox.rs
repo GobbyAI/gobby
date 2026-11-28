@@ -45,7 +45,7 @@ mod edge_tests;
 #[path = "cli_sandbox/tests.rs"]
 mod tests;
 
-pub(super) use edge::{CliEdge, edge_env};
+pub(super) use edge::{CliEdge, ClosedEdge, edge_env};
 
 /// The timeout of a case whose invocation gives none, as Python's `CLI_TIMEOUT_SECONDS`.
 pub(super) const CLI_TIMEOUT_SECONDS: f64 = 120.0;
