@@ -451,3 +451,57 @@ async fn lease_lost_leaves_a_task_its_abort_cannot_reach() {
         "and is abandoned with one Retire"
     );
 }
+
+/// A driver task's core at `state`, with the receiver of the Retires it sends itself.
+fn core_at(state: ExchangeState) -> (Core<FakeWorker>, mpsc::UnboundedReceiver<Retire>) {
+    let (_queue_tx, queue) = mpsc::channel(QUEUE_DEPTH);
+    let (_control_tx, control) = watch::channel(Control::Run);
+    let (retire, retires) = mpsc::unbounded_channel();
+    let core = Core {
+        generation: GENERATION,
+        queue,
+        control,
+        state: Arc::new(Mutex::new(state)),
+        retire,
+        fence: StopFlag::new(),
+    };
+    (core, retires)
+}
+
+#[test]
+fn no_state_write_moves_a_retired_exchange() {
+    for next in [
+        ExchangeState::Open,
+        ExchangeState::Draining,
+        ExchangeState::Closed,
+    ] {
+        let state: SharedState = Arc::new(Mutex::new(ExchangeState::Retired));
+        write(&state, next);
+        assert_eq!(
+            read(&state),
+            ExchangeState::Retired,
+            "a write of {next:?} leaves Retired terminal"
+        );
+    }
+}
+
+/// The task read Open at a drain on one thread while the stop, on another, aborted it and its
+/// abandon retired the generation. Abort does not preempt the running poll, so the task's
+/// drain write and its ambiguous end come after the abandon.
+#[test]
+fn a_poll_that_outlives_the_abandon_cannot_reopen_or_retire_the_generation_again() {
+    let (mut core, mut own) = core_at(ExchangeState::Open);
+    assert!(mark_retired(&core.state), "the abandon retires first");
+
+    core.close_admission(ExchangeState::Draining);
+    assert_eq!(
+        read(&core.state),
+        ExchangeState::Retired,
+        "the drain write after the abandon leaves the generation Retired"
+    );
+    assert_eq!(core.retire_generation(), ExchangeState::Retired);
+    assert!(
+        own.try_recv().is_err(),
+        "the abandon's Retire stays the generation's only one"
+    );
+}
