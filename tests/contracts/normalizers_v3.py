@@ -110,20 +110,20 @@ def _escape(token: str) -> str:
     return token.replace("~", "~0").replace("/", "~1")
 
 
-def _leaf_pointers(node: Any, prefix: str = "") -> Iterator[str]:
+def leaf_pointers(node: Any, prefix: str = "") -> Iterator[str]:
     """Yield the pointer of every scalar leaf, in document order."""
     if isinstance(node, Mapping):
         for key, value in node.items():
             child = f"{prefix}/{_escape(str(key))}"
             if isinstance(value, Mapping | list):
-                yield from _leaf_pointers(value, child)
+                yield from leaf_pointers(value, child)
             else:
                 yield child
     elif isinstance(node, list):
         for index, value in enumerate(node):
             child = f"{prefix}/{index}"
             if isinstance(value, Mapping | list):
-                yield from _leaf_pointers(value, child)
+                yield from leaf_pointers(value, child)
             else:
                 yield child
 
@@ -345,7 +345,7 @@ def _apply_rules(
     Replacements are computed in document order (so uuid ordinals number by first appearance)
     and written only after every rule has validated.
     """
-    order = {pointer: index for index, pointer in enumerate(_leaf_pointers(document))}
+    order = {pointer: index for index, pointer in enumerate(leaf_pointers(document))}
     monotonic: list[str] = []
     writes: list[tuple[Any, str | int, Any]] = []
     for pointer, spec in sorted(rules.items(), key=lambda item: order.get(item[0], -1)):
