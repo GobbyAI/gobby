@@ -359,6 +359,52 @@ async fn drain_by_leaves_a_task_its_abort_cannot_reach() {
     );
 }
 
+/// Drops `stop` 300 ms in, before any of its join deadlines, while the gate still holds the
+/// driver task inside its poll. The dropped stop must abort and abandon the task itself.
+async fn assert_dropped_stop_abandons(
+    worker: &FakeWorker,
+    stop: impl FnOnce(ExchangeDriver) -> std::pin::Pin<Box<dyn Future<Output = ExchangeState>>>,
+) {
+    let (mut rig, gate) = blocked_rig(worker).await;
+    let stopping = stop(rig.driver);
+    assert!(
+        timeout(300 * MS, stopping).await.is_err(),
+        "the caller drops the stop before its join deadline"
+    );
+    assert_eq!(
+        read(&rig.client.state),
+        ExchangeState::Retired,
+        "the dropped stop retired the generation while the task is still blocked"
+    );
+    assert_eq!(
+        retires(&mut rig.retires),
+        [retire(GENERATION)],
+        "and sent its one Retire"
+    );
+    drop(gate);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_by_dropped_before_its_deadline_abandons_a_blocked_task() {
+    let worker = FakeWorker::new(GENERATION);
+    assert_dropped_stop_abandons(&worker, |driver| {
+        Box::pin(driver.drain_by(Instant::now() + 2 * SECOND))
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_dropped_abandons_a_blocked_task() {
+    let worker = FakeWorker::new(GENERATION);
+    assert_dropped_stop_abandons(&worker, |driver| Box::pin(driver.drain())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lease_lost_dropped_before_its_bound_abandons_a_blocked_task() {
+    let worker = FakeWorker::new(GENERATION);
+    assert_dropped_stop_abandons(&worker, |driver| Box::pin(driver.lease_lost())).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drain_by_dropped_just_past_its_deadline_has_abandoned_the_task() {
     let worker = FakeWorker::new(GENERATION);
