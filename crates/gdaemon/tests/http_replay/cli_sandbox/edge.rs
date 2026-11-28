@@ -33,12 +33,61 @@ const ACCEPT_POLL: Duration = Duration::from_millis(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An HTTPS CONNECT edge a sealed CLI child's provider calls go through.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in super::super) struct CliEdge {
     /// The edge's loopback CONNECT proxy.
     pub(in super::super) proxy: SocketAddr,
     /// The PEM file of the test authority whose leaves the edge serves.
     pub(in super::super) ca_file: PathBuf,
+    unscripted_hosts: Arc<Mutex<Vec<String>>>,
+    case: Mutex<()>,
+}
+
+impl CliEdge {
+    /// The proxy appends hosts to this log before refusing unscripted requests.
+    pub(in super::super) fn new(
+        proxy: SocketAddr,
+        ca_file: PathBuf,
+        unscripted_hosts: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
+        Self {
+            proxy,
+            ca_file,
+            unscripted_hosts,
+            case: Mutex::new(()),
+        }
+    }
+
+    /// Run one CLI case at a time through this edge and preserve earlier hits for its owner.
+    pub(in super::super) fn start_case(
+        &self,
+    ) -> Result<(std::sync::MutexGuard<'_, ()>, usize), &'static str> {
+        let case = self
+            .case
+            .lock()
+            .map_err(|_| "provider edge case lock poisoned")?;
+        let earlier = self
+            .unscripted_hosts
+            .lock()
+            .map_err(|_| "provider edge host log poisoned")?
+            .len();
+        Ok((case, earlier))
+    }
+
+    pub(in super::super) fn unscripted_since(
+        &self,
+        earlier: usize,
+    ) -> Result<Vec<String>, &'static str> {
+        let mut reached = self
+            .unscripted_hosts
+            .lock()
+            .map_err(|_| "provider edge host log poisoned")?
+            .get(earlier..)
+            .ok_or("provider edge host log was cleared during a case")?
+            .to_vec();
+        reached.sort_unstable();
+        reached.dedup();
+        Ok(reached)
+    }
 }
 
 /// The variables that route a sealed CLI child through `edge`, with loopback kept direct.
@@ -54,7 +103,6 @@ pub(in super::super) fn edge_env(edge: &CliEdge) -> Vec<(&'static str, String)> 
 /// A loopback edge that answers no provider: it logs each proxied request's host and refuses it.
 pub(in super::super) struct ClosedEdge {
     edge: CliEdge,
-    hosts: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -85,8 +133,7 @@ impl ClosedEdge {
             }
         });
         Ok(Self {
-            edge: CliEdge { proxy, ca_file },
-            hosts,
+            edge: CliEdge::new(proxy, ca_file, hosts),
             stop,
             thread: Some(thread),
         })
@@ -95,15 +142,6 @@ impl ClosedEdge {
     /// The edge a child is routed through.
     pub(in super::super) fn edge(&self) -> &CliEdge {
         &self.edge
-    }
-
-    /// Stop serving and return the host of every proxied request, in arrival order.
-    pub(in super::super) fn finish(mut self) -> Vec<String> {
-        self.halt();
-        self.hosts
-            .lock()
-            .map(|hosts| hosts.clone())
-            .unwrap_or_default()
     }
 
     fn halt(&mut self) {

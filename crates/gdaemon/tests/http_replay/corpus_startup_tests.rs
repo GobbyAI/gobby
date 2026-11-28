@@ -93,3 +93,24 @@ fn load_manifest_gives_each_manifest_vector_its_shared_outcome() {
         "load_manifest's manifest outcomes differ from the vectors"
     );
 }
+
+#[test]
+fn every_key_vector_matches_the_rust_loader_startup_keys() {
+    let file = read_value(&contracts_dir().join("startup_config_vectors.json"));
+    let family = file["family"].as_str().expect("vector family");
+    let vector = file["manifest_vectors"]
+        .as_array()
+        .expect("manifest vectors")
+        .iter()
+        .find(|vector| vector["name"] == "every_startup_key")
+        .expect("every-key vector");
+    let entry = vector["manifest"]["startup"][family]
+        .as_object()
+        .expect("every-key startup entry");
+    let vector_keys: std::collections::BTreeSet<_> = entry.keys().map(String::as_str).collect();
+    assert_eq!(
+        std::collections::BTreeSet::from(super::STARTUP_KEYS),
+        vector_keys,
+        "the shared every-key vector and the Rust loader's startup keys differ"
+    );
+}

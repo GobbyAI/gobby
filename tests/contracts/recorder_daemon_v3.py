@@ -417,7 +417,8 @@ def isolated_daemon(
     The run root is the e2e project directory and holds the run home, the run-owned native bin
     directory and the write-audit log. A root the caller does not pass is a fresh temporary
     directory, removed on exit; a passed root is left for the caller. A missing provider edge
-    is refused before any directory, project or process is prepared.
+    is refused before any directory, project or process is prepared. ``path_bin_entries``
+    names the files this start already wrote into the run's ``path-bin``.
     """
     present_edge = require_provider_edge(edge, "an isolated daemon")
     if not worktree_override_accepted(base_url):

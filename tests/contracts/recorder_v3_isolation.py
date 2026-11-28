@@ -545,6 +545,7 @@ def isolated_recorder_daemon(
             edge,
             run_root=run_root,
             audit_root=audit_root,
+            path_bin_entries=fakes.stub_names,
         ) as daemon,
     ):
         yield with_fakes(daemon, fakes)
