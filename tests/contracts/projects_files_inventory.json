@@ -260,6 +260,120 @@
       "surface": "HTTP PATCH /api/projects/{project_id}",
       "behaviour": "Malformed or non-object project.json answers 422 and unreadable metadata answers 503, which Python now answers itself, so the recorded refusal is exact and takes no waiver",
       "lands_in": null
+    },
+    {
+      "id": "projects.attachment-content.held-descriptor",
+      "surface": "HTTP GET /api/chat/attachments/{attachment_id}/content",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-tree.held-descriptor",
+      "surface": "HTTP GET /api/files/tree",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-read.held-descriptor",
+      "surface": "HTTP GET /api/files/read",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-image.held-descriptor",
+      "surface": "HTTP GET /api/files/image",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-write.held-descriptor",
+      "surface": "HTTP POST /api/files/write",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-tree.nul-membership",
+      "surface": "HTTP GET /api/files/tree",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-tree.non-utf8-refusal",
+      "surface": "HTTP GET /api/files/tree",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-read.safe-io-error",
+      "surface": "HTTP GET /api/files/read",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-write.safe-io-error",
+      "surface": "HTTP POST /api/files/write",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-write.atomic-publication",
+      "surface": "HTTP POST /api/files/write",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-git-status.safe-spawn-error",
+      "surface": "HTTP GET /api/files/git-status",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-git-diff.safe-spawn-error",
+      "surface": "HTTP GET /api/files/git-diff",
+      "behaviour": "A planned divergence of this surface, named in docs/contracts/projects-files-hub.md (Divergences and their waiver ids)",
+      "lands_in": "CP-WAVE1-CUT's activation commit"
+    },
+    {
+      "id": "projects.user-get.hub-namespace",
+      "surface": "HTTP GET /api/files/user-md",
+      "behaviour": "The canonical route is GET /api/hub/user, and the old path stops answering",
+      "lands_in": "POST-CLEAN's activation commit"
+    },
+    {
+      "id": "projects.user-put.hub-namespace",
+      "surface": "HTTP PUT /api/files/user-md",
+      "behaviour": "The canonical route is PUT /api/hub/user, and the old path stops answering",
+      "lands_in": "POST-CLEAN's activation commit"
+    },
+    {
+      "id": "projects.attachment-upload.hub-namespace-layout",
+      "surface": "HTTP POST /api/chat/attachments",
+      "behaviour": "The canonical route is POST /api/hub/chat/attachments, on the final attachment layout, and the old path stops answering",
+      "lands_in": "CP-WAVE3-CUT's activation commit"
+    },
+    {
+      "id": "projects.attachment-limits.hub-namespace",
+      "surface": "HTTP GET /api/chat/attachments/limits",
+      "behaviour": "The canonical route is GET /api/hub/chat/attachments/limits, and the old path stops answering",
+      "lands_in": "CP-WAVE3-CUT's activation commit"
+    },
+    {
+      "id": "projects.attachment-content.hub-namespace-layout",
+      "surface": "HTTP GET /api/chat/attachments/{attachment_id}/content",
+      "behaviour": "The canonical route is GET /api/hub/chat/attachments/{attachment_id}/content, on the final attachment layout, and the old path stops answering",
+      "lands_in": "CP-WAVE3-CUT's activation commit"
+    },
+    {
+      "id": "projects.attachment-delete.hub-namespace-layout",
+      "surface": "HTTP DELETE /api/chat/attachments/{attachment_id}",
+      "behaviour": "The canonical route is DELETE /api/hub/chat/attachments/{attachment_id}, on the final attachment layout, and the old path stops answering",
+      "lands_in": "CP-WAVE3-CUT's activation commit"
+    },
+    {
+      "id": "projects.files-migrate.final-layout",
+      "surface": "CLI gobby files migrate",
+      "behaviour": "The migration writes the final attachment layout, attachments/<project-id>/<id-prefix>/<attachment-id>/<safe-filename>",
+      "lands_in": "CP-PREDELETE-CUT's commit A"
     }
   ]
 }

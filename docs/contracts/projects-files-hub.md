@@ -266,8 +266,9 @@ commit that flips its surface, never with a chunk landing.
 | The six namespace entries above | user-md and attachments | CP-WAVE3-CUT (attachments), POST-CLEAN (USER.md) |
 | `projects.files-migrate.final-layout` | `CLI gobby files migrate` | CP-PREDELETE-CUT, commit A |
 
-`projects_files_inventory.json` lists the four project-route ids under `divergences`.
-The file-route and namespace ids are listed here and cited by the native leaves'
+`projects_files_inventory.json` lists every id above under `divergences`, each with its
+surface and the commit that lands it. The waiver fixture holds only the project-route
+cross-store ids; the file-route and namespace ids are cited by the native leaves'
 fixture manifests.
 
 ## Plan text this contract overrides
