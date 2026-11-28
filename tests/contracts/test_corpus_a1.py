@@ -8,6 +8,7 @@ file instead.
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import re
@@ -18,6 +19,10 @@ from typing import Any
 
 import pytest
 
+import gobby
+from gobby.runtime_grants.handshake import HandshakeRejection
+from gobby.runtime_grants.service import GrantRejection
+from gobby.servers.routes.runtime_handshake import grant_error_response
 from gobby.workflows.agent_models import AgentDefinitionBody
 from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_writer
 from tests.contracts.recorder_v3_case import SECRET_VALUE_BYTES
@@ -77,6 +82,22 @@ COMPONENT_RESIDUE = re.compile(
 # A 16-hex value of the confined shape that no run produces, for the writer's refusal.
 SYNTHETIC_CONFINED = "0123456789abcdef"
 UNLISTED_FIELD = "synthetic_unlisted_copy"
+SOURCE_ROOT = Path(gobby.__file__).resolve().parent
+# The grant_error_response codes no a1_runtime case can record, each with its reason.
+UNRECORDABLE_GRANT_CODES = {
+    "signing_key_unavailable": (
+        "The challenge route answers its own 503 when managed_signing_key() is None "
+        "(src/gobby/servers/routes/runtime_handshake.py) before challenge_proof can raise the "
+        "code, and read_managed_signing_key creates the key when it is absent "
+        "(src/gobby/utils/local_token.py). The maintenance.py raise is in the maintenance "
+        "launch factory, not on a route."
+    ),
+    "wrong_capability": (
+        "The only route that answers a GrantRejection, GET /api/runtime/config, calls "
+        "present() with required=None (src/gobby/servers/routes/runtime_config.py), so the "
+        "capability check never runs there."
+    ),
+}
 
 
 def _cases(*families: str) -> list[dict[str, Any]]:
@@ -511,3 +532,124 @@ def test_sentinel_secret_create_template_holds_placeholder() -> None:
     assert not leaking, f"secret-create files that hold a run-generated secret value: {leaking}"
     hits = pilot_scan.scan_dirs(files)
     assert not hits, f"the secret-create files hold refused shapes: {hits}"
+
+
+def _called_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _class_code(node: ast.ClassDef) -> str | None:
+    """The string a class body assigns to ``code``, if it assigns one."""
+    for statement in node.body:
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(statement, ast.Assign):
+            targets, value = statement.targets, statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            targets, value = [statement.target], statement.value
+        if any(isinstance(t, ast.Name) and t.id == "code" for t in targets):
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                return value.value
+    return None
+
+
+def _grant_rejection_codes(trees: Mapping[str, ast.Module]) -> dict[str, str | None]:
+    """Each class of the grant rejection hierarchy in the source, with the code it carries."""
+    classes = {
+        node.name: node
+        for tree in trees.values()
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+    }
+    codes: dict[str, str | None] = {GrantRejection.__name__: GrantRejection.code}
+    grown = True
+    while grown:
+        grown = False
+        for name, node in classes.items():
+            parents = [p for p in (_called_name(b) for b in node.bases) if p in codes]
+            if name in codes or not parents:
+                continue
+            codes[name] = _class_code(node) or codes[parents[0]]
+            grown = True
+    return codes
+
+
+def _grant_error_codes() -> tuple[dict[str, list[str]], set[str], list[str]]:
+    """Each code grant_error_response can answer, read from the source, with where it is raised.
+
+    A code is answerable when the source constructs a HandshakeRejection with that literal code,
+    or constructs a class of the GrantRejection hierarchy that carries it. Also returned are the
+    codes the GrantRejection hierarchy carries, and, as problems, each HandshakeRejection whose
+    code is not a literal, since its code cannot be read.
+    """
+    trees: dict[str, ast.Module] = {}
+    for path in sorted(SOURCE_ROOT.rglob("*.py")):
+        text = path.read_text()
+        if "Rejection" in text:
+            trees[str(path.relative_to(SOURCE_ROOT.parent.parent))] = ast.parse(text)
+    grant_classes = _grant_rejection_codes(trees)
+    codes: dict[str, list[str]] = {}
+    problems: list[str] = []
+    for where, tree in trees.items():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _called_name(node.func)
+            code: str | None = None
+            if name == HandshakeRejection.__name__:
+                keyword = next((k.value for k in node.keywords if k.arg == "code"), None)
+                if isinstance(keyword, ast.Constant) and isinstance(keyword.value, str):
+                    code = keyword.value
+                else:
+                    problems.append(f"{where}:{node.lineno}: a code that is not a literal")
+            elif name in grant_classes:
+                code = grant_classes[name]
+            if code is not None:
+                codes.setdefault(code, []).append(f"{where}:{node.lineno}")
+    carried = {code for code in grant_classes.values() if code is not None}
+    return codes, carried, problems
+
+
+def _unrecordable_grant_codes() -> Mapping[str, str]:
+    return UNRECORDABLE_GRANT_CODES
+
+
+def _answers_code(response: Any, code: str) -> bool:
+    """Whether ``response`` is grant_error_response's answer for ``code``: its status and body."""
+    body = response.get("body") if isinstance(response, Mapping) else None
+    if not isinstance(body, Mapping) or body.get("code") != code or body.get("error") != code:
+        return False
+    expected = grant_error_response(HandshakeRejection(code, code=code)).status_code
+    return bool(response.get("status") == expected)
+
+
+def test_every_grant_error_code_is_recorded_or_cannot_record() -> None:
+    codes, grant_codes, problems = _grant_error_codes()
+    assert not problems, f"grant rejections whose code the source does not name: {problems}"
+    assert set(codes) & grant_codes, "the source raises no GrantRejection code"
+    assert set(codes) - grant_codes, "the source raises no HandshakeRejection code"
+    cases = _cases("a1_runtime")
+    recorded = {
+        code: sorted(str(c["name"]) for c in cases if _answers_code(c.get("response"), code))
+        for code in codes
+    }
+    unrecordable = _unrecordable_grant_codes()
+    missing = {
+        code: where
+        for code, where in sorted(codes.items())
+        if not recorded[code] and code not in unrecordable
+    }
+    assert not missing, (
+        f"grant_error_response codes neither recorded in a1_runtime nor listed as "
+        f"cannot_record: {missing}"
+    )
+    stale = sorted(code for code in unrecordable if code not in codes or recorded[code])
+    assert not stale, (
+        f"cannot_record grant codes the source never raises or a case records: {stale}"
+    )
+    blank = sorted(code for code, reason in unrecordable.items() if not reason.strip())
+    assert not blank, f"cannot_record grant codes without a reason: {blank}"

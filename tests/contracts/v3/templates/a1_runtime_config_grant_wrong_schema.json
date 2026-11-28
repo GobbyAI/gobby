@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_config_grant_wrong_schema",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "invalid:grant_wrong_schema",
+  "ledger_key": "HTTP GET /api/runtime/config",
+  "request": {
+    "method": "GET",
+    "path": "/api/runtime/config",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}
