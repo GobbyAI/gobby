@@ -14,8 +14,9 @@ ordinals.
 The schema is migrated once per ``hub_schema`` block, because migrating runs the schema tool as
 a process, and every replay resets it to its migrated state before seeding. Each replay also
 gets its own temporary ``HOME`` and ``GOBBY_HOME``. Paths under the case's temporary root and
-the repository are written as ``<case>`` and ``<repo>``; environment values are never recorded,
-only their keys.
+the repository are written as ``<case>`` and ``<repo>``, and the checkout's folder name and path
+hash (which name its agent cargo target) as ``<checkout>``; environment values are never
+recorded, only their keys.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from psycopg import sql
 from pydantic import BaseModel
 
 from gobby.agents import capture
+from gobby.agents.cargo_target import checkout_component
 from gobby.hub import node_reports, remote_pane, remote_spawn
 from gobby.mcp_proxy.tools.spawn_agent import _implementation as spawn_impl
 from gobby.storage.hub.postgres import PostgresHubDatabase
@@ -62,6 +64,7 @@ RECORD_ENV = "GOBBY_CORPUS_RECORD"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CASE_PLACEHOLDER = "<case>"
 REPO_PLACEHOLDER = "<repo>"
+CHECKOUT_PLACEHOLDER = "<checkout>"
 DATETIME_PLACEHOLDER = "<datetime>"
 TEMP_PLACEHOLDER = "<tmp>"
 ACCOUNT_PLACEHOLDER = "<account-home>"
@@ -235,6 +238,8 @@ def _normalize(observed: dict[str, Any], root: Path, seeded: Seeded) -> dict[str
         (str(root), CASE_PLACEHOLDER),
         (os.path.realpath(root), CASE_PLACEHOLDER),
         (str(REPO_ROOT), REPO_PLACEHOLDER),
+        # The agent cargo target folder is named for the checkout the case runs in.
+        (checkout_component(REPO_ROOT), CHECKOUT_PLACEHOLDER),
         (temp, TEMP_PLACEHOLDER),
         (os.path.realpath(temp), TEMP_PLACEHOLDER),
     }
