@@ -384,6 +384,12 @@ def test_startup_checkout_replaces_the_initial_git_state(
     daemon = RecorderDaemon("http://127.0.0.1", 0, repo / "home", repo, 0)
     unpinned = git(repo, "rev-parse", "HEAD")
     git(repo, "branch", "synthetic-before-seed")
+    (repo / "launcher-only.txt").write_text("Launcher residue.\n")
+    git(repo, "add", "launcher-only.txt")
+    git(repo, "commit", "-m", "Launcher checkout")
+    (repo / "loopback-triggers").mkdir()
+    (repo / "loopback-triggers/marker").touch()
+    (repo / "daemon-write-audit.log").touch()
     (repo / "README.md").write_text("Unpinned checkout.\n")
     git(repo, "add", "README.md")
     effect = {
@@ -396,14 +402,18 @@ def test_startup_checkout_replaces_the_initial_git_state(
     }
     with daemon_cases.harness_startup(startup_git, repo) as (applied, started):
         assert applied is not None and "startup_git" not in applied
-        daemon_cases.with_fakes(daemon, started)
+        daemon = daemon_cases.with_fakes(daemon, started)
 
     assert git(repo, "show-ref").splitlines() == [
         "370f771a3f7ab6bab858639c83ba753c408b9a05 refs/heads/trunk"
     ]
     assert git(repo, "status", "--porcelain") == ""
+    assert git(repo, "symbolic-ref", "HEAD") == "refs/heads/trunk"
+    assert not (repo / "launcher-only.txt").exists()
     assert (repo / "README.md").read_text() == "Synthetic base.\n"
     before = case_boundary(daemon, [effect], None)[0]
+    with pytest.raises(RecorderError, match="only one case"):
+        case_boundary(daemon, [effect], None)
     git(repo, "commit", "--allow-empty", "-m", "Synthetic new commit")
     response = {"commit_sha": git(repo, "rev-parse", "HEAD")}
 
@@ -421,3 +431,74 @@ def test_startup_checkout_refuses_a_project_dir_outside_the_run_root(
     with daemon_cases.harness_startup(startup_git, repo) as (_, started):
         with pytest.raises(RecorderError, match="startup checkout.*run root"):
             daemon_cases.with_fakes(daemon, started)
+
+
+@pytest.mark.parametrize("entry", [".git", "escape.txt"])
+def test_startup_checkout_refuses_an_escaping_symlink_before_building(
+    tmp_path: Path, startup_git: dict[str, object], monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    root = tmp_path / "run"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / entry).symlink_to(outside)
+    startup = {**startup_git, "startup_git": {"history": "seeded", "staged": {entry: "changed"}}}
+    if entry == ".git":
+        startup = startup_git
+
+    def forbid_build(*args: object, **kwargs: object) -> None:
+        pytest.fail("Git initialization reached an escaping path")
+
+    monkeypatch.setattr(daemon_cases, "build_history", forbid_build)
+    daemon = RecorderDaemon("http://127.0.0.1", 0, root / "home", root, 0)
+    with daemon_cases.harness_startup(startup, root) as (_, started):
+        with pytest.raises(RecorderError, match="startup checkout"):
+            daemon_cases.with_fakes(daemon, started)
+    assert (root / entry).resolve() == outside
+
+
+@pytest.mark.parametrize(
+    "exception", [OSError("synthetic disk error"), subprocess.TimeoutExpired("git", 1)]
+)
+def test_startup_checkout_translates_build_errors(
+    repo: Path,
+    startup_git: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    exception: Exception,
+) -> None:
+    def fail_build(*args: object, **kwargs: object) -> None:
+        raise exception
+
+    monkeypatch.setattr(daemon_cases, "build_history", fail_build)
+    daemon = RecorderDaemon("http://127.0.0.1", 0, repo / "home", repo, 0)
+    with daemon_cases.harness_startup(startup_git, repo) as (_, started):
+        with pytest.raises(RecorderError, match="could not seed") as caught:
+            daemon_cases.with_fakes(daemon, started)
+    assert caught.value.__cause__ is exception
+
+
+def test_startup_checkout_rejects_null_histories(
+    repo: Path, startup_git: dict[str, object]
+) -> None:
+    startup = {**startup_git, "git_histories": None}
+    with pytest.raises(daemon_cases.StartupError, match="declared git_histories"):
+        with daemon_cases.harness_startup(startup, repo):
+            pytest.fail("Startup accepted null histories")
+
+
+def test_startup_checkout_refuses_a_linked_worktree(
+    repo: Path, startup_git: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linked = repo / "linked"
+    git(repo, "worktree", "add", "-b", "synthetic-linked", str(linked))
+    marker = (linked / ".git").read_text()
+
+    def forbid_build(*args: object, **kwargs: object) -> None:
+        pytest.fail("Git initialization reached a linked worktree")
+
+    monkeypatch.setattr(daemon_cases, "build_history", forbid_build)
+    daemon = RecorderDaemon("http://127.0.0.1", 0, linked / "home", linked, 0)
+    with daemon_cases.harness_startup(startup_git, linked) as (_, started):
+        with pytest.raises(RecorderError, match="startup checkout"):
+            daemon_cases.with_fakes(daemon, started)
+    assert (linked / ".git").read_text() == marker
