@@ -372,7 +372,15 @@ def test_loopback_refuses_until_the_matching_stub_and_resets_per_case(tmp_path: 
                 socket.create_connection((fake.host, fake.port), timeout=1).close()
             subprocess.run([stub, "wake"], check=True, timeout=10)
             assert client.get(url).json() == {"ready": True}
-        with daemon_cases.case_scope(daemon), pytest.raises(ConnectionRefusedError):
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((fake.host, fake.port), timeout=1).close()
+
+        subprocess.run([stub, "wake"], check=True, timeout=10)
+        effect = {"channel": "provider_loopback", "match": {"fakes": ["probe"]}}
+        daemon_cases.case_boundary(daemon, [effect], None)
+        with daemon_cases.loopback_capture(daemon, effect):
+            assert client.get(url).json() == {"ready": True}
+        with pytest.raises(ConnectionRefusedError):
             socket.create_connection((fake.host, fake.port), timeout=1).close()
 
 

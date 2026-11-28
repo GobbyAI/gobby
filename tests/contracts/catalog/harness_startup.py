@@ -29,7 +29,7 @@ HARNESS_STARTUP_KEYS = frozenset({"stubs", "loopback_fakes", QDRANT_KEY})
 LOOPBACK_PLACEHOLDER = re.compile(r"@loopback:([A-Za-z0-9_-]+)@")
 _FAKE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _STUB_REPLY_KEYS = frozenset({"argv", "stdout", "stderr", "exit_code"})
-_FAKE_KEYS = frozenset({"port", "replies"})
+_FAKE_KEYS = frozenset({"port", "replies", "down_until_stub"})
 _FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers", "hold"})
 
 
@@ -88,6 +88,18 @@ def _fake_reply_problem(reply: Any) -> str | None:
     return None
 
 
+def _stub_trigger_problem(trigger: Any) -> str | None:
+    if not isinstance(trigger, dict) or set(trigger) != {"name", "argv"}:
+        return "down_until_stub names exactly name and argv"
+    if not isinstance(trigger["name"], str) or not trigger["name"]:
+        return "down_until_stub needs a non-empty stub name"
+    if not isinstance(trigger["argv"], list) or any(
+        not isinstance(arg, str) or "\x00" in arg for arg in trigger["argv"]
+    ):
+        return "down_until_stub argv must be a list of strings without NULs"
+    return None
+
+
 def _fakes_problem(fakes: Any) -> str | None:
     if not isinstance(fakes, dict):
         return "loopback_fakes must be an object keyed by fake name"
@@ -95,7 +107,11 @@ def _fakes_problem(fakes: Any) -> str | None:
         if not isinstance(name, str) or not _FAKE_NAME.fullmatch(name):
             return f"loopback fake name {name!r} is not a plain name"
         if not isinstance(fake, dict) or set(fake) - _FAKE_KEYS or "replies" not in fake:
-            return f"loopback fake {name} names replies and an optional port only"
+            return f"loopback fake {name} names replies and optionally port and down_until_stub"
+        if "down_until_stub" in fake:
+            problem = _stub_trigger_problem(fake["down_until_stub"])
+            if problem is not None:
+                return f"loopback fake {name}: {problem}"
         port = fake.get("port", 0)
         if not _is_int(port) or not 0 <= port <= 65535:
             return f"loopback fake {name} port is an integer port number"

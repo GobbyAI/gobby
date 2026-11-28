@@ -40,11 +40,22 @@ class StubReply:
 
 
 @dataclass(frozen=True)
+class StubTrigger:
+    """Two run-local markers for an exact stub call and the listener it starts."""
+
+    name: str
+    argv: tuple[str, ...]
+    requested: Path
+    listening: Path
+
+
+@dataclass(frozen=True)
 class StubExecutable:
     """A stub's name on PATH and its replies, tried in order; the first matching reply answers."""
 
     name: str
     replies: tuple[StubReply, ...]
+    triggers: tuple[StubTrigger, ...] = ()
 
 
 def _argv_test(argv: tuple[str, ...]) -> str:
@@ -52,6 +63,22 @@ def _argv_test(argv: tuple[str, ...]) -> str:
     tests = [f'[ "$#" -eq {len(argv)} ]']
     tests += [f'[ "${{{index}}}" = {shlex.quote(arg)} ]' for index, arg in enumerate(argv, 1)]
     return " && ".join(tests)
+
+
+def _trigger_lines(trigger: StubTrigger) -> list[str]:
+    requested = shlex.quote(str(trigger.requested))
+    listening = shlex.quote(str(trigger.listening))
+    return [
+        f"if {_argv_test(trigger.argv)}; then",
+        f"  : > {requested} || exit 125",
+        "  tries=250",
+        f"  while [ ! -f {listening} ]; do",
+        '    [ "$tries" -gt 0 ] || exit 125',
+        "    tries=$((tries - 1))",
+        "    /bin/sleep 0.02",
+        "  done",
+        "fi",
+    ]
 
 
 def _answer(reply: StubReply) -> list[str]:
@@ -68,6 +95,8 @@ def stub_script(stub: StubExecutable, log: Path) -> str:
     """The POSIX shell text of ``stub``: log the call, then answer the first matching reply."""
     name = shlex.quote(stub.name)
     lines = ["#!/bin/sh", f'printf \'%s\\0\' {name} "$#" "$@" >> {shlex.quote(str(log))}']
+    for trigger in stub.triggers:
+        lines += _trigger_lines(trigger)
     for reply in stub.replies:
         if reply.argv is None:
             lines += _answer(reply)
