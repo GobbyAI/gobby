@@ -255,10 +255,11 @@ def test_git_delta_matches_only_new_commit_ids_at_declared_response_paths(repo: 
         git(repo, "checkout", "-B", "trunk", base)
         git(repo, "commit", "--allow-empty", f"--date=2026-01-01T00:00:0{seconds}Z", "-m", "New")
         sha = git(repo, "rev-parse", "HEAD")
+        # The recorder wraps this response body in an envelope for pointer lookup.
         response = {
             "result": {
                 "commit_sha": sha,
-                "stdout": f"applied [{sha[:7]}] based on {base}",
+                "stdout": f"applied [{sha[:7]}] [{sha[:12]}] based on {base}",
                 "original_sha": sha,
             }
         }
@@ -270,11 +271,17 @@ def test_git_delta_matches_only_new_commit_ids_at_declared_response_paths(repo: 
         observed.append((delta, response["result"]["commit_sha"], response["result"]["stdout"]))
 
     assert observed[0] == observed[1]
-    assert observed[0][1:] == ("<new-commit-1>", f"applied [<new-commit-1>] based on {base}")
+    assert observed[0][1:] == (
+        "<new-commit-1>",
+        f"applied [<new-commit-1>] [<new-commit-1>] based on {base}",
+    )
 
-    wrong = {"result": {"commit_sha": base, "stdout": observed[0][2]}}
+    unknown_sha = "f" * 40
+    short_sha = git(repo, "rev-parse", "HEAD")[:6]
+    wrong_stdout = f"applied [{unknown_sha}] with [{short_sha}]"
+    wrong = {"result": {"commit_sha": base, "stdout": wrong_stdout}}
     git_delta_items(daemon, effect, before, repo, response=wrong)
-    assert wrong["result"]["commit_sha"] == base
+    assert wrong["result"] == {"commit_sha": base, "stdout": wrong_stdout}
 
 
 def test_git_delta_requires_declared_response_paths_to_exist(repo: Path) -> None:

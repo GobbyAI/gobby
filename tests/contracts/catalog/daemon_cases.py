@@ -52,6 +52,7 @@ from tests.contracts.catalog.harness_startup import (
     harness_startup_problem,
     loopback_placeholders,
 )
+from tests.contracts.normalizers_v3 import NormalizationError, _parent_and_token
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3_captures import git_state, git_state_delta
 from tests.contracts.recorder_v3_git import GitHistoryError, _git
@@ -431,14 +432,52 @@ def _ordinal_git_delta(
     return result
 
 
+def _ordinal_response(
+    response: dict[str, Any] | None, paths: Sequence[str], commits: Mapping[str, str]
+) -> None:
+    def replace(match: re.Match[str]) -> str:
+        prefix = match.group()
+        tokens = [token for sha, token in commits.items() if sha.startswith(prefix)]
+        if len(tokens) > 1:
+            raise RecorderError(f"git_delta ambiguous response commit prefix {prefix}")
+        return tokens[0] if tokens else prefix
+
+    document = {"response": response}
+    for path in paths:
+        try:
+            location = _parent_and_token(document, path)
+        except NormalizationError as error:
+            raise RecorderError(f"git_delta invalid ordinal response path {path!r}") from error
+        if response is None or location is None:
+            raise RecorderError(f"git_delta ordinal response path {path!r} is missing")
+        parent, key = location
+        value = parent[key]
+        if isinstance(value, str):
+            parent[key] = _GIT_SHA.sub(replace, value)
+
+
 def git_delta_items(
-    daemon: Any, effect: Mapping[str, Any], before: Mapping[str, Any], checkout: Path | None
+    daemon: Any,
+    effect: Mapping[str, Any],
+    before: Mapping[str, Any],
+    checkout: Path | None,
+    *,
+    response: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Compare repository state, optionally assigning ordinal names to new commit IDs."""
     match = effect["match"]
     mode = match.get("new_commits")
     if "new_commits" in match and mode != "ordinal":
         raise RecorderError("git_delta new_commits must be 'ordinal'")
+    paths = match.get("ordinal_response_paths", [])
+    if "ordinal_response_paths" in match and (
+        mode != "ordinal"
+        or not isinstance(paths, list)
+        or not all(isinstance(p, str) for p in paths)
+    ):
+        raise RecorderError(
+            "git_delta ordinal_response_paths requires ordinal mode and a list of pointers"
+        )
     after = _states(daemon, effect, checkout)
     names: dict[str, dict[str, str]] = {"commit": {}, "tag": {}}
     run_root = Path(daemon.home.parent)
@@ -457,4 +496,6 @@ def git_delta_items(
             if commits or tags:
                 delta = _ordinal_git_delta(delta, commits, tags, names)
         items.append({"repo": repo, "delta": delta})
+    if paths:
+        _ordinal_response(response, paths, names["commit"])
     return items
