@@ -5,6 +5,7 @@ pub mod call_tool;
 pub mod caller_sessions;
 pub mod discovery;
 pub mod dispatch;
+mod error_code;
 pub mod guards;
 pub mod intercept;
 pub mod leases;

@@ -43,6 +43,7 @@ use super::discovery;
 use super::dispatch::{
     CallContext, CanonicalCall, NoPostDispatch, PolicyError, PolicyOutcome, PostDispatch,
 };
+use super::error_code;
 use super::guards::{self, Era, HostPolicy, Verdict};
 use super::leases::Leases;
 use super::metrics::Recorder;
@@ -432,31 +433,23 @@ async fn invoke(
                 .filter(|message| !message.is_empty())
                 .unwrap_or("RuntimeError");
             tracing::warn!(server, tool, "native MCP tool panicked");
-            return failed(server, tool, "EXECUTION_ERROR", message.to_owned());
+            // Python's except path classifies the raised message and gives an argument
+            // error the schema guidance (tool_execution.py:743-783).
+            if error_code::is_argument_error(message) {
+                return invalid_arguments(registry, server, tool, message.to_owned());
+            }
+            return failed(
+                server,
+                tool,
+                error_code::classify(message),
+                message.to_owned(),
+            );
         }
     };
     match result {
         Ok(result) => result,
         Err(ToolError::InvalidArguments(message)) => {
-            let schema = registry
-                .tool(server, tool)
-                .map(|registered| registered.input_schema().clone());
-            let mut payload = json!({
-                "success": false,
-                "error": message,
-                "error_code": "INVALID_ARGUMENTS",
-                "validation_errors": [message],
-                "server_name": server,
-                "tool_name": tool,
-                "hint": "Review the schema for the accepted arguments.",
-            });
-            if let (Some(schema), Value::Object(map)) = (schema, &mut payload) {
-                map.insert("schema".into(), schema);
-            }
-            if let Value::Object(map) = &mut payload {
-                map.insert("fallback_suggestions".into(), json!([]));
-            }
-            payload
+            invalid_arguments(registry, server, tool, message)
         }
         Err(error @ ToolError::UnknownTool { .. }) => {
             failed(server, tool, "TOOL_NOT_FOUND", error.to_string())
@@ -474,6 +467,30 @@ fn is_schema_refusal(message: &str, server: &str, tool: &str) -> bool {
         .and_then(|rest| rest.strip_prefix('/'))
         .and_then(|rest| rest.strip_prefix(tool))
         .is_some_and(|rest| rest.starts_with(": "))
+}
+
+/// Python's schema guidance for an argument error (schema_guidance.py:68-96), with the
+/// tool's input schema when the registry holds the tool.
+fn invalid_arguments(registry: &ToolRegistry, server: &str, tool: &str, message: String) -> Value {
+    let schema = registry
+        .tool(server, tool)
+        .map(|registered| registered.input_schema().clone());
+    let mut payload = json!({
+        "success": false,
+        "error": message,
+        "error_code": "INVALID_ARGUMENTS",
+        "validation_errors": [message],
+        "server_name": server,
+        "tool_name": tool,
+        "hint": "Review the schema for the accepted arguments.",
+    });
+    if let (Some(schema), Value::Object(map)) = (schema, &mut payload) {
+        map.insert("schema".into(), schema);
+    }
+    if let Value::Object(map) = &mut payload {
+        map.insert("fallback_suggestions".into(), json!([]));
+    }
+    payload
 }
 
 /// Python's except-path payload for a tool call that raised.
