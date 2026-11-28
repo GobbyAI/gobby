@@ -325,6 +325,10 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         check_normalizers(normalizers, case, false, true, pattern_kind)?;
         check_pointer_keys(normalizers, case)?;
     }
+    use super::post_answer_wait::{WAIT_KEY, wait_problem};
+    if let Some(problem) = value.get(WAIT_KEY).and_then(wait_problem) {
+        return Err(shape(case, problem));
+    }
     for entry in entries(value, case, "db_delta")? {
         check_db_delta(case, &entry)?;
     }
@@ -421,11 +425,12 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
 }
 
 /// A normalizer map (Python `_check_normalizers`): each value names a field normalizer, or is
-/// `{"name", "after"}` where `after` is legal only on a `db_delta` normalizer and only for timestamps.
-/// A case's own map (`allow_unordered`) may also declare a response collection
+/// `{"name", "after"}` where `after` is legal only on a `db_delta` normalizer and only for
+/// timestamps. A case's own map (`allow_unordered`) may also declare a response collection
 /// `{"name": "unordered", "key": <field>}`, which the comparison sorts by that field.
 /// A pattern rule stands only where `allow_pattern` says so: the case-level map of an http or
-/// mcp case, never a `db_delta` column or a side-effect pointer.
+/// mcp case, under a pointer that is `/response` or starts with `/response/`, never a `db_delta`
+/// column or a side-effect pointer.
 fn check_normalizers(
     normalizers: &Value,
     case: &str,
@@ -436,7 +441,7 @@ fn check_normalizers(
     let map = normalizers
         .as_object()
         .ok_or_else(|| shape(case, "normalizers must be an object"))?;
-    for spec in map.values() {
+    for (pointer, spec) in map {
         if allow_unordered && let Some(key) = parse_unordered(spec) {
             key.map_err(|_| {
                 shape(
@@ -447,7 +452,7 @@ fn check_normalizers(
             continue;
         }
         let (name, after) = normalizer_spec(spec, case)?;
-        if name == PATTERN && !allow_pattern {
+        if name == PATTERN && !(allow_pattern && under_response(pointer).is_some()) {
             return Err(shape(case, PATTERN_PLACEMENT));
         }
         if after.is_some() && !allow_after {
@@ -458,6 +463,15 @@ fn check_normalizers(
         }
     }
     Ok(())
+}
+
+/// The part of a case-level pointer below the recorded response: `""` for `/response` itself and
+/// `/rest` for `/response/rest`. A pointer that only shares the text prefix (`/responses`) is not
+/// under the response, so it yields `None`.
+pub fn under_response(pointer: &str) -> Option<&str> {
+    pointer
+        .strip_prefix("/response")
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// One normalizer spec: its field normalizer name and its `after` column, if any.
