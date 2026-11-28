@@ -340,9 +340,12 @@ def test_declared_response_fields_are_captured_before_name_redaction(tmp_path: P
             "qdrant": {"mode": "direct", "api_key": values["qdrant api_key"]},
         },
     }
+    # The undeclared value is never registered, so it is echoed nowhere: a raw copy would be a
+    # secret shape that replay refuses, which is the scan working, not the order under test.
+    registered = {label: value for label, value in values.items() if label != UNDECLARED_LABEL}
     body = {
         "grant": grant,
-        SYNTHETIC_ECHO: " ".join(values.values()),
+        SYNTHETIC_ECHO: " ".join(registered.values()),
         SECRET_NAMED_UNDECLARED: values[UNDECLARED_LABEL],
     }
     fields = _policy_fields()
@@ -369,13 +372,11 @@ def test_declared_response_fields_are_captured_before_name_redaction(tmp_path: P
         pointer for pointer, kind in declared.items() if _at(response, pointer) != placeholder(kind)
     )
     shaped = _keeps_dsn_shape(_at(response, DSN_POINTER))
-    # The undeclared value is never registered, so its echo copy is outside the leak check.
-    registered = {label: value for label, value in values.items() if label != UNDECLARED_LABEL}
-    leaks = _surviving_labels(json.dumps(response), registered)
+    leaks = _surviving_labels(json.dumps(response), values)
     undeclared = _at(response, f"/body/{SECRET_NAMED_UNDECLARED}") == http_corpus.SECRET
     assert not wrong, f"declared fields not recorded as their registry placeholder: {wrong}"
     assert shaped, "the recorded DSN does not keep its shape with a placeholder as its password"
-    assert not leaks, f"the recorded answer leaves these declared values raw: {leaks}"
+    assert not leaks, f"the recorded answer leaves these values raw: {leaks}"
     assert undeclared, "a secret-named field that no declared field selects is not name redacted"
     assert refusal is None, f"the recorded answer does not replay: {refusal}"
 
