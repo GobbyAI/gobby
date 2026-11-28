@@ -2818,6 +2818,210 @@
           "completion_notifications": "completion-no-live-transport-notification-persisted"
         }
       }
+    },
+    {
+      "name": "drain-kill-before-sigterm",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "stop_kill",
+        "step": "before_sigterm"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "drain-run",
+            "agent_name": "r5-drain-agent",
+            "status": "running",
+            "terminal": {
+              "state": "live"
+            },
+            "resume_metadata": {},
+            "age_minutes": 1
+          }
+        ],
+        "sessions": [
+          {
+            "label": "waiter",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          },
+          {
+            "label": "owner",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [],
+        "envelopes": [],
+        "pending_interactions": [
+          {
+            "label": "question",
+            "session": "waiter",
+            "kind": "question"
+          }
+        ],
+        "coordination_waits": [
+          {
+            "label": "hold",
+            "waiter": "waiter",
+            "owner": "owner"
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs",
+        "pending_interactions",
+        "coordination_waits",
+        "terminals"
+      ]
+    },
+    {
+      "name": "drain-kill-after-admission-close",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "stop_kill",
+        "step": "admission_closed"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "drain-run",
+            "agent_name": "r5-drain-agent",
+            "status": "running",
+            "terminal": {
+              "state": "live"
+            },
+            "resume_metadata": {},
+            "age_minutes": 1
+          }
+        ],
+        "sessions": [
+          {
+            "label": "waiter",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          },
+          {
+            "label": "owner",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [],
+        "envelopes": [],
+        "pending_interactions": [
+          {
+            "label": "question",
+            "session": "waiter",
+            "kind": "question"
+          }
+        ],
+        "coordination_waits": [
+          {
+            "label": "hold",
+            "waiter": "waiter",
+            "owner": "owner"
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs",
+        "pending_interactions",
+        "coordination_waits",
+        "terminals"
+      ]
+    },
+    {
+      "name": "drain-kill-during-delivery-finalizers",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "stop_kill",
+        "step": "terminal_delivery_finalizers"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "drain-run",
+            "agent_name": "r5-drain-agent",
+            "status": "running",
+            "terminal": {
+              "state": "live"
+            },
+            "resume_metadata": {},
+            "age_minutes": 1
+          }
+        ],
+        "sessions": [
+          {
+            "label": "waiter",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          },
+          {
+            "label": "owner",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "messages": [],
+        "envelopes": [],
+        "pending_interactions": [
+          {
+            "label": "question",
+            "session": "waiter",
+            "kind": "question"
+          }
+        ],
+        "coordination_waits": [
+          {
+            "label": "hold",
+            "waiter": "waiter",
+            "owner": "owner"
+          }
+        ]
+      },
+      "tables": [
+        "agent_runs",
+        "pending_interactions",
+        "coordination_waits",
+        "terminals"
+      ]
     }
   ]
 }
