@@ -304,7 +304,11 @@ impl BackendSupervisor {
                     target: "gobby.lifecycle",
                     "backend lease not held at lifetime start: {error:#}"
                 );
-                return Ok(SupervisorExit::Standby);
+                let standby = Ok(SupervisorExit::Standby);
+                if let Some(driver) = self.recovery_driver() {
+                    driver.after_lifetime(&standby);
+                }
+                return standby;
             }
             let loss = guard.loss();
             scoped.admit()?;
@@ -328,6 +332,9 @@ impl BackendSupervisor {
             }
             result
         };
+        if let Some(driver) = self.recovery_driver() {
+            driver.after_lifetime(&result);
+        }
         // Nothing verifies the lease from here to its release, so the watch must not read Active
         // through the release's lock wait. A terminal restart keeps the lease, and its watch.
         if !matches!(result, Ok(SupervisorExit::RestartTerminals))

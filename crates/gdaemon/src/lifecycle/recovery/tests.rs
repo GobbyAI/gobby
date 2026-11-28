@@ -6,24 +6,34 @@
 //! scripted reply envelope takes its operation id from its position in the script.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use axum::Router;
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::FamilyContext;
+use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::family::lifecycle::{HookError, SpawnKind, StartFailure};
 use gobby_core::recovery_step::{
     BarrierOutcome, BarrierProvenance, DrainFields, NativeRecoveryStep, Reached, RecoveryProgress,
     RecoveryRegistry, RecoverySlot, StepInput, StepOutput, StepTiming,
 };
 use gobby_core::route_family::BoxFut;
+use gobby_core::route_family::RouteFamily;
 use gobby_core::startup_step::StepOutcome;
 use serde_json::{Value, json};
 use tracing_subscriber::Registry;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::carry::{decode_outcome, hold_params, queued_hold_params, session_params};
-use super::driver::{HorizonRule, OrderReport, RecoveryDriver, RecoveryRow, Round, has_no_work};
+use super::driver::{
+    HorizonRule, OrderReport, RecoveryDriver, RecoveryRow, Round, has_no_work,
+    reclassify_fenced_runs,
+};
 use super::{RECOVERY_ORDER, SlotSpec};
+use crate::front_door::FrontDoorState;
+use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::{
     ChannelError, ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession,
@@ -2647,4 +2657,769 @@ async fn the_order_future_is_send() {
         );
     let result = order.await;
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn the_reclassification_future_is_send() {
+    let fx = Fixture::compiled();
+    let mut channel = script([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        clean(),
+        count(1),
+    ]);
+    let mut session = WorkerSession::new(GENERATION).expect("a nonzero generation");
+    let iteration = assert_send(reclassify_fenced_runs(
+        &fx.driver,
+        &mut channel,
+        &mut session,
+    ));
+    let result = iteration.await;
+    assert_eq!(result.expect("the iteration succeeds"), 1);
+}
+
+// Once-per-process steps, lease lifetimes and recovery completion.
+
+/// A synthetic family that records, for each recovery completion it is given, the spawn its
+/// bound progress had reached.
+pub(super) struct Completions {
+    progress: OnceLock<RecoveryProgress>,
+    spawns: Mutex<Vec<u64>>,
+}
+
+impl Completions {
+    /// A leaked family and the one native activation entry that holds it.
+    pub(super) fn entry() -> (&'static Self, Vec<ActivationEntry<FrontDoorState>>) {
+        let family: &'static Self = Box::leak(Box::new(Self {
+            progress: OnceLock::new(),
+            spawns: Mutex::new(Vec::new()),
+        }));
+        let entries = vec![ActivationEntry {
+            family,
+            backend: RouteBackend::Native,
+        }];
+        (family, entries)
+    }
+
+    /// Binds the progress whose spawn each completion records.
+    pub(super) fn bind(&self, progress: &RecoveryProgress) {
+        assert!(
+            self.progress.set(progress.clone()).is_ok(),
+            "the family is bound once"
+        );
+    }
+
+    /// The spawn of each recovery completion, in order.
+    pub(super) fn spawns(&self) -> Vec<u64> {
+        lock(&self.spawns).clone()
+    }
+}
+
+impl RouteFamily<FrontDoorState> for Completions {
+    fn name(&self) -> &'static str {
+        "probe_completion_family"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        Router::new()
+    }
+
+    fn recovery_complete<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+    ) -> BoxFut<'a, Result<(), HookError>> {
+        let spawn = self
+            .progress
+            .get()
+            .map_or(0, |progress| progress.current().spawn);
+        lock(&self.spawns).push(spawn);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A native step that answers its k-th run with its k-th answer, and with its last answer
+/// after that.
+struct Answers {
+    answers: Vec<Gives>,
+    calls: AtomicUsize,
+}
+
+impl NativeRecoveryStep for Answers {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        _input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let gives = self
+            .answers
+            .get(call)
+            .or_else(|| self.answers.last())
+            .copied()
+            .unwrap_or(Gives::Done);
+        Box::pin(async move { gives.output() })
+    }
+}
+
+/// One native step of a [`Lifetimes`] driver: its slot, its timing and its answers by run.
+type Timed = (RecoverySlot, StepTiming, &'static [Gives]);
+
+const ONCE: StepTiming = StepTiming::OncePerProcess;
+const EVERY: StepTiming = StepTiming::EveryStart;
+const DONE: &[Gives] = &[Gives::Done];
+const PRE_SPAWN: RecoverySlot = RecoverySlot::PendingInteractionExpire;
+const WORKER_SLOT: RecoverySlot = RecoverySlot::SandboxReaping;
+
+/// A driver over the compiled order whose native steps take their own timing, with the
+/// completion family as its one activation entry. Each attempt begins a round, runs the
+/// pre-spawn pass, counts the spawn and runs the order over a scripted channel.
+struct Lifetimes {
+    driver: RecoveryDriver,
+    progress: RecoveryProgress,
+    steps: Vec<(RecoverySlot, Arc<Answers>)>,
+    completions: &'static Completions,
+    row: FakeRow,
+}
+
+impl Lifetimes {
+    fn new(natives: &[Timed]) -> Self {
+        let registry = RecoveryRegistry::default();
+        let mut steps = Vec::new();
+        for &(slot, timing, answers) in natives {
+            let step = Arc::new(Answers {
+                answers: answers.to_vec(),
+                calls: AtomicUsize::new(0),
+            });
+            registry
+                .register(FAMILY, slot, timing, step.clone())
+                .expect("each slot takes one registration");
+            steps.push((slot, step));
+        }
+        let progress = RecoveryProgress::new();
+        let (completions, entries) = Completions::entry();
+        completions.bind(&progress);
+        let driver = RecoveryDriver::new(
+            RECOVERY_ORDER,
+            registry.freeze(),
+            entries,
+            FamilyContext::unconfigured(),
+            progress.clone(),
+            RunMode::Standalone,
+            BIND_MS,
+        );
+        Self {
+            driver,
+            progress,
+            steps,
+            completions,
+            row: FakeRow::default(),
+        }
+    }
+
+    /// How many times the native step in `slot` ran.
+    fn calls(&self, slot: RecoverySlot) -> usize {
+        self.steps
+            .iter()
+            .find(|(held, _)| *held == slot)
+            .map_or(0, |(_, step)| step.calls.load(Ordering::SeqCst))
+    }
+
+    /// The requests of a clean order: a slot that a native step fills sends none, whether its
+    /// step runs or not.
+    fn order_ops(&self) -> Vec<&'static str> {
+        CLEAN_ORDER_OPS
+            .into_iter()
+            .filter(|op| {
+                !RECOVERY_ORDER.iter().any(|entry| {
+                    entry.python_op == Some(*op)
+                        && self.steps.iter().any(|(slot, _)| *slot == entry.slot)
+                })
+            })
+            .collect()
+    }
+
+    /// One attempt whose requests take their default replies unless `overrides` names them.
+    async fn attempt<'a>(
+        &self,
+        overrides: impl IntoIterator<Item = (&'a str, Answer)>,
+    ) -> (Observed, OrderResult) {
+        self.driver.begin_round(&self.row);
+        let pre_spawn = self.driver.run_pre_spawn().await;
+        assert!(
+            pre_spawn.is_ok(),
+            "the pre-spawn pass ends with no fatal error: {pre_spawn:?}"
+        );
+        self.driver.note_spawned();
+        let mut channel = Observed {
+            inner: script(replies(&self.order_ops(), overrides)),
+            progress: self.progress.clone(),
+            events: Events::default(),
+            seen: Vec::new(),
+        };
+        let mut session = WorkerSession::new(GENERATION).expect("a nonzero generation");
+        let result = self
+            .driver
+            .run_order(
+                &mut channel,
+                &mut session,
+                self.driver.round(),
+                PHASES_MS,
+                &self.row,
+            )
+            .await;
+        (channel, result)
+    }
+
+    /// An attempt in which every step returns; it ends with no failed slot.
+    async fn clean_attempt(&self) {
+        let (channel, result) = self.attempt([]).await;
+        assert_eq!(
+            ops(&channel),
+            self.order_ops(),
+            "the clean order's requests"
+        );
+        assert_eq!(
+            result.ok(),
+            Some(OrderReport { failed: vec![] }),
+            "a clean attempt has no failed slot"
+        );
+    }
+
+    /// Ends the lease lifetime with `exit`.
+    fn end_lifetime(&self, exit: SupervisorExit) {
+        self.driver.after_lifetime(&Ok(exit));
+    }
+}
+
+#[tokio::test]
+async fn once_per_process_step_runs_at_the_whole_start_and_not_on_respawn() {
+    let lifetimes = Lifetimes::new(&[(PRE_SPAWN, ONCE, DONE), (WORKER_SLOT, ONCE, DONE)]);
+    for _ in 0..3 {
+        lifetimes.clean_attempt().await;
+    }
+    assert_eq!(
+        lifetimes.calls(PRE_SPAWN),
+        1,
+        "the pre-spawn step ran at the whole start only"
+    );
+    assert_eq!(
+        lifetimes.calls(WORKER_SLOT),
+        1,
+        "the worker-order step ran at the whole start only"
+    );
+}
+
+#[tokio::test]
+async fn a_skipped_once_per_process_step_counts_as_succeeded_for_waiters() {
+    let lifetimes = Lifetimes::new(&[(WORKER_SLOT, ONCE, DONE)]);
+    lifetimes.clean_attempt().await;
+    lifetimes.clean_attempt().await;
+    let waited = lifetimes.progress.wait_satisfied(&[WORKER_SLOT]).await;
+    let reached = waited.expect("a waiter on the step in spawn 2 is satisfied");
+    assert_eq!(reached.spawn, 2, "the waiter sees spawn 2's progress");
+    assert!(
+        reached.succeeded.contains(&WORKER_SLOT),
+        "the step's slot is succeeded in spawn 2: {reached:?}"
+    );
+    assert_eq!(
+        lifetimes.calls(WORKER_SLOT),
+        1,
+        "spawn 2 skipped the step that already succeeded in this process"
+    );
+}
+
+#[tokio::test]
+async fn once_per_process_step_runs_on_the_respawn_after_a_spawn_died_before_it() {
+    let lifetimes = Lifetimes::new(&[(WORKER_SLOT, ONCE, DONE)]);
+    // Spawn 1's child dies before its order runs.
+    lifetimes.driver.begin_round(&lifetimes.row);
+    let pre_spawn = lifetimes.driver.run_pre_spawn().await;
+    assert!(pre_spawn.is_ok(), "{pre_spawn:?}");
+    lifetimes.driver.note_spawned();
+    lifetimes.driver.note_child_exited(&lifetimes.row);
+    assert_eq!(
+        lifetimes.calls(WORKER_SLOT),
+        0,
+        "spawn 1 died before the step"
+    );
+    lifetimes.clean_attempt().await;
+    assert_eq!(lifetimes.calls(WORKER_SLOT), 1, "the respawn runs the step");
+    lifetimes.clean_attempt().await;
+    assert_eq!(
+        lifetimes.calls(WORKER_SLOT),
+        1,
+        "once the step succeeded, a later respawn skips it"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_once_per_process_step_runs_again_on_the_next_spawn() {
+    let lifetimes = Lifetimes::new(&[(WORKER_SLOT, ONCE, &[Gives::Ordinary, Gives::Done])]);
+    let (channel, result) = lifetimes.attempt([(READY, ready(false))]).await;
+    assert_eq!(failed_steps(&channel), Some(json!([WORKER_SLOT.name()])));
+    assert_eq!(
+        result.ok(),
+        Some(OrderReport {
+            failed: vec![WORKER_SLOT],
+        })
+    );
+    lifetimes.clean_attempt().await;
+    assert_eq!(
+        lifetimes.calls(WORKER_SLOT),
+        2,
+        "the failed step runs again on the next spawn"
+    );
+    lifetimes.clean_attempt().await;
+    assert_eq!(
+        lifetimes.calls(WORKER_SLOT),
+        2,
+        "once the step succeeded, it is not run again"
+    );
+}
+
+#[tokio::test]
+async fn once_per_process_step_runs_again_after_the_lease_is_released() {
+    for exit in [SupervisorExit::LeaseLost, SupervisorExit::Standby] {
+        let lifetimes = Lifetimes::new(&[(PRE_SPAWN, ONCE, DONE), (WORKER_SLOT, ONCE, DONE)]);
+        lifetimes.clean_attempt().await;
+        lifetimes.end_lifetime(exit);
+        lifetimes.clean_attempt().await;
+        lifetimes.clean_attempt().await;
+        assert_eq!(
+            [lifetimes.calls(PRE_SPAWN), lifetimes.calls(WORKER_SLOT)],
+            [2, 2],
+            "after {exit:?} the next lifetime runs each step once more, and only once"
+        );
+    }
+    let lifetimes = Lifetimes::new(&[(PRE_SPAWN, ONCE, DONE), (WORKER_SLOT, ONCE, DONE)]);
+    lifetimes.clean_attempt().await;
+    lifetimes.end_lifetime(SupervisorExit::RestartTerminals);
+    lifetimes.clean_attempt().await;
+    assert_eq!(
+        [lifetimes.calls(PRE_SPAWN), lifetimes.calls(WORKER_SLOT)],
+        [1, 1],
+        "a terminal restart keeps the lease, so both steps stay skipped"
+    );
+}
+
+#[tokio::test]
+async fn a_spawn_after_the_lease_is_released_drains_with_the_phase_end() {
+    // A lifetime that ended before any child spawned.
+    let lifetimes = Lifetimes::new(&[]);
+    lifetimes.end_lifetime(SupervisorExit::LeaseLost);
+    let (first, result) = lifetimes.attempt([]).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        lifetimes.driver.round().kind,
+        SpawnKind::FirstStart,
+        "no child had spawned in this process"
+    );
+    assert_eq!(
+        drained_horizon(&first),
+        Some(json!(PHASES_MS)),
+        "the first spawn after a released lifetime drains with its phase end, not the bind \
+         instant"
+    );
+    // A lifetime that spawned a child.
+    let lifetimes = Lifetimes::new(&[]);
+    let (whole_start, _) = lifetimes.attempt([]).await;
+    assert_eq!(drained_horizon(&whole_start), Some(json!(BIND_MS)));
+    lifetimes.end_lifetime(SupervisorExit::LeaseLost);
+    let (next, _) = lifetimes.attempt([]).await;
+    assert_eq!(drained_horizon(&next), Some(json!(PHASES_MS)));
+}
+
+#[tokio::test]
+async fn recovery_complete_runs_once_per_lease_lifetime() {
+    let lifetimes = Lifetimes::new(&[]);
+    lifetimes.clean_attempt().await;
+    assert_eq!(
+        lifetimes.completions.spawns(),
+        [1],
+        "the first order that marked the row ready sends the completion"
+    );
+    lifetimes.clean_attempt().await;
+    lifetimes.clean_attempt().await;
+    assert_eq!(
+        lifetimes.completions.spawns(),
+        [1],
+        "later orders of the same lease lifetime send none"
+    );
+    lifetimes.end_lifetime(SupervisorExit::LeaseLost);
+    lifetimes.clean_attempt().await;
+    assert_eq!(
+        lifetimes.completions.spawns(),
+        [1, 4],
+        "the next lease lifetime sends it once"
+    );
+    lifetimes.end_lifetime(SupervisorExit::RestartTerminals);
+    lifetimes.clean_attempt().await;
+    assert_eq!(
+        lifetimes.completions.spawns(),
+        [1, 4],
+        "a terminal restart keeps the lease lifetime"
+    );
+}
+
+/// The replies a test gives in place of the defaults, by op.
+type Overrides = Vec<(&'static str, Answer)>;
+
+#[tokio::test]
+async fn recovery_complete_waits_for_an_order_with_no_failed_slot() {
+    let failed_worker_slot = Lifetimes::new(&[]);
+    let failed_pre_spawn = Lifetimes::new(&[(PRE_SPAWN, EVERY, &[Gives::Ordinary, Gives::Done])]);
+    let cases: [(Lifetimes, Overrides, RecoverySlot); 2] = [
+        (
+            failed_worker_slot,
+            vec![(SANDBOX, Answer::OpFailed), (READY, ready(false))],
+            WORKER_SLOT,
+        ),
+        (failed_pre_spawn, vec![(READY, ready(false))], PRE_SPAWN),
+    ];
+    for (lifetimes, overrides, failed) in cases {
+        let (channel, result) = lifetimes.attempt(overrides).await;
+        assert_eq!(failed_steps(&channel), Some(json!([failed.name()])));
+        assert_eq!(
+            result.ok(),
+            Some(OrderReport {
+                failed: vec![failed],
+            })
+        );
+        assert_eq!(
+            lifetimes.completions.spawns(),
+            Vec::<u64>::new(),
+            "an order with a failed {failed:?} slot sends no completion"
+        );
+        lifetimes.clean_attempt().await;
+        assert_eq!(
+            lifetimes.completions.spawns(),
+            [2],
+            "the next clean order sends the completion once, after a failed {failed:?} slot"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_start_steps_run_on_every_spawn() {
+    let lifetimes = Lifetimes::new(&[(PRE_SPAWN, EVERY, DONE), (WORKER_SLOT, EVERY, DONE)]);
+    lifetimes.clean_attempt().await;
+    lifetimes.clean_attempt().await;
+    lifetimes.end_lifetime(SupervisorExit::RestartTerminals);
+    lifetimes.clean_attempt().await;
+    lifetimes.end_lifetime(SupervisorExit::LeaseLost);
+    lifetimes.clean_attempt().await;
+    assert_eq!(
+        [lifetimes.calls(PRE_SPAWN), lifetimes.calls(WORKER_SLOT)],
+        [4, 4],
+        "an every-start step runs on every spawn"
+    );
+}
+
+const FENCED: &str = "recovery.fenced_run_ids";
+const RECONCILE: &str = "recovery.agent_run_reconciliation";
+const FENCED_IDS: [&str; 2] = ["run-1", "run-2"];
+
+async fn run_reclassification(
+    fx: &Fixture,
+    channel: &mut Observed,
+) -> Result<u64, WorkerCallError> {
+    let mut session = WorkerSession::new(GENERATION).expect("a nonzero generation");
+    reclassify_fenced_runs(&fx.driver, channel, &mut session).await
+}
+
+#[tokio::test]
+async fn reclassify_iteration_sends_the_spawns_horizon_then_the_agent_step() {
+    let fx = Fixture::compiled();
+    let mut startup = fx.channel(replies(&CLEAN_ORDER_OPS, []));
+    fx.run(&mut startup, respawn_round(2), &FakeRow::default())
+        .await
+        .expect("the respawn order succeeds");
+    let horizon = fx.driver.current_horizon();
+    assert_eq!(horizon, PHASES_MS);
+
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        clean(),
+        Answer::Result(json!(1)),
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert_eq!(
+        sent(&channel),
+        [
+            (FENCED.to_owned(), json!({})),
+            (DRAIN.to_owned(), json!({"restart_horizon_ms": horizon})),
+            (CLASSIFY.to_owned(), drain_params()),
+            (
+                RECONCILE.to_owned(),
+                json!({"run_ids": FENCED_IDS, "excluded_run_ids": []}),
+            ),
+        ]
+    );
+    assert_eq!(result.expect("the iteration succeeds"), 1);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_after_a_whole_start_sends_the_bind_horizon() {
+    let fx = Fixture::compiled();
+    let mut startup = fx.channel(replies(&CLEAN_ORDER_OPS, []));
+    fx.run(&mut startup, first_round(), &FakeRow::default())
+        .await
+        .expect("the whole-start order succeeds");
+
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        clean(),
+        count(1),
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert_eq!(
+        sent(&channel),
+        [
+            (FENCED.to_owned(), json!({})),
+            (DRAIN.to_owned(), json!({"restart_horizon_ms": BIND_MS})),
+            (CLASSIFY.to_owned(), drain_params()),
+            (
+                RECONCILE.to_owned(),
+                json!({"run_ids": FENCED_IDS, "excluded_run_ids": []}),
+            ),
+        ],
+        "the drain carries the whole start's bind instant, not the phase end"
+    );
+    assert_eq!(result.expect("the iteration succeeds"), 1);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_with_no_fenced_runs_drains_nothing() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([Answer::Result(json!([]))]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert_eq!(sent(&channel), [(FENCED.to_owned(), json!({}))]);
+    assert_eq!(result.expect("the iteration succeeds"), 0);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_on_an_unsettled_outcome_returns_zero() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        classified(false, true, &[]),
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert_eq!(ops(&channel), [FENCED, DRAIN, CLASSIFY]);
+    assert_eq!(result.expect("the iteration succeeds"), 0);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_on_a_queued_run_returns_zero_without_reconciling() {
+    let fx = Fixture::compiled();
+    // A queued run makes the outcome unsettled, so its ids never reach the reconciliation.
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        Answer::Result(json!({
+            "settled": false,
+            "session_recovery_safe": true,
+            "excluded_session_ids": [],
+            "queued_run_ids": ["run-3"],
+            "queued_session_ids": ["session-3"],
+        })),
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert_eq!(ops(&channel), [FENCED, DRAIN, CLASSIFY]);
+    assert_eq!(result.expect("the iteration succeeds"), 0);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_on_a_settled_but_unsafe_outcome_sends_the_fenced_ids() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        classified(true, false, &[]),
+        Answer::Result(json!(2)),
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert_eq!(ops(&channel), [FENCED, DRAIN, CLASSIFY, RECONCILE]);
+    assert_eq!(
+        params(&channel, RECONCILE),
+        Some(json!({"run_ids": FENCED_IDS, "excluded_run_ids": []}))
+    );
+    assert_eq!(result.expect("the iteration succeeds"), 2);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_returns_an_op_failure_to_its_caller() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([Answer::Result(json!(FENCED_IDS)), Answer::OpFailed]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert!(
+        matches!(result, Err(WorkerCallError::OpFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(ops(&channel), [FENCED, DRAIN]);
+}
+
+#[tokio::test]
+async fn reclassify_iteration_returns_a_classification_op_failure() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        Answer::OpFailed,
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert!(
+        matches!(result, Err(WorkerCallError::OpFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        ops(&channel),
+        [FENCED, DRAIN, CLASSIFY],
+        "nothing after the failed classification is sent"
+    );
+}
+
+#[tokio::test]
+async fn reclassify_iteration_returns_a_reconciliation_op_failure() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        clean(),
+        Answer::OpFailed,
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert!(
+        matches!(result, Err(WorkerCallError::OpFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        ops(&channel),
+        [FENCED, DRAIN, CLASSIFY, RECONCILE],
+        "the reconciliation is the last request sent"
+    );
+}
+
+#[tokio::test]
+async fn reclassify_iteration_returns_a_malformed_fenced_ids_reply() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([Answer::Result(json!({"run_ids": FENCED_IDS}))]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(WorkerCallError::Protocol(ProtocolViolation::Malformed))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        ops(&channel),
+        [FENCED],
+        "no drain is sent after a bad id list"
+    );
+}
+
+#[tokio::test]
+async fn reclassify_iteration_returns_a_malformed_classification_reply() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        Answer::Result(json!({
+            "settled": true,
+            "session_recovery_safe": true,
+            "excluded_session_ids": [],
+        })),
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(WorkerCallError::Protocol(ProtocolViolation::Malformed))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        ops(&channel),
+        [FENCED, DRAIN, CLASSIFY],
+        "nothing after the undecodable classification is sent"
+    );
+}
+
+#[tokio::test]
+async fn reclassify_iteration_returns_a_malformed_count_reply() {
+    let fx = Fixture::compiled();
+    let mut channel = fx.channel([
+        Answer::Result(json!(FENCED_IDS)),
+        drain_reply(),
+        clean(),
+        Answer::Result(json!("one")),
+    ]);
+    let result = run_reclassification(&fx, &mut channel).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(WorkerCallError::Protocol(ProtocolViolation::Malformed))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        ops(&channel),
+        [FENCED, DRAIN, CLASSIFY, RECONCILE],
+        "the count is the last reply read"
+    );
+}
+
+#[tokio::test]
+async fn reclassify_iteration_sends_no_wake_op_and_leaves_the_degraded_set() {
+    let fx = Fixture::compiled();
+    let mut startup = fx.channel(replies(
+        &incomplete_order(false),
+        [(CLASSIFY, lookup_failed()), (READY, ready(false))],
+    ));
+    fx.attempt(&mut startup, &FakeRow::default())
+        .await
+        .expect_err("a lookup failure leaves the barrier incomplete");
+    assert!(fx.ctx.degraded().contains(BARRIER_DEGRADED));
+    let degraded = fx.ctx.degraded().names();
+
+    for safe in [false, true] {
+        let mut channel = fx.channel([
+            Answer::Result(json!(FENCED_IDS)),
+            drain_reply(),
+            classified(true, safe, &[]),
+            Answer::Result(json!(2)),
+        ]);
+        run_reclassification(&fx, &mut channel)
+            .await
+            .expect("the iteration succeeds");
+        for op in [
+            HANDOFF,
+            WAKE,
+            "recovery.completion_subscriber_recovery",
+            "recovery.pipeline_recovery",
+        ] {
+            assert_eq!(params(&channel, op), None, "{op} with safe={safe}");
+        }
+        assert_eq!(fx.ctx.degraded().names(), degraded, "safe={safe}");
+    }
 }

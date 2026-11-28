@@ -129,6 +129,97 @@ When a commit adds, moves or removes a task, a service, an identity, an error, o
 the fixture, the doc and the census change in that same commit. The census never changes
 after it is frozen, except through a new `inventory_version`.
 
+## Recovery order
+
+The recovery order is the sequence of recovery slots that a worker start runs in Rust mode, once
+every phase of the start has reported ready. Its slots are declared in `RECOVERY_ORDER` in
+`crates/gdaemon/src/lifecycle/recovery.rs`. The contract is `tests/contracts/recovery_order.json`.
+Its `order` array lists the same twenty slots in declaration order, each with its owner, its
+Python op and the census keys it places. A Rust test pins the compiled order to that fixture. The
+ops that the slots invoke are documented in `docs/contracts/worker-protocol.md` under Recovery ops.
+
+Census routing. The inventory phases `hook_replay_barrier`, `completion_subscriber_recovery` and
+`pipeline_recovery` in `tests/contracts/runner_lifecycle.json` now have next owner `R3`, the owner
+of this order. Before that routing they were routed to `R5`, `R5` and `R4`. The order also names the
+dead-handoff resume, which has no census row of its own.
+
+Slot isolation. Each slot runs on its own, and a failed slot does not stop the next one. An
+ordinary failure is a failed reply from the slot's op, an ordinary error of a native step, or a
+wrong output. It is logged at warn, the slot is recorded as failed for the spawn, and the order
+goes on. An ordinary native error also marks its family degraded. A crash-class failure (a lost
+reply, a protocol violation, an oversized request or a missing credential) and a fatal native
+error end the start, and the supervisor's start-failure path applies. A fatal error that a
+relaunch could clear gives a backoff and a new spawn. Any other fatal error refuses the start.
+
+Pre-spawn slots. The slots that run before a spawn, `pending_interaction_expire` among them,
+follow the same rule. A failed pre-spawn slot is a failed slot of the attempt, so the readiness op
+names it and the row stays pending. A fatal pre-spawn error stops the pass before any child is
+spawned, and the supervisor applies the same disposition.
+
+Fail-closed values. A failed drain leaves the classification uncalled. A failed drain or a failed
+classification leaves the outcome fail-closed: unsettled and unsafe, with no excluded ids and no
+queued ids. A classification that returned keeps its own excluded ids, even when it is unsafe.
+
+Readiness. The shared startup row is marked pending at the start of each attempt, before the
+pre-spawn pass, and again when the child's exit is observed, before any backoff. A dead worker's
+readiness is never reported. The row is marked ready only when the readiness op sets the flag and
+no slot of the attempt failed. Otherwise the row stays pending, and admission stays closed.
+Recovery completion runs only on an order that marks the row ready, and it runs once per lease
+lifetime.
+
+Waiters. A native step that depends on other slots waits with `RecoveryProgress::wait_satisfied`
+(`crates/gcore/src/recovery_step.rs`). Progress is kept per spawn. Every slot of an order that runs
+to its end is passed, and `complete(n)` then releases the waiters. A crash-class or fatal error
+returns before the later slots and before `complete(n)`, and that spawn ends with the error. A
+waiter is satisfied only when each of its prerequisites succeeded in that spawn. Otherwise the
+wait returns the first prerequisite that did not succeed. A slot that is withheld, not filled, or
+skipped by mode is published but not succeeded, so waiters on it are unsatisfied.
+
+Wake slots. The two slots that can deliver or acknowledge a wake, `wake_replay_open` and
+`completion_subscriber_recovery`, run only after a complete barrier. After an incomplete barrier
+the driver logs a warning that names each slot, publishes its position, and invokes neither its
+native step nor its op. So no stored recipient is delivered or acknowledged, and no subscriber row
+is removed, in that attempt. Their work waits for a later worker whose barrier is complete.
+
+Incomplete barrier. When the barrier is incomplete, the order still runs every later slot with its
+inert input, except the two wake slots. It then runs the readiness op with the failed steps and
+completes progress. The order then returns `BarrierIncomplete`, named after the drain when the
+drain failed and after the classification otherwise. The supervisor takes its start-failure path:
+`handle_handshake_failure` in `crates/gdaemon/src/lifecycle/backend/handshake.rs` returns `None` for
+`BarrierIncomplete`, and its caller, the handshake-failure arm of `supervise` in
+`crates/gdaemon/src/lifecycle/backend.rs`, kills and reaps the child, backs off with the crash delay
+and respawns. The new worker runs the whole order from the top with a fresh barrier. This path does
+not reset the crash count, so the backoff follows the crash schedule of 1, 2, 4, 8 and 16 seconds,
+then 30 seconds. The attempts are not capped.
+
+**Barrier dependence per slot.** The table states what each slot does to agent runs and sessions,
+and whether that effect depends on the barrier. An effect that changes or ends an active run, or
+that idles a session, depends on the barrier, and it is inert whenever the barrier is incomplete.
+Effects that do not depend on it still run.
+
+| Slot | Effect on agent runs or sessions | Depends on the barrier | After an incomplete barrier |
+|---|---|---|---|
+| `pending_interaction_expire` (pre-spawn) | native only; no effect at this head | no | runs |
+| `feedback_orphan_mark` | feedback review runs and the feedback cron registration | no | runs |
+| `memory_dream_reconcile` | memory dream runs | no | runs |
+| `worktree_delete_recovery` | removes deleting worktree records that no live session occupies; writes no run or session row | no | runs |
+| `hook_inbox_drain` | replays the hook inbox; the drain and the classification form the barrier | n/a | a failed drain makes the barrier incomplete |
+| `hook_barrier_classification` | fences the pending and running runs it leaves unresolved; queued runs stay unfenced | n/a | a failed classification, or a returned one with a failed lookup, makes it incomplete |
+| `restart_session_reconciliation` | idles stale active sessions and sets the restart policy for later wakes | yes | inert: `recovery_safe` is false, no row is read, and no policy is set |
+| `dead_handoff_resume` | delivers staged handoffs, which can interrupt a turn in flight; a marked worker has no hook manager, so the body returns at once | yes | the body is skipped and no hold is set |
+| `wake_replay_open` | replays stored recipients, dispatches live wakes, and can idle an active session on turn-end evidence | yes | withheld |
+| `agent_run_reconciliation` | reconnects, refreshes or ends active runs | yes | reconciles no run and runs no credential half |
+| `sandbox_reaping` | reaps sandbox runner processes that no active run owns, and removes the run roots of terminal or missing runs; changes no active run | no | runs |
+| `completion_subscriber_recovery` | redelivers the completions of terminal runs, removes acknowledged subscribers, and can idle an active subscriber through the wake | yes | withheld |
+| `agent_lifecycle_monitor` | sets stale pending runs to error, and terminalizes pending or running runs | yes | neither half runs |
+| `pipeline_recovery` | resumes or interrupts pipeline executions, marks their pipeline child sessions deleted, and wakes the subscribers of interrupted pipelines | yes | the body is skipped |
+| `recovery_ready` | the admission flag | n/a | the row stays pending |
+| `communications_start`, `core_services`, `node_machine_local_lifecycle`, `cron_scheduler`, `system_automation_start` | reserved; this order does not run them | to be stated by the owner that fills each | not run |
+
+The five reserved positions are not run by this order. An owner that fills one must add its row to
+this table. Its step must be inert after an incomplete barrier when it changes or ends an active
+run.
+
 ## Runtime census
 
 `tests/contracts/runner_census.json` is recorded from one isolated boot of the genuine runner
