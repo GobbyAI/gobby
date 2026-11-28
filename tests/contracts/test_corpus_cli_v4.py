@@ -232,9 +232,10 @@ def test_v4_preserves_memory_baselines(v4_cases: list[dict[str, Any]]) -> None:
     for name in MEMORY_BASELINES:
         assert actual[name].get("waiver") is None, name
     graph = actual["cli_v4_memory_rebuild_graph_unsupported_prompt_syntax"]
-    assert graph["response"]["exit"] != 0
-    assert not any(tag.startswith("known_bad_candidate:") for tag in graph.get("tags", ())), (
-        "The unconfigured graph response is expected Python behavior"
+    assert graph["response"]["exit"] == 0
+    assert "Done: ?/? memories extracted, 0 errors" in graph["response"]["stdout"]
+    assert "known_bad_candidate:cli-memory-graph-rebuild-unconfigured-success" in graph.get(
+        "tags", ()
     )
 
 

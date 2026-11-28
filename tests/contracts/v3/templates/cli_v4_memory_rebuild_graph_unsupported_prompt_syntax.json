@@ -5,6 +5,7 @@
   "family": "cli_v4",
   "backend": "up",
   "credential": "operator",
+  "tags": ["known_bad_candidate:cli-memory-graph-rebuild-unconfigured-success"],
   "ledger_key": "CLI gobby memory rebuild-graph",
   "invocation": {
     "argv": [
