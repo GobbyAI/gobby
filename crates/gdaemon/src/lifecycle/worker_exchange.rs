@@ -626,36 +626,38 @@ impl ExchangeDriver {
     /// the final state: `Closed`, or `Retired` when the in-flight request was cut.
     pub async fn drain(mut self) -> ExchangeState {
         self.begin_drain(None);
-        let Some(task) = self.task.take() else {
-            return self.state();
-        };
-        match task.await {
-            Ok(end) => end,
-            Err(_) => self.abandon(),
-        }
+        self.join_by(None).await
     }
 
     /// As [`ExchangeDriver::drain`], with the in-flight request cut at the earlier of its own
     /// deadline and `cut`. The task is awaited until `cut + 250 ms`, then aborted and abandoned
-    /// (see [`ExchangeDriver::join_by`]). Dropped while it awaits, it drops the control sender,
-    /// which the task reads as lease loss.
+    /// (see [`ExchangeDriver::join_by`]).
     pub async fn drain_by(mut self, cut: Instant) -> ExchangeState {
         self.begin_drain(Some(cut));
-        let Some(task) = self.task.take() else {
-            return self.state();
-        };
-        self.join_by(task, cut + DRAIN_JOIN_SLACK).await
+        self.join_by(Some(cut + DRAIN_JOIN_SLACK)).await
     }
 
-    /// Joins the driver task until `by`. At `by` the task is aborted and the generation is
-    /// abandoned in the same poll, with no further await, so neither the deadline nor the
-    /// abandonment can slip. A task that blocks its thread ends at its next poll.
-    async fn join_by(&self, mut task: JoinHandle<ExchangeState>, by: Instant) -> ExchangeState {
-        match tokio::time::timeout_at(by, &mut task).await {
-            Ok(Ok(end)) => end,
-            Ok(Err(_)) => self.abandon(),
-            Err(_) => {
-                task.abort();
+    /// Joins the driver task, until `by` when one is given. At `by` the task is aborted and the
+    /// generation is abandoned in the same poll, with no further await. The handle stays in
+    /// `self.task` while it is awaited, so a caller that drops the stop first aborts and
+    /// abandons through `Drop` even when the task blocks inside a poll and cannot see the
+    /// closed control sender.
+    async fn join_by(&mut self, by: Option<Instant>) -> ExchangeState {
+        let Some(task) = self.task.as_mut() else {
+            return self.state();
+        };
+        let joined = match by {
+            Some(by) => tokio::time::timeout_at(by, task).await.ok(),
+            None => Some(task.await),
+        };
+        let task = self.task.take();
+        match joined {
+            Some(Ok(end)) => end,
+            Some(Err(_)) => self.abandon(),
+            None => {
+                if let Some(task) = task {
+                    task.abort();
+                }
                 self.abandon()
             }
         }
@@ -676,10 +678,7 @@ impl ExchangeDriver {
     /// request, sends one [`Retire`] and joins the driver task within [`LEASE_LOSS_BOUND`].
     pub async fn lease_lost(mut self) -> ExchangeState {
         self.control.send_replace(Control::LeaseLost);
-        let Some(task) = self.task.take() else {
-            return self.state();
-        };
-        self.join_by(task, Instant::now() + LEASE_LOSS_BOUND).await
+        self.join_by(Some(Instant::now() + LEASE_LOSS_BOUND)).await
     }
 
     /// Marks a driver task that died or was aborted retired, and sends its one [`Retire`]

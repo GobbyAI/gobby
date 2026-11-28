@@ -249,8 +249,8 @@ async fn drain_by_answers_queued_requests_closed() {
 
 #[tokio::test(start_paused = true)]
 async fn dropped_drain_by_aborts_and_abandons_the_task() {
-    // Passes at red by design: dropping the driver drops its control sender, which the task
-    // reads as lease loss, so no path detaches the task (P9.4).
+    // Passed at red 23a by design, through the dropped control sender. Since green 23a-r3 the
+    // driver keeps its task while it awaits, so the drop aborts and abandons it (P9.4).
     let worker = FakeWorker::new(GENERATION);
     worker.script(PROBE_OP, &[Answer::Wedged]);
     let mut rig = rig(&worker);
