@@ -30,6 +30,8 @@ Normalizers (names are exact):
   among every ``seq_rank`` value of the unit. Any other value fails as "is not a number".
 - ``alias``: a string that is not a UUID becomes ``@alias:<n>@``, ``n`` its first-appearance index
   in unit order (one counter per unit, separate from ``uuid_ordinal``). A UUID fails.
+- ``run_home``: each isolated replay home prefix in a string becomes ``@run@``. The path suffix
+  and surrounding text stay as written. Values other than strings fail.
 - ``pattern``, declared ``{"name": "pattern", "pattern": "<regex>", "sample": "<text>"}``: every
   match of the regex inside a string value becomes ``@pattern@``, and the rest of the string is
   kept as it is. A value that is not a string fails, and so does a string the regex does not
@@ -78,6 +80,7 @@ FIELD_NORMALIZERS = frozenset(
         "ts_rank",
         "seq_rank",
         "alias",
+        "run_home",
         SKILL_REFERENCE,
     }
 )
@@ -89,6 +92,12 @@ PATTERN = "pattern"
 PATTERN_TOKEN = "@pattern@"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _INTEGER_TEXT = re.compile(r"-?[0-9]+")
+# Both replay harnesses give their isolated homes a distinct path component.
+_RUN_HOME_PATH = re.compile(
+    r"""(?<![^\s="'`<>()\[\]{},;:|])/(?:[^/\s="'`<>()\[\]{},;:|]+/)*?"""
+    r"(?:\.gobby-home|gobby-full-daemon-[A-Za-z0-9]+/home)"
+    r"""(?=$|[/\s="'`<>()\[\]{},;:|])"""
+)
 SKILL_REFERENCE_TOKEN = "@skill_reference@"
 # One skill reference path token (Rust ``SKILL_REFERENCE_REGEX``, the same text): a lowercase
 # skill name not glued to a word character or hyphen on its left, ``:references/``, one or more
@@ -136,20 +145,20 @@ def _escape(token: str) -> str:
     return token.replace("~", "~0").replace("/", "~1")
 
 
-def _leaf_pointers(node: Any, prefix: str = "") -> Iterator[str]:
+def leaf_pointers(node: Any, prefix: str = "") -> Iterator[str]:
     """Yield the pointer of every scalar leaf, in document order."""
     if isinstance(node, Mapping):
         for key, value in node.items():
             child = f"{prefix}/{_escape(str(key))}"
             if isinstance(value, Mapping | list):
-                yield from _leaf_pointers(value, child)
+                yield from leaf_pointers(value, child)
             else:
                 yield child
     elif isinstance(node, list):
         for index, value in enumerate(node):
             child = f"{prefix}/{index}"
             if isinstance(value, Mapping | list):
-                yield from _leaf_pointers(value, child)
+                yield from leaf_pointers(value, child)
             else:
                 yield child
 
@@ -353,6 +362,10 @@ def _replacement(
         if _UUID.fullmatch(value.lower()):
             raise NormalizationError(f"alias refuses a UUID at {where}")
         return value
+    if name == "run_home":
+        if not isinstance(value, str):
+            raise NormalizationError(f"run_home needs a string at {where}")
+        return _RUN_HOME_PATH.sub("@run@", value)
     if name == SKILL_REFERENCE:
         if not isinstance(value, str):
             raise NormalizationError(f"{SKILL_REFERENCE} needs a string at {where}")
@@ -375,7 +388,7 @@ def _apply_rules(
     Replacements are computed in document order (so uuid ordinals number by first appearance)
     and written only after every rule has validated.
     """
-    order = {pointer: index for index, pointer in enumerate(_leaf_pointers(document))}
+    order = {pointer: index for index, pointer in enumerate(leaf_pointers(document))}
     monotonic: list[str] = []
     writes: list[tuple[Any, str | int, Any]] = []
     for pointer, spec in sorted(rules.items(), key=lambda item: order.get(item[0], -1)):

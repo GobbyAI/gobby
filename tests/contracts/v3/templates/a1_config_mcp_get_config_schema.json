@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_mcp_get_config_schema",
+  "kind": "mcp",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-config:get_config_schema",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-config",
+    "tool": "get_config_schema",
+    "arguments": {}
+  },
+  "seed": [],
+  "mask": [
+    "/response/result/guidance",
+    "/response/result/result_id"
+  ]
+}

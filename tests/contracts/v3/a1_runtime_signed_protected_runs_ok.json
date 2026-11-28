@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_signed_protected_runs_ok",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "signed:seat",
+  "tags": [
+    "head:9f3a34471dd9ee4d4b2d3ff2bbe26fd7c571479d"
+  ],
+  "ledger_key": "HTTP GET /api/admin/cron/protected-runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/cron/protected-runs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-activator"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "runs": []
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}
