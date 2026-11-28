@@ -430,7 +430,7 @@ def isolated_daemon(
     database: PostgresHubDatabase | None = None
     password = secrets.token_urlsafe(32)
     try:
-        e2e.build_e2e_project(root)
+        e2e.build_e2e_project(root, initial_branch="main")
         home = root / ".gobby-home"
         http_port, ws_port = _free_port_pair()
         config_path = _write_home(

@@ -1565,6 +1565,32 @@ def test_isolated_daemon_forwards_path_bin_entries(
     assert received[0] is entries
 
 
+def test_isolated_daemon_builds_its_project_on_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _launch_below_the_pick(monkeypatch, tmp_path)
+    received: list[dict[str, Any]] = []
+
+    def capture_project(project_dir: Path, **options: Any) -> None:
+        received.append(options)
+        raise RuntimeError("synthetic project probe finished")
+
+    monkeypatch.setattr("tests.e2e.conftest.build_e2e_project", capture_project)
+    edge: Any = _Edge(tmp_path / "edge")
+    with pytest.raises(RuntimeError, match="synthetic project probe finished"):
+        with recorder_daemon_v3.isolated_daemon(
+            "postgresql://synthetic/run",
+            "postgresql://synthetic",
+            None,
+            edge,
+            run_root=tmp_path / "run",
+        ):
+            pytest.fail("the project probe should stop before launch")
+    assert received == [{"initial_branch": "main"}], (
+        f"the isolated daemon project does not pin its initial branch: {received}"
+    )
+
+
 def test_an_own_run_start_that_loses_its_port_starts_again_on_a_freshly_picked_pair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -12,7 +12,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::corpus::parse_case;
 use super::corpus_pilot::V3_KEY_ORDER;
@@ -199,6 +199,33 @@ async fn a_missing_cli_entry_point_is_a_typed_error_naming_its_path_and_uv_sync(
             && message.contains("uv sync --frozen"),
         "the error names neither the missing path nor `uv sync --frozen`: {message}"
     );
+}
+
+#[test]
+fn a_service_start_reset_requires_a_boolean() {
+    let (_, mut case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let binary = probe(dir.path(), "gobby-service-probe", "exit 0\n");
+    for reset in [json!("true"), json!(1), json!(null)] {
+        case.invocation.as_mut().expect("CLI invocation")["reset_service_start"] = reset;
+        let result = super::cli_observe::run_sealed(&case, &binary, &target_url());
+        assert!(
+            matches!(&result, Err(DriverError::Shape(detail)) if detail.contains("reset_service_start must be a boolean")),
+            "the non-boolean reset was not refused as such: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_boolean_service_start_reset_is_admitted() {
+    let (_, mut case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let binary = probe(dir.path(), "gobby-service-probe", "exit 0\n");
+    for reset in [true, false] {
+        case.invocation.as_mut().expect("CLI invocation")["reset_service_start"] = json!(reset);
+        let result = super::cli_observe::run_sealed(&case, &binary, &target_url());
+        assert!(result.is_ok(), "the boolean reset was refused: {result:?}");
+    }
 }
 
 #[tokio::test]

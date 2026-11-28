@@ -58,7 +58,7 @@ use super::cli_sandbox::{
     invocation_timeout, run_with_timeout, stub_path, write_machine_id,
 };
 use super::cli_send_policy::{
-    POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
+    POLICY_PATH, RESET_SERVICE_START_KEY, SendRoots, case_document, check_cli_send, load_cli_policy,
 };
 use super::corpus::Case;
 use super::differential::Observation;
@@ -222,6 +222,17 @@ fn sealed(
     };
     let sent = check_cli_send(&case_document(case), &roots, &policy)
         .map_err(|refused| shape(refused.to_string()))?;
+    if invocation[RESET_SERVICE_START_KEY].as_bool() == Some(true) {
+        for name in ["gobby.pid.lock", "gobby.pid.service-nonce"] {
+            match std::fs::remove_file(home.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(DriverError::Io(error)),
+            }
+        }
+    }
+    cwd::stage_transcript_archive(&home, invocation)
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let path = stub_path(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The timeout notice names the case's raw argv, as the Python recorder's does.
     let raw_argv: Vec<String> = invocation["argv"]

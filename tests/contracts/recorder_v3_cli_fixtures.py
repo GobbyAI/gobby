@@ -34,6 +34,7 @@ before the daemon imports the project's definitions at start.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -51,7 +52,7 @@ from typing import Any
 
 import yaml
 
-from tests.contracts.cli_send_policy import ARCHIVE_KEY, PLAN_KEY
+from tests.contracts.cli_send_policy import ARCHIVE_KEY, PLAN_KEY, TRANSCRIPT_ARCHIVE_KEY
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
 from tests.contracts.recorder_v3_delta import files_captures, files_delta, snapshot_files
 from tests.contracts.recorder_v3_support import RecorderError
@@ -71,6 +72,36 @@ ARCHIVE_MANIFEST = "gobby/manifest.json"
 DAEMON_PID_FILE = "gobby.pid"
 # A stored deflate block holds at most this many bytes.
 _STORED_BLOCK_MAX = 0xFFFF
+
+
+def reset_service_start(sandbox: CliSandbox) -> None:
+    """Clear the reservation and its nonce left by a stubbed service manager."""
+    home = sandbox.home
+    if home != sandbox.root / "home" or home.resolve() != home:
+        raise CliSandboxError("the service reservation reset requires the sealed CLI home")
+    for suffix in (".lock", ".service-nonce"):
+        (home / f"{DAEMON_PID_FILE}{suffix}").unlink(missing_ok=True)
+
+
+def stage_transcript_archive(sandbox: CliSandbox, invocation: Mapping[str, Any]) -> None:
+    """Stage the selected deterministic gzip member in the CLI archive directory."""
+    if TRANSCRIPT_ARCHIVE_KEY not in invocation:
+        return
+    external_id = invocation[TRANSCRIPT_ARCHIVE_KEY]
+    spec = json.loads(FIXTURES_FILE.read_text(encoding="utf-8"))[TRANSCRIPT_ARCHIVE_KEY]
+    if (
+        not isinstance(external_id, str)
+        or _CASE_DIR_NAME.fullmatch(external_id) is None
+        or external_id not in spec["variants"]
+    ):
+        raise CliSandboxError(f"invalid {TRANSCRIPT_ARCHIVE_KEY} variant {external_id!r}")
+    data = base64.b64decode(spec["variants"][external_id]["gzip_base64"], validate=True)
+    directory = sandbox.home / spec["dir"]
+    archive = directory / f"{external_id}.jsonl.gz"
+    if directory.parent != sandbox.home or archive.resolve() != archive:
+        raise CliSandboxError("the transcript archive must stay in the sealed CLI home")
+    directory.mkdir(exist_ok=True)
+    archive.write_bytes(data)
 
 
 def _git_spec() -> dict[str, Any]:
