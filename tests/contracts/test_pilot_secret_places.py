@@ -154,6 +154,17 @@ def test_the_password_scan_reads_whitespace_before_the_equals_sign() -> None:
     )
 
 
+def test_the_password_scan_refuses_a_value_that_opens_with_a_quote_and_json_structure() -> None:
+    raw = secrets.token_urlsafe(24)
+    for opening in ('",', '"}', '"]', '\\",', '" '):
+        assert "libpq_password" in pilot_scan.text_shapes(f"password={opening}{raw}"), (
+            "the scan admits a raw password that opens with a quote"
+        )
+        assert "encoded_libpq_password" in pilot_scan.text_shapes(f"password%3d{opening}{raw}"), (
+            "the scan admits a raw encoded password that opens with a quote"
+        )
+
+
 def test_an_empty_declared_place_is_kept_from_name_redaction() -> None:
     route = "POST /api/synthetic/empty"
     fields = [{"route": route, "pointer": "/body/password", "kind": KIND}]
