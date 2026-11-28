@@ -93,6 +93,9 @@ impl ToolFamily for Family {
                                     "invalid fixture arguments".into(),
                                 ));
                             }
+                            if arguments["returned_failure"] == true {
+                                return Ok(json!({"success": false, "error": "fixture result"}));
+                            }
                             Ok(json!({"success": true}))
                         }
                     },
@@ -380,6 +383,14 @@ struct Effects {
 
 impl Discovery {
     async fn new(store: Arc<dyn LeaseStore>) -> Self {
+        Self::with_context(store, None, Arc::new(FixtureSessions)).await
+    }
+
+    async fn with_context(
+        store: Arc<dyn LeaseStore>,
+        serve_pool: Option<Arc<Pool>>,
+        sessions: Arc<dyn gobby_daemon::mcp::intercept::CallerSessions>,
+    ) -> Self {
         let (backend, relayed) = stub_backend(Arc::new(Mutex::new(200))).await;
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
         let python = Arc::new(FakePython {
@@ -412,14 +423,16 @@ impl Discovery {
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries with a bound policy build");
         let leases = Arc::new(Leases::new(store));
-        let tools = NativeTools::new(registry(&dispatched), table, Arc::new(FixtureSessions))
+        let tools = NativeTools::new(registry(&dispatched), table, sessions)
             .with_leases(Arc::clone(&leases));
         let mut extensions = ContextExtensions::new();
         extensions.insert(Arc::clone(&python) as Arc<dyn InternalCall>);
         extensions.insert(Arc::clone(&gap) as Arc<dyn EffectBarrier>);
         extensions.insert(tools);
+        let mut handles = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished());
+        handles.serve_pool = serve_pool;
         let context = Arc::new(
-            ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
+            handles
                 .install(extensions, GatewayMount::Native, no_node_name())
                 .await,
         );
@@ -1170,6 +1183,129 @@ fn invalid_arguments_latches_the_native_schema_lease_without_recording_relayed_c
         stored_variables(&run),
         Some(json!({"unlocked_tools": ["fixture-native:first_tool"]})),
         "native validation grants one lease and relay leaves the row alone"
+    );
+}
+
+struct MetricsSessions;
+
+impl gobby_daemon::mcp::intercept::CallerSessions for MetricsSessions {
+    fn resolve<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        reference: &'a str,
+        _project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>> {
+        Box::pin(async move {
+            let project_id = match reference {
+                CALLER_REF => Some(CALLER_PROJECT.into()),
+                "#8" => None,
+                _ => return None,
+            };
+            Some(CallContext {
+                session_id: CALLER_SESSION.into(),
+                project_id,
+            })
+        })
+    }
+}
+
+#[test]
+fn only_native_dispatches_with_a_project_write_an_aggregate_and_event() {
+    let run = lease_database();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-metrics-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let gateway = Discovery::with_context(
+            Arc::new(RecordingStore::default()),
+            Some(Arc::new(pool)),
+            Arc::new(MetricsSessions),
+        )
+        .await;
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let door = gateway.door("key-1");
+        let call = |id, server, tool, caller, arguments| {
+            discovery_call(
+                id,
+                "call_tool",
+                json!({
+                    "server_name": server,
+                    "tool_name": tool,
+                    "session_id": caller,
+                    "arguments": arguments,
+                }),
+            )
+        };
+        let relay = call(2, MIXED, "proxy_tool", CALLER_REF, json!({}));
+        assert_eq!(send(&door, &relay).await.body, relay.relayed());
+        let projectless = call(3, NATIVE, "second_tool", "#8", json!({}));
+        assert!(
+            send(&door, &projectless)
+                .await
+                .body
+                .contains(r#""isError":false"#)
+        );
+        let native = call(
+            4,
+            NATIVE,
+            "first_tool",
+            CALLER_REF,
+            json!({"returned_failure": true}),
+        );
+        let answer = send(&door, &native).await;
+        assert!(answer.body.contains("fixture result"));
+        assert!(answer.body.contains(r#""isError":true"#));
+        assert_eq!(gateway.effects().dispatched, 2);
+    });
+
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    let row = client
+        .query_one(
+            "SELECT (
+                SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                    project_id, server_name, tool_name, call_count, success_count, failure_count,
+                    total_latency_ms >= 0 AND total_latency_ms = avg_latency_ms,
+                    last_called_at IS NOT NULL
+                )), '[]')::text FROM tool_metrics
+             ), (
+                SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                    event_type, project_id, session_id, server_name, name, success,
+                    latency_ms >= 0, result, metadata_json
+                )), '[]')::text FROM metrics_events
+             )",
+            &[],
+        )
+        .expect("read the metrics written by the gateway");
+    let aggregates: Value = serde_json::from_str(row.get(0)).expect("aggregate rows as JSON");
+    let events: Value = serde_json::from_str(row.get(1)).expect("event rows as JSON");
+    assert_eq!(
+        (aggregates, events),
+        (
+            json!([[CALLER_PROJECT, NATIVE, "first_tool", 1, 1, 0, true, true]]),
+            json!([[
+                "tool_call",
+                CALLER_PROJECT,
+                CALLER_SESSION,
+                NATIVE,
+                "first_tool",
+                true,
+                true,
+                null,
+                null
+            ]]),
+        ),
+        "only the project-bound native return contributes metrics"
     );
 }
 
