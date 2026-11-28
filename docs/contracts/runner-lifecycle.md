@@ -161,11 +161,16 @@ classification leaves the outcome fail-closed: unsettled and unsafe, with no exc
 queued ids. A classification that returned keeps its own excluded ids, even when it is unsafe.
 
 Readiness. The shared startup row is marked pending at the start of each attempt, before the
-pre-spawn pass, and again when the child's exit is observed, before any backoff. A dead worker's
-readiness is never reported. The row is marked ready only when the readiness op sets the flag and
-no slot of the attempt failed. Otherwise the row stays pending, and admission stays closed.
-Recovery completion runs only on an order that marks the row ready, and it runs once per lease
-lifetime.
+pre-spawn pass, again when the child's exit is observed, before any backoff, and again at the end
+of every lease lifetime, whatever its exit, an error included. A dead worker's readiness is never reported. The row is marked ready only when the
+readiness op sets the flag and no slot of the attempt failed. Otherwise the row stays pending, and
+admission stays closed. Only the worker's readiness op can mark the row ready:
+`RecoveryRegistry::register` refuses a native registration for `RecoveryReady` at either timing
+(`RecoveryRefused::WorkerOwnedSlot`).
+Recovery completion runs only on an order that marks the row ready. Once a completion pass
+succeeds, it does not run again in that lease lifetime. A completion pass that returns a fatal
+error is still owed, so the next order that marks the row ready runs it again. A standby or a lost
+lease forgets the completion, and the next lease lifetime runs it once more.
 
 Waiters. A native step that depends on other slots waits with `RecoveryProgress::wait_satisfied`
 (`crates/gcore/src/recovery_step.rs`). Progress is kept per spawn. Every slot of an order that runs
