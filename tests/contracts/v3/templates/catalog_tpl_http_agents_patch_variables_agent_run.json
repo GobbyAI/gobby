@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_patch_variables_agent_run",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP PATCH /api/agents/definitions/{definition_id}/variables",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/agents/definitions/0bd86e56-e4e7-57c0-a75a-acfde72465be/variables",
+    "query": {},
+    "headers": {},
+    "body": {
+      "set": {
+        "synthetic_flag": true
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "catalog_tpl_http_agents_patch_variables_agent_run.sql"
+    }
+  ],
+  "mask": []
+}

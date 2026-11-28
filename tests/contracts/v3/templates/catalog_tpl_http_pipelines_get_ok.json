@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_get_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/pipelines/definitions/{definition_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/pipelines/definitions/da145b66-6b97-51eb-a183-76949fddea50",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_pipelines_get_ok.sql"
+    }
+  ]
+}

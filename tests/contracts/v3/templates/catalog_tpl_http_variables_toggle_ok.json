@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_toggle_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/variables/{ref}/toggle",
+  "request": {
+    "method": "PUT",
+    "path": "/api/variables/synthetic_tpl_toggle/toggle",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [
+    "/response/body/variable/updated_at"
+  ],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_variables_toggle_ok.sql"
+    }
+  ]
+}

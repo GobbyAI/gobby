@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_update_rule_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:update_rule",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "update_rule",
+    "arguments": {
+      "name": "synthetic-tpl-mr-update",
+      "description": "Synthetic updated.",
+      "priority": 40
+    }
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_update_rule_ok.sql"
+    }
+  ]
+}

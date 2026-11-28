@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_restore_from_template_missing",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP POST /api/variables/{ref}/restore-from-template",
+  "request": {
+    "method": "POST",
+    "path": "/api/variables/synthetic_tpl_restore/restore-from-template",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_variables_restore_from_template_missing.sql"
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "No bundled template found for 'synthetic_tpl_restore'"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_update_by_id",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/variables/{ref}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/variables/11ddab50-094f-51e4-bec1-6a345c09754b",
+    "query": {},
+    "headers": {},
+    "body": {
+      "value": false
+    }
+  },
+  "mask": [
+    "/response/body/variable/updated_at"
+  ],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_variables_update_by_id.sql"
+    }
+  ]
+}

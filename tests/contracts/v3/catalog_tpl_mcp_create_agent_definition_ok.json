@@ -1,0 +1,140 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_create_agent_definition_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:create_agent_definition",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "create_agent_definition",
+    "arguments": {
+      "name": "synthetic-tpl-ma-created",
+      "definition": {
+        "name": "synthetic-tpl-ma-created",
+        "prompts": {
+          "agent": "Synthetic agent prompt."
+        },
+        "workflows": {
+          "rule_selectors": {
+            "include": [
+              "name:synthetic-tpl-*"
+            ],
+            "exclude": []
+          }
+        }
+      }
+    }
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "agent": {
+        "name": "synthetic-tpl-ma-created",
+        "description": null,
+        "version": null,
+        "sources": null,
+        "surfaces": [
+          "spawn"
+        ],
+        "prompts": {
+          "persona": null,
+          "agent": "Synthetic agent prompt."
+        },
+        "execution_mode": "one_shot",
+        "idle_ttl_seconds": null,
+        "provider": "inherit",
+        "model": null,
+        "reasoning_effort": null,
+        "reasoning_required": null,
+        "fallback_agent": null,
+        "fallbacks": [],
+        "api_base": null,
+        "network": "none",
+        "prewarm_pre_commit_store": true,
+        "checkout_mode": "inherit",
+        "base_branch": "inherit",
+        "timeout": 0.0,
+        "persistent_workspace": false,
+        "read_all_agent_workspaces": false,
+        "workflows": {
+          "pipeline": null,
+          "rules": [],
+          "rule_selectors": {
+            "include": [
+              "name:synthetic-tpl-*"
+            ],
+            "exclude": []
+          },
+          "variable_selectors": null,
+          "skill_selectors": null,
+          "skill_format": null,
+          "variables": {}
+        },
+        "enabled": true,
+        "spawnable_agents": [],
+        "resumable_team_agents": [],
+        "reviews": [],
+        "blocked_tools": [],
+        "blocked_mcp_tools": [],
+        "send_message_targets": [
+          "parent"
+        ],
+        "operator_messaging": false,
+        "communications_admin": false,
+        "capabilities": [],
+        "direct_integration_commit_paths": [],
+        "task_categories": [],
+        "implementation_domains": [],
+        "message_sender_capabilities": [],
+        "spawner_capabilities": [],
+        "monitor_report_recipients": [],
+        "task_attestation_writes": [],
+        "task_attestation_scope": {
+          "task_types": null,
+          "categories": null,
+          "own_claim_only": false,
+          "assigned_only": false
+        },
+        "task_attestation_kinds": {},
+        "task_close_scope": {
+          "task_types": null,
+          "categories": null,
+          "own_claim_only": false,
+          "assigned_only": false
+        },
+        "task_land_scope": {
+          "task_types": null,
+          "categories": null,
+          "own_claim_only": false,
+          "assigned_only": false
+        },
+        "task_claim_scope": {
+          "task_types": null,
+          "categories": null,
+          "own_claim_only": false,
+          "assigned_only": false
+        },
+        "respect_task_protections": false,
+        "supplemental_review": false,
+        "step_workflow": null,
+        "id": "@uuid:1@",
+        "mode": null,
+        "source": "installed",
+        "project_id": null,
+        "tags": [
+          "user"
+        ]
+      }
+    }
+  },
+  "normalizers": {
+    "/response/result/agent/id": "uuid_ordinal"
+  },
+  "mask": []
+}

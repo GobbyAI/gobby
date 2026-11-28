@@ -1152,7 +1152,171 @@
     "a1_runtime_nonce_reused_refused.json",
     "a1_runtime_principal_issuance_ok.json",
     "a1_runtime_principal_rotation_ok.json",
-    "a1_runtime_signed_protected_runs_ok.json"
+    "a1_runtime_signed_protected_runs_ok.json",
+    "catalog_tpl_http_rules_list_ok.json",
+    "catalog_tpl_http_rules_list_bad_enabled.json",
+    "catalog_tpl_http_rules_list_group_filter.json",
+    "catalog_tpl_http_rules_groups_ok.json",
+    "catalog_tpl_http_rules_groups_none.json",
+    "catalog_tpl_http_rules_tags_ok.json",
+    "catalog_tpl_http_rules_tags_none.json",
+    "catalog_tpl_http_rules_get_ok.json",
+    "catalog_tpl_http_rules_get_missing.json",
+    "catalog_tpl_http_rules_create_ok.json",
+    "catalog_tpl_http_rules_create_conflict.json",
+    "catalog_tpl_http_rules_create_invalid.json",
+    "catalog_tpl_http_rules_bulk_toggle_ok.json",
+    "catalog_tpl_http_rules_bulk_toggle_bad_source.json",
+    "catalog_tpl_http_rules_update_ok.json",
+    "catalog_tpl_http_rules_update_empty.json",
+    "catalog_tpl_http_rules_update_missing.json",
+    "catalog_tpl_http_rules_update_project.json",
+    "catalog_tpl_http_rules_delete_ok.json",
+    "catalog_tpl_http_rules_delete_missing.json",
+    "catalog_tpl_http_rules_toggle_ok.json",
+    "catalog_tpl_http_rules_toggle_missing.json",
+    "catalog_tpl_http_variables_list_ok.json",
+    "catalog_tpl_http_variables_list_bad_flag.json",
+    "catalog_tpl_http_variables_create_ok.json",
+    "catalog_tpl_http_variables_create_conflict.json",
+    "catalog_tpl_http_variables_toggle_ok.json",
+    "catalog_tpl_http_variables_toggle_missing.json",
+    "catalog_tpl_http_variables_update_ok.json",
+    "catalog_tpl_http_variables_update_by_id.json",
+    "catalog_tpl_http_variables_update_empty.json",
+    "catalog_tpl_http_variables_delete_ok.json",
+    "catalog_tpl_http_variables_delete_missing.json",
+    "catalog_tpl_http_variables_restore_from_template_missing.json",
+    "catalog_tpl_http_variables_restore_from_template_absent.json",
+    "catalog_tpl_http_prompts_list_ok.json",
+    "catalog_tpl_http_prompts_list_bad_limit.json",
+    "catalog_tpl_http_prompts_get_ok.json",
+    "catalog_tpl_http_prompts_get_missing.json",
+    "catalog_tpl_http_prompts_put_ok.json",
+    "catalog_tpl_http_prompts_put_empty.json",
+    "catalog_tpl_http_prompts_delete_ok.json",
+    "catalog_tpl_http_prompts_delete_missing.json",
+    "catalog_tpl_http_template_get_ok.json",
+    "catalog_tpl_http_template_get_none.json",
+    "catalog_tpl_http_template_put_ok.json",
+    "catalog_tpl_http_template_put_stale.json",
+    "catalog_tpl_http_template_put_invalid.json",
+    "catalog_tpl_http_pipelines_templates_ok.json",
+    "catalog_tpl_http_pipelines_templates_none.json",
+    "catalog_tpl_http_pipelines_list_ok.json",
+    "catalog_tpl_http_pipelines_list_bad_flag.json",
+    "catalog_tpl_http_pipelines_get_ok.json",
+    "catalog_tpl_http_pipelines_get_missing.json",
+    "catalog_tpl_http_pipelines_export_ok.json",
+    "catalog_tpl_http_pipelines_export_missing.json",
+    "catalog_tpl_http_pipelines_import_ok.json",
+    "catalog_tpl_http_pipelines_import_wrong_type.json",
+    "catalog_tpl_http_pipelines_duplicate_ok.json",
+    "catalog_tpl_http_pipelines_duplicate_conflict.json",
+    "catalog_tpl_http_pipelines_duplicate_missing.json",
+    "catalog_tpl_http_pipelines_create_ok.json",
+    "catalog_tpl_http_pipelines_create_invalid.json",
+    "catalog_tpl_http_pipelines_create_project_installed.json",
+    "catalog_tpl_http_pipelines_toggle_ok.json",
+    "catalog_tpl_http_pipelines_toggle_missing.json",
+    "catalog_tpl_http_pipelines_update_ok.json",
+    "catalog_tpl_http_pipelines_update_empty.json",
+    "catalog_tpl_http_pipelines_update_missing.json",
+    "catalog_tpl_http_pipelines_delete_ok.json",
+    "catalog_tpl_http_pipelines_delete_missing.json",
+    "catalog_tpl_http_pipelines_restore_from_template_ok.json",
+    "catalog_tpl_http_pipelines_restore_from_template_missing.json",
+    "catalog_tpl_http_pipelines_move_to_project_ok.json",
+    "catalog_tpl_http_pipelines_move_to_project_missing.json",
+    "catalog_tpl_http_pipelines_move_to_global_ok.json",
+    "catalog_tpl_http_pipelines_move_to_global_missing.json",
+    "catalog_tpl_http_pipelines_restore_ok.json",
+    "catalog_tpl_http_pipelines_restore_missing.json",
+    "catalog_tpl_http_agents_list_ok.json",
+    "catalog_tpl_http_agents_list_session.json",
+    "catalog_tpl_http_agents_get_ok.json",
+    "catalog_tpl_http_agents_get_missing.json",
+    "catalog_tpl_http_agents_get_session.json",
+    "catalog_tpl_http_agents_export_ok.json",
+    "catalog_tpl_http_agents_export_missing.json",
+    "catalog_tpl_http_agents_export_agent_run.json",
+    "catalog_tpl_http_agents_create_ok.json",
+    "catalog_tpl_http_agents_create_conflict.json",
+    "catalog_tpl_http_agents_create_unknown_field.json",
+    "catalog_tpl_http_agents_create_session.json",
+    "catalog_tpl_http_agents_update_ok.json",
+    "catalog_tpl_http_agents_update_missing.json",
+    "catalog_tpl_http_agents_update_session.json",
+    "catalog_tpl_http_agents_delete_ok.json",
+    "catalog_tpl_http_agents_delete_missing.json",
+    "catalog_tpl_http_agents_delete_agent_run.json",
+    "catalog_tpl_http_agents_restore_ok.json",
+    "catalog_tpl_http_agents_restore_missing.json",
+    "catalog_tpl_http_agents_restore_session.json",
+    "catalog_tpl_http_agents_patch_rules_ok.json",
+    "catalog_tpl_http_agents_patch_rules_absent.json",
+    "catalog_tpl_http_agents_patch_rules_token.json",
+    "catalog_tpl_http_agents_patch_rule_selectors_ok.json",
+    "catalog_tpl_http_agents_patch_rule_selectors_missing.json",
+    "catalog_tpl_http_agents_patch_rule_selectors_session.json",
+    "catalog_tpl_http_agents_patch_variables_ok.json",
+    "catalog_tpl_http_agents_patch_variables_missing.json",
+    "catalog_tpl_http_agents_patch_variables_agent_run.json",
+    "catalog_tpl_http_agents_import_missing.json",
+    "catalog_tpl_http_agents_import_session.json",
+    "catalog_tpl_mcp_list_rules_ok.json",
+    "catalog_tpl_mcp_list_rules_brief.json",
+    "catalog_tpl_mcp_list_rules_bad_arg.json",
+    "catalog_tpl_mcp_get_rule_ok.json",
+    "catalog_tpl_mcp_get_rule_missing.json",
+    "catalog_tpl_mcp_toggle_rule_ok.json",
+    "catalog_tpl_mcp_toggle_rule_missing.json",
+    "catalog_tpl_mcp_create_rule_ok.json",
+    "catalog_tpl_mcp_create_rule_invalid.json",
+    "catalog_tpl_mcp_delete_rule_ok.json",
+    "catalog_tpl_mcp_delete_rule_missing.json",
+    "catalog_tpl_mcp_update_rule_ok.json",
+    "catalog_tpl_mcp_update_rule_missing.json",
+    "catalog_tpl_mcp_list_variables_ok.json",
+    "catalog_tpl_mcp_list_variables_bad_arg.json",
+    "catalog_tpl_mcp_get_variable_definition_ok.json",
+    "catalog_tpl_mcp_get_variable_definition_missing.json",
+    "catalog_tpl_mcp_create_variable_ok.json",
+    "catalog_tpl_mcp_create_variable_conflict.json",
+    "catalog_tpl_mcp_update_variable_ok.json",
+    "catalog_tpl_mcp_update_variable_missing.json",
+    "catalog_tpl_mcp_delete_variable_ok.json",
+    "catalog_tpl_mcp_delete_variable_missing.json",
+    "catalog_tpl_mcp_export_variable_ok.json",
+    "catalog_tpl_mcp_export_variable_missing.json",
+    "catalog_tpl_mcp_list_agent_definitions_ok.json",
+    "catalog_tpl_mcp_list_agent_definitions_bad_arg.json",
+    "catalog_tpl_mcp_get_agent_definition_ok.json",
+    "catalog_tpl_mcp_get_agent_definition_missing.json",
+    "catalog_tpl_mcp_create_agent_definition_ok.json",
+    "catalog_tpl_mcp_create_agent_definition_conflict.json",
+    "catalog_tpl_mcp_toggle_agent_definition_ok.json",
+    "catalog_tpl_mcp_toggle_agent_definition_missing.json",
+    "catalog_tpl_mcp_delete_agent_definition_ok.json",
+    "catalog_tpl_mcp_delete_agent_definition_missing.json",
+    "catalog_tpl_mcp_update_agent_rules_ok.json",
+    "catalog_tpl_mcp_update_agent_rules_missing.json",
+    "catalog_tpl_mcp_update_agent_variables_ok.json",
+    "catalog_tpl_mcp_update_agent_variables_missing.json",
+    "catalog_tpl_mcp_update_agent_step_workflow_ok.json",
+    "catalog_tpl_mcp_update_agent_step_workflow_missing.json",
+    "catalog_tpl_mcp_list_pipelines_ok.json",
+    "catalog_tpl_mcp_list_pipelines_bad_arg.json",
+    "catalog_tpl_mcp_get_pipeline_ok.json",
+    "catalog_tpl_mcp_get_pipeline_missing.json",
+    "catalog_tpl_mcp_create_pipeline_ok.json",
+    "catalog_tpl_mcp_create_pipeline_invalid.json",
+    "catalog_tpl_mcp_update_pipeline_ok.json",
+    "catalog_tpl_mcp_update_pipeline_missing.json",
+    "catalog_tpl_mcp_delete_pipeline_ok.json",
+    "catalog_tpl_mcp_delete_pipeline_missing.json",
+    "catalog_tpl_mcp_export_pipeline_ok.json",
+    "catalog_tpl_mcp_export_pipeline_missing.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1170,9 +1334,10 @@
     "callers": {"parity": "proxy", "origin": "python"},
     "a1_config": {"parity": "proxy", "origin": "python"},
     "a1_publisher": {"parity": "proxy", "origin": "python"},
-    "a1_runtime": {"parity": "proxy", "origin": "python"}
+    "a1_runtime": {"parity": "proxy", "origin": "python"},
+    "catalog_tpl": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "a1_config", "a1_runtime"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "a1_config", "a1_runtime", "catalog_tpl"],
   "startup": {
     "a1_runtime": {
       "definitions": {
@@ -1415,6 +1580,108 @@
         ]
       },
       "break_glass": true
+    },
+    "catalog_tpl": {
+      "definitions": {
+        "rules": [
+          {
+            "name": "synthetic-tpl-alpha",
+            "definition": {
+              "event": "task_close",
+              "when": "False",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "synthetic-tpl"
+                }
+              ],
+              "group": "synthetic-tpl-group"
+            }
+          },
+          {
+            "name": "synthetic-tpl-beta",
+            "enabled": false,
+            "definition": {
+              "event": "task_close",
+              "when": "False",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "synthetic-tpl"
+                }
+              ]
+            }
+          }
+        ],
+        "agents": [
+          {
+            "name": "default",
+            "definition": {
+              "name": "default",
+              "prompts": {
+                "agent": "Synthetic agent prompt."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-tpl-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-plain",
+            "definition": {
+              "name": "synthetic-plain",
+              "prompts": {
+                "agent": "Synthetic agent prompt."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-tpl-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          },
+          {
+            "name": "synthetic-tpl-agent",
+            "definition": {
+              "name": "synthetic-tpl-agent",
+              "prompts": {
+                "agent": "Synthetic agent prompt."
+              },
+              "workflows": {
+                "rule_selectors": {
+                  "include": [
+                    "name:synthetic-tpl-*"
+                  ],
+                  "exclude": []
+                }
+              }
+            }
+          }
+        ],
+        "pipelines": [
+          {
+            "name": "synthetic-tpl-pipeline",
+            "definition": {
+              "name": "synthetic-tpl-pipeline",
+              "type": "pipeline",
+              "steps": [
+                {
+                  "id": "step-1",
+                  "exec": "true"
+                }
+              ]
+            }
+          }
+        ]
+      }
     }
   },
   "groups": {
@@ -1464,6 +1731,10 @@
     },
     "callers": {
       "configured_origins": {"keep_cors_origins": true}
+    },
+    "catalog_tpl": {
+      "reads": {},
+      "prompts": {}
     }
   }
 }

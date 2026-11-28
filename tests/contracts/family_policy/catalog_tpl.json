@@ -1,0 +1,89 @@
+{
+  "family": "catalog_tpl",
+  "cannot_record": [
+    {
+      "item": "POST /api/agents/definitions/import/{name}",
+      "reason": "A success copies a file from the bundled agents tree, so the case would name a bundled definition; only the refusals are recorded",
+      "owner": "TPL native tests over a synthetic agents tree"
+    },
+    {
+      "item": "POST /api/variables/{ref}/restore-from-template",
+      "reason": "A success needs a bundled variable template in the template hash cache, so the case would name a bundled definition; only the refusals are recorded",
+      "owner": "TPL native tests over a synthetic template cache"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "registry": [
+      {"method": "DELETE", "route": "/api/agents/definitions/{definition_id}"},
+      {"method": "DELETE", "route": "/api/pipelines/definitions/{definition_id}"},
+      {"method": "DELETE", "route": "/api/rules/{name}"},
+      {"method": "DELETE", "route": "/api/variables/{ref}"},
+      {"method": "GET", "route": "/api/agents/definitions"},
+      {"method": "GET", "route": "/api/agents/definitions/{name}"},
+      {"method": "GET", "route": "/api/agents/definitions/{name}/export"},
+      {"method": "GET", "route": "/api/pipelines/definitions/templates"},
+      {"method": "GET", "route": "/api/pipelines/definitions/{definition_id}"},
+      {"method": "GET", "route": "/api/pipelines/definitions/{definition_id}/export"},
+      {"method": "GET", "route": "/api/rules"},
+      {"method": "GET", "route": "/api/rules/groups"},
+      {"method": "GET", "route": "/api/rules/tags"},
+      {"method": "GET", "route": "/api/rules/{name}"},
+      {"method": "GET", "route": "/api/variables"},
+      {"method": "PATCH", "route": "/api/agents/definitions/{definition_id}/rule-selectors"},
+      {"method": "PATCH", "route": "/api/agents/definitions/{definition_id}/rules"},
+      {"method": "PATCH", "route": "/api/agents/definitions/{definition_id}/variables"},
+      {"method": "POST", "route": "/api/agents/definitions"},
+      {"method": "POST", "route": "/api/agents/definitions/import/{name}"},
+      {"method": "POST", "route": "/api/agents/definitions/{definition_id}/restore"},
+      {"method": "POST", "route": "/api/pipelines/definitions"},
+      {"method": "POST", "route": "/api/pipelines/definitions/import"},
+      {"method": "POST", "route": "/api/pipelines/definitions/{definition_id}/duplicate"},
+      {"method": "POST", "route": "/api/pipelines/definitions/{definition_id}/move-to-global"},
+      {"method": "POST", "route": "/api/pipelines/definitions/{definition_id}/move-to-project"},
+      {"method": "POST", "route": "/api/pipelines/definitions/{definition_id}/restore"},
+      {"method": "POST", "route": "/api/pipelines/definitions/{definition_id}/restore-from-template"},
+      {"method": "POST", "route": "/api/rules"},
+      {"method": "POST", "route": "/api/variables"},
+      {"method": "POST", "route": "/api/variables/{ref}/restore-from-template"},
+      {"method": "PUT", "route": "/api/agents/definitions/{definition_id}"},
+      {"method": "PUT", "route": "/api/pipelines/definitions/{definition_id}"},
+      {"method": "PUT", "route": "/api/pipelines/definitions/{definition_id}/toggle"},
+      {"method": "PUT", "route": "/api/rules/bulk-toggle"},
+      {"method": "PUT", "route": "/api/rules/{name}"},
+      {"method": "PUT", "route": "/api/rules/{name}/toggle"},
+      {"method": "PUT", "route": "/api/variables/{ref}"},
+      {"method": "PUT", "route": "/api/variables/{ref}/toggle"}
+    ]
+  },
+  "tools": {
+    "registry": [
+      {"server": "gobby-workflows", "tool": "list_rules"},
+      {"server": "gobby-workflows", "tool": "get_rule"},
+      {"server": "gobby-workflows", "tool": "toggle_rule"},
+      {"server": "gobby-workflows", "tool": "create_rule"},
+      {"server": "gobby-workflows", "tool": "delete_rule"},
+      {"server": "gobby-workflows", "tool": "update_rule"},
+      {"server": "gobby-workflows", "tool": "list_variables"},
+      {"server": "gobby-workflows", "tool": "get_variable_definition"},
+      {"server": "gobby-workflows", "tool": "create_variable"},
+      {"server": "gobby-workflows", "tool": "update_variable"},
+      {"server": "gobby-workflows", "tool": "delete_variable"},
+      {"server": "gobby-workflows", "tool": "export_variable"},
+      {"server": "gobby-workflows", "tool": "list_agent_definitions"},
+      {"server": "gobby-workflows", "tool": "get_agent_definition"},
+      {"server": "gobby-workflows", "tool": "create_agent_definition"},
+      {"server": "gobby-workflows", "tool": "toggle_agent_definition"},
+      {"server": "gobby-workflows", "tool": "delete_agent_definition"},
+      {"server": "gobby-workflows", "tool": "update_agent_rules"},
+      {"server": "gobby-workflows", "tool": "update_agent_variables"},
+      {"server": "gobby-workflows", "tool": "update_agent_step_workflow"},
+      {"server": "gobby-workflows", "tool": "list_pipelines"},
+      {"server": "gobby-workflows", "tool": "get_pipeline"},
+      {"server": "gobby-workflows", "tool": "create_pipeline"},
+      {"server": "gobby-workflows", "tool": "update_pipeline"},
+      {"server": "gobby-workflows", "tool": "delete_pipeline"},
+      {"server": "gobby-workflows", "tool": "export_pipeline"}
+    ]
+  }
+}

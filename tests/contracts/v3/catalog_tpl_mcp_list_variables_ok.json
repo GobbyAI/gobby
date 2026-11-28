@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_list_variables_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:list_variables",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "list_variables",
+    "arguments": {}
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "variables": [],
+      "count": 0
+    }
+  },
+  "mask": []
+}

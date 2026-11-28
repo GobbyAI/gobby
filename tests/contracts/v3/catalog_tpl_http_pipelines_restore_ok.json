@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_restore_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/restore",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/b93306e0-6747-57c2-bbfb-477c283a32ca/restore",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_pipelines_restore_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "definition": {
+        "id": "b93306e0-6747-57c2-bbfb-477c283a32ca",
+        "name": "synthetic-tpl-pl-restore",
+        "kind": "pipeline",
+        "description": "Synthetic seeded row.",
+        "version": "1.0",
+        "enabled": true,
+        "source": "custom",
+        "tags": [
+          "synthetic"
+        ],
+        "project_id": null,
+        "definition_json": "{\"name\": \"synthetic-tpl-pl-restore\", \"steps\": [{\"exec\": \"true\", \"id\": \"step-1\"}], \"type\": \"pipeline\"}",
+        "canvas_json": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@mask@",
+        "deleted_at": null
+      }
+    }
+  },
+  "mask": [
+    "/response/body/definition/updated_at"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_restore_from_template_absent",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/variables/{ref}/restore-from-template",
+  "request": {
+    "method": "POST",
+    "path": "/api/variables/synthetic_tpl_absent/restore-from-template",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

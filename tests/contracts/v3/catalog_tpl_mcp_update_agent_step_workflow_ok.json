@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_update_agent_step_workflow_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:update_agent_step_workflow",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "update_agent_step_workflow",
+    "arguments": {
+      "name": "synthetic-tpl-ma-steps",
+      "clear_step_workflow": true
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_update_agent_step_workflow_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "step_workflow": null,
+      "step_count": 0
+    }
+  },
+  "mask": []
+}

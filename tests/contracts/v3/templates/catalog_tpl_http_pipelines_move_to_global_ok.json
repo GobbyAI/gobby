@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_pipelines_move_to_global_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/definitions/{definition_id}/move-to-global",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/definitions/b4370548-b1df-5bf2-a533-804ba8f665e3/move-to-global",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_tpl_http_pipelines_move_to_global_ok.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/definition/updated_at"
+  ]
+}

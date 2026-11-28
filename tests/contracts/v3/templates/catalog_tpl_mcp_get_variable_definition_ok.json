@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_get_variable_definition_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:get_variable_definition",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "get_variable_definition",
+    "arguments": {
+      "name": "synthetic_tpl_mv_get"
+    }
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_get_variable_definition_ok.sql"
+    }
+  ]
+}

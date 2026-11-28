@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_list_rules_bad_arg",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:list_rules",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "list_rules",
+    "arguments": {
+      "enabled": "synthetic-not-bool"
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Invalid type for parameter 'enabled': expected boolean, got string\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Invalid type for parameter 'enabled': expected boolean, got string"
+    ],
+    "server_name": "gobby-workflows",
+    "tool_name": "list_rules",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "brief": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}

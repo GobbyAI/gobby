@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_update_agent_variables_missing",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workflows:update_agent_variables",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "update_agent_variables",
+    "arguments": {
+      "name": "synthetic-tpl-absent",
+      "set_vars": {
+        "synthetic_flag": true
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_list_agent_definitions_bad_arg",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:list_agent_definitions",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "list_agent_definitions",
+    "arguments": {
+      "enabled": "synthetic-not-bool"
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Invalid type for parameter 'enabled': expected boolean, got string\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Invalid type for parameter 'enabled': expected boolean, got string"
+    ],
+    "server_name": "gobby-workflows",
+    "tool_name": "list_agent_definitions",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "surface_filter": {
+          "type": "string"
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}

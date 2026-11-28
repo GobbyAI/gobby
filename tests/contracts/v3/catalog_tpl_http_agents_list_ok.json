@@ -1,0 +1,275 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_agents_list_ok",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "group": "reads",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "HTTP GET /api/agents/definitions",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/definitions",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "definitions": [
+        {
+          "definition": {
+            "name": "default",
+            "surfaces": [
+              "spawn"
+            ],
+            "prompts": {
+              "agent": "Synthetic agent prompt."
+            },
+            "execution_mode": "one_shot",
+            "provider": "inherit",
+            "fallbacks": [],
+            "network": "none",
+            "prewarm_pre_commit_store": true,
+            "checkout_mode": "inherit",
+            "base_branch": "inherit",
+            "timeout": 0,
+            "persistent_workspace": false,
+            "read_all_agent_workspaces": false,
+            "workflows": {
+              "rules": [],
+              "rule_selectors": {
+                "include": [
+                  "name:synthetic-tpl-*"
+                ],
+                "exclude": []
+              },
+              "variables": {}
+            },
+            "enabled": true,
+            "spawnable_agents": [],
+            "resumable_team_agents": [],
+            "reviews": [],
+            "blocked_tools": [],
+            "blocked_mcp_tools": [],
+            "send_message_targets": [
+              "parent"
+            ],
+            "operator_messaging": false,
+            "communications_admin": false,
+            "capabilities": [],
+            "direct_integration_commit_paths": [],
+            "task_categories": [],
+            "implementation_domains": [],
+            "message_sender_capabilities": [],
+            "spawner_capabilities": [],
+            "monitor_report_recipients": [],
+            "task_attestation_writes": [],
+            "task_attestation_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "task_attestation_kinds": {},
+            "task_close_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "task_land_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "task_claim_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "respect_task_protections": false,
+            "supplemental_review": false,
+            "is_local": false
+          },
+          "source": "installed",
+          "enabled": true,
+          "db_id": "@uuid:1@",
+          "deleted_at": null,
+          "tags": [
+            "synthetic"
+          ],
+          "sources": null,
+          "has_template_update": true
+        },
+        {
+          "definition": {
+            "name": "synthetic-plain",
+            "surfaces": [
+              "spawn"
+            ],
+            "prompts": {
+              "agent": "Synthetic agent prompt."
+            },
+            "execution_mode": "one_shot",
+            "provider": "inherit",
+            "fallbacks": [],
+            "network": "none",
+            "prewarm_pre_commit_store": true,
+            "checkout_mode": "inherit",
+            "base_branch": "inherit",
+            "timeout": 0,
+            "persistent_workspace": false,
+            "read_all_agent_workspaces": false,
+            "workflows": {
+              "rules": [],
+              "rule_selectors": {
+                "include": [
+                  "name:synthetic-tpl-*"
+                ],
+                "exclude": []
+              },
+              "variables": {}
+            },
+            "enabled": true,
+            "spawnable_agents": [],
+            "resumable_team_agents": [],
+            "reviews": [],
+            "blocked_tools": [],
+            "blocked_mcp_tools": [],
+            "send_message_targets": [
+              "parent"
+            ],
+            "operator_messaging": false,
+            "communications_admin": false,
+            "capabilities": [],
+            "direct_integration_commit_paths": [],
+            "task_categories": [],
+            "implementation_domains": [],
+            "message_sender_capabilities": [],
+            "spawner_capabilities": [],
+            "monitor_report_recipients": [],
+            "task_attestation_writes": [],
+            "task_attestation_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "task_attestation_kinds": {},
+            "task_close_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "task_land_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "task_claim_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "respect_task_protections": false,
+            "supplemental_review": false,
+            "is_local": false
+          },
+          "source": "installed",
+          "enabled": true,
+          "db_id": "@uuid:2@",
+          "deleted_at": null,
+          "tags": [
+            "synthetic"
+          ],
+          "sources": null,
+          "has_template_update": false
+        },
+        {
+          "definition": {
+            "name": "synthetic-tpl-agent",
+            "surfaces": [
+              "spawn"
+            ],
+            "prompts": {
+              "agent": "Synthetic agent prompt."
+            },
+            "execution_mode": "one_shot",
+            "provider": "inherit",
+            "fallbacks": [],
+            "network": "none",
+            "prewarm_pre_commit_store": true,
+            "checkout_mode": "inherit",
+            "base_branch": "inherit",
+            "timeout": 0,
+            "persistent_workspace": false,
+            "read_all_agent_workspaces": false,
+            "workflows": {
+              "rules": [],
+              "rule_selectors": {
+                "include": [
+                  "name:synthetic-tpl-*"
+                ],
+                "exclude": []
+              },
+              "variables": {}
+            },
+            "enabled": true,
+            "spawnable_agents": [],
+            "resumable_team_agents": [],
+            "reviews": [],
+            "blocked_tools": [],
+            "blocked_mcp_tools": [],
+            "send_message_targets": [
+              "parent"
+            ],
+            "operator_messaging": false,
+            "communications_admin": false,
+            "capabilities": [],
+            "direct_integration_commit_paths": [],
+            "task_categories": [],
+            "implementation_domains": [],
+            "message_sender_capabilities": [],
+            "spawner_capabilities": [],
+            "monitor_report_recipients": [],
+            "task_attestation_writes": [],
+            "task_attestation_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "task_attestation_kinds": {},
+            "task_close_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "task_land_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "task_claim_scope": {
+              "own_claim_only": false,
+              "assigned_only": false
+            },
+            "respect_task_protections": false,
+            "supplemental_review": false,
+            "is_local": false
+          },
+          "source": "installed",
+          "enabled": true,
+          "db_id": "@uuid:3@",
+          "deleted_at": null,
+          "tags": [
+            "synthetic"
+          ],
+          "sources": null,
+          "has_template_update": false
+        }
+      ],
+      "count": 3
+    }
+  },
+  "normalizers": {
+    "/response/body/definitions/0/db_id": "uuid_ordinal",
+    "/response/body/definitions/1/db_id": "uuid_ordinal",
+    "/response/body/definitions/2/db_id": "uuid_ordinal"
+  },
+  "mask": []
+}

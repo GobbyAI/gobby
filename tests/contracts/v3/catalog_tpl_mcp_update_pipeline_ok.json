@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_update_pipeline_ok",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:77b48a85552c52655695372f310d0c1ec49e9f7f"
+  ],
+  "ledger_key": "MCP gobby-workflows:update_pipeline",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "update_pipeline",
+    "arguments": {
+      "name": "synthetic-tpl-mp-update",
+      "description": "Synthetic updated."
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_tpl_mcp_update_pipeline_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "definition": {
+        "id": "12da17e1-5ff8-5582-8d97-f2d59e0ce3c4",
+        "name": "synthetic-tpl-mp-update",
+        "description": "Synthetic updated.",
+        "version": "1.0",
+        "enabled": true,
+        "source": "custom",
+        "tags": [
+          "synthetic"
+        ],
+        "project_id": null
+      }
+    }
+  },
+  "mask": []
+}

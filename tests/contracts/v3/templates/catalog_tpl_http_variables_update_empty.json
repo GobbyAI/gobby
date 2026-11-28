@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_http_variables_update_empty",
+  "kind": "http",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/variables/{ref}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/variables/synthetic_tpl_update_empty",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "mask": [],
+  "seed": [
+    {
+      "sql": "catalog_tpl_http_variables_update_empty.sql"
+    }
+  ]
+}
