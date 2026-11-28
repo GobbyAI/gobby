@@ -798,9 +798,9 @@ async fn an_agent_bearer_off_the_claimed_native_paths_is_forwarded_untouched() {
 
 /// Python's answers to bearers the front door cannot parse, recorded from Python's own
 /// `AuthMiddleware` and `AuthService` with no front-door proof; the fixture names the
-/// capture command. Each row is a role (`public`, `proxied`, `native`, or `machines` for
-/// the nodes tests), the request, and the exact status, content-type and body Python
-/// answered. A recorded Authorization is latin-1: each character is one byte on the wire.
+/// capture command. Each row is a role (`public`, `proxied`, `native`, `machines` for the
+/// nodes tests, or `mcp` for a native MCP family), the request, and the exact status,
+/// content-type and body Python answered. A recorded Authorization is latin-1: each character is one byte on the wire.
 const UNPARSABLE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/unparsable_bearer.json"
