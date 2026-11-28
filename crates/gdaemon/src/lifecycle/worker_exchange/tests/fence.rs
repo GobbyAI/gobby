@@ -284,8 +284,9 @@ async fn dropped_drain_by_aborts_and_abandons_the_task() {
 }
 
 const MS: Duration = Duration::from_millis(1);
-/// Scheduling room on a real clock, on top of each bound under test.
-const MARGIN: Duration = Duration::from_millis(500);
+/// Scheduling tolerance on a real clock, on top of each deadline under test. It is less than
+/// any added wait could be, so a wait past the deadline fails the bound.
+const TOLERANCE: Duration = Duration::from_millis(200);
 
 /// Shuts `worker`'s gate from another thread. The gate opens when the sender is used or
 /// dropped, so a failed assertion still frees the blocked worker thread.
@@ -346,14 +347,31 @@ async fn drain_by_leaves_a_task_its_abort_cannot_reach() {
         "the task had its 250 ms past the cut"
     );
     assert!(
-        returned <= cut + 250 * MS + 250 * MS + MARGIN,
-        "the aborted task gets a bounded 250 ms to unwind: returned {:?} past the cut",
+        returned <= cut + 250 * MS + TOLERANCE,
+        "drain_by abandons the task at cut + 250 ms with no further wait: returned {:?} past \
+         the cut",
         returned - cut
     );
     assert_eq!(
         retires(&mut rig.retires),
         [retire(GENERATION)],
         "and is abandoned with one Retire"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_by_dropped_just_past_its_deadline_has_abandoned_the_task() {
+    let worker = FakeWorker::new(GENERATION);
+    let (mut rig, gate) = blocked_rig(&worker).await;
+
+    // The caller's own reap ends just after drain_by's deadline and drops it there.
+    let cut = Instant::now() + 200 * MS;
+    let _ = tokio::time::timeout_at(cut + 250 * MS + 100 * MS, rig.driver.drain_by(cut)).await;
+    drop(gate);
+    assert_eq!(
+        retires(&mut rig.retires),
+        [retire(GENERATION)],
+        "the abandonment due at cut + 250 ms was not cancelled by the caller's drop"
     );
 }
 
@@ -376,8 +394,9 @@ async fn lease_lost_leaves_a_task_its_abort_cannot_reach() {
         "the task had its lease-loss bound"
     );
     assert!(
-        returned <= lost_at + LEASE_LOSS_BOUND + 250 * MS + MARGIN,
-        "the aborted task gets a bounded 250 ms to unwind: returned {:?} after the loss",
+        returned <= lost_at + LEASE_LOSS_BOUND + TOLERANCE,
+        "lease_lost abandons the task at its 5 s bound with no further wait: returned {:?} \
+         after the loss",
         returned - lost_at
     );
     assert_eq!(
