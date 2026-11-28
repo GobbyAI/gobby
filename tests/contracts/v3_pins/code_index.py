@@ -19,6 +19,7 @@ CODE_INDEX: tuple[str, ...] = (
     "code_index_graph_rebuild_unknown_project.json",
     "code_index_invalidate_ok.json",
     "code_index_invalidate_missing_project.json",
+    "code_index_prune_ok.json",
     "code_index_prune_invalid_retention.json",
     "code_index_bm25_startup_healthy.json",
     "code_index_bm25_startup_degraded.json",

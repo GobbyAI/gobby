@@ -5,12 +5,11 @@ policy test first requires the family file; every other test first requires the 
 or its cases to exist, so none passes on an absent corpus. The routes are the ledger's HTTP keys
 under /api/code-index/; each has a success case and a failure case recorded on the run's own gcode
 index, the POST rows included: the pilot keeps those refusal-only or never sent, so the family's
-policy file admits their successes for this family's cases. One success is still owed: the global
-prune's success opens a maintenance launch, which mints a maintenance database role, and only the
-pilot policy names the cases allowed to mint one, so that success follows once a family policy
-file can name them. Until then its route records the failure alone, and no row may close it.
-The GET rows and the daemon status route sit in the family file's own routes blocks, and the
-effective send policy must hold them.
+policy file admits their successes for this family's cases. The global prune's success opens a
+maintenance launch, which mints a maintenance database role, so the family file's role issuers
+block names that case, and only that case, under the maintenance role class. The GET rows and
+the daemon status route sit in the family file's own routes blocks, and the effective send policy
+must hold them.
 The BM25 startup cases read the startup verification from the daemon status route: intact
 indexes verify healthy; a verifier the pre-start state makes fail leaves the code-index BM25
 service degraded (the front door refuses a schema whose BM25 index is missing); and indexes the
@@ -48,10 +47,10 @@ MUTATING_ROUTES = frozenset(
         "/api/code-index/prune",
     }
 )
-# Routes whose success is owed by a later commit: the global prune's success mints a maintenance
-# database role, and a family policy file cannot yet name the cases allowed to mint one. Each
-# records its failure alone until then; the later commit removes the route from this set.
-OWED_SUCCESS_ROUTES = frozenset({"/api/code-index/prune"})
+# The global prune's success mints a maintenance database role: the family file lists its case,
+# alone, as the issuer of that role class.
+PRUNE_ROUTE = "/api/code-index/prune"
+MAINTENANCE_ROLE_CLASS = "gobby_mnt_"
 STATUS_METHOD = "GET"
 STATUS_ROUTE = "/api/admin/status"
 # One path segment per route parameter, so a probe matches a family route row segment for segment.
@@ -237,10 +236,8 @@ def test_every_code_index_route_has_its_success_and_failure_cases() -> None:
     for method, route in _rows():
         key = f"HTTP {method} {route}"
         outcomes = {pilot_family.succeeded(c) for c in cases if c.get("ledger_key") == key}
-        # An owed success is not covered yet, so its route holds exactly its failure.
-        expected = {False} if route in OWED_SUCCESS_ROUTES else {True, False}
-        if outcomes != expected:
-            missing.append(f"{key}: outcomes {sorted(outcomes)}, expected {sorted(expected)}")
+        if outcomes != {True, False}:
+            missing.append(f"{key}: outcomes {sorted(outcomes)}")
     assert not missing, f"code-index routes without their success and failure cases: {missing}"
 
 
@@ -253,8 +250,13 @@ def test_code_index_mutation_successes_run_on_their_own_index() -> None:
         and any(case.get("ledger_key") == f"HTTP POST {route}" for route in sorted(MUTATING_ROUTES))
     ]
     routes = {str(case["ledger_key"]).split(" ", 2)[2] for case in mutations}
-    assert routes == MUTATING_ROUTES - OWED_SUCCESS_ROUTES, (
-        f"mutating routes with a success case: {sorted(routes)}"
+    assert routes == MUTATING_ROUTES, f"mutating routes with a success case: {sorted(routes)}"
+    prunes = sorted(
+        str(case["name"]) for case in mutations if case["ledger_key"] == f"HTTP POST {PRUNE_ROUTE}"
+    )
+    issuers = _family_document().get("role_issuers") or {}
+    assert issuers == {MAINTENANCE_ROLE_CLASS: prunes}, (
+        f"{FAMILY_POLICY.name} role issuers {issuers}, the prune successes are {prunes}"
     )
     shared = [
         str(case["name"])

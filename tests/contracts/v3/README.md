@@ -105,8 +105,7 @@ checkpoint, under `tests/contracts/voice/`.
 ## Code index
 
 The `code_index` family records the ten `/api/code-index/` routes, each with a success and a
-failure except the global prune, whose success is still owed (below), and the BM25 startup
-verification on `GET /api/admin/status`. Its startup turns the code
+failure, and the BM25 startup verification on `GET /api/admin/status`. Its startup turns the code
 index and the graph on (`engines`), so the daemon's FalkorDB and Qdrant are the docker test
 stack's, under run-unique names where the product takes a name. The code graph's FalkorDB name is
 fixed by gcode, so the family's project id is fixed too, and each daemon clears that project's
@@ -123,11 +122,11 @@ code graph before it indexes.
   of its own. The grant-gated POSTs present the daemon's own runtime grant (`grant`).
   `family_policy/code_index.json` lists the reads and the status route in its own routes blocks
   and admits the four POSTs' successes for this family only.
-- The global prune's success is not recorded yet. A real prune of the indexed project opens a
-  maintenance launch, which mints a maintenance database role, and only the pilot policy names
-  the cases allowed to mint one. The success follows in a later commit, once a family policy
-  file can name those cases; until then the coverage test holds the prune route to its failure
-  alone, and no cannot-record row closes the success.
+- The global prune's success (`code_index_prune_ok`, operator credential, `force: true`) runs on
+  a daemon of its own. Pruning the indexed project opens a maintenance launch, which mints a
+  maintenance database role (`gobby_mnt_`), so `family_policy/code_index.json` lists that case,
+  and only that case, under `role_issuers.gobby_mnt_`. The prune is scoped to the run's indexed
+  project, so it touches no other collection or graph on the docker test stack.
 - The file route is recorded on a one-segment file path (`main.py`). A multi-segment path depends
   on the pilot's route segment grammar, whose placeholder matches one segment.
 - `code_index_bm25_startup_degraded` runs in the `bm25_degraded` group, whose startup `sql`
