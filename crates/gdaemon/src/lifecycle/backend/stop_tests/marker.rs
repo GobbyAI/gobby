@@ -552,6 +552,65 @@ async fn slot_closes_on_a_failed_sigterm_however_late_the_blocking_pool_runs() {
     );
 }
 
+/// A stale holder of the publish lock, such as an earlier stop's writer inside its renames,
+/// must not delay this stop's close: once the failed stop ends, its own late writer finds the
+/// slot closed, however late the lock frees and the blocking pool runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contended_slot_closes_on_a_failed_sigterm_before_the_lock_frees() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path().to_path_buf();
+    let publish = TestPublish::new(Write::GateFirst);
+    let mut supervisor = stop_supervisor(&home, &free_script())
+        .with_marker_publish(publish.clone())
+        .with_failing_sigterm(libc::EPERM)
+        .with_slot_close_delay(Duration::from_secs(5));
+    let control = supervisor.stop_control();
+    let slot = Arc::clone(control.marker_slot());
+    let ops = supervisor.worker_ops();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (free_tx, free_rx) = std::sync::mpsc::channel::<()>();
+    let life = Lifetime::new();
+    let (exit, (held, ended, after)) = life
+        .run(&mut supervisor, async {
+            assert!(attached(&ops, &home).await, "generation 1 attached");
+            commit(&control, http_stop());
+            // The writer is gated before staging, so the slot is open for this stop. The stale
+            // holder takes the lock now, before the close, and keeps it past the stop's end.
+            let gated = wait_until(DRAIN_BOUND, || publish.entered()).await;
+            let holder = Arc::clone(&slot);
+            std::thread::spawn(move || {
+                let _guard = holder.hold();
+                let _ = held_tx.send(());
+                let _ = free_rx.recv();
+            });
+            let held = gated && held_rx.recv_timeout(DRAIN_BOUND).is_ok();
+            let ended = wait_until(DRAIN_BOUND, || life.exited()).await;
+            (held, ended, marker_files(&home))
+        })
+        .await;
+    // The lock frees, then the writer runs while the delayed close is still asleep.
+    let _ = free_tx.send(());
+    let late = release_late_writer(&home, &publish, &after).await;
+    assert!(held, "the stale holder took the lock after the slot opened");
+    assert!(ended, "the failed SIGTERM ended the lifetime");
+    assert!(
+        exit.is_err(),
+        "the SIGTERM failure is the lifetime's error: {exit:?}"
+    );
+    assert!(late.entered, "the write was held before staging");
+    assert_eq!(
+        late.outcomes,
+        [Ok(Published::SlotClosed)],
+        "the writer released after the failed stop found the slot closed"
+    );
+    assert!(late.unchanged, "nothing was published after the stop ended");
+    assert!(
+        late.temps.is_empty(),
+        "no staged temp remains: {:?}",
+        late.temps
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writer_stalled_in_rename_never_respawns() {
     let tempdir = tempfile::tempdir().expect("a temporary home");
