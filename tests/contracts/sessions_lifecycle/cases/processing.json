@@ -1,0 +1,775 @@
+{
+  "cases": [
+    {
+      "id": "processing_pending_page_order",
+      "kind": "processing",
+      "operation": "pending",
+      "sessions": [
+        {
+          "name": "synthetic-pending-first",
+          "status": "expired",
+          "created_minutes_ago": 50
+        },
+        {
+          "name": "synthetic-pending-second",
+          "status": "expired",
+          "created_minutes_ago": 40
+        },
+        {
+          "name": "synthetic-pending-third",
+          "status": "expired",
+          "created_minutes_ago": 30
+        },
+        {
+          "name": "synthetic-pending-processed",
+          "status": "expired",
+          "created_minutes_ago": 45,
+          "transcript_processed": true
+        },
+        {
+          "name": "synthetic-pending-quarantined",
+          "status": "expired",
+          "created_minutes_ago": 35,
+          "transcript_processing_failure_count": 3
+        },
+        {
+          "name": "synthetic-pending-retrying",
+          "status": "expired",
+          "created_minutes_ago": 20,
+          "transcript_processing_failure_count": 2
+        },
+        {
+          "name": "synthetic-pending-remote",
+          "status": "expired",
+          "machine": "remote",
+          "created_minutes_ago": 48
+        },
+        {
+          "name": "synthetic-pending-live",
+          "status": "active",
+          "created_minutes_ago": 47
+        }
+      ],
+      "queries": [
+        {
+          "limit": 2
+        },
+        {
+          "limit": 2,
+          "after": "previous"
+        },
+        {
+          "limit": 2,
+          "after": "previous"
+        },
+        {
+          "limit": 0
+        }
+      ],
+      "expect": {
+        "pages": [
+          [
+            "synthetic-pending-first",
+            "synthetic-pending-second"
+          ],
+          [
+            "synthetic-pending-third",
+            "synthetic-pending-retrying"
+          ],
+          [],
+          []
+        ]
+      }
+    },
+    {
+      "id": "processing_cycle_outcomes",
+      "kind": "processing",
+      "operation": "cycle",
+      "config": {
+        "transcript_processing_batch_size": 10
+      },
+      "sessions": [
+        {
+          "name": "synthetic-proc-success",
+          "current": {
+            "status": "expired",
+            "agent_depth": 0,
+            "source": "claude",
+            "turn_count": 5
+          },
+          "artifacts": {
+            "success": true,
+            "source_context_hash": "synthetic-hash"
+          }
+        },
+        {
+          "name": "synthetic-proc-unmarked",
+          "current": {
+            "status": "expired",
+            "agent_depth": 0,
+            "source": "claude",
+            "turn_count": 5
+          },
+          "artifacts": {
+            "success": true,
+            "source_context_hash": "synthetic-hash"
+          },
+          "marked": false
+        },
+        {
+          "name": "synthetic-proc-missing",
+          "transcript": false,
+          "current": {
+            "status": "expired",
+            "agent_depth": 0,
+            "source": "claude",
+            "turn_count": 1
+          },
+          "artifacts": {
+            "success": false,
+            "error": "Transcript file not found"
+          }
+        },
+        {
+          "name": "synthetic-proc-deferred",
+          "current": {
+            "status": "expired",
+            "agent_depth": 0,
+            "source": "pipeline",
+            "turn_count": 5
+          },
+          "artifacts": {
+            "success": false,
+            "generation_error": "synthetic provider timeout"
+          }
+        },
+        {
+          "name": "synthetic-proc-child",
+          "current": {
+            "status": "expired",
+            "agent_depth": 1,
+            "source": "claude",
+            "turn_count": 5
+          },
+          "artifacts": {
+            "success": false,
+            "error": "Unable to generate a valid session summary"
+          }
+        },
+        {
+          "name": "synthetic-proc-revived",
+          "stats": "raise",
+          "current": {
+            "status": "active",
+            "agent_depth": 0,
+            "source": "claude",
+            "turn_count": 5
+          }
+        },
+        {
+          "name": "synthetic-proc-vanished",
+          "current": null
+        },
+        {
+          "name": "synthetic-proc-raising",
+          "current": {
+            "status": "expired",
+            "agent_depth": 0,
+            "source": "claude",
+            "turn_count": 5
+          },
+          "artifacts": "raise"
+        }
+      ],
+      "pages": [
+        [
+          "synthetic-proc-success",
+          "synthetic-proc-unmarked",
+          "synthetic-proc-missing",
+          "synthetic-proc-deferred",
+          "synthetic-proc-child",
+          "synthetic-proc-revived",
+          "synthetic-proc-vanished",
+          "synthetic-proc-raising"
+        ]
+      ],
+      "expect": {
+        "processed": 1,
+        "calls": [
+          {
+            "collaborator": "session_manager",
+            "method": "get_pending_transcript_sessions",
+            "args": [],
+            "kwargs": {
+              "limit": 10,
+              "after": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_session_transcript",
+            "args": [
+              "@synthetic-proc-success@",
+              "<home>/transcripts/synthetic-proc-success.jsonl"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get",
+            "args": [
+              "@synthetic-proc-success@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_generate_artifacts_if_needed",
+            "args": [
+              "@synthetic-proc-success@",
+              "<session_summary config>"
+            ],
+            "kwargs": {
+              "allow_llm": true,
+              "archive_dir": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "mark_transcript_processed",
+            "args": [
+              "@synthetic-proc-success@"
+            ],
+            "kwargs": {
+              "expected_session": "session:@synthetic-proc-success@",
+              "source_hash": "synthetic-hash"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "transcript_processing",
+            "method": "backup_transcript",
+            "args": [
+              "synthetic-proc-success",
+              "<home>/transcripts/synthetic-proc-success.jsonl",
+              null
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_session_transcript",
+            "args": [
+              "@synthetic-proc-unmarked@",
+              "<home>/transcripts/synthetic-proc-unmarked.jsonl"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get",
+            "args": [
+              "@synthetic-proc-unmarked@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_generate_artifacts_if_needed",
+            "args": [
+              "@synthetic-proc-unmarked@",
+              "<session_summary config>"
+            ],
+            "kwargs": {
+              "allow_llm": true,
+              "archive_dir": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "mark_transcript_processed",
+            "args": [
+              "@synthetic-proc-unmarked@"
+            ],
+            "kwargs": {
+              "expected_session": "session:@synthetic-proc-unmarked@",
+              "source_hash": "synthetic-hash"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "transcript_processing",
+            "method": "backup_transcript",
+            "args": [
+              "synthetic-proc-unmarked",
+              "<home>/transcripts/synthetic-proc-unmarked.jsonl",
+              null
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_session_transcript",
+            "args": [
+              "@synthetic-proc-missing@",
+              "<home>/transcripts/synthetic-proc-missing.jsonl"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get",
+            "args": [
+              "@synthetic-proc-missing@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_generate_artifacts_if_needed",
+            "args": [
+              "@synthetic-proc-missing@",
+              "<session_summary config>"
+            ],
+            "kwargs": {
+              "allow_llm": false,
+              "archive_dir": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "record_transcript_processing_failure",
+            "args": [
+              "@synthetic-proc-missing@"
+            ],
+            "kwargs": {
+              "error_code": "missing_source",
+              "error": "Transcript file not found",
+              "expected_session": "session:@synthetic-proc-missing@"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_session_transcript",
+            "args": [
+              "@synthetic-proc-deferred@",
+              "<home>/transcripts/synthetic-proc-deferred.jsonl"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get",
+            "args": [
+              "@synthetic-proc-deferred@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_generate_artifacts_if_needed",
+            "args": [
+              "@synthetic-proc-deferred@",
+              "<session_summary config>"
+            ],
+            "kwargs": {
+              "allow_llm": false,
+              "archive_dir": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "transcript_processing",
+            "method": "backup_transcript",
+            "args": [
+              "synthetic-proc-deferred",
+              "<home>/transcripts/synthetic-proc-deferred.jsonl",
+              null
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_session_transcript",
+            "args": [
+              "@synthetic-proc-child@",
+              "<home>/transcripts/synthetic-proc-child.jsonl"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get",
+            "args": [
+              "@synthetic-proc-child@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_generate_artifacts_if_needed",
+            "args": [
+              "@synthetic-proc-child@",
+              "<session_summary config>"
+            ],
+            "kwargs": {
+              "allow_llm": false,
+              "archive_dir": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "record_transcript_processing_failure",
+            "args": [
+              "@synthetic-proc-child@"
+            ],
+            "kwargs": {
+              "error_code": "invalid_summary",
+              "error": "Unable to generate a valid session summary",
+              "expected_session": "session:@synthetic-proc-child@"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "transcript_processing",
+            "method": "backup_transcript",
+            "args": [
+              "synthetic-proc-child",
+              "<home>/transcripts/synthetic-proc-child.jsonl",
+              null
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_session_transcript",
+            "args": [
+              "@synthetic-proc-revived@",
+              "<home>/transcripts/synthetic-proc-revived.jsonl"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get",
+            "args": [
+              "@synthetic-proc-revived@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_session_transcript",
+            "args": [
+              "@synthetic-proc-vanished@",
+              "<home>/transcripts/synthetic-proc-vanished.jsonl"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get",
+            "args": [
+              "@synthetic-proc-vanished@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_session_transcript",
+            "args": [
+              "@synthetic-proc-raising@",
+              "<home>/transcripts/synthetic-proc-raising.jsonl"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get",
+            "args": [
+              "@synthetic-proc-raising@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_generate_artifacts_if_needed",
+            "args": [
+              "@synthetic-proc-raising@",
+              "<session_summary config>"
+            ],
+            "kwargs": {
+              "allow_llm": true,
+              "archive_dir": null
+            },
+            "outcome": "failed"
+          }
+        ],
+        "cursor": [
+          "2026-11-23T12:08:00+00:00",
+          "@synthetic-proc-raising@"
+        ]
+      }
+    },
+    {
+      "id": "processing_cycle_cursor_wrap",
+      "kind": "processing",
+      "operation": "cycle",
+      "config": {
+        "transcript_processing_batch_size": 2
+      },
+      "cursor": "synthetic-wrap-second",
+      "sessions": [
+        {
+          "name": "synthetic-wrap-first",
+          "current": {
+            "status": "expired",
+            "agent_depth": 0,
+            "source": "claude",
+            "turn_count": 5
+          },
+          "artifacts": {
+            "success": true,
+            "source_context_hash": "synthetic-hash"
+          }
+        },
+        {
+          "name": "synthetic-wrap-second",
+          "current": {
+            "status": "expired",
+            "agent_depth": 0,
+            "source": "claude",
+            "turn_count": 5
+          },
+          "artifacts": {
+            "success": true,
+            "source_context_hash": "synthetic-hash"
+          }
+        }
+      ],
+      "pages": [
+        [],
+        [
+          "synthetic-wrap-first",
+          "synthetic-wrap-second"
+        ]
+      ],
+      "expect": {
+        "processed": 2,
+        "calls": [
+          {
+            "collaborator": "session_manager",
+            "method": "get_pending_transcript_sessions",
+            "args": [],
+            "kwargs": {
+              "limit": 2,
+              "after": [
+                "2026-11-23T12:02:00+00:00",
+                "@synthetic-wrap-second@"
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get_pending_transcript_sessions",
+            "args": [],
+            "kwargs": {
+              "limit": 2,
+              "after": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_session_transcript",
+            "args": [
+              "@synthetic-wrap-first@",
+              "<home>/transcripts/synthetic-wrap-first.jsonl"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get",
+            "args": [
+              "@synthetic-wrap-first@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_generate_artifacts_if_needed",
+            "args": [
+              "@synthetic-wrap-first@",
+              "<session_summary config>"
+            ],
+            "kwargs": {
+              "allow_llm": true,
+              "archive_dir": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "mark_transcript_processed",
+            "args": [
+              "@synthetic-wrap-first@"
+            ],
+            "kwargs": {
+              "expected_session": "session:@synthetic-wrap-first@",
+              "source_hash": "synthetic-hash"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "transcript_processing",
+            "method": "backup_transcript",
+            "args": [
+              "synthetic-wrap-first",
+              "<home>/transcripts/synthetic-wrap-first.jsonl",
+              null
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_session_transcript",
+            "args": [
+              "@synthetic-wrap-second@",
+              "<home>/transcripts/synthetic-wrap-second.jsonl"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "get",
+            "args": [
+              "@synthetic-wrap-second@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_generate_artifacts_if_needed",
+            "args": [
+              "@synthetic-wrap-second@",
+              "<session_summary config>"
+            ],
+            "kwargs": {
+              "allow_llm": true,
+              "archive_dir": null
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "mark_transcript_processed",
+            "args": [
+              "@synthetic-wrap-second@"
+            ],
+            "kwargs": {
+              "expected_session": "session:@synthetic-wrap-second@",
+              "source_hash": "synthetic-hash"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "transcript_processing",
+            "method": "backup_transcript",
+            "args": [
+              "synthetic-wrap-second",
+              "<home>/transcripts/synthetic-wrap-second.jsonl",
+              null
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "cursor": [
+          "2026-11-23T12:02:00+00:00",
+          "@synthetic-wrap-second@"
+        ]
+      }
+    },
+    {
+      "id": "processing_loop_interval",
+      "kind": "processing",
+      "operation": "loop",
+      "config": {
+        "transcript_processing_interval_minutes": 7
+      },
+      "iterations": 3,
+      "failing_iterations": [
+        2
+      ],
+      "expect": {
+        "calls": [
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_pending_transcripts",
+            "args": [
+              "<active config>"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_pending_transcripts",
+            "args": [
+              "<active config>"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_process_pending_transcripts",
+            "args": [
+              "<active config>"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "sleeps": [
+          420.0,
+          420.0,
+          420.0
+        ]
+      }
+    }
+  ]
+}

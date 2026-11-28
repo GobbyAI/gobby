@@ -1,0 +1,41 @@
+{
+  "cases": [
+    {
+      "id": "remote_owner_cli_summarize",
+      "kind": "remote_owner",
+      "operation": "cli_summarize",
+      "tags": [
+        "debt:sessions.cli-summarize.remote-owner-served"
+      ],
+      "sessions": [
+        {
+          "name": "synthetic-remote-seat",
+          "machine": "remote",
+          "status": "expired",
+          "transcript_path": "transcripts/synthetic-remote-seat.jsonl"
+        }
+      ],
+      "invocations": [
+        [
+          "summarize",
+          "--session-id",
+          "@session:synthetic-remote-seat@"
+        ]
+      ],
+      "expect": {
+        "invocations": [
+          {
+            "arguments": [
+              "summarize",
+              "--session-id",
+              "@session:synthetic-remote-seat@"
+            ],
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": "Session @synthetic-remote-seat@ belongs to remote machine @synthetic-remote-machine@; local machine is @synthetic-local-machine@\n"
+          }
+        ]
+      }
+    }
+  ]
+}

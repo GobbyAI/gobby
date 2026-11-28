@@ -1,0 +1,1546 @@
+{
+  "cases": [
+    {
+      "id": "cursor_tail_records_window",
+      "kind": "cursor",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "operation": "tail",
+      "scenarios": [
+        {
+          "name": "tail windows",
+          "transcript": "work/tail.jsonl",
+          "steps": [
+            {
+              "call": "tail_records"
+            },
+            {
+              "call": "tail_records",
+              "max_bytes": 60
+            },
+            {
+              "call": "tail_records",
+              "required_key": "promptSource"
+            },
+            {
+              "call": "tail_records",
+              "max_bytes": 5
+            },
+            {
+              "remove": true
+            },
+            {
+              "call": "tail_records"
+            }
+          ],
+          "cursor": "tail",
+          "files": [
+            {
+              "path": "work/tail.jsonl",
+              "text": "{\"type\":\"user\",\"n\":1}\n{not json\n{\"type\":\"user\",\"promptSource\":\"typed\",\"n\":2}\n{\"type\":\"user\",\"\\u0070romptSource\":\"queued\",\"n\":3}\n[1,2]\n{\"type\":\"assistant\",\"n\":4}\n"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "scenarios": [
+          {
+            "name": "tail windows",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "call": "tail_records"
+                },
+                "answer": [
+                  {
+                    "type": "user",
+                    "n": 1
+                  },
+                  {
+                    "type": "user",
+                    "promptSource": "typed",
+                    "n": 2
+                  },
+                  {
+                    "type": "user",
+                    "promptSource": "queued",
+                    "n": 3
+                  },
+                  {
+                    "type": "assistant",
+                    "n": 4
+                  }
+                ],
+                "offset": 161
+              },
+              {
+                "step": {
+                  "call": "tail_records",
+                  "max_bytes": 60
+                },
+                "answer": [
+                  {
+                    "type": "assistant",
+                    "n": 4
+                  }
+                ],
+                "offset": 161
+              },
+              {
+                "step": {
+                  "call": "tail_records",
+                  "required_key": "promptSource"
+                },
+                "answer": [
+                  {
+                    "type": "user",
+                    "promptSource": "typed",
+                    "n": 2
+                  },
+                  {
+                    "type": "user",
+                    "promptSource": "queued",
+                    "n": 3
+                  }
+                ],
+                "offset": 161
+              },
+              {
+                "step": {
+                  "call": "tail_records",
+                  "max_bytes": 5
+                },
+                "answer": [],
+                "offset": 161
+              },
+              {
+                "step": {
+                  "remove": true
+                }
+              },
+              {
+                "step": {
+                  "call": "tail_records"
+                },
+                "answer": {
+                  "error": "TranscriptObservationError",
+                  "message": "transcript became unavailable: <home>/work/tail.jsonl: [Errno 2] No such file or directory: '<home>/work/tail.jsonl'"
+                },
+                "offset": 161
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "cursor_fresh_records_after_append",
+      "kind": "cursor",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "operation": "fresh_records",
+      "scenarios": [
+        {
+          "name": "partial history then appends",
+          "transcript": "work/fresh.jsonl",
+          "steps": [
+            {
+              "call": "fresh_records"
+            },
+            {
+              "append": "tail\"}\n{\"b\":2}\n"
+            },
+            {
+              "call": "fresh_records"
+            },
+            {
+              "append": "{\"c\":"
+            },
+            {
+              "call": "fresh_records"
+            },
+            {
+              "append": "3}\n"
+            },
+            {
+              "call": "fresh_records"
+            },
+            {
+              "append": "not json\n[1]\n{\"d\":4}\r\n"
+            },
+            {
+              "call": "fresh_records"
+            },
+            {
+              "truncate": 5
+            },
+            {
+              "call": "fresh_records"
+            }
+          ],
+          "cursor": "tail",
+          "files": [
+            {
+              "path": "work/fresh.jsonl",
+              "text": "{\"a\":1}\n{\"partial\":\""
+            }
+          ]
+        },
+        {
+          "name": "replaced transcript",
+          "transcript": "work/replaced.jsonl",
+          "steps": [
+            {
+              "replace": "{\"a\":1}\n{\"b\":2}\n"
+            },
+            {
+              "call": "fresh_records"
+            }
+          ],
+          "cursor": "tail",
+          "files": [
+            {
+              "path": "work/replaced.jsonl",
+              "text": "{\"a\":1}\n"
+            }
+          ]
+        },
+        {
+          "name": "no transcript path",
+          "transcript": null,
+          "steps": [],
+          "cursor": "tail"
+        },
+        {
+          "name": "missing transcript",
+          "transcript": "work/missing.jsonl",
+          "steps": [],
+          "cursor": "tail"
+        },
+        {
+          "name": "directory transcript",
+          "transcript": "work/dir",
+          "steps": [],
+          "cursor": "tail",
+          "files": [
+            {
+              "path": "work/dir/inner.jsonl",
+              "text": "{}\n"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "scenarios": [
+          {
+            "name": "partial history then appends",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "call": "fresh_records"
+                },
+                "answer": [],
+                "offset": 20
+              },
+              {
+                "step": {
+                  "append": "tail\"}\n{\"b\":2}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "fresh_records"
+                },
+                "answer": [
+                  {
+                    "b": 2
+                  }
+                ],
+                "offset": 35
+              },
+              {
+                "step": {
+                  "append": "{\"c\":"
+                }
+              },
+              {
+                "step": {
+                  "call": "fresh_records"
+                },
+                "answer": [],
+                "offset": 40
+              },
+              {
+                "step": {
+                  "append": "3}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "fresh_records"
+                },
+                "answer": [
+                  {
+                    "c": 3
+                  }
+                ],
+                "offset": 43
+              },
+              {
+                "step": {
+                  "append": "not json\n[1]\n{\"d\":4}\r\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "fresh_records"
+                },
+                "answer": [
+                  {
+                    "d": 4
+                  }
+                ],
+                "offset": 65
+              },
+              {
+                "step": {
+                  "truncate": 5
+                }
+              },
+              {
+                "step": {
+                  "call": "fresh_records"
+                },
+                "answer": {
+                  "error": "TranscriptObservationError",
+                  "message": "transcript was truncated: <home>/work/fresh.jsonl"
+                },
+                "offset": 65
+              }
+            ]
+          },
+          {
+            "name": "replaced transcript",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "replace": "{\"a\":1}\n{\"b\":2}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "fresh_records"
+                },
+                "answer": {
+                  "error": "TranscriptObservationError",
+                  "message": "transcript was replaced: <home>/work/replaced.jsonl"
+                },
+                "offset": 8
+              }
+            ]
+          },
+          {
+            "name": "no transcript path",
+            "opened": {
+              "error": "TranscriptObservationError",
+              "message": "session has no transcript path"
+            },
+            "steps": []
+          },
+          {
+            "name": "missing transcript",
+            "opened": {
+              "error": "TranscriptObservationError",
+              "message": "transcript is unavailable: <home>/work/missing.jsonl: [Errno 2] No such file or directory: '<home>/work/missing.jsonl'"
+            },
+            "steps": []
+          },
+          {
+            "name": "directory transcript",
+            "opened": {
+              "error": "TranscriptObservationError",
+              "message": "transcript is unavailable: <home>/work/dir: [Errno 21] Is a directory: '<home>/work/dir'"
+            },
+            "steps": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "cursor_claude_queued_prompt",
+      "kind": "cursor",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "operation": "queued_prompt",
+      "scenarios": [
+        {
+          "name": "consumed queued prompt",
+          "transcript": "work/queued-0.jsonl",
+          "steps": [
+            {
+              "call": "latest_queued_prompt"
+            }
+          ],
+          "cursor": "claude",
+          "files": [
+            {
+              "path": "work/queued-0.jsonl",
+              "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n{\"type\":\"user\",\"promptSource\":\"queued\",\"message\":{\"role\":\"user\"},\"promptId\":\"prompt-1\",\"timestamp\":\"2026-08-27T12:01:00Z\"}\n"
+            }
+          ]
+        },
+        {
+          "name": "typed prompt after the queued one",
+          "transcript": "work/queued-1.jsonl",
+          "steps": [
+            {
+              "call": "latest_queued_prompt"
+            }
+          ],
+          "cursor": "claude",
+          "files": [
+            {
+              "path": "work/queued-1.jsonl",
+              "text": "{\"type\":\"user\",\"promptSource\":\"queued\",\"message\":{\"role\":\"user\"},\"promptId\":\"prompt-1\",\"timestamp\":\"2026-08-27T12:01:00Z\"}\n{\"type\":\"user\",\"promptSource\":\"typed\",\"message\":{\"role\":\"user\"},\"timestamp\":\"2026-08-27T12:02:00Z\"}\n"
+            }
+          ]
+        },
+        {
+          "name": "queued prompt without an id",
+          "transcript": "work/queued-2.jsonl",
+          "steps": [
+            {
+              "call": "latest_queued_prompt"
+            }
+          ],
+          "cursor": "claude",
+          "files": [
+            {
+              "path": "work/queued-2.jsonl",
+              "text": "{\"type\":\"user\",\"promptSource\":\"queued\",\"message\":{\"role\":\"user\"},\"timestamp\":\"2026-08-27T12:01:00Z\"}\n"
+            }
+          ]
+        },
+        {
+          "name": "queued prompt with a bad timestamp",
+          "transcript": "work/queued-3.jsonl",
+          "steps": [
+            {
+              "call": "latest_queued_prompt"
+            }
+          ],
+          "cursor": "claude",
+          "files": [
+            {
+              "path": "work/queued-3.jsonl",
+              "text": "{\"type\":\"user\",\"promptSource\":\"queued\",\"message\":{\"role\":\"user\"},\"promptId\":\"prompt-2\",\"timestamp\":\"not a time\"}\n"
+            }
+          ]
+        },
+        {
+          "name": "queue operation rows only",
+          "transcript": "work/queued-4.jsonl",
+          "steps": [
+            {
+              "call": "latest_queued_prompt"
+            }
+          ],
+          "cursor": "claude",
+          "files": [
+            {
+              "path": "work/queued-4.jsonl",
+              "text": "{\"type\":\"queue-operation\",\"promptSource\":\"queued\"}\n"
+            }
+          ]
+        },
+        {
+          "name": "no prompt rows",
+          "transcript": "work/queued-5.jsonl",
+          "steps": [
+            {
+              "call": "latest_queued_prompt"
+            }
+          ],
+          "cursor": "claude",
+          "files": [
+            {
+              "path": "work/queued-5.jsonl",
+              "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+            }
+          ]
+        },
+        {
+          "name": "local command is the latest input",
+          "transcript": "work/queued-6.jsonl",
+          "steps": [
+            {
+              "call": "latest_local_command_at"
+            }
+          ],
+          "cursor": "claude",
+          "files": [
+            {
+              "path": "work/queued-6.jsonl",
+              "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"uc\",\"timestamp\":\"2026-08-27T12:00:12Z\",\"message\":{\"role\":\"user\",\"content\":\"<command-name>/model</command-name>\"}}\n"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "scenarios": [
+          {
+            "name": "consumed queued prompt",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "call": "latest_queued_prompt"
+                },
+                "answer": [
+                  "prompt-1",
+                  "2026-08-27T12:01:00+00:00"
+                ],
+                "offset": 427
+              }
+            ]
+          },
+          {
+            "name": "typed prompt after the queued one",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "call": "latest_queued_prompt"
+                },
+                "answer": null,
+                "offset": 223
+              }
+            ]
+          },
+          {
+            "name": "queued prompt without an id",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "call": "latest_queued_prompt"
+                },
+                "answer": null,
+                "offset": 101
+              }
+            ]
+          },
+          {
+            "name": "queued prompt with a bad timestamp",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "call": "latest_queued_prompt"
+                },
+                "answer": null,
+                "offset": 113
+              }
+            ]
+          },
+          {
+            "name": "queue operation rows only",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "call": "latest_queued_prompt"
+                },
+                "answer": null,
+                "offset": 51
+              }
+            ]
+          },
+          {
+            "name": "no prompt rows",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "call": "latest_queued_prompt"
+                },
+                "answer": null,
+                "offset": 304
+              }
+            ]
+          },
+          {
+            "name": "local command is the latest input",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "call": "latest_local_command_at"
+                },
+                "answer": "2026-08-27T12:00:12+00:00",
+                "offset": 441
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "cursor_interrupt_observer_per_provider",
+      "kind": "cursor",
+      "provenance": "synthetic",
+      "operation": "interrupt_observer",
+      "scenarios": [
+        {
+          "name": "claude",
+          "transcript": "work/claude.jsonl",
+          "steps": [
+            {
+              "call": "observe"
+            },
+            {
+              "append": "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "append": "{\"type\":\"assistant\",\"uuid\":\"a20\",\"timestamp\":\"2026-08-27T12:00:20Z\",\"message\":{\"id\":\"msg-20\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"more\"}]}}\n"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "append": "{\"type\":\"user\",\"uuid\":\"ur\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"rejected\"}]},\"toolDenialKind\":\"user-rejected\"}\n"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "replace": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+            },
+            {
+              "call": "observe"
+            }
+          ],
+          "observer": "interrupt",
+          "source": "claude",
+          "files": [
+            {
+              "path": "work/claude.jsonl",
+              "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+            }
+          ]
+        },
+        {
+          "name": "codex",
+          "transcript": "work/codex.jsonl",
+          "steps": [
+            {
+              "append": "{\"timestamp\":\"2026-08-27T12:00:03.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "append": "{\"timestamp\":\"2026-08-27T12:00:04.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n"
+            },
+            {
+              "call": "observe"
+            }
+          ],
+          "observer": "interrupt",
+          "source": "codex",
+          "files": [
+            {
+              "path": "work/codex.jsonl",
+              "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+            }
+          ]
+        },
+        {
+          "name": "grok",
+          "transcript": ".grok/sessions/%2Fwork%2Frepo/grok-session/updates.jsonl",
+          "steps": [
+            {
+              "append": "{\"type\":\"turn_ended\",\"outcome\":\"completed\"}\n",
+              "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/events.jsonl"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "append": "{\"type\":\"turn_ended\",\"outcome\":\"cancelled\"}\n",
+              "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/events.jsonl"
+            },
+            {
+              "call": "observe"
+            }
+          ],
+          "observer": "interrupt",
+          "source": "grok",
+          "files": [
+            {
+              "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/updates.jsonl",
+              "text": "{}\n"
+            },
+            {
+              "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/events.jsonl",
+              "text": "{\"type\":\"turn_started\"}\n"
+            }
+          ]
+        },
+        {
+          "name": "droid",
+          "transcript": "work/droid.jsonl",
+          "steps": [
+            {
+              "call": "observe"
+            }
+          ],
+          "observer": "interrupt",
+          "source": "droid"
+        },
+        {
+          "name": "claude without a transcript",
+          "transcript": null,
+          "steps": [],
+          "observer": "interrupt",
+          "source": "claude"
+        },
+        {
+          "name": "grok without an events file",
+          "transcript": "work/grok-alone/updates.jsonl",
+          "steps": [],
+          "observer": "interrupt",
+          "source": "grok",
+          "files": [
+            {
+              "path": "work/grok-alone/updates.jsonl",
+              "text": "{}\n"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "scenarios": [
+          {
+            "name": "claude",
+            "opened": "observer",
+            "steps": [
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": false,
+                "offset": null
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": true,
+                "offset": null
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"assistant\",\"uuid\":\"a20\",\"timestamp\":\"2026-08-27T12:00:20Z\",\"message\":{\"id\":\"msg-20\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"more\"}]}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": false,
+                "offset": null
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"user\",\"uuid\":\"ur\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"rejected\"}]},\"toolDenialKind\":\"user-rejected\"}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": true,
+                "offset": null
+              },
+              {
+                "step": {
+                  "replace": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": null,
+                "offset": null
+              }
+            ]
+          },
+          {
+            "name": "codex",
+            "opened": "observer",
+            "steps": [
+              {
+                "step": {
+                  "append": "{\"timestamp\":\"2026-08-27T12:00:03.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": false,
+                "offset": null
+              },
+              {
+                "step": {
+                  "append": "{\"timestamp\":\"2026-08-27T12:00:04.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": true,
+                "offset": null
+              }
+            ]
+          },
+          {
+            "name": "grok",
+            "opened": "observer",
+            "steps": [
+              {
+                "step": {
+                  "append": "{\"type\":\"turn_ended\",\"outcome\":\"completed\"}\n",
+                  "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/events.jsonl"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": false,
+                "offset": null
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"turn_ended\",\"outcome\":\"cancelled\"}\n",
+                  "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/events.jsonl"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": true,
+                "offset": null
+              }
+            ]
+          },
+          {
+            "name": "droid",
+            "opened": null,
+            "steps": [
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": null,
+                "offset": null
+              }
+            ]
+          },
+          {
+            "name": "claude without a transcript",
+            "opened": {
+              "error": "TranscriptObservationError",
+              "message": "session has no transcript path"
+            },
+            "steps": []
+          },
+          {
+            "name": "grok without an events file",
+            "opened": {
+              "error": "TranscriptObservationError",
+              "message": "transcript is unavailable: <home>/work/grok-alone/events.jsonl: [Errno 2] No such file or directory: '<home>/work/grok-alone/events.jsonl'"
+            },
+            "steps": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "cursor_turn_settled_observer_per_provider",
+      "kind": "cursor",
+      "provenance": "synthetic",
+      "operation": "turn_settled_observer",
+      "scenarios": [
+        {
+          "name": "claude",
+          "transcript": "work/settled.jsonl",
+          "steps": [
+            {
+              "call": "observe"
+            },
+            {
+              "append": "{\"type\":\"user\",\"uuid\":\"u30\",\"timestamp\":\"2026-08-27T12:00:30Z\",\"message\":{\"role\":\"user\",\"content\":\"Next prompt.\"}}\n"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "append": "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "append": "{\"type\":\"user\",\"uuid\":\"uc\",\"timestamp\":\"2026-08-27T12:00:12Z\",\"message\":{\"role\":\"user\",\"content\":\"<command-name>/model</command-name>\"}}\n"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "append": "{\"type\":\"assistant\",\"uuid\":\"a31\",\"timestamp\":\"2026-08-27T12:00:31Z\",\"message\":{\"id\":\"msg-31\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}\n"
+            },
+            {
+              "call": "observe"
+            }
+          ],
+          "observer": "turn_settled",
+          "source": "claude",
+          "files": [
+            {
+              "path": "work/settled.jsonl",
+              "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n{\"type\":\"system\",\"subtype\":\"turn_duration\",\"durationMs\":1200}\n"
+            }
+          ]
+        },
+        {
+          "name": "claude without turn records",
+          "transcript": "work/empty-claude.jsonl",
+          "steps": [
+            {
+              "call": "observe"
+            }
+          ],
+          "observer": "turn_settled",
+          "source": "claude",
+          "files": [
+            {
+              "path": "work/empty-claude.jsonl",
+              "text": "{\"type\":\"summary\"}\n"
+            }
+          ]
+        },
+        {
+          "name": "codex",
+          "transcript": "work/codex-turns.jsonl",
+          "steps": [
+            {
+              "call": "observe"
+            },
+            {
+              "append": "{\"timestamp\":\"2026-08-27T12:00:05.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "remove": true
+            },
+            {
+              "call": "observe"
+            }
+          ],
+          "observer": "turn_settled",
+          "source": "codex",
+          "files": [
+            {
+              "path": "work/codex-turns.jsonl",
+              "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:04.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+            }
+          ]
+        },
+        {
+          "name": "grok turn probe",
+          "transcript": ".grok/sessions/%2Fwork%2Frepo/grok-session/updates.jsonl",
+          "steps": [
+            {
+              "call": "observe"
+            },
+            {
+              "call": "delivery_turn_recorded"
+            },
+            {
+              "append": "{\"type\":\"turn_ended\",\"outcome\":\"completed\"}\n",
+              "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/events.jsonl"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "call": "delivery_turn_recorded"
+            },
+            {
+              "append": "{\"type\":\"turn_started\"}\n",
+              "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/events.jsonl"
+            },
+            {
+              "call": "observe"
+            },
+            {
+              "call": "delivery_turn_recorded"
+            }
+          ],
+          "observer": "turn_settled",
+          "source": "grok",
+          "files": [
+            {
+              "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/updates.jsonl",
+              "text": "{}\n"
+            },
+            {
+              "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/events.jsonl",
+              "text": "{\"type\":\"turn_started\"}\n"
+            }
+          ]
+        },
+        {
+          "name": "agy",
+          "transcript": "work/agy.jsonl",
+          "steps": [
+            {
+              "call": "observe"
+            }
+          ],
+          "observer": "turn_settled",
+          "source": "agy"
+        }
+      ],
+      "expect": {
+        "scenarios": [
+          {
+            "name": "claude",
+            "opened": "observer",
+            "steps": [
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": true,
+                "offset": null
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"user\",\"uuid\":\"u30\",\"timestamp\":\"2026-08-27T12:00:30Z\",\"message\":{\"role\":\"user\",\"content\":\"Next prompt.\"}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": false,
+                "offset": null
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": true,
+                "offset": null
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"user\",\"uuid\":\"uc\",\"timestamp\":\"2026-08-27T12:00:12Z\",\"message\":{\"role\":\"user\",\"content\":\"<command-name>/model</command-name>\"}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": true,
+                "offset": null
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"assistant\",\"uuid\":\"a31\",\"timestamp\":\"2026-08-27T12:00:31Z\",\"message\":{\"id\":\"msg-31\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": false,
+                "offset": null
+              }
+            ]
+          },
+          {
+            "name": "claude without turn records",
+            "opened": "observer",
+            "steps": [
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": null,
+                "offset": null
+              }
+            ]
+          },
+          {
+            "name": "codex",
+            "opened": "observer",
+            "steps": [
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": false,
+                "offset": null
+              },
+              {
+                "step": {
+                  "append": "{\"timestamp\":\"2026-08-27T12:00:05.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": true,
+                "offset": null
+              },
+              {
+                "step": {
+                  "remove": true
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": null,
+                "offset": null
+              }
+            ]
+          },
+          {
+            "name": "grok turn probe",
+            "opened": "observer",
+            "steps": [
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": false,
+                "offset": 24
+              },
+              {
+                "step": {
+                  "call": "delivery_turn_recorded"
+                },
+                "answer": false,
+                "offset": 24
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"turn_ended\",\"outcome\":\"completed\"}\n",
+                  "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/events.jsonl"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": true,
+                "offset": 24
+              },
+              {
+                "step": {
+                  "call": "delivery_turn_recorded"
+                },
+                "answer": true,
+                "offset": 68
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"turn_started\"}\n",
+                  "path": ".grok/sessions/%2Fwork%2Frepo/grok-session/events.jsonl"
+                }
+              },
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": false,
+                "offset": 68
+              },
+              {
+                "step": {
+                  "call": "delivery_turn_recorded"
+                },
+                "answer": true,
+                "offset": 68
+              }
+            ]
+          },
+          {
+            "name": "agy",
+            "opened": null,
+            "steps": [
+              {
+                "step": {
+                  "call": "observe"
+                },
+                "answer": null,
+                "offset": null
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "cursor_lifecycle_interrupt_from_lines",
+      "kind": "cursor",
+      "provenance": "synthetic",
+      "operation": "lifecycle_interrupt",
+      "queries": [
+        {
+          "source": "claude",
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+          ]
+        },
+        {
+          "source": "claude",
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user for tool use]\"}]}}\n"
+          ]
+        },
+        {
+          "source": "claude",
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ur\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"rejected\"}]},\"toolDenialKind\":\"user-rejected\"}\n"
+          ]
+        },
+        {
+          "source": "claude",
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n",
+            "{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Plain prompt.\"}}\n"
+          ]
+        },
+        {
+          "source": "claude",
+          "lines": [
+            "{not json\n",
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+          ]
+        },
+        {
+          "source": "claude",
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"id\":\"m3\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n"
+          ]
+        },
+        {
+          "source": "codex",
+          "lines": [
+            "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n"
+          ]
+        },
+        {
+          "source": "codex",
+          "lines": [
+            "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n",
+            "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+          ]
+        },
+        {
+          "source": "grok",
+          "lines": [
+            "{\"type\":\"turn_ended\",\"outcome\":\"cancelled\"}\n"
+          ]
+        },
+        {
+          "source": null,
+          "lines": [
+            "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+          ]
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "query": {
+              "source": "claude",
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+              ]
+            },
+            "interrupted": true
+          },
+          {
+            "query": {
+              "source": "claude",
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user for tool use]\"}]}}\n"
+              ]
+            },
+            "interrupted": true
+          },
+          {
+            "query": {
+              "source": "claude",
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"ur\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"rejected\"}]},\"toolDenialKind\":\"user-rejected\"}\n"
+              ]
+            },
+            "interrupted": false
+          },
+          {
+            "query": {
+              "source": "claude",
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n",
+                "{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Plain prompt.\"}}\n"
+              ]
+            },
+            "interrupted": false
+          },
+          {
+            "query": {
+              "source": "claude",
+              "lines": [
+                "{not json\n",
+                "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+              ]
+            },
+            "interrupted": true
+          },
+          {
+            "query": {
+              "source": "claude",
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n",
+                "{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"id\":\"m3\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n"
+              ]
+            },
+            "interrupted": true
+          },
+          {
+            "query": {
+              "source": "codex",
+              "lines": [
+                "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n"
+              ]
+            },
+            "interrupted": true
+          },
+          {
+            "query": {
+              "source": "codex",
+              "lines": [
+                "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n",
+                "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+              ]
+            },
+            "interrupted": false
+          },
+          {
+            "query": {
+              "source": "grok",
+              "lines": [
+                "{\"type\":\"turn_ended\",\"outcome\":\"cancelled\"}\n"
+              ]
+            },
+            "interrupted": false
+          },
+          {
+            "query": {
+              "source": null,
+              "lines": [
+                "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+              ]
+            },
+            "interrupted": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "cursor_turn_interrupt_initiated",
+      "kind": "cursor",
+      "provenance": "synthetic",
+      "operation": "turn_interrupt_initiated",
+      "files": [
+        {
+          "path": "work/after-interrupt.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n{\"type\":\"user\",\"uuid\":\"u13\",\"timestamp\":\"2026-08-27T12:00:13Z\",\"message\":{\"role\":\"user\",\"content\":\"Go on.\"}}\n"
+        },
+        {
+          "path": "work/yield.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"ui\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n"
+        },
+        {
+          "path": "work/plain.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: describe widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"id\":\"msg-2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 1 done.\"}]}}\n"
+        },
+        {
+          "path": "work/rejected.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"ur\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"rejected\"}]},\"toolDenialKind\":\"user-rejected\"}\n"
+        },
+        {
+          "path": "work/codex-aborted.jsonl",
+          "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:03.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n{\"timestamp\":\"2026-08-27T12:00:04.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+        },
+        {
+          "path": "work/codex-fallback.jsonl",
+          "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:03.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n{\"timestamp\":\"2026-08-27T12:00:04.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Try again.\"}]}}\n"
+        },
+        {
+          "path": "work/codex-plain.jsonl",
+          "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:03.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+        }
+      ],
+      "queries": [
+        {
+          "source": "claude",
+          "transcript": "work/after-interrupt.jsonl"
+        },
+        {
+          "source": "claude",
+          "transcript": "work/yield.jsonl"
+        },
+        {
+          "source": "claude",
+          "transcript": "work/plain.jsonl"
+        },
+        {
+          "source": "claude",
+          "transcript": "work/rejected.jsonl"
+        },
+        {
+          "source": "codex",
+          "transcript": "work/codex-aborted.jsonl"
+        },
+        {
+          "source": "codex",
+          "transcript": "work/codex-fallback.jsonl"
+        },
+        {
+          "source": "codex",
+          "transcript": "work/codex-plain.jsonl"
+        },
+        {
+          "source": "grok",
+          "transcript": "work/plain.jsonl"
+        },
+        {
+          "source": "claude",
+          "transcript": "work/missing.jsonl"
+        },
+        {
+          "source": "claude",
+          "transcript": null
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "query": {
+              "source": "claude",
+              "transcript": "work/after-interrupt.jsonl"
+            },
+            "initiated": true
+          },
+          {
+            "query": {
+              "source": "claude",
+              "transcript": "work/yield.jsonl"
+            },
+            "initiated": true
+          },
+          {
+            "query": {
+              "source": "claude",
+              "transcript": "work/plain.jsonl"
+            },
+            "initiated": false
+          },
+          {
+            "query": {
+              "source": "claude",
+              "transcript": "work/rejected.jsonl"
+            },
+            "initiated": true
+          },
+          {
+            "query": {
+              "source": "codex",
+              "transcript": "work/codex-aborted.jsonl"
+            },
+            "initiated": true
+          },
+          {
+            "query": {
+              "source": "codex",
+              "transcript": "work/codex-fallback.jsonl"
+            },
+            "initiated": true
+          },
+          {
+            "query": {
+              "source": "codex",
+              "transcript": "work/codex-plain.jsonl"
+            },
+            "initiated": false
+          },
+          {
+            "query": {
+              "source": "grok",
+              "transcript": "work/plain.jsonl"
+            },
+            "initiated": false
+          },
+          {
+            "query": {
+              "source": "claude",
+              "transcript": "work/missing.jsonl"
+            },
+            "initiated": false
+          },
+          {
+            "query": {
+              "source": "claude",
+              "transcript": null
+            },
+            "initiated": false
+          }
+        ]
+      }
+    }
+  ]
+}
