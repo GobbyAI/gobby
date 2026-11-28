@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_rebuild_graph_unsupported_prompt_syntax",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory rebuild-graph",
+  "invocation": {
+    "argv": [
+      "memory",
+      "rebuild-graph",
+      "--wait"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

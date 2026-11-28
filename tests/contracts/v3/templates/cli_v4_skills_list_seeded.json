@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_list_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills list",
+  "invocation": {
+    "argv": [
+      "skills",
+      "list",
+      "--category",
+      "fixture"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_skills.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_embeddings_catalog_catalog",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby embeddings catalog",
+  "invocation": {
+    "argv": [
+      "embeddings",
+      "catalog"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

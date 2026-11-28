@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_dream_unsupported_prompt_syntax",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory dream",
+  "invocation": {
+    "argv": [
+      "memory",
+      "dream",
+      "--dry-run",
+      "--full",
+      "--timeout",
+      "15"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    },
+    {
+      "sql": "cli_v4_dream_prompt.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "memory_dream_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "dry_run"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "synthetic_dream"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

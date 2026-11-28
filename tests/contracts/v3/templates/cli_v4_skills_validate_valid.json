@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_validate_valid",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills validate",
+  "invocation": {
+    "argv": [
+      "skills",
+      "validate",
+      "@root:cwd@/fixture-skill/SKILL.md"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "live"
+  },
+  "seed": [
+    {
+      "file": {
+        "path": "fixture-skill/SKILL.md",
+        "text": "---\nname: fixture-skill\ndescription: Inspect a synthetic orchard.\n---\nCheck the fixture trees.\n"
+      }
+    }
+  ],
+  "mask": []
+}

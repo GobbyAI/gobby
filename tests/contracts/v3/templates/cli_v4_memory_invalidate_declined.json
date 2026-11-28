@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_invalidate_declined",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory invalidate",
+  "invocation": {
+    "argv": [
+      "memory",
+      "invalidate"
+    ],
+    "stdin": "n\n",
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

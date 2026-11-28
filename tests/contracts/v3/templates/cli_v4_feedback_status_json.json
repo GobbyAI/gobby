@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_feedback_status_json",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby feedback status",
+  "invocation": {
+    "argv": [
+      "feedback",
+      "status",
+      "--json"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

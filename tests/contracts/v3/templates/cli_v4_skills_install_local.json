@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_install_local",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills install",
+  "invocation": {
+    "argv": [
+      "skills",
+      "install",
+      "@root:cwd@/fixture-skill"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "file": {
+        "path": "fixture-skill/SKILL.md",
+        "text": "---\nname: fixture-skill\ndescription: Inspect a synthetic orchard.\n---\nCheck the fixture trees.\n"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "description",
+        "content",
+        "source_type"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

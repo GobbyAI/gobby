@@ -1400,9 +1400,10 @@
     "gateway": {"parity": "proxy", "origin": "python"},
     "callers": {"parity": "proxy", "origin": "python"},
     "cli_v2": {"parity": "proxy", "origin": "python"},
-    "cli_v3": {"parity": "proxy", "origin": "python"}
+    "cli_v3": {"parity": "proxy", "origin": "python"},
+    "cli_v4": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "cli_v2", "cli_v3"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "cli_v2", "cli_v3", "cli_v4"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -1692,6 +1693,35 @@
             {"branch": "synthetic-merge", "message": "synthetic-incoming", "files": {"README.md": "Synthetic incoming.\n"}}
           ],
           "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05", "85c0deca4ad57c91598b678c5bfbd7e34ee8762a"]
+        }
+      }
+    },
+    "cli_v4": {
+      "synthetic_only": true,
+      "config": {
+        "ai.generation.endpoints.synthetic-dream.api_base": "@loopback:synthetic_dream@/v1",
+        "ai.generation.endpoints.synthetic-dream.model": "synthetic-dream",
+        "memory.dream.candidates": ["endpoint:synthetic-dream/synthetic-dream"],
+        "memory.dream.enabled": true,
+        "memory.dream.related_evidence_enabled": false
+      },
+      "loopback_fakes": {
+        "synthetic_dream": {
+          "replies": [{
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "body": {
+              "id": "synthetic-dream-completion",
+              "object": "chat.completion",
+              "created": 1,
+              "model": "synthetic-dream",
+              "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "{\"actions\":[{\"memory_id\":\"b4440000-0000-4000-8000-000000000001\",\"action\":\"keep\",\"reason\":\"Synthetic orchard inventory is current.\",\"confidence\":1}],\"summary\":\"Synthetic orchard reviewed.\"}"},
+                "finish_reason": "stop"
+              }]
+            }
+          }]
         }
       }
     }

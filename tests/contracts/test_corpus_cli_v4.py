@@ -1,0 +1,226 @@
+"""Coverage and replay inputs for the V4 CLI goldens."""
+
+import json
+import os
+import re
+from collections import defaultdict
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.contracts import pilot_family, pilot_scan
+from tests.contracts.cli_send_policy import check_cli_send
+from tests.contracts.v3_pins import CLI_V4
+from tests.fixtures.hub_guard import harness_database_name
+
+pytestmark = pytest.mark.unit
+
+FAMILY = "cli_v4"
+PREFIX = "CLI gobby "
+SELECTOR = re.compile(
+    r"^CLI gobby (memory|skills|embeddings|feedback|observations|test-quality|test-types)( |$)"
+)
+GROUPS = {
+    "embeddings",
+    "feedback",
+    "memory",
+    "memory dream",
+    "observations",
+    "skills",
+    "skills hub",
+    "skills meta",
+    "test-quality",
+    "test-types",
+}
+DEFERRED_ROWS = {
+    f"{PREFIX}{row} success path"
+    for row in (
+        "embeddings doctor",
+        "embeddings switch",
+        "memory clear-graph",
+        "memory graph-counts",
+        "memory rebuild-graph",
+        "memory reindex-embeddings",
+        "skills search",
+        "skills update",
+    )
+}
+WRITE_TABLES = {
+    "memory create": "memories",
+    "memory dedupe": "memories",
+    "memory delete": "memories",
+    "memory dream revert": "memory_dream_runs",
+    "memory restore": "memories",
+    "memory update": "memories",
+    "skills disable": "skills",
+    "skills enable": "skills",
+    "skills hub add": "config_store",
+    "skills install": "skills",
+    "skills meta set": "skills",
+    "skills meta unset": "skills",
+    "skills remove": "skills",
+}
+FILE_WRITERS = {"memory backup", "skills new"}
+MEMORY_BASELINES = {
+    "cli_v4_memory_dream_unsupported_prompt_syntax",
+    "cli_v4_memory_dream_status_unsupported_prompt_syntax",
+    "cli_v4_memory_invalidate_tracked_rebuild",
+    "cli_v4_memory_rebuild_graph_unsupported_prompt_syntax",
+}
+
+
+def _owned_rows() -> set[str]:
+    return {key for key in pilot_family.ledger_keys() if SELECTOR.match(key)}
+
+
+@pytest.fixture(scope="module")
+def v4_cases() -> list[dict[str, Any]]:
+    """Load the recorded cases through the corpus reader."""
+    return pilot_family.family_cases(FAMILY)
+
+
+@pytest.fixture(scope="module")
+def cases_by_row(v4_cases: list[dict[str, Any]]) -> Mapping[str, list[dict[str, Any]]]:
+    """Group the V4 recordings by ledger row."""
+    grouped = defaultdict[str, list[dict[str, Any]]](list)
+    for case in v4_cases:
+        grouped[case["ledger_key"]].append(case)
+    return grouped
+
+
+def test_v4_covers_every_owned_row(cases_by_row: Mapping[str, list[dict[str, Any]]]) -> None:
+    """Each ledger row, including each deferred success, records a CLI invocation."""
+    owned = _owned_rows()
+    assert len(owned) == 61, f"V4 ledger row count changed: {len(owned)}"
+    recorded = set(cases_by_row)
+    assert recorded == owned, (
+        f"V4 recording coverage differs from the ledger: "
+        f"missing {sorted(owned - recorded)}, extra {sorted(recorded - owned)}"
+    )
+
+
+def test_v4_groups_pin_help_and_unknown_commands(
+    cases_by_row: Mapping[str, list[dict[str, Any]]],
+) -> None:
+    """Each group records both help and an unknown subcommand."""
+    missing = []
+    for group in sorted(GROUPS):
+        cases = cases_by_row.get(f"{PREFIX}{group}", [])
+        if not any(
+            case["invocation"]["argv"][-1] == "--help" and case["response"]["exit"] == 0
+            for case in cases
+        ):
+            missing.append(f"{group}: help")
+        if not any(
+            case["response"]["exit"] == 2 and "No such command" in case["response"]["stderr"]
+            for case in cases
+        ):
+            missing.append(f"{group}: unknown subcommand")
+    assert not missing, f"V4 group recordings missing: {missing}"
+
+
+def test_v4_leaves_pin_successes_and_refusals(
+    cases_by_row: Mapping[str, list[dict[str, Any]]],
+) -> None:
+    """Each leaf records a refusal and either a successful verb or a policy deferral."""
+    missing = []
+    for key in sorted(_owned_rows() - {f"{PREFIX}{group}" for group in GROUPS}):
+        cases = cases_by_row.get(key, [])
+        if not any(case["response"]["exit"] != 0 for case in cases):
+            missing.append(f"{key}: refusal")
+        if f"{key} success path" in DEFERRED_ROWS:
+            continue
+        if not any(
+            case["response"]["exit"] == 0 and "--help" not in case["invocation"]["argv"]
+            for case in cases
+        ):
+            missing.append(f"{key}: successful verb")
+    assert not missing, f"V4 leaf recordings missing: {missing}"
+
+
+def test_v4_writers_pin_recorded_changes(
+    cases_by_row: Mapping[str, list[dict[str, Any]]],
+) -> None:
+    """Persisted writes carry their observed database or file change."""
+    missing_tables = [
+        row
+        for row, table in WRITE_TABLES.items()
+        if not any(
+            entry["table"] == table and pilot_family.has_recorded_delta({"db_delta": [entry]})
+            for case in cases_by_row.get(f"{PREFIX}{row}", [])
+            for entry in case.get("db_delta", [])
+        )
+    ]
+    missing_files = [
+        row
+        for row in sorted(FILE_WRITERS)
+        if not any(
+            entry["channel"] == "cli_files_write" and entry.get("recorded")
+            for case in cases_by_row.get(f"{PREFIX}{row}", [])
+            for entry in case.get("side_effects", [])
+        )
+    ]
+    assert not (missing_tables or missing_files), (
+        f"V4 writes missing observed changes: {missing_tables + missing_files}"
+    )
+
+
+def test_v4_preserves_memory_baselines(v4_cases: list[dict[str, Any]]) -> None:
+    """Pin the four Python baselines for comparison with the native memory commands."""
+    actual = {case["name"]: case for case in v4_cases}
+    assert not (missing := MEMORY_BASELINES - actual.keys()), (
+        f"V4 memory baselines missing: {sorted(missing)}"
+    )
+    for name in MEMORY_BASELINES:
+        assert actual[name].get("waiver") is None, name
+    graph = actual["cli_v4_memory_rebuild_graph_unsupported_prompt_syntax"]
+    assert graph["response"]["exit"] != 0
+    assert not graph.get("tags"), "The unconfigured graph response is expected Python behavior"
+
+
+def test_v4_templates_and_goldens_pass_the_cli_send_policy(
+    tmp_path: Path, v4_cases: list[dict[str, Any]]
+) -> None:
+    """Validate template invocations before recording and validate the goldens afterward."""
+    templates = sorted((pilot_family.V3_DIR / "templates").glob("cli_v4_*.json"))
+    authored = [json.loads(path.read_text(encoding="utf-8")) for path in templates]
+    assert {case["ledger_key"] for case in authored} == _owned_rows()
+    assert all(len(case["name"]) != 43 for case in authored)
+    home, cwd = tmp_path.resolve() / "home", tmp_path.resolve() / "cwd"
+    home.mkdir()
+    cwd.mkdir()
+    database = harness_database_name(os.getpid(), "0" * 12)
+    database_url = f"postgresql://gobby_test:gobby_test@127.0.0.1:60892/{database}"
+    for case in authored + v4_cases:
+        check_cli_send(case, home=home, cwd=cwd, database_url=database_url)
+
+
+def test_v4_policy_matches_deferrals() -> None:
+    """The family documents every absent success with its cause and owner."""
+    path = pilot_family.CONTRACTS_DIR / "family_policy" / f"{FAMILY}.json"
+    policy = json.loads(path.read_text(encoding="utf-8"))
+    entries = {entry["item"]: entry for entry in policy["cannot_record"]}
+    assert entries.keys() == DEFERRED_ROWS
+    assert all(entry["reason"] and entry["owner"] for entry in entries.values())
+    assert entries[f"{PREFIX}memory rebuild-graph success path"]["reason"] == (
+        "needs a run-scoped Falkor startup fixture with harness-managed synthetic credentials"
+    )
+
+
+def test_v4_goldens_are_pinned_in_manifest_order(v4_cases: list[dict[str, Any]]) -> None:
+    """Every recorded V4 file appears in manifest order in the family pin."""
+    expected = tuple(f"{case['name']}.json" for case in v4_cases)
+    assert expected, "V4 has no recordings to pin"
+    assert CLI_V4 == expected
+
+
+def test_v4_files_use_synthetic_definitions(v4_cases: list[dict[str, Any]]) -> None:
+    """Scan the definitions and recordings under the synthetic-only startup."""
+    assert pilot_family.startup(FAMILY).get("synthetic_only") is True
+    assert not (names := pilot_family.bundled_name_findings(v4_cases, (FAMILY,))), names
+    templates = sorted((pilot_family.V3_DIR / "templates").glob("cli_v4_*.json"))
+    seeds = sorted((pilot_family.V3_DIR / "seeds").glob("cli_v4_*.sql"))
+    paths = {*templates, *seeds, *pilot_family.family_files(v4_cases, (FAMILY,))}
+    assert not (findings := pilot_scan.scan_dirs(sorted(paths))), findings

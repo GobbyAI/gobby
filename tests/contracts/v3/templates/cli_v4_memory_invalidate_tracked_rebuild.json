@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_invalidate_tracked_rebuild",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory invalidate",
+  "invocation": {
+    "argv": [
+      "memory",
+      "invalidate",
+      "--yes"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_test_types_suppressions_clean",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby test-types suppressions",
+  "invocation": {
+    "argv": [
+      "test-types",
+      "suppressions",
+      "tests/test_synthetic_orchard.py",
+      "--baseline",
+      "synthetic-suppressions.json"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "live"
+  },
+  "seed": [
+    {
+      "file": {
+        "path": "tests/test_synthetic_orchard.py",
+        "text": "def test_synthetic_orchard() -> None:\n    fruit_count = len(['apple', 'pear'])\n    assert fruit_count == 2\n"
+      }
+    },
+    {
+      "file": {
+        "path": "synthetic-suppressions.json",
+        "text": "{\"schema_version\":1,\"site_count\":0,\"sites\":[]}\n"
+      }
+    }
+  ],
+  "mask": []
+}

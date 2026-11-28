@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_observations_list_unknown_option",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby observations list",
+  "invocation": {
+    "argv": [
+      "observations",
+      "list",
+      "--synthetic-no-such-option"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

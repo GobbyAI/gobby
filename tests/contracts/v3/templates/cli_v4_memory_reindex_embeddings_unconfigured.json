@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_reindex_embeddings_unconfigured",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory reindex-embeddings",
+  "invocation": {
+    "argv": [
+      "memory",
+      "reindex-embeddings"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}
