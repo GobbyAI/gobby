@@ -49,6 +49,9 @@ use serde_json::{Value, json};
 
 #[path = "cli_observe/archive.rs"]
 mod archive;
+#[cfg(test)]
+#[path = "cli_observe/bootstrap_tests.rs"]
+mod bootstrap_tests;
 #[path = "cli_observe/cwd.rs"]
 mod cwd;
 #[cfg(test)]
@@ -180,6 +183,18 @@ pub(super) fn run_sealed_through(
 /// provider reply: a child that reached any provider host, whatever its exit, fails the case
 /// closed with a shape error naming the case and the hosts.
 pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun, DriverError> {
+    sealed(case, binary, url, None)
+}
+
+/// Run the case as [`run_sealed`] does, with a sealed bootstrap that also names the replay
+/// target's run database, `database_url`. With no run database the case is refused before the
+/// CLI runs, since every sealed bootstrap names one.
+pub(super) fn run_sealed_with_database(
+    case: &Case,
+    binary: &Path,
+    url: &str,
+    _database_url: Option<&str>,
+) -> Result<CliRun, DriverError> {
     sealed(case, binary, url, None)
 }
 

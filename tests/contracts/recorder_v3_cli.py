@@ -93,6 +93,9 @@ STUB_DIR_NAME = "stub-bin"
 # The stubs' shared capture file, under the sandbox root and outside its home.
 CAPTURE_FILE_NAME = "external-argv.jsonl"
 ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
+# The keys every sealed CLI bootstrap names and the aliased value of each, which the Rust
+# replay's sealed observer reads too, so both sandboxes give the CLI the same bootstrap keys.
+SEALED_BOOTSTRAP_FILE = Path(__file__).resolve().parent / "cli_sealed_bootstrap.json"
 # Where the CLI's native binary resolver looks first, under the sandbox home.
 MANAGED_BIN_DIR = Path(".gobby") / "bin"
 # The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too:
