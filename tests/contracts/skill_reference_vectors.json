@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "description": "Vectors for the skill_reference_pointer field normalizer, replayed by the Python normalizers (tests/contracts/test_catalog_harness_skill_reference.py) and by normalize.rs (crates/gdaemon/tests/http_replay/skill_reference_tests.rs). Every skill reference path token inside a string value becomes the placeholder and the rest of the string stays pinned. A token is <skill-name>:references/<path>.md: the skill name is lowercase ASCII letters, digits and hyphens, not preceded by an ASCII letter, digit, underscore or hyphen; the path is one or more segments of ASCII letters, digits, underscores and hyphens joined by single slashes, so no segment is empty or '..'; the token ends at '.md' not followed by an ASCII letter, digit or underscore. A string with no token is unchanged, and so is a string that already holds the placeholder. A value that is not a string is refused. All skill names here are synthetic.",
+  "placeholder": "@skill_reference@",
+  "window": {"start": "2026-03-01T12:00:00+00:00", "end": "2026-03-01T12:00:05+00:00"},
+  "vectors": [
+    {
+      "id": "MID_SENTENCE",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "Read synthskill-a:references/topic/x.md before you plan.", "other": "synthskill-a:references/topic/x.md"},
+      "expect": "pass",
+      "normalized": {"text": "Read @skill_reference@ before you plan.", "other": "synthskill-a:references/topic/x.md"}
+    },
+    {
+      "id": "WHOLE_VALUE",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "synthskill-b:references/guide.md"},
+      "expect": "pass",
+      "normalized": {"text": "@skill_reference@"}
+    },
+    {
+      "id": "TWO_PATHS",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "Load synthskill-a:references/topic/x.md, then synthskill-b:references/deep/nested_dir/y-z.md."},
+      "expect": "pass",
+      "normalized": {"text": "Load @skill_reference@, then @skill_reference@."}
+    },
+    {
+      "id": "DIGITS_IN_NAME_AND_PATH",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "synth-2:references/v2/notes_1.md"},
+      "expect": "pass",
+      "normalized": {"text": "@skill_reference@"}
+    },
+    {
+      "id": "TRAILING_PUNCTUATION",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "(see synthskill-a:references/x.md), or \"synthskill-c:references/a/b.md\"; done"},
+      "expect": "pass",
+      "normalized": {"text": "(see @skill_reference@), or \"@skill_reference@\"; done"}
+    },
+    {
+      "id": "JSON_TEXT",
+      "kind": "document",
+      "normalizers": {"/content/0/text": "skill_reference_pointer"},
+      "document": {
+        "content": [
+          {"type": "text", "text": "{\"guidance\": \"Load synthskill-a:references/topic/x.md first.\", \"see\": \"synthskill-b:references/y.md\"}"}
+        ]
+      },
+      "expect": "pass",
+      "normalized": {
+        "content": [
+          {"type": "text", "text": "{\"guidance\": \"Load @skill_reference@ first.\", \"see\": \"@skill_reference@\"}"}
+        ]
+      }
+    },
+    {
+      "id": "BOUNDARY_OPEN",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "at /synthskill:references/a.md, .synthskill:references/b.md and ésynthskill:references/c.md"},
+      "expect": "pass",
+      "normalized": {"text": "at /@skill_reference@, .@skill_reference@ and é@skill_reference@"}
+    },
+    {
+      "id": "NO_PATH",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "No reference in this text."},
+      "expect": "pass",
+      "normalized": {"text": "No reference in this text."}
+    },
+    {
+      "id": "FIXED_POINT",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "Read @skill_reference@ before you plan."},
+      "expect": "pass",
+      "normalized": {"text": "Read @skill_reference@ before you plan."}
+    },
+    {
+      "id": "NEAR_NO_REFERENCES_SEGMENT",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "synthskill-a:topic/x.md, synthskill-a/references/x.md and synthskill-a:reference/x.md"},
+      "expect": "pass",
+      "normalized": {"text": "synthskill-a:topic/x.md, synthskill-a/references/x.md and synthskill-a:reference/x.md"}
+    },
+    {
+      "id": "NEAR_WRONG_EXTENSION",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "synthskill-a:references/topic/x.txt, synthskill-a:references/topic/x.mdx and synthskill-a:references/topic/x.md5"},
+      "expect": "pass",
+      "normalized": {"text": "synthskill-a:references/topic/x.txt, synthskill-a:references/topic/x.mdx and synthskill-a:references/topic/x.md5"}
+    },
+    {
+      "id": "NEAR_PARENT_SEGMENT",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "synthskill-a:references/../x.md and synthskill-a:references/topic/../x.md"},
+      "expect": "pass",
+      "normalized": {"text": "synthskill-a:references/../x.md and synthskill-a:references/topic/../x.md"}
+    },
+    {
+      "id": "NEAR_EMPTY_SEGMENT",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "synthskill-a:references//x.md, synthskill-a:references/topic/.md and synthskill-a:references/.md"},
+      "expect": "pass",
+      "normalized": {"text": "synthskill-a:references//x.md, synthskill-a:references/topic/.md and synthskill-a:references/.md"}
+    },
+    {
+      "id": "NEAR_UPPERCASE_NAME",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "Synthskill-a:references/topic/x.md and SYNTHSKILL:references/x.md"},
+      "expect": "pass",
+      "normalized": {"text": "Synthskill-a:references/topic/x.md and SYNTHSKILL:references/x.md"}
+    },
+    {
+      "id": "NEAR_BOUNDARY_BLOCKED",
+      "kind": "document",
+      "normalizers": {"/text": "skill_reference_pointer"},
+      "document": {"text": "x_synthskill:references/a.md and Xsynthskill:references/a.md"},
+      "expect": "pass",
+      "normalized": {"text": "x_synthskill:references/a.md and Xsynthskill:references/a.md"}
+    },
+    {
+      "id": "NOT_A_STRING",
+      "kind": "document",
+      "normalizers": {"/count": "skill_reference_pointer"},
+      "document": {"count": 12},
+      "expect": "fail",
+      "error": "skill_reference_pointer needs a string at /count"
+    }
+  ]
+}

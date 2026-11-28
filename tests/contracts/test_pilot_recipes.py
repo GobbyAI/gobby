@@ -316,7 +316,7 @@ def _cookie_requests() -> dict[str, httpx.Request]:
     }
 
 
-def test_policy_counts_a_browser_testing_cookie_as_the_browser_credential(tmp_path: Path) -> None:
+def test_policy_counts_a_class_b_browser_cookie_as_the_browser_credential(tmp_path: Path) -> None:
     run_root = _policy_run_root(tmp_path)
     classes = {
         name: pilot_policy.effective_credential(request, run_root=run_root)
