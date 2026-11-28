@@ -199,6 +199,20 @@ fn rust_only(case: &Value) -> bool {
 fn needs_nothing(case: &Value) -> bool {
     case["needs"].as_array().is_some_and(Vec::is_empty)
 }
+
+/// The needs the Rust leg's worker provides: it runs the real Python worker, so its runner starts
+/// the terminal host and the hook manager as the full runner does.
+const RUST_LEG_PROVIDES: [&str; 2] = ["terminal_host", "hook_manager"];
+
+/// Whether the Rust leg can replay the case: every need it names is one the Rust leg provides.
+fn rust_leg_serves(case: &Value) -> bool {
+    case["needs"].as_array().is_some_and(|needs| {
+        needs.iter().all(|need| {
+            need.as_str()
+                .is_some_and(|need| RUST_LEG_PROVIDES.contains(&need))
+        })
+    })
+}
 fn point_kind(case: &Value) -> &str {
     case["point"]["kind"].as_str().unwrap_or("none")
 }
@@ -228,11 +242,15 @@ fn characterizes_no_live_transport(case: &Value) -> bool {
 }
 
 /// The end state a recorded case expects on the Rust leg: its Python recording with each table
-/// its `rust_leg` names replaced, where the worker's result differs from the full runner's.
+/// its `rust_leg` names replaced, and its pane log when `rust_leg` names one, where the worker's
+/// result differs from the full runner's.
 fn rust_leg_expected(case: &Value) -> Value {
     let mut expected = case["expected"].clone();
     for (table, rows) in case["rust_leg"]["tables"].as_object().into_iter().flatten() {
         expected["tables"][table] = rows.clone();
+    }
+    if let Some(panes) = case["rust_leg"].get("panes") {
+        expected["panes"] = panes.clone();
     }
     expected
 }
@@ -818,14 +836,15 @@ fn python_leg_matches_the_recorded_end_state() {
     );
 }
 
-/// Every two-leg case with empty `needs` ends on the Rust leg as the Python leg recorded it.
+/// Every two-leg case whose needs the Rust leg provides ends on the Rust leg as the Python leg
+/// recorded it.
 #[test]
 fn rust_leg_matches_the_recorded_end_state() {
     let Some(_url) = test_hub() else { return };
     let failures: Vec<String> = selected_cases()
         .iter()
         .filter(|case| has_leg(case, Leg::Python) && has_leg(case, Leg::Rust))
-        .filter(|case| needs_nothing(case))
+        .filter(|case| rust_leg_serves(case))
         .flat_map(|case| replay_recorded(case, Leg::Rust))
         .collect();
     assert!(

@@ -867,6 +867,31 @@
           }
         ],
         "restart_recovery_pending": false
+      },
+      "rust_leg": {
+        "reason": "The Rust leg's first boot sends the stale session no live wake before the kill, so the session is still active when the relaunch starts and the relaunch's session step is what idles it. The full runner's first boot already idled it through the restart notice's wake. The tables are the same on both legs; only the relaunch's pane record differs.",
+        "panes": [
+          {
+            "subject": {
+              "session_status": "active",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "session_status": "active",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ]
       }
     },
     {
@@ -2466,6 +2491,33 @@
           }
         ],
         "restart_recovery_pending": false
+      },
+      "rust_leg": {
+        "reason": "The Rust leg's first boot sends the subscriber no live wake before the kill, so the relaunch's completion-subscriber step sends the only one. The full runner's first boot already sent one. The tables are the same on both legs; only the relaunch's pane record differs.",
+        "panes": [
+          {
+            "subject": {
+              "subscriptions": 1,
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "subscriptions": 1,
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ]
       }
     },
     {
