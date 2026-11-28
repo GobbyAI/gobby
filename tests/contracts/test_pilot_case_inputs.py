@@ -1968,3 +1968,20 @@ def test_replay_groups_close_every_daemon_and_reraise_the_first_error(
     assert error.value is failure
     assert sorted(closed[:-1]) == ["first", "second"]
     assert closed[-1] == "edge"
+
+
+def test_own_daemon_startup_applies_case_sql_only_to_its_daemon() -> None:
+    family_startup = {"sql": ["family.sql"]}
+    manifest = {
+        "shared_families": [FAMILY],
+        "startup": {FAMILY: family_startup},
+        "groups": {FAMILY: {"isolated_probe": {"sql": ["case.sql"]}}},
+    }
+    case = {"family": FAMILY, "name": "isolated_probe", "daemon": "own"}
+    group = pilot_replay.group_key(case, manifest)
+
+    assert pilot_replay.group_startup(group, FAMILY, manifest) == {
+        "sql": ["family.sql", "case.sql"]
+    }
+    assert pilot_replay.group_startup("own:other_probe", FAMILY, manifest) == family_startup
+    assert pilot_replay.group_startup(FAMILY, FAMILY, manifest) == family_startup
