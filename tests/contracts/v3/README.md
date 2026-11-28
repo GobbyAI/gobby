@@ -174,11 +174,21 @@ keeps the Telegram channel in webhook mode, so it never polls. Record it with
   reactivates it, and the activation's drain settles the first through the join with
   `inter_session_messages` and delivers the second through Python's mailbox, so both tables
   change.
-- Owed to a later commit, with no case and no cannot-record row: the webhook challenge, ping and
-  accepted branches and the `comms.message_received` push (each needs a provider-signed request
-  built at send time), the decision-answer claim and block (a decision click carries a callback
-  token the daemon mints), the `compose_status_report` success (only a daemon-run pipeline step
-  may call it) and the `send_proactive_message` success (it needs a signed Teams inbound).
+- Signed Slack webhooks: `family_policy/comms_ext.json` declares the `X-Slack-Signature` and
+  `X-Slack-Request-Timestamp` headers on `POST /api/comms/webhooks/{channel_name}`. Each run
+  generates its own signing key, gives the daemon its half as `corpus_slack_signing_secret`, and
+  signs each request's wire body as it leaves, so no case, template or log holds a signature.
+  `comms_ext_webhook_url_verification` records the text/plain challenge;
+  `comms_ext_webhook_message_received` records `{"status": "ok", "messages": 1}`, the stored
+  inbound row, the sender's new identity and the `comms.message_received` push; and
+  `comms_ext_webhook_message_redelivered` seeds the same signed delivery first, so the repeat
+  answers `messages: 1` with no new row and no push. The event users differ from the bot user the
+  edge's `auth.test` names, so no recorded event is the bot's own.
+- Owed to a later commit, with no case and no cannot-record row: the Discord interaction ping (an
+  Ed25519-signed request), the decision-answer claim and block (a decision click carries a
+  callback token the daemon mints), the `compose_status_report` success (only a daemon-run
+  pipeline step may call it) and the `send_proactive_message` success (it needs a signed Teams
+  inbound).
 - The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
   `../comms/retention_vectors.json`, not as cases.
 

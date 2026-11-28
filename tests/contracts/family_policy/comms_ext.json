@@ -18,7 +18,25 @@
         "method": "PUT",
         "route": "/api/comms/channels/{channel_id}"
       }
+    ],
+    "comms_webhooks": [
+      {
+        "method": "POST",
+        "route": "/api/comms/webhooks/{channel_name}"
+      }
     ]
+  },
+  "signed_headers": {
+    "comms_ext_slack_webhook": {
+      "route": "POST /api/comms/webhooks/{channel_name}",
+      "header": "X-Slack-Signature",
+      "timestamp_header": "X-Slack-Request-Timestamp",
+      "kind": "hmac_sha256",
+      "signs": "v0:{timestamp}:{body}",
+      "value": "v0={signature}",
+      "encoding": "hex",
+      "secret": "corpus_slack_signing_secret"
+    }
   },
   "tools": {
     "comms_tools": [

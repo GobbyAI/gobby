@@ -2,19 +2,19 @@
 
 The communications family records every comms route and tool, but twelve tools only as a refusal
 and the inbound webhook only as a signature refusal. This family records, through the same
-surfaces, the success of each of those tools, the webhook's challenge, ping and accepted
-branches, the attachment refusals, the operator-message recovery and decision-answer joins, and
-the WebSocket ``communications_event`` push for each event kind Python emits. State reaches each
-behaviour in ``MUST_RECORD`` (seeded channels, callers and identities, the loopback provider edge,
-Python-written mailbox rows), so each needs a recorded case, and a row in the family's
+surfaces, the success of each of those tools, the webhook's challenge, ping, accepted and
+redelivered branches, the attachment refusals, the operator-message recovery and decision-answer
+joins, and the WebSocket ``communications_event`` push for each event kind Python emits. State
+reaches each behaviour in ``MUST_RECORD`` (seeded channels, callers and identities, the loopback
+provider edge, Python-written mailbox rows, Slack webhook requests the recorder signs at send
+time with the run's own key), so each needs a recorded case, and a row in the family's
 cannot-record file never closes one.
 
 The behaviours in ``OWED`` follow in a later commit, because each needs a send the recorder
-cannot build yet: a provider-signed webhook request (the challenge, the ping, the accepted body
-and the received push it emits), a decision click carrying the callback token the daemon minted,
-a daemon-run pipeline step (the compose_status_report success) or a signed Teams inbound
-(send_proactive_message). Until then an owed behaviour has no case and no cannot-record row, and
-the later commit moves it into ``MUST_RECORD``. ``MAY_INDEX``, the behaviours a cannot-record
+does not build yet: an Ed25519-signed interaction ping, a decision click carrying the callback
+token the daemon minted, a daemon-run pipeline step (the compose_status_report success) or a
+signed Teams inbound (send_proactive_message). Until then an owed behaviour has no case and no
+cannot-record row, and the later commit moves it into ``MUST_RECORD``. ``MAY_INDEX``, the behaviours a cannot-record
 row may close, is empty. The compose_status_report forbidden refusal stays recorded. Every test
 first requires the family's cases, so none passes on an absent corpus. The operator CLI rows are
 recorded by the CLI family, so this family holds no CLI case.
@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from tests.contracts import pilot_family, pilot_policy, pilot_scan
+from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_signing
 from tests.contracts.comms.credential_scan import find_credential_shapes
 
 FAMILY = "comms_ext"
@@ -177,13 +177,55 @@ def _is_ping(case: Mapping[str, Any]) -> bool:
     }
 
 
-def _is_accepted(case: Mapping[str, Any]) -> bool:
+def _accepted_count(case: Mapping[str, Any]) -> int:
+    """The message count of an accepted webhook answer, or 0 for any other answer."""
     body = _response(case).get("body")
-    return (
+    accepted = (
         isinstance(body, Mapping)
         and set(body) == {"status", "messages"}
         and body.get("status") == "ok"
         and isinstance(body.get("messages"), int)
+    )
+    return int(body["messages"]) if accepted and isinstance(body, Mapping) else 0
+
+
+def _stored_inbound(case: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The inbound comms message rows the case added."""
+    return [
+        row
+        for table, row in pilot_family.recorded_rows(case, "added")
+        if table == "comms_messages" and row.get("direction") == "inbound"
+    ]
+
+
+def _is_accepted(case: Mapping[str, Any]) -> bool:
+    """An accepted delivery stores each message it counts as one inbound row."""
+    count = _accepted_count(case)
+    return count >= 1 and len(_stored_inbound(case)) == count
+
+
+def _seeds_same_delivery(case: Mapping[str, Any]) -> bool:
+    """Whether a seed step delivered the case's own request body to its own path first."""
+    request = case.get("request")
+    if not isinstance(request, Mapping):
+        return False
+    return any(
+        isinstance(step, Mapping)
+        and isinstance(step.get("http"), Mapping)
+        and step["http"].get("method") == request.get("method")
+        and step["http"].get("path") == request.get("path")
+        and step["http"].get("body") == request.get("body")
+        for step in case.get("seed", []) or []
+    )
+
+
+def _is_redelivered(case: Mapping[str, Any]) -> bool:
+    """A repeated delivery answers its count but stores no second row."""
+    return (
+        _seeds_same_delivery(case)
+        and _accepted_count(case) >= 1
+        and not _stored_inbound(case)
+        and not _ws_frames(case)
     )
 
 
@@ -207,6 +249,10 @@ WEBHOOK_BEHAVIOURS = (
     Behaviour(
         f"{WEBHOOK_KEY} accepted",
         lambda cases: [c for c in _keyed(cases, WEBHOOK_KEY, 200) if _is_accepted(c)],
+    ),
+    Behaviour(
+        f"{WEBHOOK_KEY} redelivery stored once",
+        lambda cases: [c for c in _keyed(cases, WEBHOOK_KEY, 200) if _is_redelivered(c)],
     ),
 )
 ATTACHMENT_BEHAVIOURS = (
@@ -243,15 +289,14 @@ BEHAVIOURS = frozenset(
         *(_success_item(tool) for tool in REFUSAL_ONLY_TOOLS),
     }
 )
-# The behaviours a later commit records, each needing a send the recorder cannot build yet: the
-# provider-signed webhook requests and the received push they emit, the decision click with its
-# daemon-minted callback token (its claim side runs an agent turn as well), the daemon-run
-# pipeline step that composes a status report, and the signed Teams inbound that a proactive send
-# needs. Each has no case and no cannot-record row until that commit moves it to MUST_RECORD.
+# The behaviours a later commit records, each needing a send the recorder does not build yet: the
+# Ed25519-signed interaction ping, the decision click with its daemon-minted callback token (its
+# claim side runs an agent turn as well), the daemon-run pipeline step that composes a status
+# report, and the signed Teams inbound that a proactive send needs. Each has no case and no
+# cannot-record row until that commit moves it to MUST_RECORD.
 OWED = frozenset(
     {
-        *(behaviour.item for behaviour in WEBHOOK_BEHAVIOURS),
-        _ws_item("comms.message_received"),
+        f"{WEBHOOK_KEY} interaction_ping",
         _join_item("decision answer claim"),
         _join_item("decision answer block"),
         _success_item(COMPOSE_TOOL),
@@ -429,6 +474,51 @@ def test_owed_webhook_branches_are_absent_and_the_rest_are_recorded() -> None:
         if shown != expected:
             wrong.append(f"{behaviour.item}: recorded {shown}, expected {expected}")
     assert not wrong, f"webhook branches in the wrong state: {wrong}"
+
+
+def _signature_shape(declaration: Mapping[str, Any]) -> tuple[Any, ...]:
+    """What a signer computes, apart from the header names and the key it uses."""
+    return (
+        declaration.get("kind"),
+        declaration.get("signs"),
+        declaration.get("value"),
+        declaration.get("encoding"),
+        "timestamp_header" in declaration,
+    )
+
+
+def test_webhook_requests_are_signed_at_send_time_and_never_in_a_case() -> None:
+    cases = _cases()
+    document = json.loads(FAMILY_POLICY.read_text(encoding="utf-8"))
+    declared = document.get("signed_headers", {})
+    route = WEBHOOK_KEY.removeprefix("HTTP ")
+    webhook = [entry for entry in declared.values() if entry.get("route") == route]
+    assert webhook, f"{FAMILY_POLICY.name} declares no signed header on {route}"
+    vectors = json.loads(pilot_signing.VECTORS_PATH.read_text(encoding="utf-8"))["vectors"]
+    shapes = {_signature_shape(vector["declaration"]) for vector in vectors}
+    unpinned = [entry["header"] for entry in webhook if _signature_shape(entry) not in shapes]
+    assert not unpinned, f"signed headers no shared vector pins for the Rust replay: {unpinned}"
+    names = {
+        str(name).lower()
+        for entry in webhook
+        for name in (entry.get("header"), entry.get("timestamp_header"))
+        if name
+    }
+    written = [
+        str(case["name"])
+        for case in cases
+        if case.get("ledger_key") == WEBHOOK_KEY
+        for headers in (
+            (case.get("request") or {}).get("headers") or {},
+            *(
+                (step.get("http") or {}).get("headers") or {}
+                for step in case.get("seed", []) or []
+                if isinstance(step, Mapping)
+            ),
+        )
+        if names & {str(name).lower() for name in headers}
+    ]
+    assert not written, f"webhook cases write a signed header the sender computes: {written}"
 
 
 def test_attachment_refusals_are_recorded() -> None:
