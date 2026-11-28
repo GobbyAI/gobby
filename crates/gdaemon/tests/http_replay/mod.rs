@@ -63,8 +63,11 @@ pub enum Replay {
     NativeExtension { waiver: String },
 }
 
-/// A replay that cannot give an outcome.
-#[derive(Debug)]
+/// The step that restores a checkout's `gobby` entry point and its interpreter.
+const SYNC_HINT: &str = "run `uv sync --frozen`";
+
+/// A replay that cannot give an outcome. Its Debug form is written out so that a missing entry
+/// point carries [`SYNC_HINT`] where the replay loops print it with `{:?}` or `expect`.
 pub enum DriverError {
     Corpus(CorpusError),
     Normalize(NormalizeError),
@@ -92,9 +95,29 @@ impl std::fmt::Display for DriverError {
             Self::Shape(detail) => write!(f, "shape: {detail}"),
             Self::MissingCli { case, path } => write!(
                 f,
-                "cli: {case} needs {}, which does not exist; run `uv sync --frozen`",
+                "cli: {case} needs {}, which does not exist; {SYNC_HINT}",
                 path.display()
             ),
+        }
+    }
+}
+
+impl std::fmt::Debug for DriverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Corpus(error) => f.debug_tuple("Corpus").field(error).finish(),
+            Self::Normalize(error) => f.debug_tuple("Normalize").field(error).finish(),
+            Self::Delta(error) => f.debug_tuple("Delta").field(error).finish(),
+            Self::Differential(error) => f.debug_tuple("Differential").field(error).finish(),
+            Self::Waiver(detail) => f.debug_tuple("Waiver").field(detail).finish(),
+            Self::Io(error) => f.debug_tuple("Io").field(error).finish(),
+            Self::Shape(detail) => f.debug_tuple("Shape").field(detail).finish(),
+            Self::MissingCli { case, path } => f
+                .debug_struct("MissingCli")
+                .field("case", case)
+                .field("path", path)
+                .field("hint", &SYNC_HINT)
+                .finish(),
         }
     }
 }
@@ -564,9 +587,10 @@ fn observe_cli(case: &Case, home: &Path, binary: &Path) -> Result<Observation, D
     })
 }
 
-/// The absent path that keeps `binary` from running: `binary` itself, or the absolute interpreter
-/// its `#!` line names (a venv entry point whose interpreter is gone). `None` when neither is
-/// found absent; a not-found spawn then names `binary`.
+/// The absent path that keeps `binary` from running: `binary` itself, or the interpreter its `#!`
+/// line names (a venv entry point whose interpreter is gone). A bare-name interpreter is checked
+/// against the working directory, where the kernel resolves it. `None` when neither is found
+/// absent; a not-found spawn then names `binary`.
 fn missing_entry_point(binary: &Path) -> Option<PathBuf> {
     if !binary.exists() {
         return Some(binary.to_path_buf());
@@ -578,7 +602,7 @@ fn missing_entry_point(binary: &Path) -> Option<PathBuf> {
         .strip_prefix(b"#!")?;
     let interpreter = String::from_utf8_lossy(line);
     let interpreter = Path::new(interpreter.split_whitespace().next()?);
-    (interpreter.is_absolute() && !interpreter.exists()).then(|| interpreter.to_path_buf())
+    (!interpreter.exists()).then(|| interpreter.to_path_buf())
 }
 
 /// The observed `db_delta` of a self-replay: each entry's recorded rows, rebuilt as the before and
