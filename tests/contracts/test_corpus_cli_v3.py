@@ -163,13 +163,15 @@ def test_v3_leaves_record_an_exit_zero_verb_run() -> None:
 
 
 def _records_required_effects(case: dict[str, Any], required: set[str]) -> bool:
-    delta = [entry for entry in case.get("db_delta", []) if entry["table"] in required]
-    effects = [entry for entry in case.get("side_effects", []) if entry["channel"] in required]
-    declared = {entry["table"] for entry in delta} | {entry["channel"] for entry in effects}
-    return required <= declared and (
-        pilot_family.has_recorded_delta({"db_delta": delta})
-        or any(entry.get("recorded") for entry in effects)
-    )
+    recorded_tables = {
+        entry["table"]
+        for entry in case.get("db_delta", [])
+        if pilot_family.has_recorded_delta({"db_delta": [entry]})
+    }
+    recorded_channels = {
+        entry["channel"] for entry in case.get("side_effects", []) if entry.get("recorded")
+    }
+    return required <= recorded_tables | recorded_channels
 
 
 def test_v3_write_rows_record_their_effects() -> None:
