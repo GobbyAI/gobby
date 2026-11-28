@@ -82,6 +82,19 @@ impl ToolFamily for Family {
             .iter()
             .map(|(name, description, brief)| {
                 let dispatched = Arc::clone(&self.dispatched);
+                if *name == "native_only" {
+                    // A typed input with no required field: the registry's schema check
+                    // refuses a non-boolean flag before the handler runs, and the brief
+                    // stays the description's first sentence.
+                    return ToolDefinition::new(
+                        name,
+                        description,
+                        move |_ctx: ToolContext, _flags: BTreeMap<String, bool>| {
+                            *dispatched.lock().expect("dispatches") += 1;
+                            async move { Ok(json!({"success": true})) }
+                        },
+                    );
+                }
                 let definition = ToolDefinition::new(
                     name,
                     description,
@@ -1308,6 +1321,77 @@ fn only_native_dispatches_with_a_project_write_an_aggregate_and_event() {
         "only the project-bound native return contributes metrics"
     );
 }
+
+/// Python checks a call's arguments against the tool's input schema before the dispatch
+/// that records metrics, and answers INVALID_ARGUMENTS from there
+/// (tool_execution.py:499-543), so a project-bound Native call its schema refuses writes no
+/// tool_metrics count and no tool_call event. The answer is the registry's refusal.
+#[test]
+fn a_native_call_its_input_schema_refuses_writes_no_metrics() {
+    let run = lease_database();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    let observed = runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-metrics-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let gateway = Discovery::with_context(
+            Arc::new(RecordingStore::default()),
+            Some(Arc::new(pool)),
+            Arc::new(MetricsSessions),
+        )
+        .await;
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let door = gateway.door("key-1");
+        let refused = discovery_call(
+            2,
+            "call_tool",
+            json!({
+                "server_name": MIXED,
+                "tool_name": "native_only",
+                "session_id": CALLER_REF,
+                "arguments": {"flag": "not a boolean"},
+            }),
+        );
+        let answer = send(&door, &refused).await;
+        (answer.status, answer.body, gateway.effects().dispatched)
+    });
+    assert_eq!(
+        observed,
+        (200, pinned_sse(2, SCHEMA_REFUSAL_DATA), 0),
+        "the registry's schema check refuses the call before the handler runs"
+    );
+
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    let row = client
+        .query_one(
+            "SELECT
+                (SELECT COALESCE(jsonb_agg(to_jsonb(m)), '[]')::text FROM tool_metrics m),
+                (SELECT COALESCE(jsonb_agg(to_jsonb(e)), '[]')::text FROM metrics_events e)",
+            &[],
+        )
+        .expect("read the metrics written by the gateway");
+    let aggregates: Value = serde_json::from_str(row.get(0)).expect("aggregate rows as JSON");
+    let events: Value = serde_json::from_str(row.get(1)).expect("event rows as JSON");
+    assert_eq!(
+        (aggregates, events),
+        (json!([]), json!([])),
+        "a call refused by its input schema writes no aggregate and no event"
+    );
+}
+
+/// The gateway's answer to [`a_native_call_its_input_schema_refuses_writes_no_metrics`]: the
+/// registry's schema message, flattened with the tool's input schema.
+const SCHEMA_REFUSAL_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"Error: fixture-mixed/native_only: /flag: \"not a boolean\" is not of type \"boolean\"\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{\n  \"type\": \"object\",\n  \"additionalProperties\": {\n    \"type\": \"boolean\"\n  }\n}","type":"text"}],"isError":true}}"#;
 
 /// What a hub row expects: a native schema answer, the native list, or a relay.
 #[derive(Clone, Copy, Debug)]
