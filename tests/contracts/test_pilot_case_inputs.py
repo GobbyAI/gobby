@@ -1537,6 +1537,34 @@ def _synthetic_run(**_: Any) -> Iterator[Any]:
     )
 
 
+def test_isolated_daemon_forwards_path_bin_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _launch_below_the_pick(monkeypatch, tmp_path)
+    monkeypatch.setattr(recorder_daemon_v3, "_free_port_pair", lambda: (18080, 18081))
+    entries = ("synthetic-first", "synthetic-second")
+    received: list[object] = []
+
+    def capture_env(home: Path, **options: Any) -> dict[str, str]:
+        received.append(options.get("path_bin_entries"))
+        raise RuntimeError("synthetic environment probe finished")
+
+    monkeypatch.setattr(recorder_daemon_v3, "isolated_daemon_env", capture_env)
+    edge: Any = _Edge(tmp_path / "edge")
+    with pytest.raises(RuntimeError, match="synthetic environment probe finished"):
+        with recorder_daemon_v3.isolated_daemon(
+            "postgresql://synthetic/run",
+            "postgresql://synthetic",
+            None,
+            edge,
+            run_root=tmp_path / "run",
+            path_bin_entries=entries,
+        ):
+            pytest.fail("the environment probe should stop before launch")
+    assert len(received) == 1
+    assert received[0] is entries
+
+
 def test_an_own_run_start_that_loses_its_port_starts_again_on_a_freshly_picked_pair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
