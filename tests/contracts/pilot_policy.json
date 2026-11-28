@@ -1374,9 +1374,7 @@
       "closure_land_candidate_paths_allowed",
       "tasks_mcp_authority_land_scope_in_land"
     ],
-    "gobby_mnt_": [
-      "a1_runtime_handshake_maintenance_ok"
-    ]
+    "gobby_mnt_": []
   },
   "backend_twins": [
     {
@@ -1472,6 +1470,14 @@
       "state": "all projects' tasks",
       "cases": [
         "tasks_mcp_list_cross_project_tasks_ok"
+      ],
+      "handling": "isolated",
+      "daemon": "own"
+    },
+    {
+      "state": "the installed users table",
+      "cases": [
+        "agents_http_cancel_foreign_machine"
       ],
       "handling": "isolated",
       "daemon": "own"
@@ -1658,7 +1664,6 @@
       "state": "managed roles (cluster-wide)",
       "cases": [
         "a1_runtime_handshake_agent_run_ok",
-        "a1_runtime_handshake_maintenance_ok",
         "a1_runtime_handshake_operator_ok",
         "a1_runtime_handshake_renewal_ok",
         "a1_runtime_handshake_tool_ok",
@@ -2164,9 +2169,9 @@
       "owner": "GW-2"
     },
     {
-      "item": "openapi output_validation repair",
+      "item": "Proxied tool result repair against the spec response schema",
       "reason": "The feature is ported and working; only its Python oracle is missing",
-      "owner": "GW-2 (unit vector tests/mcp_proxy/test_output_repair.py)"
+      "owner": "GW-2 (unit vector tests/mcp_proxy/services/test_output_repair.py)"
     },
     {
       "item": "Task broadcast-failure warnings field",

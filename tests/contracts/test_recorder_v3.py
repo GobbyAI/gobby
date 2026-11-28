@@ -35,7 +35,7 @@ from gobby.runtime_grants.handshake import decode_grant_header, encode_grant_hea
 from gobby.runtime_grants.schema import GrantBundle
 from gobby.utils.daemon_url import resolve_daemon_url
 from scripts.parity_waivers import PASSED
-from tests.contracts import corpus_v3, http_corpus, normalizers_v3, recorder_v3
+from tests.contracts import corpus_v3, http_corpus, normalizers_v3, recorder_daemon_v3, recorder_v3
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
@@ -88,6 +88,29 @@ def test_normalizer_vector(vector: dict[str, Any]) -> None:
         return
     with pytest.raises(normalizers_v3.NormalizationError, match=re.escape(vector["error"])):
         _run_vector(vector)
+
+
+@pytest.mark.unit
+def test_normalizer_applies_to_list_index() -> None:
+    document = {"response": {"result": {"feedback_ids": ["first", "second"]}}}
+
+    normalized = normalizers_v3.normalize_document(
+        document, {"/response/result/feedback_ids/0": "alias"}, window=WINDOW
+    )
+
+    assert normalized == {"response": {"result": {"feedback_ids": ["@alias:1@", "second"]}}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("token", ["1", "missing"])
+def test_normalizer_rejects_unresolvable_list_index(token: str) -> None:
+    pointer = f"/feedback_ids/{token}"
+    message = f"normalizer pointer {pointer} matches nothing"
+
+    with pytest.raises(normalizers_v3.NormalizationError, match=re.escape(message)):
+        normalizers_v3.normalize_document(
+            {"feedback_ids": ["first"]}, {pointer: "alias"}, window=WINDOW
+        )
 
 
 @pytest.mark.unit
@@ -288,6 +311,23 @@ def test_db_delta_reports_one_changed_column_one_removed_row_and_one_added_row(
         "removed": [{"id": "beta", "note": "two"}],
         "changed": [{"key": {"id": "alpha"}, "column": "note", "before": "one", "after": "three"}],
     }
+
+
+@pytest.mark.unit
+def test_db_delta_refuses_a_selector_missing_from_a_recorded_change() -> None:
+    entry = {
+        "table": "probe_rows",
+        "key": ["id"],
+        "order": "set",
+        "normalizers": {"owner/name": "alias"},
+    }
+    before = [{"id": 1, "owner": {"name": "same"}, "note": "one"}]
+    after = [{"id": 1, "owner": {"name": "same"}, "note": "two"}]
+
+    with pytest.raises(
+        normalizers_v3.NormalizationError, match="normalizer pointer /owner/name matches nothing"
+    ):
+        recorder_v3.table_delta(before, after, entry, window=WINDOW)
 
 
 @pytest.mark.integration
@@ -1069,7 +1109,7 @@ def test_each_template_records_in_its_own_run(
         return {"name": template["name"]}
 
     monkeypatch.setattr(recorder_v3, "open_run_database", counting_run)
-    monkeypatch.setattr(recorder_v3, "recorder_daemon", counting_daemon)
+    monkeypatch.setattr(recorder_daemon_v3, "recorder_daemon", counting_daemon)
     monkeypatch.setattr(recorder_v3, "record_template", record)
     monkeypatch.setattr(tempfile, "mkdtemp", lambda **_: str(tmp_path / "scratch"))
     assert recorder_v3.main(["--templates", str(templates), "--out", str(out)]) == 0

@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_validation_preview_matched",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/config/validation-detection/preview",
+  "request": {
+    "method": "POST",
+    "path": "/api/config/validation-detection/preview",
+    "query": {},
+    "headers": {},
+    "body": {
+      "command": "uv run pytest tests/x.py"
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

@@ -57,7 +57,7 @@ from tests.contracts.normalizers_v3 import (
     normalize_document,
     unordered_key,
 )
-from tests.contracts.recorder_daemon_v3 import recorder_daemon
+from tests.contracts.recorder_daemon_v3 import own_run_daemon
 from tests.contracts.recorder_v3_captures import PgNotifyCapture as PgNotifyCapture
 from tests.contracts.recorder_v3_captures import WsPublishCapture as WsPublishCapture
 from tests.contracts.recorder_v3_captures import (
@@ -72,7 +72,11 @@ from tests.contracts.recorder_v3_delta import files_delta as files_delta
 from tests.contracts.recorder_v3_delta import snapshot_files as snapshot_files
 from tests.contracts.recorder_v3_delta import snapshot_table as snapshot_table
 from tests.contracts.recorder_v3_delta import table_delta as table_delta
-from tests.contracts.recorder_v3_isolation import role_issuer_block, role_issuers_checked
+from tests.contracts.recorder_v3_isolation import (
+    require_provider_edge,
+    role_issuer_block,
+    role_issuers_checked,
+)
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
@@ -454,9 +458,12 @@ class Observation:
     tags: tuple[str, ...] = ()
 
 
-def _normalize_response(case: Mapping[str, Any], raw: Any, window: Window) -> Any:
+def _normalize_response(
+    case: Mapping[str, Any], raw: Any, window: Window, keep: frozenset[str] = frozenset()
+) -> Any:
     """Redact the whole response, apply the case's pointer normalizers, then its masks.
 
+    Name redaction leaves each ``keep`` pointer, a place the secret registry already wrote.
     Redaction covers every kind: an HTTP body, a WS frame list and a CLI object alike. A WS
     frame is text, so its JSON is parsed, normalized and masked as a document and re-encoded
     canonically (sorted keys, compact separators); pointers inside a frame therefore address its
@@ -473,7 +480,7 @@ def _normalize_response(case: Mapping[str, Any], raw: Any, window: Window) -> An
             response = normalize_document({"response": response}, rules, window=window)["response"]
         masked = http_corpus.apply_masks({"response": response}, mask)["response"]
         return [_canonical_frame(frame) for frame in masked]
-    response = http_corpus.redact_secrets(json_form(raw))
+    response = http_corpus.redact_secrets(json_form(raw), keep)
     if corpus_v3.case_kind(case) == "http":
         # As the Rust comparison does: unordered collections sort first, the masks then apply to
         # the sorted answer, and the field rules observe the masked answer.
@@ -702,9 +709,9 @@ def _send(
             headers=headers,
             json=request["body"],
         )
-        # Redacted with allowlisted headers but not masked: _normalize_response masks the answer
-        # after it sorts the unordered collections.
-        return http_corpus.normalize_response({**case, "mask": []}, response)
+        # Raw, with allowlisted headers: the pipeline captures declared secrets first, and
+        # _normalize_response then redacts by name and masks after sorting unordered collections.
+        return http_corpus.collected_response(case, response)
     if kind == "mcp":
         invocation = case["invocation"]
         if invocation["transport"] == "rest":
@@ -900,22 +907,19 @@ def record_in_own_run(
     *,
     scratch: Path,
     startup: Mapping[str, Any] | None = None,
-    edge: FakeEdge | None = None,
+    edge: FakeEdge | None,
     registry: SecretRegistry | None = None,
 ) -> dict[str, Any]:
     """Record one template in a run database and a daemon of its own.
 
     No case reads another case's writes, so every case starts from an empty run. The daemon
-    starts from the case family's startup block, if it has one, and routes through the edge.
+    starts from the case family's startup block, if it has one, and routes through the edge,
+    which the caller always names: a missing edge is refused before the run database opens.
     A passed registry is seeded with the run's secrets before the case runs. The roles the case
     newly records in the run database must match the role issuer block.
     """
-    with (
-        open_run_database() as run,
-        recorder_daemon(
-            base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
-        ) as daemon,
-    ):
+    require_provider_edge(edge, "a recording in its own run")
+    with own_run_daemon(startup=startup, edge=edge) as (run, daemon):
         return record_template(
             run,
             daemon,
@@ -976,7 +980,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         shared = set(manifest.get("shared_families", []))
         documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
         for document in (doc for doc in documents if doc.get("family") not in shared):
-            startup = startup_for(str(document.get("family", "")), manifest)
+            group = f"{pilot_replay.OWN_PREFIX}{document.get('name', '')}"
+            startup = pilot_replay.group_startup(group, str(document.get("family", "")), manifest)
             registry = SecretRegistry()
             case = record_in_own_run(
                 document, scratch=scratch, startup=startup, edge=edge, registry=registry

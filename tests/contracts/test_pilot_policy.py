@@ -23,6 +23,7 @@ import pytest
 
 from gobby.files_home_http import FILES_PROXY_HOP_HEADER
 from gobby.servers.auth_service import _AGENT_CAPABILITY_MATRIX
+from gobby.servers.browser_sessions import PREFIX as BROWSER_COOKIE_PREFIX
 from tests.contracts import pilot_policy, pilot_scan, pilot_send, recorder_v3_credentials
 from tests.contracts.pilot_policy import LivenessError, SendRefusedError
 from tests.contracts.pilot_send import ClientPool, PolicyTransport
@@ -690,7 +691,8 @@ def test_refusal_only_rows_are_decided_by_the_grant_header_not_the_caller_kind(
                 admitting.append(f"{method} {route}: {credential}")
         if method == "GET":
             browser = _case("synthetic_refusal_row", "browser:holder", method, route)
-            headers = {"Cookie": "gobby_session=browser-testing." + secrets.token_urlsafe(32)}
+            cookie = BROWSER_COOKIE_PREFIX + secrets.token_urlsafe(32)
+            headers = {"Cookie": f"gobby_session={cookie}"}
             if _sent_or_refused(tmp_path / str(next(sends)), browser, headers=headers) != "refused":
                 admitting.append(f"{method} {route}: browser:holder")
     assert not admitting, f"admitting forms the policy sends on refusal-only rows: {admitting}"
@@ -702,6 +704,27 @@ def test_refusal_only_rows_are_decided_by_the_grant_header_not_the_caller_kind(
             if _sent_or_refused(tmp_path / str(next(sends)), case, body=body) != "sent":
                 refused.append(f"{method} {route}: {credential}")
     assert not refused, f"grantless session and run cases refused on refusal-only rows: {refused}"
+
+
+def test_refusal_only_row_sends_a_declared_expired_agent_run(tmp_path: Path) -> None:
+    policy = pilot_policy.load_policy()
+    rows = _refusal_only_rows(policy)
+    assert rows, "the policy lists no refusal-only row"
+    # The expired-run recipe presents the run token with the run and session headers.
+    headers = _headers("agent_run:caller", "")
+    refused: list[str] = []
+    for index, (method, route) in enumerate(rows):
+        case = _case("synthetic_expired_run", "agent_run_expired:caller", method, route)
+        outcome = _sent_or_refused(
+            tmp_path / str(index), case, headers=headers, body=_post_body(method)
+        )
+        if outcome != "sent":
+            refused.append(f"{method} {route}: {outcome}")
+    assert not refused, f"an expired agent run is refused on refusal-only rows: {refused}"
+    # The daemon refuses the presented expired token, so the kind is classed as refusing.
+    assert "agent_run_expired" in pilot_policy.REFUSING_KINDS, (
+        "the expired agent run is not a refusing kind"
+    )
 
 
 def test_files_proxy_hop_header_is_a_listed_template_override(tmp_path: Path) -> None:
@@ -796,12 +819,13 @@ def test_mcp_path_refuses_non_operator_credential_and_selector_headers(
     _assert_refused(*_send(tmp_path, case, headers=headers, body=body), f"{detail} by {mode}")
 
 
-ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 8, "gobby_mnt_": 1}
+# No pilot case issues a maintenance role: the handshake refuses a maintenance token's execution,
+# which is bound already while the token is live.
+ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 8, "gobby_mnt_": 0}
 HANDSHAKES = {
     "a1_runtime_handshake_operator_ok": "gobby_ix_",
     "a1_runtime_handshake_agent_run_ok": "gobby_agent_",
     "a1_runtime_handshake_tool_ok": "gobby_agent_",
-    "a1_runtime_handshake_maintenance_ok": "gobby_mnt_",
 }
 
 
@@ -849,11 +873,14 @@ def test_global_state_check_requires_isolation_and_tags() -> None:
         case("tasks_ops_reindex_tasks_all_projects", daemon="own"),
         case("hooks_fence_operator_unpinned"),
         case("hooks_fence_operator_mismatch", tags=["scope:peer-resolvable"]),
+        case("agents_http_cancel_foreign_machine"),
+        case("agents_http_cancel_foreign_machine", daemon="own"),
         case("gateway_rest_native_ok"),
     ]
     problems = pilot_scan.check_global_state("synthetic", cases=cases)
     flagged = sorted(line.split(":", 1)[0] for line in problems)
     assert flagged == [
+        "agents_http_cancel_foreign_machine",
         "gateway_rest_store_failure_inline",
         "hooks_fence_operator_unpinned",
         "tasks_mcp_list_cross_project_tasks_ok",
@@ -895,3 +922,12 @@ def test_bootstrap_machine_key_is_admitted_on_the_backend_leg_only(tmp_path: Pat
     other = {**backend, "name": "callers_backend_probe_minted", "credential": "machine:minted"}
     counting, error = _send_bearer(run_root, other, operator)
     _assert_refused(counting, error, "the bootstrap bearer on a machine:minted backend case")
+
+
+def test_harness_holds_no_literal_of_the_class_b_browser_cookie_prefix() -> None:
+    # The product's prefix is the one source; any spelling of its words in a harness file counts.
+    words = [word for word in re.split(r"[-_.]", BROWSER_COOKIE_PREFIX) if word]
+    spelled = re.compile("[-_ ]".join(re.escape(word) for word in words), re.IGNORECASE)
+    harness = sorted((*CONTRACTS.glob("*.py"), *CONTRACTS.glob("*.json")))
+    holders = [p.name for p in harness if spelled.search(p.read_text(encoding="utf-8"))]
+    assert not holders, f"harness files spelling the class B browser cookie prefix: {holders}"

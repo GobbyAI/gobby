@@ -25,6 +25,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from gobby.servers.browser_sessions import PREFIX as BROWSER_COOKIE_PREFIX
 from tests.contracts.comms.credential_scan import find_credential_shapes
 from tests.fixtures.hub_guard import TEST_HUB_DBNAME, TEST_HUB_PORT, TEST_HUB_USER
 
@@ -46,13 +47,20 @@ CREDENTIAL_HEADERS = (
 _PASSWORD = re.escape(TEST_HUB_USER)
 TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("agent_token", re.compile(r"gobby-agent-v1\.")),
-    ("browser_token", re.compile(r"browser-testing\.")),
+    ("browser_token", re.compile(re.escape(BROWSER_COOKIE_PREFIX))),
     ("api_key", re.compile(r"(?<![A-Za-z0-9])gobby_[A-Za-z0-9]{32,}")),
     ("session_cookie", re.compile(r"gobby_session=")),
     ("bearer", re.compile(r"Bearer\s+(?!@)[A-Za-z0-9._~+/=-]+")),
     ("set_cookie", re.compile(r"set-cookie", re.IGNORECASE)),
     ("database_url_password", re.compile(r"postgres(?:ql)?://[^\s:/@\"']+:(?!@)[^\s@\"'/]+@")),
-    ("libpq_password", re.compile(r"password=(?![\s\"'&]|$)", re.IGNORECASE)),
+    # A keyword DSN whose whole password the registry wrote as its placeholder holds no secret;
+    # any text joined to the placeholder before the next separator is still a password.
+    (
+        "libpq_password",
+        re.compile(
+            r"password=(?![\s\"'&]|$|@redacted:[a-z0-9_]+@(?:[\s\"'&]|\\\"|$))", re.IGNORECASE
+        ),
+    ),
     ("hub_password", re.compile(rf"(?<![A-Za-z0-9_]){_PASSWORD}(?![A-Za-z0-9_])")),
     ("hub_password_encoded", re.compile(rf"%3a{_PASSWORD}%40", re.IGNORECASE)),
     ("hub_password_encoded", re.compile(rf"%253a{_PASSWORD}%2540", re.IGNORECASE)),
@@ -69,7 +77,12 @@ TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
-    ("host_path", re.compile(r"/Users/|/home/|/private/|(?<![A-Za-z0-9])[A-Za-z]:\\\\?[A-Za-z]")),
+    (
+        "host_path",
+        re.compile(
+            r"/Users/|/home/|/private/|/var/folders/|(?<![A-Za-z0-9])[A-Za-z]:\\\\?[A-Za-z]"
+        ),
+    ),
     (
         "secret_key",
         re.compile(

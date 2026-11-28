@@ -1,0 +1,47 @@
+{
+  "hosts": [
+    "generation.corpus.test"
+  ],
+  "default": {
+    "status": 200,
+    "content_type": "application/json",
+    "body": {
+      "object": "list",
+      "data": [
+        {
+          "id": "corpus-model",
+          "object": "model",
+          "owned_by": "corpus"
+        }
+      ]
+    }
+  },
+  "routes": [
+    {
+      "host": "generation.corpus.test",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "body": {
+        "id": "chatcmpl-corpus",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "corpus-model",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "{\"ok\": true, \"text\": \"GOBBY_K3_TEXT_OK\"}"
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 1,
+          "completion_tokens": 1,
+          "total_tokens": 2
+        }
+      }
+    }
+  ]
+}

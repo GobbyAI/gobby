@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_mcp_get_config_schema",
+  "kind": "mcp",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "MCP gobby-config:get_config_schema",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-config",
+    "tool": "get_config_schema",
+    "arguments": {}
+  },
+  "seed": [],
+  "response": {
+    "success": true,
+    "result": {
+      "offloaded": true,
+      "server_name": "gobby-config",
+      "tool_name": "get_config_schema",
+      "content_kind": "json",
+      "total_chars": 200304,
+      "stored_chars": 200304,
+      "retrieval_available": true,
+      "guidance": "@mask@",
+      "result_id": "@mask@",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "additionalProperties": false,
+      "structure": {
+        "type": "object",
+        "keys": {
+          "$schema": "string",
+          "type": "string",
+          "additionalProperties": "boolean",
+          "properties": "object"
+        }
+      },
+      "preview": "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"properties\": {\n    \"agent_build.build_root\": {\n      \"type\": \"string\",\n      \"namespace\": \"agent_build\",\n      \"secrecy\": \"none\",\n      \"visibility\": \"public\",\n      \"activation\": \"restart_required\",\n      \"machineExport\": false,\n      \"default\": \"\",\n      \"description\": \"Absolute, canonical, existing directory that holds agent Cargo build folders. Empty uses the Gobby cache. Takes effect at daemon startup.\"\n    },\n    \"agent_sandbox.allow_git_network\": {\n      \"type\": \"boolean\",\n      \"namespace\": \"agent_sandbox\",\n      \"secrecy\": \"none\",\n      \"visibility\": \"public\",\n      \"activation\": \"live\",\n      \"machineExport\": false,\n      \"default\": false,\n      \"description\": \"Allow Git forge network endpoints for push, pull, and fetch.\"\n    },\n    \"agent_sandbox.allow_network\": {\n      \"type\": \"boolean\",\n      \"namespace\": \"agent_sandbox\",\n      \"secrecy\": \"none\",\n      \"visibility\": \"public\",\n      \"activation\": \"live\",\n      \"machineExport\": false,\n      \"default\": false,\n      \"description\": \"Allow daemon-owned runtimes to access the network.\"\n    },\n    \"agent_sandbox.allow_package_registries\": {\n      \"type\": \"boolean\",\n      \"namespace\": \"agent_sandbox\",\n      \"secrecy\": \"none\",\n      \"visibility\": \"public\",\n      \"activation\": \"live\",\n      \"machineExport\": false,\n      \"default\": false,\n      \"description\": \"Allow package-registry endpoints and their local caches.\"\n    },\n    \"agent_sandbox.allow_unix_sockets\": {\n      \"type\": \"array\",\n      \"namespace\": \"agent_sandbox\",\n      \"secrecy\": \"none\",\n      \"visibility\": \"public\",\n      \"activation\": \"live\",\n      \"machineExport\": false,\n      \"default\": [],\n      \"description\": \"Exact Unix socket paths allowed by the SRT backend.\"\n    },\n    \"agent_sandbox.allowed_domains\": {\n      \"type\": \"array\",\n      \"namespace\": \"agent_sandbox\",\n      \"secrecy\": \"none\",\n      \"visibility\": \"public\",\n      \"activa"
+    }
+  },
+  "mask": [
+    "/response/result/guidance",
+    "/response/result/result_id"
+  ]
+}

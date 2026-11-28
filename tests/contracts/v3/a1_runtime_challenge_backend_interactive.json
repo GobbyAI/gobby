@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_challenge_backend_interactive",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "none",
+  "target": "backend",
+  "tags": [
+    "head:d3ebd1c92ec5284173f2d656e37c8f360e09d750"
+  ],
+  "ledger_key": "HTTP POST /api/runtime/handshake/challenge",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake/challenge",
+    "query": {},
+    "headers": {},
+    "body": {
+      "nonce": "c3ludGhldGljLW5vbmNl",
+      "kind": "interactive"
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "interactive_challenge_is_native"
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}
