@@ -479,6 +479,79 @@ async fn admission_resets_when_the_backend_drains() -> Result<()> {
     assert_admission_resets_on_exit(None, SupervisorExit::Stopped).await
 }
 
+/// A stop drain leaves the generation Open through the worker's grace window, so the Stop hooks
+/// sent then are forwarded, and closes admission only once the worker has been reaped.
+#[tokio::test]
+async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> Result<()> {
+    use crate::front_door::admission::{AdmissionState, AdmissionWriter};
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
+
+    let home = tempfile::tempdir()?;
+    let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
+        .context("claim the test PID file")?;
+    // The worker ignores SIGTERM and never answers its handshake, so it lives through the whole
+    // drain grace and is reaped only after the drain's kill.
+    let mut config = BackendConfig::from_command_json(
+        home.path(),
+        Some(r#"["/bin/sh","-c","trap '' TERM; sleep 60"]"#),
+    )?;
+    config.drain_timeout = Duration::from_secs(2);
+    config.heartbeat_interval = Duration::from_millis(100);
+    let (writer, admission) = AdmissionWriter::new();
+    let driver = RecoveryDriver::new(
+        &[],
+        Vec::new(),
+        Vec::new(),
+        FamilyContext::unconfigured(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        0,
+    )
+    .with_admission(writer.clone());
+    let mut supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust)
+        .with_recovery(Arc::new(driver));
+    let mut states = supervisor.subscribe();
+    let (stop, shutdown) = watch::channel(false);
+    let observe = async {
+        let pid = match *states
+            .wait_for(|state| matches!(state, BackendStatus::Starting { .. }))
+            .await?
+        {
+            BackendStatus::Starting { pid } => pid,
+            _ => anyhow::bail!("wait_for returned a status other than Starting"),
+        };
+        let generation = admission.snapshot().generation;
+        writer.bound(generation);
+        writer.carry_set(generation, true, None);
+        assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        stop.send_replace(true);
+        while admission.snapshot().state == AdmissionState::Open {
+            // test-quality: allow SLEEP_IN_TEST -- a poll interval inside the test's deadline; the admission handle offers no change wait, and paused time would skip the real drain grace
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
+        let alive = unsafe { libc::kill(i32::try_from(pid)?, 0) } == 0;
+        Ok::<_, anyhow::Error>((generation, alive))
+    };
+    let (exit, observed) = timeout(Duration::from_secs(30), async {
+        tokio::join!(supervisor.run(shutdown), observe)
+    })
+    .await?;
+    assert_eq!(exit?, SupervisorExit::Stopped);
+    let (generation, alive_at_close) = observed?;
+    assert!(
+        !alive_at_close,
+        "admission closed while the draining worker was still alive"
+    );
+    let snapshot = admission.snapshot();
+    assert_eq!(snapshot.generation, generation);
+    assert_eq!(snapshot.state, AdmissionState::Unbound);
+    assert!(!snapshot.opened_worker_live);
+    Ok(())
+}
+
 #[tokio::test]
 async fn admission_resets_when_the_handshake_loses_its_lease() -> Result<()> {
     use crate::lease::LeaseMode;

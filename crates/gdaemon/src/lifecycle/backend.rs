@@ -631,11 +631,15 @@ impl BackendSupervisor {
         markers: &mut IntentMarker,
         pulse: &mut Pulse<'_>,
     ) -> Result<SupervisorExit> {
-        self.reset_admission();
+        // The generation stays Open through the worker's grace, so the Stop hooks it sends then
+        // are forwarded; Python closes its own admission inside that grace. Admission closes once
+        // the worker is reaped. A drain that fails returns to run_ending, whose
+        // note_child_exited closes it.
         // The lease keeps its heartbeat through the drain, as through the pre-release end.
         pulse
             .through(None, backend.drain(self.config.drain_timeout))
             .await?;
+        self.reset_admission();
         self.worker_reaped();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         if matches!(
