@@ -24,6 +24,7 @@ rest:
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -52,6 +53,7 @@ from tests.contracts.catalog.harness_startup import (
 )
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3_captures import git_state, git_state_delta
+from tests.contracts.recorder_v3_git import _git
 from tests.contracts.recorder_v3_isolation import install_stub_executables
 from tests.contracts.recorder_v3_startup import StartupError
 from tests.contracts.recorder_v3_support import RecorderError
@@ -305,12 +307,102 @@ def loopback_capture(daemon: Any, effect: Mapping[str, Any]) -> Iterator[Provide
             fakes[name].reset_stub_trigger()
 
 
+_GIT_SHA = re.compile(r"(?<![0-9a-zA-Z])[0-9a-f]{4,40}(?![0-9a-zA-Z])")
+
+
+def _commit_tips(state: Mapping[str, Any]) -> list[str]:
+    head = state["head"]["sha"]
+    refs = state["refs"].values()
+    return list(dict.fromkeys([head, *refs])) if head else list(dict.fromkeys(refs))
+
+
+def _new_git_commits(
+    repo: Path, before: Mapping[str, Any], after: Mapping[str, Any], run_root: Path
+) -> dict[str, tuple[str, list[str], str]]:
+    tips = _commit_tips(after)
+    previous_tips = _commit_tips(before)
+    if not tips or tips == previous_tips:
+        return {}
+    output = _git(
+        repo,
+        "log",
+        "-z",
+        "--format=%H%x00%T%x00%P%x00%B",
+        *tips,
+        "--not",
+        *previous_tips,
+        "--",
+        home=run_root,
+    )
+    if not output:
+        return {}
+    fields = output.removesuffix("\0").split("\0")
+    return {
+        sha: (tree, parents.split(), message.removesuffix("\n"))
+        for sha, tree, parents, message in zip(
+            fields[::4], fields[1::4], fields[2::4], fields[3::4], strict=True
+        )
+    }
+
+
+def _ordinal_git_delta(
+    delta: dict[str, Any],
+    commits: Mapping[str, tuple[str, list[str], str]],
+    names: dict[str, str],
+) -> dict[str, Any]:
+    seen: dict[str, None] = {}
+
+    def token(sha: str) -> str:
+        if sha not in commits:
+            return sha
+        seen[sha] = None
+        return names.setdefault(sha, f"<new-commit-{len(names) + 1}>")
+
+    def replace(match: re.Match[str]) -> str:
+        prefix = match.group()
+        matches = [sha for sha in commits if sha.startswith(prefix)]
+        return token(matches[0]) if len(matches) == 1 else prefix
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return _GIT_SHA.sub(replace, value)
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        if isinstance(value, dict):
+            return {key: walk(item) for key, item in value.items()}
+        return value
+
+    result = {key: walk(value) for key, value in delta.items()}
+    recorded_commits = {}
+    pending = list(seen)
+    for sha in pending:
+        tree, parents, message = commits[sha]
+        recorded_commits[token(sha)] = {
+            "tree": tree,
+            "parents": [token(parent) for parent in parents],
+            "message": message,
+        }
+        pending.extend(parent for parent in parents if parent in commits and parent not in pending)
+    if recorded_commits:
+        result["commits"] = recorded_commits
+    return result
+
+
 def git_delta_items(
     daemon: Any, effect: Mapping[str, Any], before: Mapping[str, Any], checkout: Path | None
 ) -> list[dict[str, Any]]:
-    """One ``{repo, delta}`` item per listed repository, in the order the effect lists them."""
+    """Compare repository state, optionally assigning ordinal names to new commit IDs."""
     after = _states(daemon, effect, checkout)
-    return [
-        {"repo": repo, "delta": git_state_delta(before[repo], after[repo])}
-        for repo in effect["match"]["repos"]
-    ]
+    match = effect["match"]
+    names: dict[str, str] = {}
+    items = []
+    for repo in match["repos"]:
+        delta = git_state_delta(before[repo], after[repo])
+        if match.get("new_commits") == "ordinal":
+            commits = _new_git_commits(
+                _repo(daemon, repo, checkout), before[repo], after[repo], Path(daemon.home.parent)
+            )
+            if commits:
+                delta = _ordinal_git_delta(delta, commits, names)
+        items.append({"repo": repo, "delta": delta})
+    return items
