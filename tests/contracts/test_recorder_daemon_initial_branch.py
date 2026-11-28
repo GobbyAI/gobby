@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -35,8 +34,7 @@ def test_the_e2e_project_honours_an_explicit_initial_branch(
     _host_default_branch(tmp_path, monkeypatch, "hostdefault")
     project = tmp_path / "project"
     project.mkdir()
-    builder: Any = e2e.build_e2e_project
-    builder(project, initial_branch="main")
+    e2e.build_e2e_project(project, initial_branch="main")
     assert _head_branch(project) == "main", "the initial branch followed the host git default"
 
 

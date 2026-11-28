@@ -1022,10 +1022,13 @@ def e2e_project_dir() -> Generator[Path]:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def build_e2e_project(project_dir: Path, *, git: bool = True) -> None:
+def build_e2e_project(
+    project_dir: Path, *, git: bool = True, initial_branch: str | None = None
+) -> None:
     """Populate an empty directory as the E2E project: marker, pipelines and (by default) git.
 
     ``git=False`` builds a plain directory for proofs that never touch clones or worktrees.
+    ``initial_branch`` names the first branch; without it git follows the host default.
     """
     gobby_dir = project_dir / ".gobby"
     gobby_dir.mkdir(parents=True, exist_ok=True)
@@ -1033,7 +1036,10 @@ def build_e2e_project(project_dir: Path, *, git: bool = True) -> None:
 
     if git:
         # Initialize git repository for clone/worktree tests
-        subprocess.run(["git", "init"], cwd=project_dir, capture_output=True, check=True)
+        init = ["git", "init"]
+        if initial_branch is not None:
+            init += ["--initial-branch", initial_branch]
+        subprocess.run(init, cwd=project_dir, capture_output=True, check=True)
         subprocess.run(
             ["git", "config", "user.email", "test@example.com"],
             cwd=project_dir,
