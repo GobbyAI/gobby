@@ -1,4 +1,4 @@
-"""The places the secret registry writes in a response, and the keyword-DSN password scan.
+"""The places the secret registry writes in a response, and the keyword-DSN password scans.
 
 Daemon-free. Every secret here is generated at run time.
 """
@@ -57,6 +57,45 @@ def test_the_password_scan_refuses_raw_text_joined_to_a_placeholder() -> None:
     assert "libpq_password" not in pilot_scan.text_shapes(encoded), (
         "the scan refuses a placeholder password closed by an escaped quote"
     )
+
+
+def _quoted_raw_passwords() -> tuple[str, str, str]:
+    """A single-quoted raw password with a space, a double-quoted one, and a quoted tail."""
+    return (
+        f"'{secrets.token_urlsafe(12)} {secrets.token_urlsafe(12)}'",
+        f'"{secrets.token_urlsafe(24)}"',
+        f"'{placeholder(KIND)}{secrets.token_urlsafe(24)}'",
+    )
+
+
+def _placeholder_passwords() -> tuple[str, str, str]:
+    """The placeholder bare, single-quoted and double-quoted."""
+    return (placeholder(KIND), f"'{placeholder(KIND)}'", f'"{placeholder(KIND)}"')
+
+
+def test_the_keyword_dsn_password_scan_refuses_a_quoted_raw_password() -> None:
+    for raw in _quoted_raw_passwords():
+        assert "libpq_password" in pilot_scan.text_shapes(_keyword_dsn(raw)), (
+            "the scan admits a quoted raw keyword-DSN password"
+        )
+    for whole in _placeholder_passwords():
+        for text in (_keyword_dsn(whole), f"password={whole}"):
+            assert "libpq_password" not in pilot_scan.text_shapes(text), (
+                "the scan refuses a keyword-DSN password that is exactly one placeholder"
+            )
+
+
+def test_the_encoded_keyword_dsn_password_scan_refuses_a_quoted_raw_password() -> None:
+    for raw in _quoted_raw_passwords():
+        text = f"dsn=user%3dsynthetic%20password%3d{raw}"
+        assert "encoded_libpq_password" in pilot_scan.text_shapes(text), (
+            "the scan admits a quoted raw encoded keyword-DSN password"
+        )
+    for whole in _placeholder_passwords():
+        for text in (f"password%3d{whole}", f"dsn=password%3d{whole}&next=1"):
+            assert "encoded_libpq_password" not in pilot_scan.text_shapes(text), (
+                "the scan refuses an encoded keyword-DSN password that is exactly one placeholder"
+            )
 
 
 def test_an_empty_declared_place_is_kept_from_name_redaction() -> None:
