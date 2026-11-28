@@ -1,10 +1,11 @@
-version: "1.0.0"
+version: "1.0.1"
 tags: [send-keys, gobby, default]
 
 # send_keys is withheld from every caller except the operator's own unspawned
 # terminal and a definition that grants the send_keys capability. The tool guard
 # comes first, so an evaluation error, which fails closed, refuses the call. The
-# target's composer and foreground checks run in the send_keys handler.
+# target's foreground and credential-prompt checks run in the send_keys handler;
+# the composer restriction is a separate rule in this group.
 # capture_output stays governed by block-cross-project-send-keys alone.
 rules:
   no-send-keys:

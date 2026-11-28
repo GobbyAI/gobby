@@ -1,0 +1,28 @@
+version: "1.0.0"
+tags: [tool-hygiene, enforcement, gobby, default]
+
+# terminate_terminal is withheld from every caller except the operator's own
+# unspawned terminal and a definition that grants the terminate_terminal
+# capability. The handler keeps the integrity checks: the terminal must be in the
+# caller's project or agent tree, and an autonomous agent run is refused. The tool
+# guard comes first, so an evaluation error, which fails closed, refuses only
+# this tool.
+rules:
+  no-terminate-terminal:
+    description: "Block terminate_terminal for callers other than the operator terminal and definitions granting the terminate_terminal capability"
+    event: before_tool
+    enabled: true
+    priority: 10
+    when: >
+      tool_input.get('server_name') == 'gobby-sessions'
+      and tool_input.get('tool_name') == 'terminate_terminal'
+      and not (
+        operator_session(event.metadata.get('_platform_session_id'))
+        or session_has_capability(event.metadata.get('_platform_session_id'), 'terminate_terminal'))
+    effects:
+      - type: block
+        mcp_tools: ["gobby-sessions:terminate_terminal"]
+        reason: >-
+          terminate_terminal is reserved for the operator's terminal and definitions granting
+          the terminate_terminal capability. Ask the session to end its own run with
+          gobby-agents:send_message.

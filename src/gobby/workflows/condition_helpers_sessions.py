@@ -10,7 +10,9 @@ from gobby.hooks._path_scope import resolve_tool_path
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.definitions.agents import AgentDefinitionManager
 from gobby.storage.session_resolution import is_session_uuid
+from gobby.storage.terminals import TerminalManager
 from gobby.terminals.actor_scope import SESSION_ACTOR_PREFIX, ActorScopeError, resolve_actor_scope
+from gobby.terminals.composer_ledger import read_composer
 from gobby.workflows.agent_models import AgentDefinitionBody
 from gobby.workflows.agent_resolver import (
     AgentResolutionError,
@@ -55,6 +57,34 @@ def session_refs_equal(
     except ValueError:
         return False
     return left_id == right_id
+
+
+def session_composer_state(
+    session_manager: SessionManager | None, caller_ref: Any, target_ref: Any
+) -> str:
+    """The keystroke ledger's reading of a target session's composer.
+
+    ``empty``, ``draft``, ``held`` or ``unknown`` as the ledger reports it, and ``none``
+    when the target has no live terminal. The target resolves in the caller's project,
+    as the terminal tools resolve it. A missing or unresolvable caller or target also
+    reads ``none``: the tool refuses each with its own error. Any other failure raises,
+    and a raising block condition fails closed.
+    """
+    if session_manager is None:
+        raise RuntimeError("composer state needs a session manager")
+    if any(not isinstance(ref, str) or not ref for ref in (caller_ref, target_ref)):
+        return "none"
+    try:
+        caller = session_manager.get(session_manager.resolve_session_reference(caller_ref))
+        if caller is None:
+            return "none"
+        target_id = session_manager.resolve_session_reference(target_ref, caller.project_id)
+    except ValueError:
+        return "none"
+    terminal = TerminalManager(session_manager.db).resolve_live_for_session_id(target_id)
+    if terminal is None:
+        return "none"
+    return read_composer(terminal.id).state
 
 
 def send_keys_target_in_scope(
@@ -556,6 +586,9 @@ def session_condition_helpers(
         ),
         "session_refs_equal": lambda caller_ref, left_ref, right_ref: session_refs_equal(
             session_manager, caller_ref, left_ref, right_ref
+        ),
+        "session_composer_state": lambda caller_ref, target_ref: session_composer_state(
+            session_manager, caller_ref, target_ref
         ),
         "send_keys_target_in_scope": lambda caller_ref, target_ref: send_keys_target_in_scope(
             session_manager, caller_ref, target_ref
