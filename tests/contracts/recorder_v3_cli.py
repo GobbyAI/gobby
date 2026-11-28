@@ -8,7 +8,10 @@ child gets an explicit stdin (the empty string when the case gives none), a per-
 whose expiry is a recorded failure rather than an exception, the case's cwd fixture
 (``recorder_v3_cli_fixtures``; the sandbox cwd by default), and an env built
 from nothing: no GOBBY_*, PG* or DATABASE_URL variable is inherited. The sandbox root never lies
-under the account's real home.
+under the account's real home. The child runs under GOBBY_TEST_PROTECT=1 with the isolated-home
+marker (E2E_ISOLATED_HOME_ENV) naming the sealed home, so the CLI's daemon stop takes its real
+path but reads pid files only under that home, never sweeps for daemons or asks the service
+manager, and signals a pid only while it holds the sealed home's daemon lock.
 
 The child's PATH leads with the sandbox's stub directory. Each external tool a CLI verb shells
 out to resolves there, to a stub that appends its argv to the sandbox's capture file; a case's
@@ -45,6 +48,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from gobby.utils.env import E2E_ISOLATED_HOME_ENV
 from tests.contracts.cli_send_policy import RESET_SERVICE_START_KEY, check_cli_send
 from tests.contracts.cli_text_aliases import (
     RunText,
@@ -476,6 +480,7 @@ def cli_env(sandbox: CliSandbox, *, edge: CliProviderEdge | None = None) -> dict
         "HOME": str(sandbox.home),
         "GOBBY_HOME": str(sandbox.home),
         "GOBBY_TEST_PROTECT": "1",
+        E2E_ISOLATED_HOME_ENV: str(sandbox.home),
         "GOBBY_DAEMON_URL": sandbox.daemon_url,
         "LANG": "C.UTF-8",
         "COLUMNS": "80",

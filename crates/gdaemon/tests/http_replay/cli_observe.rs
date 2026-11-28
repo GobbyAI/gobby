@@ -31,8 +31,10 @@
 //! that root, its home and cwd, an archive fixture's archive (`@root:archive@`), the daemon's
 //! port, and the ids, timestamps and SHAs they print aliased (`text_alias`), as the recorder
 //! aliases them, so the recording and the run compare equal. The child runs under
-//! `GOBBY_TEST_PROTECT=1` with no isolated-home marker, as the Python sandbox's child does, so the
-//! CLI's daemon stop never signals a process.
+//! `GOBBY_TEST_PROTECT=1` with the isolated-home marker `GOBBY_E2E_ISOLATED_HOME` naming the
+//! sealed home, the env the shared `tests/contracts/cli_child_env.json` pins for both sandboxes,
+//! so the CLI's daemon stop reads pid files only under that home, never sweeps for daemons or asks
+//! the service manager, and signals a pid only while it holds the sealed home's daemon lock.
 //!
 //! The child's provider calls go through a provider edge (`cli_sandbox`'s `edge`), as the Python
 //! sandbox's go through the run's: its proxy and trust-root variables name the edge, and loopback
@@ -269,6 +271,7 @@ fn sealed(
         .env("GOBBY_HOME", &home)
         .env("GOBBY_DAEMON_URL", url)
         .env("GOBBY_TEST_PROTECT", "1")
+        .env("GOBBY_E2E_ISOLATED_HOME", &home)
         .env("PATH", path);
     let closed;
     let routed = match edge {

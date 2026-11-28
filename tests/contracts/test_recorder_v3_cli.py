@@ -45,7 +45,12 @@ pytestmark = pytest.mark.unit
 
 FAMILY_DAEMON_URL = "http://127.0.0.1:61234"
 HUB = "postgresql://gobby_test:gobby_test@127.0.0.1:60892"
-SANDBOX_GOBBY_KEYS = {"GOBBY_HOME", "GOBBY_DAEMON_URL", "GOBBY_TEST_PROTECT"}
+SANDBOX_GOBBY_KEYS = {
+    "GOBBY_HOME",
+    "GOBBY_DAEMON_URL",
+    "GOBBY_TEST_PROTECT",
+    "GOBBY_E2E_ISOLATED_HOME",
+}
 FOREIGN_ENV = {
     "GOBBY_PORT": "60887",
     "GOBBY_DAEMON_PORT": "60887",

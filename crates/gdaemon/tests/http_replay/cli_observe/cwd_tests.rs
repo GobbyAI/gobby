@@ -473,10 +473,10 @@ fn an_archive_cwd_is_refused_when_the_sealed_home_holds_a_daemon_pid_file() {
 }
 
 #[tokio::test]
-async fn the_sealed_cli_child_runs_under_test_protection_with_no_isolated_home_marker() {
-    // Under test protection with no isolated-home marker, the CLI's daemon stop returns before
-    // it reads a pid file or port, signals a process or sweeps for daemons, as the Python
-    // sandbox's child env does.
+async fn the_sealed_cli_child_runs_under_test_protection_marked_with_its_sealed_home() {
+    // Under test protection with the isolated-home marker naming the sealed home, the CLI's
+    // daemon stop reads pid files only under that home and signals a pid only while it holds
+    // that home's daemon lock, as the Python sandbox's child env does.
     let (value, _) = v3_case("cli_schema_help.json");
     let case = parse_case(&value).expect("the cli case loads");
     let dir = tempfile::tempdir().expect("probe dir");
@@ -498,8 +498,8 @@ async fn the_sealed_cli_child_runs_under_test_protection_with_no_isolated_home_m
     let observed = outcome.expect("checked above");
     assert_eq!(
         observed.response["stdout"],
-        json!("protect=1\nmarker=unset\n"),
-        "the sealed CLI child does not run under test protection without an isolated-home marker"
+        json!("protect=1\nmarker=@root:home@\n"),
+        "the sealed CLI child does not run under test protection marked with its sealed home"
     );
 }
 
