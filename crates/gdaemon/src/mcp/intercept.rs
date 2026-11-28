@@ -26,6 +26,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
@@ -33,6 +34,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Request, Response};
 use futures_util::FutureExt;
 use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 
@@ -43,6 +45,7 @@ use super::dispatch::{
 };
 use super::guards::{self, Era, HostPolicy, Verdict};
 use super::leases::Leases;
+use super::metrics::Recorder;
 use super::routing::{BackendTable, Dispatch};
 use super::runtime::NativeRuntime;
 use super::session::{
@@ -167,6 +170,7 @@ pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Inter
     };
     let call = Call {
         policy: runtime.host_policy(),
+        metrics_pool: runtime.metrics_pool.as_ref(),
         tools,
         table,
         parts: &parts,
@@ -181,6 +185,7 @@ pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Inter
 /// One `/mcp` request whose header checks passed.
 pub(super) struct Call<'a> {
     pub(super) policy: Option<&'a HostPolicy>,
+    metrics_pool: Option<&'a Arc<Pool>>,
     pub(super) tools: &'a Arc<NativeTools>,
     pub(super) table: &'a SessionTable,
     pub(super) parts: &'a Parts,
@@ -291,7 +296,16 @@ impl Call<'_> {
         let Ok(effect) = self.table.fence(&ticket).await else {
             return Some(session_not_found());
         };
-        let result = dispatch(self.tools, &context, &call, read.intent, &guard, effect).await;
+        let result = dispatch(
+            self.tools,
+            &context,
+            &call,
+            read.intent,
+            &guard,
+            effect,
+            self.metrics_pool,
+        )
+        .await;
         self.tools
             .post_dispatch()
             .after(&context, &call, &result)
@@ -323,6 +337,7 @@ async fn dispatch(
     intent: Option<String>,
     guard: &ClientGuard,
     effect: EffectGuard,
+    metrics_pool: Option<&Arc<Pool>>,
 ) -> Value {
     let tool_context = ToolContext {
         session_id: Some(context.session_id.clone()),
@@ -339,15 +354,25 @@ async fn dispatch(
             &call.tool,
             tool_context,
             arguments,
+            metrics_pool.map(Arc::as_ref),
         )
         .await;
     };
     let running = {
         let tools = Arc::clone(tools);
         let (server, tool) = (call.server.clone(), call.tool.clone());
+        let metrics_pool = metrics_pool.cloned();
         tokio::spawn(async move {
             let _effect = effect;
-            invoke(tools.registry(), &server, &tool, tool_context, arguments).await
+            invoke(
+                tools.registry(),
+                &server,
+                &tool,
+                tool_context,
+                arguments,
+                metrics_pool.as_deref(),
+            )
+            .await
         })
     };
     match tokio::time::timeout(limit, running).await {
@@ -376,10 +401,19 @@ async fn invoke(
     tool: &str,
     context: ToolContext,
     arguments: Value,
+    metrics_pool: Option<&Pool>,
 ) -> Value {
+    let recorder = metrics_pool.and_then(|pool| Recorder::new(pool, &context));
+    let started = Instant::now();
     let result = AssertUnwindSafe(registry.call(server, tool, context, arguments))
         .catch_unwind()
         .await;
+    if let Some(recorder) = recorder {
+        let success = result.as_ref().is_ok_and(Result::is_ok);
+        recorder
+            .record(server, tool, success, started.elapsed())
+            .await;
+    }
     let result = match result {
         Ok(result) => result,
         Err(panic) => {

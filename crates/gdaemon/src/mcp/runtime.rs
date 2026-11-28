@@ -44,6 +44,7 @@ pub struct NativeRuntime {
     host_policy: Option<HostPolicy>,
     sessions: Option<Arc<SessionTable>>,
     tools: Option<Arc<NativeTools>>,
+    pub(super) metrics_pool: Option<Arc<gobby_core::postgres_pool::Pool>>,
     cleanup: Option<JoinHandle<()>>,
 }
 
@@ -100,6 +101,7 @@ async fn start_with_epoch(
             host_policy: None,
             sessions: None,
             tools: None,
+            metrics_pool: None,
             cleanup: None,
         };
     }
@@ -122,6 +124,7 @@ async fn start_with_epoch(
         host_policy,
         sessions,
         tools: ctx.extension::<NativeTools>(),
+        metrics_pool: ctx.serve_pool(),
         cleanup,
     }
 }

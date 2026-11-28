@@ -9,6 +9,7 @@ pub mod guards;
 pub mod intercept;
 pub mod leases;
 mod listed_servers;
+mod metrics;
 pub mod routing;
 pub mod runtime;
 pub mod session;
