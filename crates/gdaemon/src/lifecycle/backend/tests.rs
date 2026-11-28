@@ -479,10 +479,49 @@ async fn admission_resets_when_the_backend_drains() -> Result<()> {
     assert_admission_resets_on_exit(None, SupervisorExit::Stopped).await
 }
 
+/// What one observed stop drain showed: whether the worker was still alive when admission
+/// closed, and how long after the stop admission stayed Open.
+struct ObservedDrain {
+    alive_at_close: bool,
+    open_after_stop: Duration,
+}
+
 /// A stop drain leaves the generation Open through the worker's grace window, so the Stop hooks
 /// sent then are forwarded, and closes admission only once the worker has been reaped.
 #[tokio::test]
 async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> Result<()> {
+    // The worker ignores SIGTERM, so it lives through the whole grace and is reaped only after
+    // the drain's kill.
+    let observed = observe_stop_drain(
+        r#"["/bin/sh","-c","trap '' TERM; sleep 60"]"#,
+        Duration::from_secs(2),
+    )
+    .await?;
+    assert!(
+        !observed.alive_at_close,
+        "admission closed while the draining worker was still alive"
+    );
+    Ok(())
+}
+
+/// A worker that leaves early in the grace closes admission at its exit, not at the grace's end.
+#[tokio::test]
+async fn a_worker_that_exits_inside_the_grace_closes_admission_at_its_exit() -> Result<()> {
+    // sleep ends at once on the drain's SIGTERM; the grace is far longer than the test's bound.
+    let grace = Duration::from_secs(20);
+    let observed = observe_stop_drain(r#"["/bin/sleep","60"]"#, grace).await?;
+    assert!(!observed.alive_at_close);
+    assert!(
+        observed.open_after_stop < Duration::from_secs(5),
+        "admission stayed Open {:?} after the worker exited, inside a {grace:?} grace",
+        observed.open_after_stop
+    );
+    Ok(())
+}
+
+/// Opens a generation for `command`'s worker, stops the supervisor, and watches admission until
+/// it closes. The worker never answers its handshake, so only the stop drain ends it.
+async fn observe_stop_drain(command: &str, drain_timeout: Duration) -> Result<ObservedDrain> {
     use crate::front_door::admission::{AdmissionState, AdmissionWriter};
     use gobby_core::bootstrap::RunMode;
     use gobby_core::family::FamilyContext;
@@ -491,13 +530,8 @@ async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> 
     let home = tempfile::tempdir()?;
     let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
         .context("claim the test PID file")?;
-    // The worker ignores SIGTERM and never answers its handshake, so it lives through the whole
-    // drain grace and is reaped only after the drain's kill.
-    let mut config = BackendConfig::from_command_json(
-        home.path(),
-        Some(r#"["/bin/sh","-c","trap '' TERM; sleep 60"]"#),
-    )?;
-    config.drain_timeout = Duration::from_secs(2);
+    let mut config = BackendConfig::from_command_json(home.path(), Some(command))?;
+    config.drain_timeout = drain_timeout;
     config.heartbeat_interval = Duration::from_millis(100);
     let (writer, admission) = AdmissionWriter::new();
     let driver = RecoveryDriver::new(
@@ -526,30 +560,31 @@ async fn a_stop_drain_keeps_the_generation_open_until_the_worker_is_reaped() -> 
         writer.bound(generation);
         writer.carry_set(generation, true, None);
         assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        let stopped_at = std::time::Instant::now();
         stop.send_replace(true);
         while admission.snapshot().state == AdmissionState::Open {
             // test-quality: allow SLEEP_IN_TEST -- a poll interval inside the test's deadline; the admission handle offers no change wait, and paused time would skip the real drain grace
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        let open_after_stop = stopped_at.elapsed();
         // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
         let alive = unsafe { libc::kill(i32::try_from(pid)?, 0) } == 0;
-        Ok::<_, anyhow::Error>((generation, alive))
+        Ok::<_, anyhow::Error>((generation, alive, open_after_stop))
     };
     let (exit, observed) = timeout(Duration::from_secs(30), async {
         tokio::join!(supervisor.run(shutdown), observe)
     })
     .await?;
     assert_eq!(exit?, SupervisorExit::Stopped);
-    let (generation, alive_at_close) = observed?;
-    assert!(
-        !alive_at_close,
-        "admission closed while the draining worker was still alive"
-    );
+    let (generation, alive_at_close, open_after_stop) = observed?;
     let snapshot = admission.snapshot();
     assert_eq!(snapshot.generation, generation);
     assert_eq!(snapshot.state, AdmissionState::Unbound);
     assert!(!snapshot.opened_worker_live);
-    Ok(())
+    Ok(ObservedDrain {
+        alive_at_close,
+        open_after_stop,
+    })
 }
 
 #[tokio::test]

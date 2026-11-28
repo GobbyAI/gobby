@@ -214,12 +214,19 @@ impl BackendChild {
             self.finish_stderr().await;
             return Ok(status);
         }
-        // Keep the group leader unreaped through the grace window: its PID
-        // cannot be reused for an unrelated group even if a launcher exits
-        // before its TERM-ignoring descendant. Then kill and reap the command.
-        sleep_until(Instant::now() + deadline).await;
+        // The drain returns when the leader exits inside the grace, so its caller sees the exit
+        // then. Any descendant it left is killed at once, as the wait loop kills a group whose
+        // leader exited on its own; the group ID stays reserved while a member lives. A leader
+        // still alive at the grace's end is killed with its group and reaped.
+        let exited = tokio::select! {
+            status = self.child.wait() => Some(status?),
+            () = sleep_until(Instant::now() + deadline) => None,
+        };
         self.kill_group()?;
-        let status = timeout(Duration::from_secs(5), self.child.wait()).await??;
+        let status = match exited {
+            Some(status) => status,
+            None => timeout(Duration::from_secs(5), self.child.wait()).await??,
+        };
         self.finish_stderr().await;
         Ok(status)
     }
