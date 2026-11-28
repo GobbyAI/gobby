@@ -20,7 +20,11 @@
 //! must still hold it, so the replay is refused. Each refusal test asserts the exact refusal
 //! detail. The never-ending-leg test holds the hop's write half to the stub open after the
 //! client closes, so the stub's capture never ends: the observation fails with a shape error
-//! that names its bound and can never read as the refusal.
+//! that names its bound and can never read as the refusal. The missing-entry-point test points a
+//! CLI case at an absent `.venv/bin/gobby`: the replay must fail with a typed error that names
+//! the case, the path and `uv sync --frozen`, never a bare I/O error; an entry point whose `#!`
+//! interpreter is absent names that interpreter, a bare-name interpreter included, and the Debug
+//! form the replay loops print carries the same hint. The replayed CLI sees `GOBBY_TEST_PROTECT=1`.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -187,6 +191,139 @@ async fn a_cli_case_observes_the_stdout_of_its_entry_point() {
             pointer: "/response/stdout".to_owned()
         }
     );
+}
+
+#[tokio::test]
+async fn a_missing_cli_entry_point_is_a_typed_error_naming_the_case_and_the_path() {
+    // An unsynced checkout has no `.venv`, so the entry point a CLI case runs is absent.
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("checkout dir");
+    let absent = dir.path().join(".venv/bin/gobby");
+    let mut transports = Transports::recorded();
+    transports.gobby = absent.clone();
+    let home = tempfile::tempdir().expect("home");
+    let error = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect_err("a missing entry point is refused");
+
+    assert!(
+        matches!(
+            &error,
+            DriverError::MissingCli { case: name, path } if *name == case.name && *path == absent
+        ),
+        "a missing entry point is not the typed MissingCli error for {} at {}: {error:?}",
+        case.name,
+        absent.display()
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(&case.name)
+            && message.contains(&absent.display().to_string())
+            && message.contains("uv sync --frozen"),
+        "the error must name the case, the missing path and `uv sync --frozen`: {message}"
+    );
+}
+
+#[tokio::test]
+async fn an_entry_point_whose_interpreter_is_gone_is_a_typed_error_naming_the_interpreter() {
+    // A venv whose interpreter was removed keeps its entry point, whose `#!` line names it.
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("checkout dir");
+    let python = dir.path().join(".venv/bin/python");
+    let entry = dir.path().join("gobby");
+    std::fs::write(&entry, format!("#!{}\nprint('x')\n", python.display())).expect("write");
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut transports = Transports::recorded();
+    transports.gobby = entry;
+    let home = tempfile::tempdir().expect("home");
+    let error = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect_err("a missing interpreter is refused");
+
+    assert!(
+        matches!(
+            &error,
+            DriverError::MissingCli { case: name, path } if *name == case.name && *path == python
+        ),
+        "a missing interpreter is not the typed MissingCli error at {}: {error:?}",
+        python.display()
+    );
+}
+
+#[tokio::test]
+async fn an_entry_point_whose_bare_name_interpreter_is_gone_names_that_interpreter() {
+    // A `#!` line with a relative interpreter name resolves against the working directory, where
+    // no file of that name exists, so the spawn fails and the error names the interpreter.
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("checkout dir");
+    let interpreter = PathBuf::from("gobby-absent-interpreter-probe");
+    assert!(!interpreter.exists(), "the bare name must not exist here");
+    let entry = dir.path().join("gobby");
+    std::fs::write(&entry, format!("#!{}\nprint('x')\n", interpreter.display())).expect("write");
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut transports = Transports::recorded();
+    transports.gobby = entry;
+    let home = tempfile::tempdir().expect("home");
+    let error = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect_err("a missing bare-name interpreter is refused");
+
+    assert!(
+        matches!(
+            &error,
+            DriverError::MissingCli { case: name, path } if *name == case.name && *path == interpreter
+        ),
+        "a missing bare-name interpreter is not the typed MissingCli error naming {}: {error:?}",
+        interpreter.display()
+    );
+    assert!(
+        error.to_string().contains("uv sync --frozen"),
+        "the error must carry the sync hint: {error}"
+    );
+}
+
+#[tokio::test]
+async fn the_debug_form_of_a_missing_entry_point_carries_the_sync_hint() {
+    // The replay loops report a failed observation with `{:?}` or `expect`, which print Debug.
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("checkout dir");
+    let absent = dir.path().join(".venv/bin/gobby");
+    let mut transports = Transports::recorded();
+    transports.gobby = absent.clone();
+    let home = tempfile::tempdir().expect("home");
+    let error = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect_err("a missing entry point is refused");
+    let debug = format!("{error:?}");
+
+    assert!(
+        debug.contains("MissingCli")
+            && debug.contains(&case.name)
+            && debug.contains(&absent.display().to_string())
+            && debug.contains("uv sync --frozen"),
+        "the Debug form must name the variant, the case, the path and `uv sync --frozen`: {debug}"
+    );
+}
+
+#[tokio::test]
+async fn the_replayed_cli_runs_with_test_protection_set() {
+    let (_, case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let entry = dir.path().join("gobby-env-probe");
+    std::fs::write(
+        &entry,
+        "#!/bin/sh\nprintf '%s\\n' \"$GOBBY_TEST_PROTECT\"\n",
+    )
+    .expect("write");
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut transports = Transports::recorded();
+    transports.gobby = entry;
+    let home = tempfile::tempdir().expect("home");
+    let observed = observe(&case, home.path(), &open_window(), &transports)
+        .await
+        .expect("observe");
+
+    assert_eq!(observed.response["stdout"], json!("1\n"));
 }
 
 /// A stub reply with the recording's two frames and the same normalized fields (`client_id` and

@@ -12,6 +12,12 @@ A request is logged before its reply is written, so a client that has its answer
 request in the log. A query key given once logs as a string and a repeated key as a list of
 strings. A body that is not UTF-8 logs as ``{"content_base64": <text>}``.
 
+A ``hold`` reply is kept back: its request is logged and parked on a ``Hold`` (the holdable
+proxy's pin and release) until ``release_held`` runs. The capture of a case's
+``provider_loopback`` effect runs it when it closes, the case scope when the case ends, and
+``stop`` before it stops serving. ``reply_events`` say ``held`` and ``released`` for a held
+request and ``replied`` once a reply is written; a reply whose client is gone is not written.
+
 ``ProviderLoopbackCapture`` is the recorder's view of those logs for a case's
 ``provider_loopback`` side effect (``{"channel": "provider_loopback", "match": {"fakes":
 [<name>, ...]}}``).
@@ -25,11 +31,16 @@ import itertools
 import json
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import parse_qs, urlsplit
+
+if TYPE_CHECKING:
+    from tests.contracts.catalog.fakes.qdrant import Hold
+    from tests.contracts.catalog.fakes.stubs import StubTrigger
 
 LOOPBACK_HOST = "127.0.0.1"
 UNSCRIPTED_STATUS = 404
@@ -47,13 +58,18 @@ class PortBusyError(RuntimeError):
 
 @dataclass(frozen=True)
 class ScriptedReply:
-    """One answer for a route: the status, the JSON body and any extra headers."""
+    """One answer for a route: the status, the JSON body and any extra headers.
+
+    A ``hold`` reply is kept back from its request until the case boundary releases it
+    (``release_held``) or the fake stops; the request itself is logged when it arrives.
+    """
 
     method: str
     path: str
     status: int = 200
     body: Any = None
     headers: Mapping[str, str] = field(default_factory=dict)
+    hold: bool = False
 
 
 class _Server(ThreadingHTTPServer):
@@ -80,17 +96,37 @@ def _logged_query(query: str) -> dict[str, str | list[str]]:
     return {key: values[0] if len(values) == 1 else values for key, values in parsed.items()}
 
 
-class LoopbackProvider:
-    """A provider fake on loopback; ``port`` is 0 until it is started."""
+def _new_hold(method: str, path: str) -> Hold:
+    """A hold that pins this one request, from the holdable proxy's pin and release."""
+    # Imported here: the module that defines it imports this one.
+    from tests.contracts.catalog.fakes.qdrant import Hold
 
-    def __init__(self, name: str, replies: Sequence[ScriptedReply], *, port: int = 0) -> None:
+    return Hold(method, path, 1)
+
+
+class LoopbackProvider:
+    """A loopback fake with an optional stub call that starts its listener."""
+
+    def __init__(
+        self,
+        name: str,
+        replies: Sequence[ScriptedReply],
+        *,
+        port: int = 0,
+        trigger: StubTrigger | None = None,
+    ) -> None:
         self.name = name
         self.port = 0
         self._requested_port = port
+        self._trigger = trigger
         self._replies = tuple(replies)
         self._lock = threading.Lock()
         self._log: list[dict[str, Any]] = []
         self._served: dict[tuple[str, str], int] = {}
+        self._held: dict[int, Hold] = {}
+        self._events: list[dict[str, Any]] = []
+        self._stopping = False
+        self._stop_requested = threading.Event()
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
 
@@ -104,38 +140,102 @@ class LoopbackProvider:
         """The fake's origin, for a provider configuration to point at."""
         return f"http://{LOOPBACK_HOST}:{self.port}"
 
+    @property
+    def holds(self) -> bool:
+        """Whether any of the fake's scripted replies is held."""
+        return any(reply.hold for reply in self._replies)
+
+    @property
+    def waits_for_stub(self) -> bool:
+        """Whether a stub call controls this fake's listener."""
+        return self._trigger is not None
+
     def start(self) -> LoopbackProvider:
         """Bind and serve; a busy fixed port raises ``PortBusyError``."""
-        if self._server is not None:
-            return self
-        try:
-            server = _Server((LOOPBACK_HOST, self._requested_port), self._handler())
-        except OSError as error:
-            if error.errno == errno.EADDRINUSE:
-                raise PortBusyError(
-                    f"the {self.name} fake cannot bind {LOOPBACK_HOST}:{self._requested_port}:"
-                    " the port is busy"
-                ) from error
-            raise
-        self._server = server
-        self.port = server.server_address[1]
-        self._thread = threading.Thread(
-            target=server.serve_forever, name=f"loopback-{self.name}", daemon=True
-        )
-        self._thread.start()
+        if self._thread is None:
+            self._start(self._requested_port)
         return self
 
+    def _start(self, port: int) -> None:
+        trigger = self._trigger
+        server = self._open_server(port, listen=trigger is None)
+        self.port = server.server_address[1]
+        target: Callable[[], None]
+        if trigger is not None:
+            # A bound socket that has not called listen() can drop SYNs on macOS.
+            # Release the port so a connection to the stopped fake gets a refusal.
+            server.server_close()
+            trigger.requested.unlink(missing_ok=True)
+            trigger.listening.unlink(missing_ok=True)
+            target = partial(self._serve_when_triggered, trigger)
+        else:
+            self._server = server
+            target = server.serve_forever
+        with self._lock:
+            self._stopping = False
+            self._stop_requested.clear()
+        self._thread = threading.Thread(target=target, name=f"loopback-{self.name}", daemon=True)
+        self._thread.start()
+
+    def _open_server(self, port: int, *, listen: bool) -> _Server:
+        server = _Server((LOOPBACK_HOST, port), self._handler(), bind_and_activate=False)
+        # Only a gated listener rebinds the same port after serving a case's connections.
+        server.allow_reuse_address = self._trigger is not None
+        try:
+            server.server_bind()
+            if listen:
+                server.server_activate()
+        except OSError as error:
+            server.server_close()
+            if error.errno == errno.EADDRINUSE:
+                raise PortBusyError(
+                    f"the {self.name} fake cannot bind {LOOPBACK_HOST}:{port}: the port is busy"
+                ) from error
+            raise
+        return server
+
+    def _serve_when_triggered(self, trigger: StubTrigger) -> None:
+        while not trigger.requested.is_file():
+            if self._stop_requested.wait(_POLL_SECONDS):
+                return
+        with self._lock:
+            if self._stopping:
+                return
+            server = self._open_server(self.port, listen=True)
+            try:
+                trigger.listening.touch()
+            except OSError:
+                server.server_close()
+                raise
+            self._server = server
+        server.serve_forever(poll_interval=_POLL_SECONDS)
+
     def stop(self) -> None:
-        """Stop serving and release the port."""
-        server, thread = self._server, self._thread
-        self._server = self._thread = None
-        if server is None:
-            return
-        server.shutdown()
-        server.server_close()
+        """Release every held reply, then stop serving and release the port.
+
+        A request that arrives while the fake stops is answered at once, never held.
+        """
+        with self._lock:
+            self._stopping = True
+            self._stop_requested.set()
+            server, thread = self._server, self._thread
+            self._server = self._thread = None
+        self.release_held()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
         if thread is not None:
             thread.join(timeout=CAPTURE_CAP_SECONDS)
         self.port = 0
+
+    def reset_stub_trigger(self) -> None:
+        """Take the activated fake down again, keeping its configured origin."""
+        trigger = self._trigger
+        if self._thread is None or trigger is None or not trigger.requested.is_file():
+            return
+        port = self.port
+        self.stop()
+        self._start(port)
 
     def __enter__(self) -> LoopbackProvider:
         return self.start()
@@ -150,16 +250,53 @@ class LoopbackProvider:
         return copied
 
     def clear(self) -> None:
-        """Drop the request log and restart every route's reply sequence."""
+        """Drop the request log and restart every route's reply sequence.
+
+        A held request stays held and the reply events are kept, so a hold taken before the
+        case boundary is still released, and seen released, when the case ends.
+        """
         with self._lock:
             self._log.clear()
             self._served.clear()
 
-    def _answer(self, method: str, target: str, content_type: str | None, raw: bytes) -> Any:
-        """Log one request and return the reply that answers it, or ``None`` when unscripted."""
+    def pending(self) -> list[int]:
+        """The arrival numbers of the held requests whose replies are not yet released."""
+        with self._lock:
+            return sorted(self._held)
+
+    def reply_events(self) -> list[dict[str, Any]]:
+        """``{arrival, event}`` items in order: ``held`` and ``released`` for a held request,
+        and ``replied`` once any request's reply is written."""
+        with self._lock:
+            return [dict(item) for item in self._events]
+
+    def release_held(self) -> None:
+        """Release every held reply, so each held request is answered now."""
+        with self._lock:
+            released = sorted(self._held.items())
+            self._held.clear()
+            self._events.extend(
+                {"arrival": arrival, "event": "released"} for arrival, _ in released
+            )
+        for _, hold in released:
+            hold.release()
+
+    def _replied(self, arrival: int) -> None:
+        with self._lock:
+            self._events.append({"arrival": arrival, "event": "replied"})
+
+    def _answer(
+        self, method: str, target: str, content_type: str | None, raw: bytes
+    ) -> tuple[int, ScriptedReply | None]:
+        """Log one request; return its arrival and its reply, ``None`` when unscripted.
+
+        A held reply returns once its hold is released. One kept past the hold limit leaves
+        ``pending`` and is answered then.
+        """
         parts = urlsplit(target)
         key = (method, parts.path)
         route = [reply for reply in self._replies if (reply.method, reply.path) == key]
+        hold: Hold | None = None
         with self._lock:
             with _ARRIVAL_LOCK:
                 arrival = next(_ARRIVALS)
@@ -174,10 +311,18 @@ class LoopbackProvider:
                 }
             )
             if not route:
-                return None
+                return arrival, None
             served = self._served.get(key, 0)
             self._served[key] = served + 1
-        return route[min(served, len(route) - 1)]
+            reply = route[min(served, len(route) - 1)]
+            if reply.hold and not self._stopping:
+                hold = _new_hold(method, parts.path)
+                self._held[arrival] = hold
+                self._events.append({"arrival": arrival, "event": "held"})
+        if hold is not None and not hold.pin():
+            with self._lock:
+                self._held.pop(arrival, None)
+        return arrival, reply
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         fake = self
@@ -186,21 +331,30 @@ class LoopbackProvider:
             def _serve(self) -> None:
                 length = int(self.headers.get("content-length") or 0)
                 raw = self.rfile.read(length) if length else b""
-                reply = fake._answer(self.command, self.path, self.headers.get("content-type"), raw)
+                arrival, reply = fake._answer(
+                    self.command, self.path, self.headers.get("content-type"), raw
+                )
                 if reply is None:
                     status, body, headers = UNSCRIPTED_STATUS, UNSCRIPTED_BODY, {}
                 else:
                     status, body, headers = reply.status, reply.body, dict(reply.headers)
                 payload = b"" if body is None else json.dumps(body).encode()
-                self.send_response(status)
-                if body is not None and "content-type" not in {k.lower() for k in headers}:
-                    self.send_header("content-type", "application/json")
-                for name, value in headers.items():
-                    self.send_header(name, value)
-                self.send_header("content-length", str(len(payload)))
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(payload)
+                try:
+                    self.send_response(status)
+                    if body is not None and "content-type" not in {k.lower() for k in headers}:
+                        self.send_header("content-type", "application/json")
+                    for name, value in headers.items():
+                        self.send_header(name, value)
+                    self.send_header("content-length", str(len(payload)))
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(payload)
+                    self.wfile.flush()
+                except OSError:
+                    # The client is gone (a held reply's caller gave up): nothing is written.
+                    self.close_connection = True
+                    return
+                fake._replied(arrival)
 
             do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _serve
 
@@ -211,15 +365,20 @@ class LoopbackProvider:
 
 
 class RequestLog(Protocol):
-    """A loopback fake's request log: entries in arrival order, each with its ``arrival``."""
+    """A loopback fake's request log: entries in arrival order, each with its ``arrival``, and
+    the release of its held replies."""
 
     def requests(self) -> list[dict[str, Any]]: ...
+
+    def release_held(self) -> None: ...
 
 
 class ProviderLoopbackCapture:
     """The ``provider_loopback`` side effect: the listed fakes' requests during one case.
 
-    Entering the capture marks each listed fake's log; ``drain`` returns the entries logged
+    Entering the capture marks each listed fake's log; leaving it, however the case ends,
+    releases every listed fake's held replies, so the case answers before them and none
+    outlives the case. ``drain`` returns the entries logged
     after the mark once the logs have been quiet for the capture quiet period, or at the cap.
     Each item is ``{"fake": <name>, "method", "path", "query", "content_type", "body"}``,
     ordered by arrival; the arrival number itself is not kept. A fake not listed is not
@@ -239,7 +398,9 @@ class ProviderLoopbackCapture:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        """The logs are left as the case left them, for ``drain`` to read."""
+        """Release the listed fakes' held replies; the logs stay as the case left them."""
+        for name in self._names:
+            self._fakes[name].release_held()
 
     def _last_arrival(self, name: str) -> int:
         return max((entry["arrival"] for entry in self._fakes[name].requests()), default=0)

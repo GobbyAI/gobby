@@ -19,6 +19,7 @@ from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     harness_startup_problem,
 )
+from tests.contracts.catalog.post_answer_wait import WAIT_KEY, wait_problem
 from tests.contracts.http_corpus import (
     BACKEND_VALUES,
     CORPUS_DIR,
@@ -31,7 +32,8 @@ from tests.contracts.http_corpus import (
     check_multipart,
     is_known_credential,
 )
-from tests.contracts.normalizers_v3 import NormalizationError, pattern_of
+from tests.contracts.normalizers_v3 import FIELD_NORMALIZERS, NormalizationError, pattern_of
+from tests.contracts.pilot_policy import route_matches
 from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
@@ -52,9 +54,6 @@ CHANNELS = frozenset(
 # The run home directories a files_home_write capture may snapshot; a match without a root names
 # the first.
 HOME_CAPTURE_ROOTS = ("files", "backups", "runtime")
-FIELD_NORMALIZERS = frozenset(
-    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
-)
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
@@ -109,7 +108,6 @@ DEFINITION_KINDS = ("rules", "agents", "pipelines")
 STARTUP_CHANNEL_KEYS = frozenset({"id", "channel_type", "name", "enabled", "config"})
 SECRET_REFERENCE = "$secret:"
 _SECRET_NAME = re.compile(r"[a-z][a-z0-9_]*")
-_ROUTE_PARAMETER = re.compile(r"\{[^{}/]+\}")
 _UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # Keys appear in this order; absent keys are omitted.
 V3_KEY_ORDER = (
@@ -130,6 +128,7 @@ V3_KEY_ORDER = (
     "response",
     "db_delta",
     "side_effects",
+    WAIT_KEY,
     "cors_headers",
     "normalizers",
     ANSWERS_KEY,
@@ -324,6 +323,8 @@ def _validate_schema_3(case: Mapping[str, Any], file_name: str) -> None:
         if name in case:
             _check_optional(case, name, file_name)
     if ANSWERS_KEY in case and (problem := answers_problem(case[ANSWERS_KEY])) is not None:
+        raise CorpusError(f"{file_name}: {problem}")
+    if WAIT_KEY in case and (problem := wait_problem(case[WAIT_KEY])) is not None:
         raise CorpusError(f"{file_name}: {problem}")
     for entry in case.get("db_delta", []):
         _check_db_delta(entry, file_name)
@@ -577,21 +578,8 @@ def _check_ledger_key(case: Mapping[str, Any], kind: str, file_name: str) -> dic
 
 
 def _path_matches_template(path: str, template: str) -> bool:
-    """A request path matches a route template segment by segment.
-
-    A literal segment must be equal, and a ``{parameter}`` segment matches exactly one non-empty
-    path segment, so a request to another route of the same method gets no coverage credit.
-    """
-    segments, pattern = path.split("/"), template.split("/")
-    if len(segments) != len(pattern):
-        return False
-    for segment, expected in zip(segments, pattern, strict=True):
-        if _ROUTE_PARAMETER.fullmatch(expected):
-            if not segment:
-                return False
-        elif segment != expected:
-            return False
-    return True
+    """Match a ledger route using the send policy, including slash-valued path converters."""
+    return route_matches(template, path)
 
 
 def _check_invocation(
@@ -670,11 +658,12 @@ def _check_normalizers(
     A case's own normalizers (``allow_unordered``) may also declare a response collection
     ``{"name": "unordered", "key": "<field>"}``, which normalizers_v3 sorts by that field.
     A pattern rule stands only where ``allow_pattern`` says so: the case-level map of an http
-    or mcp case, never a db_delta column or a side-effect pointer.
+    or mcp case, under a pointer that is /response or starts with /response/, never a db_delta
+    column or a side-effect pointer.
     """
     if not isinstance(normalizers, dict):
         raise CorpusError(f"{file_name}: normalizers must be an object")
-    for spec in normalizers.values():
+    for pointer, spec in normalizers.items():
         if allow_unordered and isinstance(spec, dict) and spec.get("name") == UNORDERED:
             key = spec.get("key")
             if set(spec) != {"name", "key"} or not isinstance(key, str) or not key:
@@ -683,7 +672,8 @@ def _check_normalizers(
                 )
             continue
         name, after = _normalizer_spec(spec, file_name)
-        if name == PATTERN and not allow_pattern:
+        under_response = pointer == "/response" or pointer.startswith("/response/")
+        if name == PATTERN and not (allow_pattern and under_response):
             raise CorpusError(f"{file_name}: {PATTERN_PLACEMENT}")
         if after is not None and not allow_after:
             raise CorpusError(f"{file_name}: 'after' is declared only on db_delta normalizers")

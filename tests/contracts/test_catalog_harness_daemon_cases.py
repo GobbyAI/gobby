@@ -5,22 +5,30 @@ replayed through ``pilot_replay`` on a fresh one, as a committed replay target d
 cover a ``git_delta`` capture over a seeded git checkout, ``provider_loopback`` requests to a
 loopback fake the daemon's config points at, a run-local stub executable on the daemon's PATH,
 and file and symlink seeds. They also cover a ``git_delta`` that hashes the tracked files a case
-names, and a group whose daemon writes to a disposable docker Qdrant. Each daemon group records
+names, a group whose daemon writes to a disposable docker Qdrant, a group whose model call the
+fake holds until the case boundary, and an http seed step that uploads a multipart body through
+the send policy before the case's request. Each daemon group records
 in one daemon and replays in another, and each case's outcome is kept apart, so one case's
 failure names that case alone.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
+import socket
 import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+import httpx
+import psycopg
 import pytest
 
 from gobby.config.embedding_keys import MCP_SCOPED_PAYLOAD_VERSION_KEY
@@ -33,6 +41,8 @@ from tests.contracts import (
     recorder_v3,
     recorder_v3_isolation,
 )
+from tests.contracts.catalog import daemon_cases
+from tests.contracts.catalog.fakes.provider_http import LoopbackProvider
 from tests.contracts.catalog.fakes.qdrant import DOCKER, docker_precondition
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_redact import SecretRegistry
@@ -70,10 +80,36 @@ TRACKED = "README.md"
 SEEDED_TEXT = "Synthetic edit one.\n"
 WRITTEN_TEXT = "Synthetic edit two.\n"
 OTHER_TEXT = "Synthetic edit 2nd.\n"
-MAIN_GROUP_CASES = (*MAIN_CASES, GIT_PATHS_CASE)
+# An http seed step uploads a multipart file before the case's own request. Its file part is a
+# text part, so the send policy checks its name, file name and content as strings.
+UPLOAD_CASE = f"{FAMILY}_multipart_seed"
+UPLOAD_DRAFT = "synthetic-draft"
+UPLOAD_FILENAME = "probe-upload.txt"
+UPLOAD_TEXT = b"synthetic upload\n"
+UPLOAD_PARTS = [
+    {
+        "name": "file",
+        "filename": UPLOAD_FILENAME,
+        "content_type": "text/plain",
+        "content_base64": base64.b64encode(UPLOAD_TEXT).decode(),
+    },
+    {"name": "draft_id", "value": UPLOAD_DRAFT},
+]
+# The upload case comes last, so its failure leaves the group's other cases recorded.
+MAIN_GROUP_CASES = (*MAIN_CASES, GIT_PATHS_CASE, UPLOAD_CASE)
 QDRANT_GROUP = "qdrant"
 QDRANT_CASE = f"{FAMILY}_qdrant_memory"
 QDRANT_CASES = (QDRANT_CASE,)
+# A case whose daemon answers before its outbound model call is answered: the generation route
+# calls a configured endpoint whose fake holds the reply until the case boundary, so the
+# candidate times out and the route answers while the call still waits at the fake.
+HOLD_GROUP = "held"
+HELD_CASE = f"{FAMILY}_held_model_call"
+HELD_CASES = (HELD_CASE,)
+HELD_FAKE = "llm"
+HELD_ENDPOINT = "probe"
+HELD_COMPLETIONS = "/v1/chat/completions"
+HELD_MODELS = "/v1/models"
 # A point write as the Qdrant client sends it: PUT on a collection's points.
 POINTS_WRITE = re.compile(r"/collections/[^/]+/points")
 # Routes the pilot inventory does not hold: the probe family's own routes block adds them.
@@ -83,9 +119,12 @@ PROBE_ROUTES = (
     "GET /api/providers",
     "POST /api/files/write",
     "POST /api/memories",
+    "PUT /api/memories/{memory_id}",
+    "POST /api/chat/attachments",
+    "GET /api/chat/attachments/limits",
 )
 # A route the pilot holds as refusal-only: the probe family admits its success.
-PROBE_ADMITS = ("POST /api/embeddings",)
+PROBE_ADMITS = ("POST /api/embeddings", "POST /api/llm/generate")
 HISTORY = {
     "commits": [
         {
@@ -193,6 +232,35 @@ QDRANT_STARTUP: dict[str, Any] = {
         "ai.embeddings.dim": 2,
     },
     "loopback_fakes": {FAKE: {"replies": [_embedding_reply(FIRST_VECTOR)]}},
+}
+# The completion reply is held: each model call waits at the fake until its case ends.
+HELD_REPLY = {
+    "method": "POST",
+    "path": HELD_COMPLETIONS,
+    "body": {
+        "id": "synthetic-held",
+        "object": "chat.completion",
+        "model": "probe-llm",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "Synthetic held answer."},
+                "finish_reason": "stop",
+            }
+        ],
+    },
+}
+HOLD_STARTUP: dict[str, Any] = {
+    "config": {
+        **VECTORS_CONFIG,
+        MCP_SCOPED_PAYLOAD_VERSION_KEY: SCOPED_PAYLOAD_VERSION,
+        f"ai.generation.endpoints.{HELD_ENDPOINT}.api_base": f"@loopback:{HELD_FAKE}@/v1",
+        f"ai.generation.endpoints.{HELD_ENDPOINT}.model": "probe-llm",
+    },
+    "loopback_fakes": {
+        VECTORS: VECTOR_STORE_START,
+        HELD_FAKE: {"replies": [{**HELD_REPLY, "hold": True}]},
+    },
 }
 
 
@@ -304,7 +372,40 @@ def _templates() -> list[dict[str, Any]]:
         seed=[{"project": {}}],
         mask=["/response/body/id", "/response/body/created_at", "/response/body/updated_at"],
     )
-    return [git, files, stub, *loopback, git_paths, vector]
+    held = _http(
+        HELD_CASE,
+        "POST",
+        "/api/llm/generate",
+        body={
+            "prompt": "Synthetic held prompt.",
+            "provider": f"endpoint:{HELD_ENDPOINT}",
+            "model": "probe-llm",
+            "total_timeout_seconds": 2,
+        },
+        group=HOLD_GROUP,
+        # The route takes a runtime grant; the bearer alone is refused with missing_grant.
+        credential="grant",
+        side_effects=[{"channel": "provider_loopback", "match": {"fakes": [HELD_FAKE]}}],
+        mask=[],
+    )
+    upload = _http(
+        UPLOAD_CASE,
+        "GET",
+        "/api/chat/attachments/limits",
+        seed=[
+            {
+                "http": {
+                    "method": "POST",
+                    "path": "/api/chat/attachments",
+                    "credential": "operator",
+                    "query": {},
+                    "multipart": UPLOAD_PARTS,
+                }
+            }
+        ],
+        mask=[],
+    )
+    return [git, files, stub, *loopback, git_paths, vector, held, upload]
 
 
 ALL_CASES = (*MAIN_GROUP_CASES, *LOOPBACK_CASES, *QDRANT_CASES)
@@ -321,6 +422,13 @@ def _manifest(names: Sequence[str]) -> dict[str, Any]:
     }
 
 
+def _held_manifest(names: Sequence[str]) -> dict[str, Any]:
+    """The manifest with the held group as well; kept apart so the shared one stays loadable."""
+    manifest = _manifest(names)
+    groups = {**manifest["groups"][FAMILY], HOLD_GROUP: HOLD_STARTUP}
+    return {**manifest, "groups": {FAMILY: groups}}
+
+
 @dataclass(frozen=True)
 class Outcome:
     """One case's result on one leg: the recorded case, or the error that stopped it."""
@@ -335,6 +443,16 @@ def _described(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _uploaded_rows(run: Any, daemon: Any) -> list[list[Any]]:
+    """The attachment rows the multipart seed left in the run database, by draft."""
+    with psycopg.connect(run.url) as connection:
+        rows = connection.execute(
+            "SELECT filename, size_bytes FROM chat_attachments WHERE draft_id = %s",
+            (UPLOAD_DRAFT,),
+        ).fetchall()
+    return [list(row) for row in rows]
+
+
 def _qdrant_traffic(run: Any, daemon: Any) -> dict[str, Any]:
     """The disposable container's name and every request its proxy forwarded so far."""
     container = getattr(daemon, "qdrant_container", None)
@@ -345,14 +463,36 @@ def _qdrant_traffic(run: Any, daemon: Any) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True)
+class HeldTraffic:
+    """The completion fake of a held case, and its reply events once the case was recorded."""
+
+    fake: LoopbackProvider
+    events_after_case: list[dict[str, Any]]
+
+
+def _held_traffic(run: Any, daemon: Any) -> HeldTraffic:
+    fake = daemon.loopback_fakes[HELD_FAKE]
+    return HeldTraffic(fake=fake, events_after_case=fake.reply_events())
+
+
 # Each watched case's watch runs in the open run right after the case is recorded.
-WATCHES: dict[str, Callable[[Any, Any], Any]] = {QDRANT_CASE: _qdrant_traffic}
+WATCHES: dict[str, Callable[[Any, Any], Any]] = {
+    UPLOAD_CASE: _uploaded_rows,
+    QDRANT_CASE: _qdrant_traffic,
+    HELD_CASE: _held_traffic,
+}
 
 
-def _record_group(group: str, names: Sequence[str], root: Path) -> dict[str, Outcome]:
+def _record_group(
+    group: str,
+    names: Sequence[str],
+    root: Path,
+    build: Callable[[Sequence[str]], dict[str, Any]] = _manifest,
+) -> dict[str, Outcome]:
     """Record one group's cases in one daemon and write each through the one writer."""
     templates = {str(template["name"]): template for template in _templates()}
-    manifest = _manifest(ALL_CASES)
+    manifest = build(ALL_CASES)
     out = root / "committed"
     out.mkdir(parents=True)
     outcomes: dict[str, Outcome] = {}
@@ -371,16 +511,18 @@ def _record_group(group: str, names: Sequence[str], root: Path) -> dict[str, Out
                 registry = SecretRegistry()
                 for name in names:
                     try:
-                        case = recorder_v3.record_template(
-                            run,
-                            daemon,
-                            templates[name],
-                            operator=daemon.operator_headers(),
-                            scratch=root / "scratch",
-                            edge=edge,
-                            registry=registry,
-                            seed_registry=True,
-                        )
+                        # The loop goes on after a failed case, so each case releases its holds.
+                        with daemon_cases.case_scope(daemon):
+                            case = recorder_v3.record_template(
+                                run,
+                                daemon,
+                                templates[name],
+                                operator=daemon.operator_headers(),
+                                scratch=root / "scratch",
+                                edge=edge,
+                                registry=registry,
+                                seed_registry=True,
+                            )
                         pilot_writer.write_committed(
                             out / f"{name}.json", case, registry=registry, scratch_root=out
                         )
@@ -393,7 +535,7 @@ def _record_group(group: str, names: Sequence[str], root: Path) -> dict[str, Out
         for name in names:
             outcomes.setdefault(name, Outcome(error=f"group daemon: {_described(error)}"))
     recorded = [name for name in names if outcomes[name].case is not None]
-    (out / "manifest.json").write_text(json.dumps(_manifest(recorded)))
+    (out / "manifest.json").write_text(json.dumps(build(recorded)))
     return outcomes
 
 
@@ -441,7 +583,8 @@ def _replay_group(
         try:
             for name, case in runs:
                 try:
-                    pilot_replay.replay_case(case, daemon=daemon)
+                    with daemon_cases.case_scope(daemon.daemon):
+                        pilot_replay.replay_case(case, daemon=daemon)
                     outcomes[name] = Outcome(case=case)
                 except Exception as error:  # a mismatch or a harness failure fails this case alone
                     outcomes[name] = Outcome(error=_described(error))
@@ -527,6 +670,19 @@ def recorded_qdrant(tmp_path_factory: pytest.TempPathFactory, probe_policy: Path
     root = tmp_path_factory.mktemp("qdrant")
     group = f"{FAMILY}/{QDRANT_GROUP}"
     return GroupRun(group, QDRANT_CASES, root, _record_group(group, QDRANT_CASES, root))
+
+
+@pytest.fixture(scope="module")
+def recorded_held(tmp_path_factory: pytest.TempPathFactory, probe_policy: Path) -> GroupRun:
+    root = tmp_path_factory.mktemp("held")
+    group = f"{FAMILY}/{HOLD_GROUP}"
+    outcomes = _record_group(group, HELD_CASES, root, _held_manifest)
+    return GroupRun(group, HELD_CASES, root, outcomes)
+
+
+@pytest.fixture(scope="module")
+def replayed_held(recorded_held: GroupRun, probe_policy: Path) -> Mapping[str, Outcome]:
+    return _replay_group(recorded_held.group, recorded_held.names, recorded_held.root)
 
 
 @pytest.fixture(scope="module")
@@ -698,6 +854,115 @@ def test_loopback_case_replays_on_a_fresh_daemon(
     assert outcome.error is None, f"{name} does not replay: {outcome.error}"
 
 
+@pytest.mark.parametrize("wake", [True, False], ids=["stub-called", "stub-skipped"])
+def test_down_loopback_stub_changes_the_recorded_and_replayed_answer(
+    tmp_path: Path, probe_policy: Path, monkeypatch: pytest.MonkeyPatch, wake: bool
+) -> None:
+    name = f"{FAMILY}_stub_wake"
+    group = "stub-wake"
+    stub_name = "probe-revive"
+    memory_id = "b45d126a-4c6f-4c97-9db3-794f5107596f"
+    seed_path = f"/api/memories/{memory_id}"
+    seed_file = "probe-memory.sql"
+    (tmp_path / seed_file).write_text(
+        "INSERT INTO memories (id, project_id, content) VALUES "
+        f"('{memory_id}', '{case_project_id(name)}', 'original probe memory');"
+    )
+    monkeypatch.setattr(
+        recorder_v3, "apply_seed", partial(recorder_v3.apply_seed, seed_dir=tmp_path)
+    )
+    template = _http(
+        name,
+        "POST",
+        "/api/embeddings",
+        body={"input": ["synthetic embedding after stub"]},
+        group=group,
+        credential="grant",
+        seed=[
+            {"project": {}},
+            {"sql": seed_file},
+            *(
+                {
+                    "http": {
+                        "method": "PUT",
+                        "path": seed_path,
+                        "credential": "operator",
+                        "body": {"content": f"probe update {index}"},
+                    }
+                }
+                for index in range(1 if wake else 2)
+            ),
+        ],
+        side_effects=[{"channel": "provider_loopback", "match": {"fakes": [FAKE]}}],
+        mask=[],
+    )
+    monkeypatch.setattr(__name__ + "._templates", lambda: [template])
+
+    def manifest(names: Sequence[str]) -> dict[str, Any]:
+        base = _manifest(names)
+        base["groups"][FAMILY][group] = {
+            **LOOPBACK_STARTUP,
+            "stubs": [{"name": stub_name, "replies": [{"argv": ["wake"]}]}],
+            "loopback_fakes": {
+                **LOOPBACK_STARTUP["loopback_fakes"],
+                FAKE: {
+                    "down_until_stub": {"name": stub_name, "argv": ["wake"]},
+                    "replies": [_embedding_reply(FIRST_VECTOR)],
+                },
+            },
+        }
+        return base
+
+    start = daemon_cases.harness_startup
+    send = recorder_v3.send_seed_http
+    statuses: list[int] = []
+    active: tuple[LoopbackProvider, Path] | None = None
+
+    @contextmanager
+    def observe_start(
+        startup: Mapping[str, Any] | None, run_root: Path
+    ) -> Iterator[tuple[Mapping[str, Any] | None, daemon_cases.StartedHarness]]:
+        nonlocal active
+        with start(startup, run_root) as (rest, started):
+            active = started.fakes[FAKE], run_root / "path-bin" / stub_name
+            yield rest, started
+
+    def observe_seed(
+        client: httpx.Client, step: Mapping[str, Any], **kwargs: Any
+    ) -> dict[str, str]:
+        assert step["path"] == seed_path
+        assert active is not None
+        fake, stub = active
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((fake.host, fake.port), timeout=1).close()
+        hooks = client.event_hooks["response"]
+        hooks.append(seed_status)
+        try:
+            headers = send(client, step, **kwargs)
+        finally:
+            hooks.remove(seed_status)
+        assert fake.requests() == []
+        if wake:
+            subprocess.run([stub, "wake"], check=True, timeout=10)
+        return headers
+
+    def seed_status(response: httpx.Response) -> None:
+        statuses.append(response.status_code)
+
+    monkeypatch.setattr(daemon_cases, "harness_startup", observe_start)
+    monkeypatch.setattr(recorder_v3, "send_seed_http", observe_seed)
+    group_key = f"{FAMILY}/{group}"
+    outcome = _record_group(group_key, [name], tmp_path, build=manifest)[name]
+    assert outcome.error is None, outcome.error
+    assert outcome.case is not None
+    assert outcome.case["response"]["status"] == (200 if wake else 400)
+    # Skipping the wake leaves the recorded answer degraded and the fake with zero HTTP hits.
+    assert len(_effect(outcome.case, "provider_loopback")) == int(wake)
+    replayed = _replay_group(group_key, [name], tmp_path)[name]
+    assert replayed.error is None, replayed.error
+    assert statuses == [200] * (2 if wake else 4)
+
+
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -734,6 +999,23 @@ def test_a_git_delta_replay_fails_when_the_replayed_content_differs(
     assert "/delta/files" in refusal, f"the replay names no file hash: {refusal}"
     replayed = replayed_main[GIT_PATHS_CASE]
     assert replayed.error is None, f"{GIT_PATHS_CASE} does not replay: {replayed.error}"
+
+
+def test_a_multipart_seed_step_uploads_its_file_before_the_case(recorded_main: GroupRun) -> None:
+    outcome = recorded_main.outcomes[UPLOAD_CASE]
+    assert outcome.error is None, f"{UPLOAD_CASE} was not recorded: {outcome.error}"
+    assert outcome.observed == [[UPLOAD_FILENAME, len(UPLOAD_TEXT)]], (
+        f"the seeded upload left {outcome.observed}"
+    )
+
+
+def test_a_multipart_seed_case_replays_on_a_fresh_daemon(
+    recorded_main: GroupRun, replayed_main: Mapping[str, Outcome]
+) -> None:
+    recorded = recorded_main.outcomes[UPLOAD_CASE]
+    assert recorded.error is None, f"{UPLOAD_CASE} was not recorded: {recorded.error}"
+    outcome = replayed_main[UPLOAD_CASE]
+    assert outcome.error is None, f"{UPLOAD_CASE} does not replay: {outcome.error}"
 
 
 def _points_writes(observed: Any) -> list[dict[str, Any]]:
@@ -774,3 +1056,63 @@ def test_a_qdrant_group_case_replays_on_a_fresh_daemon(
 ) -> None:
     outcome = replayed_qdrant[QDRANT_CASE]
     assert outcome.error is None, f"{QDRANT_CASE} does not replay: {outcome.error}"
+
+
+def _held_traffic_of(outcome: Outcome) -> HeldTraffic:
+    assert outcome.error is None, f"{HELD_CASE} was not recorded: {outcome.error}"
+    assert isinstance(outcome.observed, HeldTraffic), f"no held traffic: {outcome.observed}"
+    return outcome.observed
+
+
+def _events_of(events: Sequence[Mapping[str, Any]], arrival: int) -> list[str]:
+    return [str(item["event"]) for item in events if item["arrival"] == arrival]
+
+
+def test_a_held_model_call_answers_its_case_before_the_reply_is_released(
+    recorded_held: GroupRun,
+) -> None:
+    outcome = recorded_held.outcomes[HELD_CASE]
+    traffic = _held_traffic_of(outcome)
+    assert outcome.case is not None
+    # The case answered while its model call waited at the fake: the candidate timed out, and
+    # the capture, drained before the boundary, holds that one call. The daemon's model listing
+    # probe, unscripted and answered 404, may come before it and is not held; the capture holds
+    # no other call.
+    response = outcome.case.get("response") or {}
+    assert response.get("status") == 500, f"the held call did not time out: {response}"
+    hits = _effect(outcome.case, "provider_loopback") or []
+    calls = [[hit.get("method"), hit.get("path")] for hit in hits]
+    completions = [call for call in calls if call[1] == HELD_COMPLETIONS]
+    assert completions == [["POST", HELD_COMPLETIONS]], f"the captured calls: {calls}"
+    others = [call for call in calls if call[1] != HELD_COMPLETIONS]
+    assert all(call == ["GET", HELD_MODELS] for call in others), f"the captured calls: {calls}"
+    arrivals = [
+        entry["arrival"] for entry in traffic.fake.requests() if entry["path"] == HELD_COMPLETIONS
+    ]
+    assert arrivals, "the held call is not in the fake's log"
+    first = arrivals[0]
+    # Right after the case the boundary had released the reply, and no reply was written before
+    # that release. The daemon gave up on the call, so whether the late write lands is open.
+    after_case = _events_of(traffic.events_after_case, first)
+    assert after_case[:2] == ["held", "released"], f"events after the case: {after_case}"
+    final = _events_of(traffic.fake.reply_events(), first)
+    assert final[:2] == ["held", "released"], f"a reply came before its release: {final}"
+
+
+def test_no_held_reply_outlives_its_group(recorded_held: GroupRun) -> None:
+    traffic = _held_traffic_of(recorded_held.outcomes[HELD_CASE])
+    held = [item["arrival"] for item in traffic.fake.reply_events() if item["event"] == "held"]
+    released = [
+        item["arrival"] for item in traffic.fake.reply_events() if item["event"] == "released"
+    ]
+    assert held, "the group held no reply"
+    assert traffic.fake.pending() == [], f"replies still held: {traffic.fake.pending()}"
+    assert sorted(released) == sorted(held), f"held {held}, released {released}"
+
+
+def test_a_held_case_replays_on_a_fresh_daemon(
+    recorded_held: GroupRun, replayed_held: Mapping[str, Outcome]
+) -> None:
+    _held_traffic_of(recorded_held.outcomes[HELD_CASE])
+    outcome = replayed_held[HELD_CASE]
+    assert outcome.error is None, f"{HELD_CASE} does not replay: {outcome.error}"

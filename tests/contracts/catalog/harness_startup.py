@@ -6,10 +6,11 @@ before the daemon starts; neither reaches the startup applier.
 - ``stubs``: ``[{name, replies: [{argv, stdout, stderr, exit_code}]}]``. Each stub is written into
   the run's own ``path-bin``, which leads the daemon's PATH. ``argv`` is a list of strings, or
   ``null`` to answer any call.
-- ``loopback_fakes``: ``{<name>: {port?, replies: [{method, path, status?, body?, headers?}]}}``.
-  Each fake is started on loopback, and ``@loopback:<name>@`` in a startup ``config`` value is
-  replaced by that fake's base URL. A ``port`` binds that fixed port; omitted, the port is
-  ephemeral.
+- ``loopback_fakes``: ``{<name>: {port?, replies: [{method, path, status?, body?, headers?,
+  hold?}]}}``. Each fake is started on loopback, and ``@loopback:<name>@`` in a startup
+  ``config`` value is replaced by that fake's base URL. A ``port`` binds that fixed port;
+  omitted, the port is ephemeral. A ``hold`` of ``true`` keeps that reply back until the case
+  ends, so a case on the daemon lists the fake in a ``provider_loopback`` side effect.
 - ``qdrant``: ``{}``. A disposable docker Qdrant is started behind a holdable proxy for the
   daemon, and the daemon's Qdrant URL points at the proxy. The container is removed when the
   daemon's scope ends. The entry's ``config`` then names no ``databases.qdrant.url`` of its own.
@@ -28,8 +29,8 @@ HARNESS_STARTUP_KEYS = frozenset({"stubs", "loopback_fakes", QDRANT_KEY})
 LOOPBACK_PLACEHOLDER = re.compile(r"@loopback:([A-Za-z0-9_-]+)@")
 _FAKE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _STUB_REPLY_KEYS = frozenset({"argv", "stdout", "stderr", "exit_code"})
-_FAKE_KEYS = frozenset({"port", "replies"})
-_FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers"})
+_FAKE_KEYS = frozenset({"port", "replies", "down_until_stub"})
+_FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers", "hold"})
 
 
 def _is_int(value: Any) -> bool:
@@ -77,11 +78,25 @@ def _fake_reply_problem(reply: Any) -> str | None:
         return "a fake reply path starts with /"
     if not _is_int(reply.get("status", 200)):
         return "a fake reply status is an integer"
+    if not isinstance(reply.get("hold", False), bool):
+        return "a fake reply hold is a boolean"
     headers = reply.get("headers", {})
     if not isinstance(headers, dict) or not all(
         isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
     ):
         return "a fake reply headers map strings to strings"
+    return None
+
+
+def _stub_trigger_problem(trigger: Any) -> str | None:
+    if not isinstance(trigger, dict) or set(trigger) != {"name", "argv"}:
+        return "down_until_stub names exactly name and argv"
+    if not isinstance(trigger["name"], str) or not trigger["name"]:
+        return "down_until_stub needs a non-empty stub name"
+    if not isinstance(trigger["argv"], list) or any(
+        not isinstance(arg, str) or "\x00" in arg for arg in trigger["argv"]
+    ):
+        return "down_until_stub argv must be a list of strings without NULs"
     return None
 
 
@@ -92,7 +107,11 @@ def _fakes_problem(fakes: Any) -> str | None:
         if not isinstance(name, str) or not _FAKE_NAME.fullmatch(name):
             return f"loopback fake name {name!r} is not a plain name"
         if not isinstance(fake, dict) or set(fake) - _FAKE_KEYS or "replies" not in fake:
-            return f"loopback fake {name} names replies and an optional port only"
+            return f"loopback fake {name} names replies and optionally port and down_until_stub"
+        if "down_until_stub" in fake:
+            problem = _stub_trigger_problem(fake["down_until_stub"])
+            if problem is not None:
+                return f"loopback fake {name}: {problem}"
         port = fake.get("port", 0)
         if not _is_int(port) or not 0 <= port <= 65535:
             return f"loopback fake {name} port is an integer port number"

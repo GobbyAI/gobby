@@ -34,8 +34,15 @@ Normalizers (names are exact):
   match of the regex inside a string value becomes ``@pattern@``, and the rest of the string is
   kept as it is. A value that is not a string fails, and so does a string the regex does not
   match. The regex is written in the syntax both Python ``re`` and the Rust replay read, it must
-  match its sample in full, and it must not match the empty string anywhere. The Rust self-replay
-  writes the sample where a recording holds ``@pattern@``.
+  match its sample in full, and it must not match the empty string anywhere. Both loaders admit
+  it only as a case-level normalizer whose pointer is ``/response`` or starts with
+  ``/response/``, on an http or mcp case; the Rust self-replay writes the sample where such a
+  response holds ``@pattern@``.
+- ``skill_reference_pointer``: every skill reference path token inside a string value
+  (``<skill-name>:references/<path>.md``, matched by ``SKILL_REFERENCE_REGEX``) becomes
+  ``@skill_reference@`` and the rest of the string is kept, so a replay must emit the same
+  sentence with some reference path. A string without a token is unchanged (the placeholder
+  itself included), and a value that is not a string fails.
 - ``bytes`` and ``none``: identity. ``bytes`` marks terminal, envelope and grant fields.
 - ``set`` is not a field normalizer. A db_delta table with ``order: "set"`` is sorted by its key
   (by the JSON text of each key value, in key order) before its unit is normalized.
@@ -60,8 +67,19 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+SKILL_REFERENCE = "skill_reference_pointer"
 FIELD_NORMALIZERS = frozenset(
-    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
+    {
+        "uuid_ordinal",
+        "monotonic",
+        "timestamp",
+        "bytes",
+        "none",
+        "ts_rank",
+        "seq_rank",
+        "alias",
+        SKILL_REFERENCE,
+    }
 )
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 RANKED = frozenset({"ts_rank", "seq_rank"})
@@ -71,6 +89,16 @@ PATTERN = "pattern"
 PATTERN_TOKEN = "@pattern@"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _INTEGER_TEXT = re.compile(r"-?[0-9]+")
+SKILL_REFERENCE_TOKEN = "@skill_reference@"
+# One skill reference path token (Rust ``SKILL_REFERENCE_REGEX``, the same text): a lowercase
+# skill name not glued to a word character or hyphen on its left, ``:references/``, one or more
+# non-empty segments without dots joined by single slashes, and ``.md`` not followed by a word
+# character. Every class is spelled in ASCII so Python ``re`` and the Rust replay read it alike.
+SKILL_REFERENCE_REGEX = (
+    r"(?<![A-Za-z0-9_-])[a-z0-9-]+:references/"
+    r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md(?![A-Za-z0-9_])"
+)
+_SKILL_REFERENCE = re.compile(SKILL_REFERENCE_REGEX)
 
 
 class NormalizationError(ValueError):
@@ -126,24 +154,27 @@ def _leaf_pointers(node: Any, prefix: str = "") -> Iterator[str]:
                 yield child
 
 
-def _parent_and_token(document: Any, pointer: str) -> tuple[Any, str] | None:
+def _parent_and_token(document: Any, pointer: str) -> tuple[Any, str | int] | None:
     """Return the container and the final token of a pointer, or None when it matches nothing."""
     if not pointer.startswith("/"):
         raise NormalizationError(f"pointer {pointer!r} must start with '/'")
     tokens = [raw.replace("~1", "/").replace("~0", "~") for raw in pointer[1:].split("/")]
     node: Any = document
-    for token in tokens[:-1]:
+    for position, token in enumerate(tokens, start=1):
         if isinstance(node, Mapping) and token in node:
-            node = node[token]
-        elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
-            node = node[int(token)]
+            key: str | int = token
+        elif isinstance(node, list) and token.isdecimal():
+            try:
+                key = int(token)
+            except ValueError:
+                return None
+            if key >= len(node):
+                return None
         else:
             return None
-    last = tokens[-1]
-    if isinstance(node, Mapping) and last in node:
-        return node, last
-    if isinstance(node, list) and last.isdigit() and int(last) < len(node):
-        return node, last
+        if position == len(tokens):
+            return node, key
+        node = node[key]
     return None
 
 
@@ -266,7 +297,7 @@ class _Ordinals:
     def __init__(self) -> None:
         self._seen: dict[str, int] = {}
         self._aliases: dict[str, int] = {}
-        self.ranked: dict[str, list[tuple[Any, str, Any]]] = {name: [] for name in RANKED}
+        self.ranked: dict[str, list[tuple[Any, str | int, Any]]] = {name: [] for name in RANKED}
 
     def token(self, value: str) -> str:
         number = self._seen.setdefault(value, len(self._seen) + 1)
@@ -283,8 +314,7 @@ class _Ordinals:
             order = sorted({key for _container, _token, key in entries})
             ranks = {key: index + 1 for index, key in enumerate(order)}
             for container, token, key in entries:
-                index = int(token) if isinstance(container, list) else token
-                container[index] = f"@{prefixes[name]}:{ranks[key]}@"
+                container[token] = f"@{prefixes[name]}:{ranks[key]}@"
             entries.clear()
 
 
@@ -323,6 +353,10 @@ def _replacement(
         if _UUID.fullmatch(value.lower()):
             raise NormalizationError(f"alias refuses a UUID at {where}")
         return value
+    if name == SKILL_REFERENCE:
+        if not isinstance(value, str):
+            raise NormalizationError(f"{SKILL_REFERENCE} needs a string at {where}")
+        return _SKILL_REFERENCE.sub(SKILL_REFERENCE_TOKEN, value)
     return value
 
 
@@ -343,7 +377,7 @@ def _apply_rules(
     """
     order = {pointer: index for index, pointer in enumerate(_leaf_pointers(document))}
     monotonic: list[str] = []
-    writes: list[tuple[Any, str, Any]] = []
+    writes: list[tuple[Any, str | int, Any]] = []
     for pointer, spec in sorted(rules.items(), key=lambda item: order.get(item[0], -1)):
         name, after = _spec(spec)
         found = _parent_and_token(document, pointer)
@@ -379,7 +413,7 @@ def _apply_rules(
             continue
         writes.append((container, token, value))
     for container, token, value in writes:
-        container[int(token) if isinstance(container, list) else token] = value
+        container[token] = value
     return monotonic
 
 
@@ -420,7 +454,7 @@ def _sort_collection(document: Any, pointer: str, key: str) -> None:
     if found is None:
         raise NormalizationError(f"normalizer pointer {pointer} matches nothing")
     container, token = found
-    items = container[int(token) if isinstance(container, list) else token]
+    items = container[token]
     if not isinstance(items, list):
         raise NormalizationError(f"unordered needs a list at {pointer}")
     for index, item in enumerate(items):
