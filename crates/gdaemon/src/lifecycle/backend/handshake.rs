@@ -93,6 +93,9 @@ impl BackendSupervisor {
         &self,
         error: &WorkerStartError,
     ) -> Option<SupervisorExit> {
+        if let Some(driver) = self.recovery_driver() {
+            driver.reset_admission();
+        }
         let reason = match error {
             WorkerStartError::Handshake(error) | WorkerStartError::Initialize(error)
                 if handshake_outcome(error) == HandshakeOutcome::Crash =>

@@ -9,7 +9,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 use super::FrontDoorState;
-use super::health::{bad_gateway, unavailable_waiting};
+use super::admission;
+use super::health::bad_gateway;
 use super::proxy::filter_response;
 
 /// True when the request asks to switch protocols (`Connection: upgrade` plus `Upgrade`).
@@ -27,17 +28,21 @@ pub fn is_upgrade(headers: &HeaderMap) -> bool {
 /// answers 101, both legs are upgraded and bytes are copied verbatim until either
 /// side closes, so extensions, ping/pong, close codes and backpressure pass through.
 pub async fn splice(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
-    if !state.client.forwards() {
-        let wait = state.backend_wait();
-        return unavailable_waiting(state.target, state.backend_state, wait.as_deref());
+    if !state.client.forwards()
+        || admission::admit(
+            state.admission.as_ref(),
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+        )
+        .is_err()
+    {
+        return state.backend_unavailable();
     }
     let target = state.target;
     let stream = match TcpStream::connect(target).await {
         Ok(stream) => stream,
-        Err(_) => {
-            let wait = state.backend_wait();
-            return unavailable_waiting(target, state.backend_state, wait.as_deref());
-        }
+        Err(_) => return state.backend_unavailable(),
     };
     splice_over(stream, request, &target.to_string()).await
 }

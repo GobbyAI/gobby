@@ -178,15 +178,21 @@ impl BackendSupervisor {
         drop(lock(&self.lease_work.attached).replace(exchange));
         self.lease_work.exchange.send_replace(Some(client.clone()));
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
-            let succeeded = self
-                .recovery_driver()
-                .map(|recovery| recovery.succeeded())
-                .unwrap_or_default();
-            driver.attach(Attachment {
+            let recovery = self.recovery_driver();
+            let attachment = Attachment {
                 generation,
                 port: Arc::new(client),
-                succeeded,
-            });
+                succeeded: recovery
+                    .map(|recovery| recovery.succeeded())
+                    .unwrap_or_default(),
+            };
+            if let Some((admission, round)) =
+                recovery.and_then(|recovery| recovery.admission_for_round())
+            {
+                driver.attach_after_open(attachment, admission, round);
+            } else {
+                driver.attach(attachment);
+            }
         }
     }
 

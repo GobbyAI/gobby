@@ -31,6 +31,7 @@ use super::carry::{
     queued_hold_params, session_params,
 };
 use crate::front_door::FrontDoorState;
+use crate::front_door::admission::{AdmissionHandle, AdmissionState, AdmissionWriter};
 use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
@@ -45,6 +46,7 @@ const OP_PREFIX: &str = "recovery.";
 
 /// Runs the recovery order for each spawn of one supervisor process.
 pub struct RecoveryDriver {
+    admission: Option<AdmissionWriter>,
     /// The compiled order.
     order: &'static [SlotSpec],
     /// The frozen native registrations.
@@ -344,6 +346,7 @@ impl RecoveryDriver {
         start_horizon_ms: i64,
     ) -> Self {
         Self {
+            admission: None,
             order,
             native,
             entries,
@@ -361,6 +364,29 @@ impl RecoveryDriver {
             completion_sent: AtomicBool::new(false),
             current_horizon: AtomicI64::new(start_horizon_ms),
             lifetimes_released: AtomicU64::new(0),
+        }
+    }
+
+    pub fn with_admission(mut self, writer: AdmissionWriter) -> Self {
+        self.admission = Some(writer);
+        self
+    }
+
+    pub(crate) fn admission_for_round(&self) -> Option<(AdmissionHandle, u64)> {
+        self.admission
+            .as_ref()
+            .map(|writer| (writer.handle(), self.round().n))
+    }
+
+    pub(crate) fn listener_bound(&self) {
+        if let Some(writer) = &self.admission {
+            writer.bound(self.round().n);
+        }
+    }
+
+    pub(crate) fn reset_admission(&self) {
+        if let Some(writer) = &self.admission {
+            writer.reset(self.round().n);
         }
     }
 
@@ -384,6 +410,7 @@ impl RecoveryDriver {
             },
         };
         *self.round.lock().unwrap_or_else(PoisonError::into_inner) = round;
+        self.reset_admission();
         self.progress.begin_attempt(round.n);
         round
     }
@@ -415,6 +442,7 @@ impl RecoveryDriver {
 
     /// The child's exit was observed: the row goes back to pending before any backoff.
     pub fn note_child_exited(&self, row: &dyn RecoveryRow) {
+        self.reset_admission();
         row.pending();
     }
 
@@ -583,7 +611,9 @@ impl RecoveryDriver {
                     self.ready_slot(entry, channel, session, &mut order, row)
                         .await?;
                 }
-                _ if self.already_done(slot) => self.progress.succeed(order.n, slot),
+                _ if self.already_done(slot) => {
+                    self.succeed_slot(order.n, slot, channel, session).await;
+                }
                 _ => {
                     let params = order.carried_params(slot);
                     let ran = self
@@ -592,7 +622,7 @@ impl RecoveryDriver {
                     match ran {
                         Ran::Native(StepOutput::Done) => {
                             self.remember(slot);
-                            self.progress.succeed(order.n, slot);
+                            self.succeed_slot(order.n, slot, channel, session).await;
                         }
                         Ran::Python(value) => {
                             if reports_records(slot) {
@@ -601,7 +631,7 @@ impl RecoveryDriver {
                                     .map_err(|violation| undecodable(op, violation))?;
                                 record_on_row(row, &records);
                             }
-                            self.progress.succeed(order.n, slot);
+                            self.succeed_slot(order.n, slot, channel, session).await;
                         }
                         Ran::Native(_) => self.fail(&mut order, slot, WRONG_OUTPUT),
                         Ran::Failed(reason) => self.fail(&mut order, slot, &reason),
@@ -621,6 +651,11 @@ impl RecoveryDriver {
                 cause: RecoveryFailure::BarrierIncomplete,
             });
         }
+        if let Some(writer) = &self.admission
+            && writer.handle().snapshot().state == (AdmissionState::Sealed { complete: true })
+        {
+            tracing::error!(target: "gobby.lifecycle", generation = order.n, "worker admission sealed: no recovery hold slot succeeded");
+        }
         Ok(OrderReport {
             failed: order.failed,
         })
@@ -630,6 +665,32 @@ impl RecoveryDriver {
     fn mode_skips(&self, entry: &SlotSpec) -> bool {
         let node = self.mode == RunMode::Node;
         (entry.hub_only && node) || (entry.node_only && !node)
+    }
+
+    async fn succeed_slot<C: WorkerChannel>(
+        &self,
+        generation: u64,
+        slot: RecoverySlot,
+        channel: &mut C,
+        session: &mut WorkerSession,
+    ) {
+        self.progress.succeed(generation, slot);
+        let opened = self
+            .admission
+            .as_ref()
+            .is_some_and(|writer| writer.slot_ok(generation, slot));
+        if opened
+            && self.mode != RunMode::Node
+            && let Err(error) = perform_recovery_invoke(
+                channel,
+                session,
+                "services.communications_inbound_open",
+                json!({}),
+            )
+            .await
+        {
+            tracing::error!(target: "gobby.lifecycle", generation, error = %describe(&error), "worker communications inbound activation failed");
+        }
     }
 
     /// Logs a failed slot of spawn `n` and records it as passed and failed.
@@ -739,6 +800,14 @@ impl RecoveryDriver {
             self.ctx.degraded().clear(BARRIER_DEGRADED);
         } else {
             self.ctx.degraded().mark(BARRIER_DEGRADED);
+        }
+        if let Some(writer) = &self.admission {
+            let cause = (!carry.complete).then_some(if order.drain.is_some() {
+                slot
+            } else {
+                RecoverySlot::HookInboxDrain
+            });
+            writer.carry_set(order.n, carry.complete, cause);
         }
         order.carry = Some(carry);
         Ok(())

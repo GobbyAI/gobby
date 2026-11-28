@@ -23,6 +23,18 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// Only a Rust-managed worker has a local admission generation.
+pub(crate) fn worker_admission(
+    form: crate::startup::StartForm,
+    mode: RunnerMode,
+) -> Option<(
+    crate::front_door::admission::AdmissionWriter,
+    crate::front_door::admission::AdmissionHandle,
+)> {
+    (form == crate::startup::StartForm::Worker && mode == RunnerMode::Rust)
+        .then(crate::front_door::admission::AdmissionWriter::new)
+}
+
 /// Enrollment and hub destination for a node's front door.
 pub struct NodeServices {
     pub bootstrap_path: PathBuf,
