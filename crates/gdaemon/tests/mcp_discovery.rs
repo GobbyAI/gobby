@@ -997,6 +997,38 @@ fn stored_variables(run: &RunDatabase) -> Option<Value> {
         .map(|row| serde_json::from_str(&row.get::<_, String>(0)).expect("stored JSON"))
 }
 
+#[test]
+fn all_native_list_records_the_servers_python_records() {
+    let run = lease_database();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    let body = runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-list-observation-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let gateway = Discovery::new(Arc::new(HubLeases::new(pool))).await;
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let door = gateway.door("key-1");
+        send(&door, &list(2, NATIVE)).await.body
+    });
+    assert_eq!(
+        (body, stored_variables(&run)),
+        (
+            pinned_sse(2, NATIVE_LIST_DATA),
+            Some(json!({"listed_servers": [NATIVE]}))
+        )
+    );
+}
+
 /// On the hub, a native schema lookup appends its lease to the caller session's
 /// `unlocked_tools` row Python's schema gate reads, once and in first-seen order. A relayed
 /// lookup (a Proxy tool, an unresolved caller session), a native list, and a native lookup

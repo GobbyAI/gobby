@@ -175,6 +175,15 @@ impl ToolFamily for FixtureFamily {
                         "schema": {"type": "object", "description": "caf\u{e9}", "default": 300.0}
                     })))
                 }),
+                self.tool("native_float_failure", |_| {
+                    Some(Ok(json!({
+                        "success": false,
+                        "error": 1e20,
+                        "hint": 1e-7,
+                        "schema": {"examples": [1e20, 1e-7], "description": "café"}
+                    })))
+                }),
+                self.tool("native_panic", |_| panic!("fixture raises")),
                 self.tool("native_failing", |_| {
                     Some(Err(ToolError::Failed {
                         code: "FIXTURE_FAILED".into(),
@@ -188,6 +197,10 @@ impl ToolFamily for FixtureFamily {
                 self.tool("compare_tool", |_| Some(Ok(json!({"success": true})))),
                 // A wait tool that answers, or never answers when asked to stall.
                 self.tool(wait_tool(), |arguments| {
+                    assert!(
+                        arguments.get("panic") != Some(&Value::Bool(true)),
+                        "fixture raises"
+                    );
                     (arguments.get("stall") != Some(&Value::Bool(true)))
                         .then(|| Ok(json!({"success": true, "output": "done"})))
                 }),
@@ -1682,4 +1695,83 @@ fn a_class_a_cookie_meeting_every_condition_is_served_natively() {
             )
         );
     });
+}
+
+#[tokio::test]
+async fn a_text_parameter_that_python_preparses_as_a_container_relays() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let rows = [
+        ("[NaN]", true),
+        (" [1e999]", true),
+        (r#"{"a": NaN}"#, true),
+        ("[1]", true),
+        ("fixture intent", false),
+    ];
+    let mut answers = Vec::new();
+    let mut expected = Vec::new();
+    for (id, (intent, relay)) in (2..).zip(rows) {
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let mut arguments = wrapper("native_echo", json!({}));
+        arguments["intent"] = json!(intent);
+        let probe = Probe::post(&call_tool(id, arguments));
+        let answer = send(&door, &probe).await;
+        answers.push((intent, answer.body, gateway.effects().relayed));
+        expected.push(if relay {
+            (intent, probe.relayed(), 1)
+        } else {
+            (intent, native(id, ECHO_TEXT, false), 0)
+        });
+    }
+    assert_eq!(answers, expected);
+}
+
+#[tokio::test]
+async fn failure_text_and_wait_refusals_use_pythons_float_spelling() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let failure = Probe::call(2, "native_float_failure", json!({}));
+    let wait = Probe::call(3, wait_tool(), json!({"timeout": -1e-7}));
+    gateway.ensure_entry(api_key_owner("key-1"));
+    let answers = (
+        send(&door, &failure).await.body,
+        send(&door, &wait).await.body,
+    );
+    assert_eq!(
+        answers,
+        (
+            native(
+                2,
+                "Error: 1e+20\n1e-07\nCorrect schema:\n{\n  \"examples\": [\n    1e+20,\n    1e-07\n  ],\n  \"description\": \"caf\\u00e9\"\n}",
+                true,
+            ),
+            native(3, "Error: Invalid wait timeout: -1e-07", true),
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_panicking_tool_gets_pythons_wrapper_answer_with_or_without_the_wait_guard() {
+    let gateway = Gateway::new().await;
+    gateway.ensure_entry(api_key_owner("key-1"));
+    let tests = [
+        Probe::call(2, "native_panic", json!({})),
+        Probe::call(3, wait_tool(), json!({"panic": true, "timeout": 1})),
+    ];
+    let mut answers = Vec::new();
+    for probe in tests {
+        let door = gateway.door(GatewayMount::Native, "key-1");
+        answers.push(
+            tokio::spawn(async move { send(&door, &probe).await.body })
+                .await
+                .ok(),
+        );
+    }
+    assert_eq!(
+        answers,
+        [
+            Some(native(2, "Error: fixture raises", true)),
+            Some(native(3, "Error: fixture raises", true)),
+        ]
+    );
 }
