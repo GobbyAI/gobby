@@ -3359,7 +3359,9 @@
         "python",
         "rust"
       ],
-      "needs": [],
+      "needs": [
+        "terminal_host"
+      ],
       "point": {
         "kind": "stop_kill",
         "step": "before_sigterm"
@@ -3372,7 +3374,7 @@
             "agent_name": "drain-probe-agent",
             "status": "running",
             "terminal": {
-              "state": "exited"
+              "pane": true
             },
             "resume_metadata": {},
             "age_minutes": 1
@@ -3425,8 +3427,8 @@
             {
               "label": "drain-run",
               "present": true,
-              "status": "cancelled",
-              "terminal_reason": "daemon_stop",
+              "status": "running",
+              "terminal_reason": null,
               "error": null,
               "pending_terminal_action": null,
               "has_terminal": true,
@@ -3452,7 +3454,7 @@
             {
               "run": "drain-run",
               "present": true,
-              "state": "exited"
+              "state": "live"
             }
           ]
         },
@@ -3461,6 +3463,24 @@
           "processed": {},
           "quarantined": {}
         },
+        "panes": [
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
         "restart_recovery_pending": false
       }
     },
@@ -3471,7 +3491,9 @@
         "python",
         "rust"
       ],
-      "needs": [],
+      "needs": [
+        "terminal_host"
+      ],
       "point": {
         "kind": "stop_kill",
         "step": "admission_closed"
@@ -3484,7 +3506,7 @@
             "agent_name": "drain-probe-agent",
             "status": "running",
             "terminal": {
-              "state": "exited"
+              "pane": true
             },
             "resume_metadata": {},
             "age_minutes": 1
@@ -3537,8 +3559,8 @@
             {
               "label": "drain-run",
               "present": true,
-              "status": "cancelled",
-              "terminal_reason": "daemon_stop",
+              "status": "running",
+              "terminal_reason": null,
               "error": null,
               "pending_terminal_action": null,
               "has_terminal": true,
@@ -3564,7 +3586,7 @@
             {
               "run": "drain-run",
               "present": true,
-              "state": "exited"
+              "state": "live"
             }
           ]
         },
@@ -3573,6 +3595,24 @@
           "processed": {},
           "quarantined": {}
         },
+        "panes": [
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
         "restart_recovery_pending": false
       }
     },
@@ -3583,7 +3623,9 @@
         "python",
         "rust"
       ],
-      "needs": [],
+      "needs": [
+        "terminal_host"
+      ],
       "point": {
         "kind": "stop_kill",
         "step": "terminal_delivery_finalizers"
@@ -3596,7 +3638,7 @@
             "agent_name": "drain-probe-agent",
             "status": "running",
             "terminal": {
-              "state": "exited"
+              "pane": true
             },
             "resume_metadata": {},
             "age_minutes": 1
@@ -3649,8 +3691,8 @@
             {
               "label": "drain-run",
               "present": true,
-              "status": "cancelled",
-              "terminal_reason": "daemon_stop",
+              "status": "running",
+              "terminal_reason": null,
               "error": null,
               "pending_terminal_action": null,
               "has_terminal": true,
@@ -3676,7 +3718,7 @@
             {
               "run": "drain-run",
               "present": true,
-              "state": "exited"
+              "state": "live"
             }
           ]
         },
@@ -3685,6 +3727,24 @@
           "processed": {},
           "quarantined": {}
         },
+        "panes": [
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
         "restart_recovery_pending": false
       }
     }

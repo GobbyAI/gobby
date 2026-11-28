@@ -1030,8 +1030,8 @@ const STOP_POINTS: [&str; 3] = [
     "terminal_delivery_finalizers",
 ];
 
-/// Every stop point has a stop-kill case, and each such case runs on both legs with empty needs,
-/// so the Rust leg replays the end state the full runner recorded.
+/// Every stop point has a stop-kill case, and each such case runs on both legs with needs the Rust
+/// leg provides, so the Rust leg replays the end state the full runner recorded.
 #[test]
 fn every_stop_point_has_a_stop_kill_case_on_both_legs() {
     let cases = cases();
@@ -1053,8 +1053,8 @@ fn every_stop_point_has_a_stop_kill_case_on_both_legs() {
             point_step(case)
         );
         assert!(
-            has_leg(case, Leg::Python) && has_leg(case, Leg::Rust) && needs_nothing(case),
-            "{label} runs on both legs with empty needs"
+            has_leg(case, Leg::Python) && has_leg(case, Leg::Rust) && rust_leg_serves(case),
+            "{label} runs on both legs with needs the Rust leg provides"
         );
     }
 }
