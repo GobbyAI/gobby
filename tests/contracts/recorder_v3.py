@@ -459,9 +459,12 @@ class Observation:
     tags: tuple[str, ...] = ()
 
 
-def _normalize_response(case: Mapping[str, Any], raw: Any, window: Window) -> Any:
+def _normalize_response(
+    case: Mapping[str, Any], raw: Any, window: Window, keep: frozenset[str] = frozenset()
+) -> Any:
     """Redact the whole response, apply the case's pointer normalizers, then its masks.
 
+    Name redaction leaves each ``keep`` pointer, a place the secret registry already wrote.
     Redaction covers every kind: an HTTP body, a WS frame list and a CLI object alike. A WS
     frame is text, so its JSON is parsed, normalized and masked as a document and re-encoded
     canonically (sorted keys, compact separators); pointers inside a frame therefore address its
@@ -478,7 +481,7 @@ def _normalize_response(case: Mapping[str, Any], raw: Any, window: Window) -> An
             response = normalize_document({"response": response}, rules, window=window)["response"]
         masked = http_corpus.apply_masks({"response": response}, mask)["response"]
         return [_canonical_frame(frame) for frame in masked]
-    response = http_corpus.redact_secrets(json_form(raw))
+    response = http_corpus.redact_secrets(json_form(raw), keep)
     if corpus_v3.case_kind(case) == "http" and platform_http.unredacted_session_cookie(response):
         raise RecorderError(
             f"{case.get('name')}: the session cookie value is not redacted; its route needs "
@@ -724,9 +727,9 @@ def _send(
             params=request["query"],
             **platform_http.body_arguments(request, headers),
         )
-        # Redacted with allowlisted headers but not masked: _normalize_response masks the answer
-        # after it sorts the unordered collections.
-        return http_corpus.normalize_response({**case, "mask": []}, response)
+        # Raw, with allowlisted headers: the pipeline captures declared secrets first, and
+        # _normalize_response then redacts by name and masks after sorting unordered collections.
+        return http_corpus.collected_response(case, response)
     if kind == "mcp":
         invocation = case["invocation"]
         if invocation["transport"] == "rest":
@@ -1003,7 +1006,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         shared = set(manifest.get("shared_families", []))
         documents = [read_template(path) for path in sorted(args.templates.glob("*.json"))]
         for document in (doc for doc in documents if doc.get("family") not in shared):
-            startup = startup_for(str(document.get("family", "")), manifest)
+            group = f"{pilot_replay.OWN_PREFIX}{document.get('name', '')}"
+            startup = pilot_replay.group_startup(group, str(document.get("family", "")), manifest)
             registry = SecretRegistry()
             case = record_in_own_run(
                 document, scratch=scratch, startup=startup, edge=edge, registry=registry

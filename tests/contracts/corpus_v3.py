@@ -40,7 +40,17 @@ CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_e
 # the first.
 HOME_CAPTURE_ROOTS = ("files", "backups", "runtime")
 FIELD_NORMALIZERS = frozenset(
-    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
+    {
+        "uuid_ordinal",
+        "monotonic",
+        "timestamp",
+        "bytes",
+        "none",
+        "ts_rank",
+        "seq_rank",
+        "alias",
+        "run_home",
+    }
 )
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
@@ -562,12 +572,13 @@ def _check_ledger_key(case: Mapping[str, Any], kind: str, file_name: str) -> dic
 
 
 def _path_matches_template(path: str, template: str) -> bool:
-    """A request path matches a route template segment by segment.
+    """Match a ledger route with one segment per parameter and a span for ``{name:path}``."""
+    pattern = template.split("/")
+    if any(part.endswith(":path}") and _ROUTE_PARAMETER.fullmatch(part) for part in pattern):
+        from tests.contracts.pilot_policy import route_matches
 
-    A literal segment must be equal, and a ``{parameter}`` segment matches exactly one non-empty
-    path segment, so a request to another route of the same method gets no coverage credit.
-    """
-    segments, pattern = path.split("/"), template.split("/")
+        return route_matches(template, path)
+    segments = path.split("/")
     if len(segments) != len(pattern):
         return False
     for segment, expected in zip(segments, pattern, strict=True):

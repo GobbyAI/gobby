@@ -1,0 +1,124 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_generation_activate_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP PUT /api/config/generation-endpoints/{endpoint_name}/activate",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/generation-endpoints/corpus/activate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "protocol": "openai-compatible",
+      "wire_api": "chat-completions",
+      "api_base": "https://generation.corpus.test/v1",
+      "model": "corpus-model",
+      "tool_chat": false
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "committed": true,
+      "revision": 2,
+      "changed_keys": [
+        "ai.generation.endpoints.corpus.api_base",
+        "ai.generation.endpoints.corpus.input_modalities",
+        "ai.generation.endpoints.corpus.model",
+        "ai.generation.endpoints.corpus.probed_json",
+        "ai.generation.endpoints.corpus.probed_model",
+        "ai.generation.endpoints.corpus.probed_tools",
+        "ai.generation.endpoints.corpus.protocol",
+        "ai.generation.endpoints.corpus.tool_chat",
+        "ai.generation.endpoints.corpus.wire_api"
+      ],
+      "apply_status": "applied",
+      "pending_restart_keys": [],
+      "failed_live_keys": {},
+      "endpoint": "corpus",
+      "provider": "openai-compatible",
+      "model": "endpoint:corpus/corpus-model",
+      "input_modalities": [
+        "text"
+      ],
+      "probed_model": "corpus-model",
+      "probed_json": true,
+      "probed_tools": null,
+      "probe_diagnostics": {
+        "vision": "@mask@"
+      }
+    }
+  },
+  "db_delta": [],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "generation.corpus.test"
+        ]
+      },
+      "recorded": [
+        {
+          "host": "generation.corpus.test",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "semantic": {
+            "destination": "",
+            "text": "",
+            "filename": "",
+            "payload_sha256": ""
+          }
+        },
+        {
+          "host": "generation.corpus.test",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "semantic": {
+            "destination": "",
+            "text": "",
+            "filename": "",
+            "payload_sha256": ""
+          }
+        },
+        {
+          "host": "generation.corpus.test",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "semantic": {
+            "destination": "",
+            "text": "",
+            "filename": "",
+            "payload_sha256": ""
+          }
+        },
+        {
+          "host": "generation.corpus.test",
+          "method": "GET",
+          "path": "/v1/models",
+          "semantic": {
+            "destination": "",
+            "text": "",
+            "filename": "",
+            "payload_sha256": ""
+          }
+        }
+      ]
+    }
+  ],
+  "mask": [
+    "/response/body/probe_diagnostics/vision"
+  ]
+}

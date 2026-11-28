@@ -45,6 +45,7 @@ CREDENTIAL_KINDS = frozenset(
         "session_unbound",
         "agent_run",
         "agent_run_unbound",
+        "agent_run_expired",
         "maintenance",
         "tool",
         "managed",
@@ -83,6 +84,9 @@ FRONT_DOOR_HEADER = "X-Gobby-Front-Door"
 SIGNED_HEADERS = ("X-Gobby-Signed-Payload", "X-Gobby-Signed-Nonce", "X-Gobby-Signed-Mac")
 AGENT_PREFIX = "gobby-agent-v1."
 TOOL_TIMEOUT_SECONDS = 300.0
+# A run timeout this far below zero puts an agent token's expiry before its issue time, past the
+# issuer's fixed grace, so the token verifies and reads as expired from the moment it is minted.
+EXPIRED_RUN_TIMEOUT_SECONDS = -3600.0
 COOKIE_NAME = "gobby_session"
 ORIGIN_HEADER = "Origin"
 # The web UI's development origin, inside the daemon's default ``http://localhost:*`` CORS list.
@@ -195,22 +199,49 @@ def _session_token(context: RecipeContext, principal: Principal, *, ttl: int | N
     return token
 
 
-def _run_token(context: RecipeContext, principal: Principal) -> str:
+def _run_token(
+    context: RecipeContext, principal: Principal, *, timeout_seconds: float | None = None
+) -> str:
     token = local_token.issue_agent_api_token(
         _signing_key(context),
         agent_run_id=principal.run_id or "",
         session_id=principal.session_id,
         project_id=principal.project_id or context.project_id,
         machine_id=_machine_id(context),
+        timeout_seconds=timeout_seconds,
     )
     context.registry.register(token, "agent_token")
     return token
 
 
+def _expired_run_token(context: RecipeContext, principal: Principal) -> str:
+    """A verified agent-run token for the principal's live run whose expiry has passed."""
+    if not principal.run_id:
+        raise CredentialError(f"principal {principal.label!r} has no agent run to expire for")
+    return _run_token(context, principal, timeout_seconds=EXPIRED_RUN_TIMEOUT_SECONDS)
+
+
+def run_token_payload(context: RecipeContext, principal: Principal) -> str:
+    """The payload segment of the principal's run token, registered when it is made."""
+    if not principal.run_id:
+        raise CredentialError(f"principal {principal.label!r} has no agent run for a payload")
+    version, _, rest = _run_token(context, principal).partition(".")
+    payload = rest.partition(".")[0]
+    if f"{version}." != AGENT_PREFIX or not payload:
+        raise CredentialError("the run token is not a managed token")
+    context.registry.register(payload, "agent_token")
+    return payload
+
+
+def _execution_id(principal: Principal) -> str:
+    """The execution a tool or maintenance token names: the one the principal's seed issued."""
+    return principal.execution_id or principal.run_id or principal.session_id
+
+
 def _tool_token(context: RecipeContext, principal: Principal) -> str:
     token = local_token.issue_tool_api_token(
         _signing_key(context),
-        managed_execution_id=principal.run_id or principal.session_id,
+        managed_execution_id=_execution_id(principal),
         session_id=principal.session_id,
         project_id=context.project_id,
         timeout_seconds=TOOL_TIMEOUT_SECONDS,
@@ -223,7 +254,7 @@ def _tool_token(context: RecipeContext, principal: Principal) -> str:
 def _maintenance_token(context: RecipeContext, principal: Principal) -> str:
     token = local_token.issue_maintenance_api_token(
         _signing_key(context),
-        execution_id=principal.run_id or principal.session_id,
+        execution_id=_execution_id(principal),
         project_id=context.project_id,
         timeout_seconds=TOOL_TIMEOUT_SECONDS,
         machine_id=_machine_id(context),
@@ -575,6 +606,13 @@ def credential_headers(
             RUN_HEADER: principal.run_id or "",
             SESSION_HEADER: principal.session_id,
         }
+    if kind == "agent_run_expired":
+        return {
+            **_bearer(_expired_run_token(context, principal)),
+            RUN_HEADER: principal.run_id or "",
+            SESSION_HEADER: principal.session_id,
+            **bound,
+        }
     if kind in ("agent_run", "managed"):
         return {
             **_bearer(_run_token(context, principal)),
@@ -593,7 +631,7 @@ def credential_headers(
     if kind == "tool":
         return {
             **_bearer(_tool_token(context, principal)),
-            EXECUTION_HEADER: principal.run_id or principal.session_id,
+            EXECUTION_HEADER: _execution_id(principal),
             SESSION_HEADER: principal.session_id,
             **bound,
         }

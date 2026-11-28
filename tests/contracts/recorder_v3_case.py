@@ -22,7 +22,7 @@ import httpx
 
 from tests.contracts import recorder_v3_credentials, recorder_v3_seeds
 from tests.contracts.recorder_v3_redact import SecretRegistry
-from tests.contracts.recorder_v3_seeds import SeededCase
+from tests.contracts.recorder_v3_seeds import Principal, SeededCase
 
 LANDED_CREDENTIALS = frozenset({"none", "operator", "grant"})
 PILOT_SEED_KINDS = frozenset(recorder_v3_seeds.SEED_KINDS - {"http", "sql"})
@@ -35,6 +35,7 @@ PLACEHOLDER_MARKERS = (
     recorder_v3_credentials.SIGN_IN_TOKEN_PLACEHOLDER,
     recorder_v3_credentials.CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER,
     recorder_v3_seeds.SECRET_VALUE_PLACEHOLDER,
+    recorder_v3_seeds.RUN_PAYLOAD_MARKER,
 )
 RUN_TOKEN_LENGTH = 8
 SECRET_VALUE_KIND = "secret_value"
@@ -128,9 +129,6 @@ def prepare_case(
         secret_value = secrets.token_hex(SECRET_VALUE_BYTES)
         registry.register(secret_value, SECRET_VALUE_KIND)
         seeded = dataclasses.replace(seeded, secret_value=secret_value)
-    sent: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
-        copy.deepcopy(dict(case)), seeded=seeded, case_name=name, password=password
-    )
     context = recorder_v3_credentials.RecipeContext(
         run_home=daemon.home,
         client=client,
@@ -139,12 +137,32 @@ def prepare_case(
         principals=seeded.principals,
         project_id=seeded.project_id or "",
     )
+    labels = recorder_v3_seeds.run_payload_labels(case)
+    if labels:
+        # Each payload is minted from the run home's key and registered before anything is sent.
+        payloads = {
+            label: recorder_v3_credentials.run_token_payload(
+                context, _payload_principal(seeded, label, name)
+            )
+            for label in labels
+        }
+        seeded = dataclasses.replace(seeded, run_payloads=payloads)
+    sent: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
+        copy.deepcopy(dict(case)), seeded=seeded, case_name=name, password=password
+    )
     request = sent.get("request")
     if isinstance(request, dict) and isinstance(request.get("query"), Mapping):
         request["query"] = recorder_v3_credentials.query_recipe_values(
             request["query"], context=context
         )
     return Prepared(sent=sent, context=context, seeded=seeded, password=password)
+
+
+def _payload_principal(seeded: SeededCase, label: str, case_name: str) -> Principal:
+    principal = seeded.principals.get(label)
+    if principal is None:
+        raise recorder_v3_seeds.SeedError(f"{case_name}: no seeded principal {label!r}")
+    return principal
 
 
 def case_headers(
