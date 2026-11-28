@@ -148,6 +148,18 @@ def build_scheduler(
     )
 
 
+def build_spawning_scheduler(db: HubDatabase) -> CronScheduler:
+    """A scheduler whose executor runs each action as the runner's does, with no agent runner
+    behind it: an agent spawn that passes the overlap skip fails, and one that the skip covers
+    ends skipped."""
+    storage = CronJobStorage(db)
+    return CronScheduler(
+        storage=storage,
+        executor=CronExecutor(storage=storage),
+        capture_bundle=static_cron_capture(CronConfig(enabled=True)),
+    )
+
+
 def owner_of(scheduler: CronScheduler) -> SimpleNamespace:
     """The worker owner, holding the scheduler where the runner holds it."""
     return SimpleNamespace(cron_scheduler=scheduler)
@@ -402,7 +414,7 @@ async def test_one_verified_candidate_is_linked_dispatched_and_not_requeued(
     ((job, run),) = seeded.pairs
     next_run_at = world.row("cron_jobs", job)["next_run_at"]
     candidate_before = world.row("agent_runs", str(seeded.candidate))
-    scheduler = build_scheduler(temp_db)
+    scheduler = build_spawning_scheduler(temp_db)
 
     output = await reconcile(scheduler)
 
@@ -412,10 +424,25 @@ async def test_one_verified_candidate_is_linked_dispatched_and_not_requeued(
     assert run_row["status"] == "dispatched"
     assert world.row("cron_jobs", job)["next_run_at"] == next_run_at
     assert world.row("agent_runs", str(seeded.candidate)) == candidate_before
-    # The overlap skip sees the live run, so the job's next occurrence spawns nothing.
     children = scheduler.storage.active_children_for_job(job, "agent_spawn")
     assert [child["id"] for child in children] == [seeded.candidate]
     assert cron.manual_admission_open() is True
+
+    # The next tick spawns nothing: the job comes due, and the scheduler's own due-jobs check
+    # dispatches the occurrence to an executor whose overlap skip sees the linked live run.
+    world.db.execute(
+        "UPDATE cron_jobs SET next_run_at = %s WHERE id = %s",
+        (datetime.now(UTC) - STARTED_BEFORE_RESTART, job),
+    )
+    agent_runs_before = world.db.fetchall("SELECT id FROM agent_runs ORDER BY id")
+    await scheduler._check_due_jobs(scheduler._capture_config())
+    await settle(scheduler)
+    next_runs = world.db.fetchall(
+        "SELECT status, output FROM cron_runs WHERE cron_job_id = %s AND id <> %s", (job, run)
+    )
+    assert [row["status"] for row in next_runs] == ["skipped"]
+    assert str(seeded.candidate) in str(next_runs[0]["output"])
+    assert world.db.fetchall("SELECT id FROM agent_runs ORDER BY id") == agent_runs_before
 
 
 @dataclass(frozen=True)
@@ -454,6 +481,9 @@ def _two_candidates(world: World, session: str) -> tuple[str, ...]:
     return (world.live_agent_run(session), world.live_agent_run(session))
 
 
+# A candidate whose terminal_id names no terminal row is not seeded: the foreign key from
+# agent_runs.terminal_id to terminals, with no ON DELETE action, rejects that row and any delete
+# of a terminal an agent run still names, so the state cannot exist on a migrated schema.
 HELD_CASES = [
     pytest.param(HeldCase(name, build), id=name)
     for name, build in (
@@ -603,6 +633,12 @@ def test_the_cron_groups_are_built_only_on_a_retained_scheduler(temp_db: HubData
     assert missing == ()
 
 
+def assert_built(group: str, owner: object) -> None:
+    """The case's group is built for ``owner``, so a replay reaches the facade."""
+    built = [built_group.name for built_group in cron.groups(owner)]
+    assert group in built, f"{group} is not built for this owner: {built}"
+
+
 def seed_tick(db: HubDatabase) -> None:
     """A one-shot job that came due before the run."""
     job = TICK["job"]
@@ -723,6 +759,7 @@ async def test_tick_case_replays_equal_on_the_long_lived_scheduler(
     case: dict[str, Any], fresh_hub: Callable[[Callable[[HubDatabase], None]], Hub]
 ) -> None:
     recording_run, recording_db = fresh_hub(seed_tick)
+    assert_built(TICK["group"], owner_of(build_scheduler(recording_db)))
     recorded = await periodic_corpus.record_loop(
         recording_run,
         recorded_loop(
@@ -770,6 +807,7 @@ async def test_cleanup_case_replays_equal_and_first_runs_after_six_hours(
     case: dict[str, Any], fresh_hub: Callable[[Callable[[HubDatabase], None]], Hub]
 ) -> None:
     recording_run, recording_db = fresh_hub(seed_cleanup)
+    assert_built(CLEANUP["group"], owner_of(build_scheduler(recording_db)))
     recorded = await periodic_corpus.record_loop(
         recording_run,
         recorded_loop(

@@ -2,8 +2,8 @@
 //! calls the cron startup reconcile op only after a complete barrier and a successful agent run
 //! reconciliation, and otherwise withholds the slot with no frame, never in succeeded or failed,
 //! with a withheld warning and `withheld:CronScheduler` on the cron groups' statuses. A
-//! decodable reply succeeds the slot, a failed op fails it, and an undecodable reply fails it and
-//! replaces the worker, whose replacement calls the op again.
+//! decodable reply succeeds the slot, a failed op fails it, and an undecodable reply fails it
+//! with a crash-class call error that replaces the worker, whose replacement calls the op again.
 //!
 //! Every script is derived from the compiled order: each slot's request is its Python op, and
 //! the cron slot's request is the cron startup reconcile op.
@@ -19,6 +19,7 @@ use gobby_core::startup_step::StepOutcome;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::carry::{CallClass, classify};
 use super::driver::{OrderReport, RecoveryDriver, RecoveryRow};
 use super::tests::capturing;
 use super::{RECOVERY_ORDER, SlotSpec};
@@ -382,6 +383,14 @@ impl CronSlotSeen {
 /// Runs one order over the compiled table without `left_out` and with `overrides`, then a
 /// complete order on a fresh driver, and returns what both showed about the cron slot.
 async fn cron_slot_seen(left_out: &[&str], overrides: Vec<(&str, Answer)>) -> CronSlotSeen {
+    cron_slot_seen_and_sent(left_out, overrides).await.0
+}
+
+/// [`cron_slot_seen`], with each request's op and params from the first order.
+async fn cron_slot_seen_and_sent(
+    left_out: &[&str],
+    overrides: Vec<(&str, Answer)>,
+) -> (CronSlotSeen, Vec<(String, Value)>) {
     let fx = Fixture::new();
     let requests = order_requests(left_out);
     let (_, channel, warnings) = fx.attempt(replies(&requests, overrides)).await;
@@ -391,7 +400,7 @@ async fn cron_slot_seen(left_out: &[&str], overrides: Vec<(&str, Answer)>) -> Cr
     let control = Fixture::new();
     let complete = order_requests(&[]);
     let (_, control_channel, _) = control.attempt(replies(&complete, Vec::new())).await;
-    CronSlotSeen {
+    let seen = CronSlotSeen {
         cron_frames: cron_frames(&channel),
         in_succeeded: reached.succeeded.contains(&RecoverySlot::CronScheduler),
         in_failed: reached.failed.contains(&RecoverySlot::CronScheduler),
@@ -403,7 +412,8 @@ async fn cron_slot_seen(left_out: &[&str], overrides: Vec<(&str, Answer)>) -> Cr
             .reached()
             .succeeded
             .contains(&RecoverySlot::CronScheduler),
-    }
+    };
+    (seen, sent(&channel))
 }
 
 #[tokio::test]
@@ -414,6 +424,47 @@ async fn a_drain_that_raised_withholds_the_cron_slot() {
     )
     .await;
     assert_eq!(seen, CronSlotSeen::withheld(), "a raised drain");
+}
+
+/// A drain that reached its bound with hooks left unreplayed, naming the run and session the
+/// classification has to look up.
+fn timed_out_drain() -> Answer {
+    Answer::Result(json!({
+        "_type": "HookInboxBarrierResult",
+        "replayed": 1,
+        "timed_out": true,
+        "unresolved_run_ids": ["run-unresolved"],
+        "unresolved_session_ids": ["session-unresolved"],
+        "residue_hook_count": 2,
+        "live_hook_count": 0,
+        "receipt_count": 1,
+    }))
+}
+
+#[tokio::test]
+async fn a_drain_that_timed_out_withholds_the_cron_slot() {
+    // A timed-out drain leaves the barrier incomplete through its classification. Its unresolved
+    // run could not be looked up, so the classification answers unsettled and unsafe, as the
+    // worker's classifier does for a timed-out drain whose lookups failed.
+    let (seen, sent) = cron_slot_seen_and_sent(
+        &[WAKE, COMPLETION, CRON],
+        vec![
+            (DRAIN, timed_out_drain()),
+            (CLASSIFY, classified(false, false)),
+        ],
+    )
+    .await;
+    let classified_drains: Vec<Value> = sent
+        .into_iter()
+        .filter(|(op, _)| op == CLASSIFY)
+        .map(|(_, params)| params["timed_out"].clone())
+        .collect();
+    assert_eq!(
+        classified_drains,
+        vec![json!(true)],
+        "the classification was given the timed-out drain"
+    );
+    assert_eq!(seen, CronSlotSeen::withheld(), "a timed-out drain");
 }
 
 #[tokio::test]
@@ -491,10 +542,12 @@ async fn a_malformed_cron_reply_fails_the_slot_and_replaces_the_worker() {
     assert!(
         matches!(
             result,
-            Err(WorkerStartError::Recovery { ref cause, .. })
-                if !matches!(cause, RecoveryFailure::BarrierIncomplete)
+            Err(WorkerStartError::Recovery {
+                cause: RecoveryFailure::Call(ref error),
+                ..
+            }) if classify(error) == CallClass::Crash
         ),
-        "an undecodable reply replaces the worker: {result:?}"
+        "an undecodable reply is a crash-class call error that replaces the worker: {result:?}"
     );
 
     // The replacement's order calls the op again: only it can open the manual-run gate.

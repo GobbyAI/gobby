@@ -1,22 +1,16 @@
 """Periodic groups of the cron tick and cleanup loops, the cron startup reconcile op and the
 manual-run gate it opens.
 
-The groups' names and steps follow the loop list: the tick group's one step checks due jobs,
-and the cleanup group's one step prunes run history. Their cadence and step bodies are not
-ported yet: each group runs at once and its step does nothing. The startup reconcile op and
-the gate are signatures only: the op returns an empty output without touching the database,
-and the gate refuses nothing.
+The group table is empty until the tick and cleanup loops are ported. The startup reconcile op
+and the gate are signatures only: the op returns an empty output without touching the
+database, and the gate refuses nothing.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from gobby.worker.periodic.runtime import GroupDef, StepContext, StepDef
-from gobby.worker.periodic.schedule import Immediate
-
-TICK_GROUP = "cron-tick"
-CLEANUP_GROUP = "cron-cleanup"
+from gobby.worker.periodic.runtime import GroupDef
 
 # Whether this worker process admits manual cron runs. Closed until this generation's cron
 # startup reconcile commits.
@@ -57,30 +51,6 @@ def refuse_unless_reconciled() -> None:
     ported yet."""
 
 
-async def _not_ported(context: StepContext) -> None:
-    """A step whose body is not ported yet."""
-
-
-async def _no_capture() -> object:
-    return None
-
-
 def groups(owner: object) -> tuple[GroupDef, ...]:
-    """This module's groups, bound to ``owner``'s long-lived instances. Not ported yet: each
-    group is its named step with a body that does nothing."""
-    return (
-        GroupDef(
-            name=TICK_GROUP,
-            steps=(StepDef(name="check-due-jobs", body=_not_ported),),
-            first_run=Immediate(),
-            capture=_no_capture,
-            next_delay_ms=lambda captured: 0,
-        ),
-        GroupDef(
-            name=CLEANUP_GROUP,
-            steps=(StepDef(name="run-history-cleanup", body=_not_ported),),
-            first_run=Immediate(),
-            capture=_no_capture,
-            next_delay_ms=lambda captured: 0,
-        ),
-    )
+    """This module's groups, bound to ``owner``'s long-lived instances."""
+    return ()
