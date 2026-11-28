@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_lmstudio_down_recover_case",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "lms_recover",
+  "tags": [
+    "head:15043b5870d461cfb9a31e0a7be1b5e5af0ab23d"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": "synthetic embedding after recovery"
+    }
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/embeddings",
+        "credential": "grant",
+        "body": {
+          "input": "synthetic embedding readiness check"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "embeddings": [
+        [
+          0.25,
+          0.5
+        ]
+      ],
+      "model": "synthetic-embed",
+      "dim": 2
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "embedding"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "embedding",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "synthetic embedding after recovery"
+            ],
+            "model": "synthetic-embed",
+            "encoding_format": "base64"
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_usage_no_reporter_empty",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "usage_agy",
+  "ledger_key": "HTTP GET /api/providers/{provider}/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/droid/usage",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -1,0 +1,914 @@
+{
+  "schema_version": 1,
+  "family": "catalog_ai",
+  "cases": [
+    {
+      "id": "refresh_prepare_seed",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.refresh_targets:prepare_seed",
+      "kwargs": {
+        "present": [
+          {
+            "provider": "claude",
+            "sources": [
+              {
+                "source_key": "models-overview",
+                "url": "https://docs.example.test/models",
+                "required": true
+              }
+            ],
+            "models": [
+              "claude-live-model"
+            ]
+          }
+        ]
+      },
+      "clock": {
+        "instant": "2026-08-04T12:00:00+00:00",
+        "targets": [
+          "gobby.providers.capabilities.seed:datetime"
+        ]
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            "prune_unsupported_providers",
+            "has_rows",
+            "replace_provider_snapshot",
+            "has_rows",
+            "has_rows",
+            "replace_provider_snapshot"
+          ],
+          "has_rows": [
+            "agy",
+            "claude",
+            "droid"
+          ],
+          "seeded": [
+            {
+              "provider": "agy",
+              "models": [
+                "gemini-3.7-flash-high",
+                "gemini-3.7-flash-medium",
+                "gemini-3.7-flash-low",
+                "gemini-3.6-flash-high",
+                "gemini-3.6-flash-medium",
+                "gemini-3.6-flash-low",
+                "gemini-3.5-flash-high",
+                "gemini-3.5-flash-medium",
+                "gemini-3.5-flash-low",
+                "gemini-3.1-pro-high",
+                "gemini-3.1-pro-low",
+                "claude-sonnet-4-6",
+                "claude-opus-4-6-thinking",
+                "gpt-oss-120b-medium"
+              ],
+              "sources": [
+                {
+                  "source_key": "bundled",
+                  "state": "stale",
+                  "attempts": 0,
+                  "last_error": null
+                }
+              ]
+            },
+            {
+              "provider": "droid",
+              "models": [
+                "claude-fable-5",
+                "claude-opus-5",
+                "claude-opus-5-fast",
+                "claude-opus-4-7",
+                "claude-opus-4-6",
+                "claude-opus-4-6-fast",
+                "claude-opus-4-5-20251101",
+                "claude-sonnet-4-6",
+                "claude-sonnet-4-5-20250929",
+                "claude-haiku-4-5-20251001",
+                "gpt-5.5",
+                "gpt-5.5-fast",
+                "gpt-5.4",
+                "gpt-5.4-fast",
+                "gpt-5.4-mini",
+                "gpt-5.3-codex",
+                "gpt-5.3-codex-fast",
+                "gpt-5.2",
+                "gpt-5.2-codex",
+                "gemini-3.5-flash",
+                "gemini-3.1-pro-preview",
+                "gemini-3-flash-preview",
+                "minimax-m2.7",
+                "minimax-m2.5",
+                "kimi-k2.6",
+                "kimi-k3",
+                "kimi-k2.5",
+                "glm-5.2",
+                "glm-5.2-fast",
+                "glm-5.1",
+                "glm-5",
+                "glm-4.7",
+                "gpt-5.1-codex-max"
+              ],
+              "sources": [
+                {
+                  "source_key": "factory-models",
+                  "state": "stale",
+                  "attempts": 0,
+                  "last_error": null
+                }
+              ]
+            }
+          ],
+          "audits": {
+            "sync": 1,
+            "async": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "refresh_all",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.refresh_targets:refresh_all",
+      "kwargs": {
+        "priors": [
+          {
+            "provider": "codex",
+            "sources": [
+              {
+                "source_key": "provider-api",
+                "url": "https://example.test/codex/models",
+                "required": true
+              }
+            ],
+            "models": [
+              "model-old"
+            ],
+            "attempts": 2
+          },
+          {
+            "provider": "droid",
+            "sources": [
+              {
+                "source_key": "provider-api",
+                "url": "https://example.test/droid/models",
+                "required": true
+              }
+            ],
+            "models": [
+              "model-kept"
+            ],
+            "attempts": 4
+          }
+        ],
+        "collectors": [
+          {
+            "provider": "codex",
+            "sources": [
+              {
+                "source_key": "provider-api",
+                "url": "https://example.test/codex/models",
+                "required": true
+              }
+            ],
+            "outcome": {
+              "models": [
+                "model-new",
+                "model-next"
+              ]
+            }
+          },
+          {
+            "provider": "droid",
+            "sources": [
+              {
+                "source_key": "provider-api",
+                "url": "https://example.test/droid/models",
+                "required": true
+              }
+            ],
+            "outcome": {
+              "error": {
+                "type": "RuntimeError",
+                "message": "upstream answered 503"
+              }
+            }
+          },
+          {
+            "provider": "grok",
+            "sources": [
+              {
+                "source_key": "provider-api",
+                "url": null,
+                "required": true
+              }
+            ],
+            "outcome": {
+              "models": [
+                "model-first"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "calls": {
+            "codex": [
+              {
+                "call": "get_provider_snapshot",
+                "provider": "codex"
+              },
+              {
+                "call": "replace_provider_snapshot",
+                "snapshot": {
+                  "provider": "codex",
+                  "models": [
+                    "model-new",
+                    "model-next"
+                  ],
+                  "sources": [
+                    {
+                      "source_key": "provider-api",
+                      "state": "ok",
+                      "attempts": 3,
+                      "last_error": null
+                    }
+                  ]
+                }
+              }
+            ],
+            "droid": [
+              {
+                "call": "record_source_failure",
+                "provider": "droid",
+                "source_key": "provider-api",
+                "error": "upstream answered 503"
+              }
+            ],
+            "grok": [
+              {
+                "call": "get_provider_snapshot",
+                "provider": "grok"
+              },
+              {
+                "call": "replace_provider_snapshot",
+                "snapshot": {
+                  "provider": "grok",
+                  "models": [
+                    "model-first"
+                  ],
+                  "sources": [
+                    {
+                      "source_key": "provider-api",
+                      "state": "ok",
+                      "attempts": 1,
+                      "last_error": null
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "collections": {
+            "codex": 1,
+            "droid": 1,
+            "grok": 1
+          },
+          "audits": {
+            "sync": 0,
+            "async": 2
+          },
+          "state": [
+            {
+              "provider": "codex",
+              "models": [
+                "model-new",
+                "model-next"
+              ],
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "state": "ok",
+                  "attempts": 3,
+                  "last_error": null
+                }
+              ]
+            },
+            {
+              "provider": "droid",
+              "models": [
+                "model-kept"
+              ],
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "state": "ok",
+                  "attempts": 4,
+                  "last_error": null
+                }
+              ]
+            },
+            {
+              "provider": "grok",
+              "models": [
+                "model-first"
+              ],
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "state": "ok",
+                  "attempts": 1,
+                  "last_error": null
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "refresh_provider_cooldown",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.refresh_targets:refresh_provider_cooldown",
+      "kwargs": {
+        "cooldown": 60.0,
+        "collector": {
+          "provider": "codex",
+          "sources": [
+            {
+              "source_key": "provider-api",
+              "url": null,
+              "required": true
+            }
+          ],
+          "outcome": {
+            "models": [
+              "model-a"
+            ]
+          }
+        },
+        "requests": [
+          {
+            "provider": "codex",
+            "at": 100.0
+          },
+          {
+            "provider": "codex",
+            "at": 130.0
+          },
+          {
+            "provider": "codex",
+            "at": 159.9
+          },
+          {
+            "provider": "codex",
+            "at": 160.0
+          },
+          {
+            "provider": "unregistered",
+            "at": 300.0
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "requests": [
+            {
+              "provider": "codex",
+              "at": 100.0,
+              "ran": true,
+              "collections": 1
+            },
+            {
+              "provider": "codex",
+              "at": 130.0,
+              "ran": false,
+              "collections": 1
+            },
+            {
+              "provider": "codex",
+              "at": 159.9,
+              "ran": false,
+              "collections": 1
+            },
+            {
+              "provider": "codex",
+              "at": 160.0,
+              "ran": true,
+              "collections": 2
+            },
+            {
+              "provider": "unregistered",
+              "at": 300.0,
+              "ran": false,
+              "collections": 2
+            }
+          ],
+          "state": [
+            {
+              "provider": "codex",
+              "models": [
+                "model-a"
+              ],
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "state": "ok",
+                  "attempts": 2,
+                  "last_error": null
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "refresh_failed_sources",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.refresh_targets:refresh_failed_sources",
+      "kwargs": {
+        "priors": [
+          {
+            "provider": "codex",
+            "sources": [
+              {
+                "source_key": "provider-api",
+                "url": null,
+                "required": true
+              },
+              {
+                "source_key": "local-cache",
+                "url": null,
+                "required": false
+              }
+            ],
+            "models": [
+              "model-kept"
+            ]
+          }
+        ],
+        "runs": [
+          {
+            "name": "named_source",
+            "collector": {
+              "provider": "codex",
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "url": null,
+                  "required": true
+                },
+                {
+                  "source_key": "local-cache",
+                  "url": null,
+                  "required": false
+                }
+              ],
+              "outcome": {
+                "error": {
+                  "message": "cache file is corrupt",
+                  "source_key": "local-cache"
+                }
+              }
+            }
+          },
+          {
+            "name": "undeclared_source",
+            "collector": {
+              "provider": "codex",
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "url": null,
+                  "required": true
+                },
+                {
+                  "source_key": "local-cache",
+                  "url": null,
+                  "required": false
+                }
+              ],
+              "outcome": {
+                "error": {
+                  "message": "unknown source failed",
+                  "source_key": "not-declared"
+                }
+              }
+            }
+          },
+          {
+            "name": "unnamed_error",
+            "collector": {
+              "provider": "codex",
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "url": null,
+                  "required": true
+                },
+                {
+                  "source_key": "local-cache",
+                  "url": null,
+                  "required": false
+                }
+              ],
+              "outcome": {
+                "error": {
+                  "type": "ValueError",
+                  "message": ""
+                }
+              }
+            }
+          },
+          {
+            "name": "optional_only",
+            "collector": {
+              "provider": "codex",
+              "sources": [
+                {
+                  "source_key": "local-cache",
+                  "url": null,
+                  "required": false
+                },
+                {
+                  "source_key": "second-cache",
+                  "url": null,
+                  "required": false
+                }
+              ],
+              "outcome": {
+                "error": {
+                  "type": "RuntimeError",
+                  "message": "Authentication required for provider"
+                }
+              }
+            }
+          },
+          {
+            "name": "timeout",
+            "timeout": 0.05,
+            "collector": {
+              "provider": "codex",
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "url": null,
+                  "required": true
+                },
+                {
+                  "source_key": "local-cache",
+                  "url": null,
+                  "required": false
+                }
+              ],
+              "outcome": {
+                "hang": true
+              }
+            }
+          },
+          {
+            "name": "invalid_snapshot",
+            "collector": {
+              "provider": "codex",
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "url": null,
+                  "required": true
+                }
+              ],
+              "outcome": {
+                "models": []
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "result": [
+          {
+            "run": "named_source",
+            "failures": [
+              {
+                "source_key": "local-cache",
+                "error": "cache file is corrupt"
+              }
+            ],
+            "replaced": false,
+            "state": [
+              {
+                "provider": "codex",
+                "models": [
+                  "model-kept"
+                ],
+                "sources": [
+                  {
+                    "source_key": "provider-api",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  },
+                  {
+                    "source_key": "local-cache",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "run": "undeclared_source",
+            "failures": [
+              {
+                "source_key": "provider-api",
+                "error": "unknown source failed"
+              }
+            ],
+            "replaced": false,
+            "state": [
+              {
+                "provider": "codex",
+                "models": [
+                  "model-kept"
+                ],
+                "sources": [
+                  {
+                    "source_key": "provider-api",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  },
+                  {
+                    "source_key": "local-cache",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "run": "unnamed_error",
+            "failures": [
+              {
+                "source_key": "provider-api",
+                "error": "ValueError"
+              }
+            ],
+            "replaced": false,
+            "state": [
+              {
+                "provider": "codex",
+                "models": [
+                  "model-kept"
+                ],
+                "sources": [
+                  {
+                    "source_key": "provider-api",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  },
+                  {
+                    "source_key": "local-cache",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "run": "optional_only",
+            "failures": [
+              {
+                "source_key": "local-cache",
+                "error": "Authentication required for provider"
+              },
+              {
+                "source_key": "second-cache",
+                "error": "Authentication required for provider"
+              }
+            ],
+            "replaced": false,
+            "state": [
+              {
+                "provider": "codex",
+                "models": [
+                  "model-kept"
+                ],
+                "sources": [
+                  {
+                    "source_key": "provider-api",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  },
+                  {
+                    "source_key": "local-cache",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "run": "timeout",
+            "failures": [
+              {
+                "source_key": "provider-api",
+                "error": "timed out after 0.05 seconds"
+              }
+            ],
+            "replaced": false,
+            "state": [
+              {
+                "provider": "codex",
+                "models": [
+                  "model-kept"
+                ],
+                "sources": [
+                  {
+                    "source_key": "provider-api",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  },
+                  {
+                    "source_key": "local-cache",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "run": "invalid_snapshot",
+            "failures": [
+              {
+                "source_key": "provider-api",
+                "error": "Successful snapshots require at least one model"
+              }
+            ],
+            "replaced": false,
+            "state": [
+              {
+                "provider": "codex",
+                "models": [
+                  "model-kept"
+                ],
+                "sources": [
+                  {
+                    "source_key": "provider-api",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  },
+                  {
+                    "source_key": "local-cache",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "refresh_coverage_audit",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.refresh_targets:refresh_coverage_audit",
+      "kwargs": {
+        "runs": [
+          {
+            "name": "success",
+            "collector": {
+              "provider": "codex",
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "url": null,
+                  "required": true
+                }
+              ],
+              "outcome": {
+                "models": [
+                  "model-a"
+                ]
+              }
+            }
+          },
+          {
+            "name": "failure",
+            "collector": {
+              "provider": "codex",
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "url": null,
+                  "required": true
+                }
+              ],
+              "outcome": {
+                "error": {
+                  "type": "RuntimeError",
+                  "message": "source down"
+                }
+              }
+            }
+          },
+          {
+            "name": "audit_raises",
+            "audit_raises": true,
+            "collector": {
+              "provider": "codex",
+              "sources": [
+                {
+                  "source_key": "provider-api",
+                  "url": null,
+                  "required": true
+                }
+              ],
+              "outcome": {
+                "models": [
+                  "model-a"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "expect": {
+        "result": [
+          {
+            "run": "success",
+            "audits": {
+              "sync": 0,
+              "async": 1
+            },
+            "state": [
+              {
+                "provider": "codex",
+                "models": [
+                  "model-a"
+                ],
+                "sources": [
+                  {
+                    "source_key": "provider-api",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "run": "failure",
+            "audits": {
+              "sync": 0,
+              "async": 0
+            },
+            "state": []
+          },
+          {
+            "run": "audit_raises",
+            "audits": {
+              "sync": 0,
+              "async": 1
+            },
+            "state": [
+              {
+                "provider": "codex",
+                "models": [
+                  "model-a"
+                ],
+                "sources": [
+                  {
+                    "source_key": "provider-api",
+                    "state": "ok",
+                    "attempts": 1,
+                    "last_error": null
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

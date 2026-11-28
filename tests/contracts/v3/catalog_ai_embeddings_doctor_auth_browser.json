@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_doctor_auth_browser",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/embeddings/doctor",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/doctor",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "endpoint": "https://api.openai.com/v1",
+      "model": "qwen3-embedding:0.6b-q8_0",
+      "dim": 1024
+    }
+  },
+  "mask": []
+}

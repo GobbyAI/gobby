@@ -1,0 +1,79 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_rate_limit_once",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "embed_429",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": "catalog ai rate limit"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "embeddings": [
+        [
+          0.25,
+          0.5
+        ]
+      ],
+      "model": "synthetic-embed",
+      "dim": 2
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "embed"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "embed",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "catalog ai rate limit"
+            ],
+            "model": "synthetic-embed",
+            "encoding_format": "base64"
+          }
+        },
+        {
+          "fake": "embed",
+          "method": "POST",
+          "path": "/v1/embeddings",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "input": [
+              "catalog ai rate limit"
+            ],
+            "model": "synthetic-embed",
+            "encoding_format": "base64"
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

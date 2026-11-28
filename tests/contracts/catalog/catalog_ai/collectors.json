@@ -1,0 +1,1681 @@
+{
+  "schema_version": 1,
+  "family": "catalog_ai",
+  "cases": [
+    {
+      "id": "collector_agy_ok",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.collector_targets:collect_agy",
+      "kwargs": {
+        "observed_at": "2026-08-04T12:00:00+00:00",
+        "support": {
+          "installed_version": "1.1.20",
+          "required_version": "1.1.20",
+          "supported": true,
+          "reason": "Antigravity 1.1.20 meets required version 1.1.20."
+        },
+        "command": {
+          "result": {
+            "exit_code": 0,
+            "stderr": "",
+            "stdout": "{\"status\": \"SUCCESS\", \"command\": {\"name\": \"models\", \"data\": {\"models\": [{\"id\": \"gemini-3.7-flash-high\", \"label\": \"Gemini 3.7 Flash (High)\"}, {\"id\": \"gemini-3.7-flash-low\", \"label\": \"Gemini 3.7 Flash (Low)\"}, {\"id\": \"gpt-oss-120b\", \"label\": \"GPT-OSS 120B\"}, {\"id\": \"unlisted-model\", \"label\": \"Unlisted Model\"}]}}}"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "run": [
+                "agy",
+                "--output-format",
+                "json",
+                "models"
+              ]
+            }
+          ],
+          "snapshot": {
+            "provider": "agy",
+            "generation": 0,
+            "models": [
+              {
+                "canonical_model": "gemini-3.7-flash-high",
+                "display_name": "Gemini 3.7 Flash (High)",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": 1048576,
+                "max_output_tokens": null,
+                "reasoning": "known",
+                "supported_efforts": [
+                  "high"
+                ],
+                "default_effort": "high",
+                "latency_class": null,
+                "input_modalities": null,
+                "supports_tools": null,
+                "provenance": {
+                  "available": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "bundled",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "bundled",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "gemini-3.7-flash-low",
+                "display_name": "Gemini 3.7 Flash (Low)",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": 1048576,
+                "max_output_tokens": null,
+                "reasoning": "known",
+                "supported_efforts": [
+                  "low"
+                ],
+                "default_effort": "low",
+                "latency_class": null,
+                "input_modalities": null,
+                "supports_tools": null,
+                "provenance": {
+                  "available": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "bundled",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "bundled",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "gpt-oss-120b",
+                "display_name": "GPT-OSS 120B",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": 131072,
+                "max_output_tokens": null,
+                "reasoning": "unsupported",
+                "supported_efforts": null,
+                "default_effort": null,
+                "latency_class": null,
+                "input_modalities": null,
+                "supports_tools": null,
+                "provenance": {
+                  "available": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "bundled",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "unlisted-model",
+                "display_name": "Unlisted Model",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": null,
+                "max_output_tokens": null,
+                "reasoning": "unsupported",
+                "supported_efforts": null,
+                "default_effort": null,
+                "latency_class": null,
+                "input_modalities": null,
+                "supports_tools": null,
+                "provenance": {
+                  "available": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              }
+            ],
+            "sources": [
+              {
+                "source_key": "agy_models_cli",
+                "source_url": null,
+                "required": true,
+                "state": "ok",
+                "attempts": 1,
+                "last_attempt_at": "2026-08-04T12:00:00+00:00",
+                "last_success_at": "2026-08-04T12:00:00+00:00",
+                "last_error": null
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "collector_agy_source_failure",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.collector_targets:collect_agy",
+      "kwargs": {
+        "observed_at": "2026-08-04T12:00:00+00:00",
+        "support": {
+          "installed_version": "1.1.20",
+          "required_version": "1.1.20",
+          "supported": true,
+          "reason": "Antigravity 1.1.20 meets required version 1.1.20."
+        },
+        "command": {
+          "result": {
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": "Please sign in to continue.\n"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "run": [
+                "agy",
+                "--output-format",
+                "json",
+                "models"
+              ]
+            }
+          ],
+          "raised": {
+            "type": "AgySourceError",
+            "message": "Antigravity source 'agy_models_cli' failed (unauthenticated): Please sign in to continue.",
+            "source_key": "agy_models_cli",
+            "code": "unauthenticated"
+          }
+        }
+      }
+    },
+    {
+      "id": "collector_claude_ok",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.collector_targets:collect_claude",
+      "kwargs": {
+        "observed_at": "2026-08-04T12:00:00+00:00",
+        "documents": {
+          "models-overview": {
+            "result": "# Models overview\n\n## Compare models\n\n| Feature | Claude Fable 5.1 | Claude Opus 5 | Claude Sonnet 5 | Claude Haiku 4.5 |\n| :--- | :--- | :--- | :--- | :--- |\n| Description | Next-generation intelligence | For complex agentic coding | Speed and intelligence | The fastest model |\n| Comparative latency | Slower | Moderate | Fast | Fastest |\n| Claude API ID | `claude-fable-5-1` | `claude-opus-5` | `claude-sonnet-5` | `claude-haiku-4-5-20251001` |\n| [Thinking](/build-with-claude/thinking) | Adaptive (always on) | Adaptive | Adaptive | Extended |\n| [Context window](/build-with-claude/context-windows) | <Tooltip tooltipContent=\"fixture\">1M tokens</Tooltip> | 1M tokens | 1M tokens | 200K tokens |\n| Max output | 128K tokens | 128K tokens | 128K tokens | 64K tokens |\n| Claude API alias | `claude-fable-5-1` | `claude-opus-5` | `claude-sonnet-5` | `claude-haiku-4-5` |\n"
+          },
+          "model-config": {
+            "result": "# Model configuration\n\n### Model aliases\n\n| Model alias | Behavior |\n| --- | --- |\n| **`default`** | Special value that clears any model override. |\n| **`fable`** | Uses the Fable model for your provider. |\n| **`sonnet`** | Uses the latest Sonnet model for daily coding tasks. |\n| **`opus`** | Uses the latest Opus model for complex reasoning tasks. |\n| **`haiku`** | Uses the fast and efficient Haiku model for simple tasks. |\n| **`sonnet[1m]`** | Uses Sonnet with a 1 million token context window. |\n| **`opus[1m]`** | Uses Opus with a 1 million token context window. |\n| **`opusplan`** | Uses `opus` during plan mode, then switches to `sonnet`. |\n\nThe version that the `opus` and `sonnet` aliases resolve to depends on the provider:\n\n| Provider | `opus` | `sonnet` |\n| :--- | :--- | :--- |\n| Anthropic API | Opus 5 | Sonnet 5 |\n"
+          },
+          "effort-docs": {
+            "result": "---\ntitle: Effort\nfeatureMetadata:\n  status: ga\n  supportedModels:\n    - claude-fable-5-1\n    - claude-opus-5\n    - claude-sonnet-5\n---\n\n### Effort levels\n\n| Level | Description | Typical use case |\n| --- | --- | --- |\n| `max` | Available on Claude Fable 5.1, Claude Opus 5 and Claude Sonnet 5. | Deep reasoning |\n| `xhigh` | Available on Claude Fable 5.1 and Claude Opus 5. | Long-running tasks |\n| `high` | Equivalent to omitting the effort parameter. | Complex tasks |\n| `medium` | Balanced token savings. | Agentic tasks |\n| `low` | Most efficient. | Simple tasks |\n"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "effort-docs",
+              "url": "https://platform.claude.com/docs/en/build-with-claude/effort.md"
+            },
+            {
+              "fetch": "model-config",
+              "url": "https://code.claude.com/docs/en/model-config.md"
+            },
+            {
+              "fetch": "models-overview",
+              "url": "https://platform.claude.com/docs/en/about-claude/models/overview.md"
+            }
+          ],
+          "snapshot": {
+            "provider": "claude",
+            "generation": 0,
+            "models": [
+              {
+                "canonical_model": "claude-fable-5-1",
+                "display_name": "Claude Fable 5.1",
+                "aliases": [
+                  "claude-fable-5-1",
+                  "fable"
+                ],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": 1000000,
+                "max_output_tokens": 128000,
+                "reasoning": "known",
+                "supported_efforts": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ],
+                "default_effort": "high",
+                "latency_class": "slower",
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "supports_tools": null,
+                "provenance": {
+                  "display_name": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "available": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "max_output_tokens": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "latency_class": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "input_modalities": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
+                    "source_key": "effort-docs",
+                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "effort-docs",
+                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "claude-opus-5",
+                "display_name": "Claude Opus 5",
+                "aliases": [
+                  "claude-opus-5",
+                  "opus",
+                  "opus[1m]",
+                  "opusplan"
+                ],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": 1000000,
+                "max_output_tokens": 128000,
+                "reasoning": "known",
+                "supported_efforts": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ],
+                "default_effort": "high",
+                "latency_class": "moderate",
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "supports_tools": null,
+                "provenance": {
+                  "display_name": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "available": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "max_output_tokens": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "latency_class": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "input_modalities": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
+                    "source_key": "effort-docs",
+                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "effort-docs",
+                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "claude-sonnet-5",
+                "display_name": "Claude Sonnet 5",
+                "aliases": [
+                  "claude-sonnet-5",
+                  "sonnet",
+                  "sonnet[1m]"
+                ],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": 1000000,
+                "max_output_tokens": 128000,
+                "reasoning": "known",
+                "supported_efforts": [
+                  "low",
+                  "medium",
+                  "high",
+                  "max"
+                ],
+                "default_effort": "high",
+                "latency_class": "fast",
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "supports_tools": null,
+                "provenance": {
+                  "display_name": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "available": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "max_output_tokens": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "latency_class": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "input_modalities": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
+                    "source_key": "effort-docs",
+                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "effort-docs",
+                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "claude-haiku-4-5-20251001",
+                "display_name": "Claude Haiku 4.5",
+                "aliases": [
+                  "claude-haiku-4-5",
+                  "haiku"
+                ],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": 200000,
+                "max_output_tokens": 64000,
+                "reasoning": "known",
+                "supported_efforts": null,
+                "default_effort": null,
+                "latency_class": "fastest",
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "supports_tools": null,
+                "provenance": {
+                  "display_name": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "available": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "max_output_tokens": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "latency_class": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "input_modalities": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              }
+            ],
+            "sources": [
+              {
+                "source_key": "models-overview",
+                "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                "required": true,
+                "state": "ok",
+                "attempts": 1,
+                "last_attempt_at": "2026-08-04T12:00:00+00:00",
+                "last_success_at": "2026-08-04T12:00:00+00:00",
+                "last_error": null
+              },
+              {
+                "source_key": "model-config",
+                "source_url": "https://code.claude.com/docs/en/model-config.md",
+                "required": true,
+                "state": "ok",
+                "attempts": 1,
+                "last_attempt_at": "2026-08-04T12:00:00+00:00",
+                "last_success_at": "2026-08-04T12:00:00+00:00",
+                "last_error": null
+              },
+              {
+                "source_key": "effort-docs",
+                "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                "required": true,
+                "state": "ok",
+                "attempts": 1,
+                "last_attempt_at": "2026-08-04T12:00:00+00:00",
+                "last_success_at": "2026-08-04T12:00:00+00:00",
+                "last_error": null
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "collector_claude_source_failure",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.collector_targets:collect_claude",
+      "kwargs": {
+        "observed_at": "2026-08-04T12:00:00+00:00",
+        "documents": {
+          "models-overview": {
+            "result": "# Models overview\n\n| Feature | Claude Opus 5 |\n| :--- | :--- |\n| Claude API ID | `claude-opus-5` |\n"
+          },
+          "model-config": {
+            "result": "   \n"
+          },
+          "effort-docs": {
+            "error": {
+              "type": "RuntimeError",
+              "message": "connection reset by peer"
+            }
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "effort-docs",
+              "url": "https://platform.claude.com/docs/en/build-with-claude/effort.md"
+            },
+            {
+              "fetch": "model-config",
+              "url": "https://code.claude.com/docs/en/model-config.md"
+            },
+            {
+              "fetch": "models-overview",
+              "url": "https://platform.claude.com/docs/en/about-claude/models/overview.md"
+            }
+          ],
+          "raised": {
+            "type": "ClaudeSourceError",
+            "message": "Claude source 'model-config' failed: response was empty",
+            "source_key": "model-config"
+          }
+        }
+      }
+    },
+    {
+      "id": "collector_codex_ok",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.collector_targets:collect_codex",
+      "kwargs": {
+        "observed_at": "2026-08-04T12:00:00+00:00",
+        "models": {
+          "result": [
+            {
+              "id": "gpt-test",
+              "model": "gpt-test",
+              "displayName": "GPT Test",
+              "hidden": false,
+              "isDefault": true,
+              "contextWindow": 128000,
+              "maxContextWindow": 1000000,
+              "supportedReasoningEfforts": [
+                {
+                  "reasoningEffort": "low"
+                },
+                {
+                  "reasoningEffort": "medium"
+                },
+                {
+                  "reasoningEffort": "high"
+                }
+              ],
+              "defaultReasoningEffort": "medium",
+              "inputModalities": [
+                "text",
+                "image"
+              ],
+              "serviceTiers": [],
+              "additionalSpeedTiers": []
+            },
+            {
+              "id": "gpt-test-mini",
+              "model": "gpt-test-mini",
+              "displayName": "GPT Test Mini",
+              "hidden": true,
+              "isDefault": false,
+              "supportedReasoningEfforts": [
+                {
+                  "reasoningEffort": "low"
+                }
+              ],
+              "defaultReasoningEffort": "low",
+              "inputModalities": [
+                "text"
+              ],
+              "serviceTiers": [],
+              "additionalSpeedTiers": []
+            }
+          ]
+        },
+        "models_cache": {
+          "error": {
+            "type": "OSError",
+            "message": "models cache is not readable"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "app-server-model-list"
+            },
+            {
+              "fetch": "models-cache"
+            }
+          ],
+          "snapshot": {
+            "provider": "codex",
+            "generation": 0,
+            "models": [
+              {
+                "canonical_model": "gpt-test",
+                "display_name": "GPT Test",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": true,
+                "context_length": 128000,
+                "max_output_tokens": null,
+                "reasoning": "known",
+                "supported_efforts": [
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "default_effort": "medium",
+                "latency_class": null,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "supports_tools": null,
+                "provenance": {
+                  "available": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "input_modalities": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "gpt-test-mini",
+                "display_name": "GPT Test Mini",
+                "aliases": [],
+                "available": true,
+                "hidden": true,
+                "is_default": false,
+                "context_length": null,
+                "max_output_tokens": null,
+                "reasoning": "known",
+                "supported_efforts": [
+                  "low"
+                ],
+                "default_effort": "low",
+                "latency_class": null,
+                "input_modalities": [
+                  "text"
+                ],
+                "supports_tools": null,
+                "provenance": {
+                  "available": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "input_modalities": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              }
+            ],
+            "sources": [
+              {
+                "source_key": "app-server-model-list",
+                "source_url": null,
+                "required": true,
+                "state": "ok",
+                "attempts": 1,
+                "last_attempt_at": "2026-08-04T12:00:00+00:00",
+                "last_success_at": "2026-08-04T12:00:00+00:00",
+                "last_error": null
+              },
+              {
+                "source_key": "models-cache",
+                "source_url": null,
+                "required": false,
+                "state": "error",
+                "attempts": 1,
+                "last_attempt_at": "2026-08-04T12:00:00+00:00",
+                "last_success_at": null,
+                "last_error": "models cache is not readable"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "collector_codex_source_failure",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.collector_targets:collect_codex",
+      "kwargs": {
+        "observed_at": "2026-08-04T12:00:00+00:00",
+        "models": {
+          "error": {
+            "type": "RuntimeError",
+            "message": "app-server exited before answering"
+          }
+        },
+        "models_cache": {
+          "result": {
+            "gpt-test": 272000
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "app-server-model-list"
+            }
+          ],
+          "raised": {
+            "type": "CodexSourceError",
+            "message": "Codex source 'app-server-model-list' failed: model/list failed: app-server exited before answering",
+            "source_key": "app-server-model-list"
+          }
+        }
+      }
+    },
+    {
+      "id": "collector_droid_ok",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.collector_targets:collect_droid",
+      "kwargs": {
+        "observed_at": "2026-08-04T12:00:00+00:00",
+        "document": {
+          "result": "\n| Model | Model ID | Multiplier | Reasoning |\n| --- | --- | --- | --- |\n| GPT-5.5 | `gpt-5.5` | 2× | `none`, `low`, `medium` (default), `high`, `xhigh` |\n| GLM-5.2 Fast Mode | `glm-5.2-fast` | 0.84× | `off`, `high` (default), `max` |\n| Registry Only | `registry-only` | 0.25× | `off` (default), `high` |\n"
+        }
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "factory-models",
+              "url": "https://docs.factory.ai/models.md"
+            }
+          ],
+          "snapshot": {
+            "provider": "droid",
+            "generation": 0,
+            "models": [
+              {
+                "canonical_model": "gpt-5.5",
+                "display_name": "GPT-5.5",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": null,
+                "max_output_tokens": null,
+                "reasoning": "known",
+                "supported_efforts": [
+                  "none",
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh"
+                ],
+                "default_effort": "medium",
+                "latency_class": null,
+                "input_modalities": null,
+                "supports_tools": null,
+                "provenance": {
+                  "display_name": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "available": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "glm-5.2-fast",
+                "display_name": "GLM-5.2 Fast Mode",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": null,
+                "max_output_tokens": null,
+                "reasoning": "known",
+                "supported_efforts": [
+                  "off",
+                  "high",
+                  "max"
+                ],
+                "default_effort": "high",
+                "latency_class": null,
+                "input_modalities": null,
+                "supports_tools": null,
+                "provenance": {
+                  "display_name": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "available": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "registry-only",
+                "display_name": "Registry Only",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": null,
+                "max_output_tokens": null,
+                "reasoning": "known",
+                "supported_efforts": [
+                  "off",
+                  "high"
+                ],
+                "default_effort": "off",
+                "latency_class": null,
+                "input_modalities": null,
+                "supports_tools": null,
+                "provenance": {
+                  "display_name": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "available": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              }
+            ],
+            "sources": [
+              {
+                "source_key": "factory-models",
+                "source_url": "https://docs.factory.ai/models.md",
+                "required": true,
+                "state": "ok",
+                "attempts": 1,
+                "last_attempt_at": "2026-08-04T12:00:00+00:00",
+                "last_success_at": "2026-08-04T12:00:00+00:00",
+                "last_error": null
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "collector_droid_source_failure",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.collector_targets:collect_droid",
+      "kwargs": {
+        "observed_at": "2026-08-04T12:00:00+00:00",
+        "document": {
+          "error": {
+            "type": "TimeoutError",
+            "message": ""
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "factory-models",
+              "url": "https://docs.factory.ai/models.md"
+            }
+          ],
+          "raised": {
+            "type": "DroidSourceError",
+            "message": "factory-models: fetch failed: TimeoutError"
+          }
+        }
+      }
+    },
+    {
+      "id": "collector_grok_ok",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.collector_targets:collect_grok",
+      "kwargs": {
+        "observed_at": "2026-08-04T12:00:00+00:00",
+        "models": {
+          "result": [
+            {
+              "value": "grok-build",
+              "label": "Grok Build",
+              "context_length": 512000
+            },
+            {
+              "value": "grok-composer-2.5-fast",
+              "label": "Grok Composer 2.5 Fast"
+            }
+          ]
+        },
+        "models_cache": {
+          "result": [
+            {
+              "value": "grok-composer-2.5-fast",
+              "label": "Grok Composer 2.5 Fast",
+              "context_length": 200000
+            },
+            {
+              "value": "grok-cache-only",
+              "label": "Grok Cache Only",
+              "context_length": 131072
+            }
+          ]
+        }
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "local-model-discovery"
+            },
+            {
+              "fetch": "models-cache"
+            }
+          ],
+          "snapshot": {
+            "provider": "grok",
+            "generation": 0,
+            "models": [
+              {
+                "canonical_model": "grok-build",
+                "display_name": "Grok Build",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": 512000,
+                "max_output_tokens": null,
+                "reasoning": "unknown",
+                "supported_efforts": null,
+                "default_effort": null,
+                "latency_class": null,
+                "input_modalities": null,
+                "supports_tools": null,
+                "provenance": {
+                  "display_name": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "available": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "grok-composer-2.5-fast",
+                "display_name": "Grok Composer 2.5 Fast",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": 200000,
+                "max_output_tokens": null,
+                "reasoning": "unknown",
+                "supported_efforts": null,
+                "default_effort": null,
+                "latency_class": null,
+                "input_modalities": null,
+                "supports_tools": null,
+                "provenance": {
+                  "display_name": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "models-cache",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "available": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              },
+              {
+                "canonical_model": "grok-cache-only",
+                "display_name": "Grok Cache Only",
+                "aliases": [],
+                "available": true,
+                "hidden": false,
+                "is_default": false,
+                "context_length": 131072,
+                "max_output_tokens": null,
+                "reasoning": "unknown",
+                "supported_efforts": null,
+                "default_effort": null,
+                "latency_class": null,
+                "input_modalities": null,
+                "supports_tools": null,
+                "provenance": {
+                  "display_name": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "models-cache",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "available": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "aliases": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  }
+                }
+              }
+            ],
+            "sources": [
+              {
+                "source_key": "local-model-discovery",
+                "source_url": null,
+                "required": true,
+                "state": "ok",
+                "attempts": 1,
+                "last_attempt_at": "2026-08-04T12:00:00+00:00",
+                "last_success_at": "2026-08-04T12:00:00+00:00",
+                "last_error": null
+              },
+              {
+                "source_key": "models-cache",
+                "source_url": null,
+                "required": false,
+                "state": "ok",
+                "attempts": 1,
+                "last_attempt_at": "2026-08-04T12:00:00+00:00",
+                "last_success_at": "2026-08-04T12:00:00+00:00",
+                "last_error": null
+              },
+              {
+                "source_key": "xai-reasoning-docs",
+                "source_url": "https://docs.x.ai/developers/model-capabilities/text/reasoning",
+                "required": false,
+                "state": "ok",
+                "attempts": 1,
+                "last_attempt_at": "2026-08-04T12:00:00+00:00",
+                "last_success_at": "2026-08-04T12:00:00+00:00",
+                "last_error": null
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "collector_grok_source_failure",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.collector_targets:collect_grok",
+      "kwargs": {
+        "observed_at": "2026-08-04T12:00:00+00:00",
+        "models": {
+          "result": []
+        },
+        "models_cache": {
+          "result": []
+        }
+      },
+      "expect": {
+        "result": {
+          "calls": [
+            {
+              "fetch": "local-model-discovery"
+            }
+          ],
+          "raised": {
+            "type": "GrokSourceError",
+            "message": "Grok source 'local-model-discovery' failed: discovery returned no models",
+            "source_key": "local-model-discovery"
+          }
+        }
+      }
+    }
+  ]
+}

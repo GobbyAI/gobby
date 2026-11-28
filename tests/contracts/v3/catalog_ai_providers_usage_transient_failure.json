@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_providers_usage_transient_failure",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "usage_agy_fail",
+  "tags": [
+    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+  ],
+  "ledger_key": "HTTP GET /api/providers/{provider}/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/providers/agy/usage",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_providers_usage_transient_failure.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "provider": "agy",
+      "supported": true,
+      "state": "stale",
+      "observed_at": "@mask@",
+      "windows": [],
+      "reason": "synthetic usage failure",
+      "source_version": "catalog-ai-seed",
+      "details": {
+        "components": {
+          "agy:synthetic-daily": {
+            "limit_id": "synthetic-daily",
+            "scope": "account",
+            "state": "available",
+            "fresh": false,
+            "stale_reason": "source_older_than_900s",
+            "source_observed_at": "@mask@",
+            "resets_at": null
+          }
+        }
+      }
+    }
+  },
+  "mask": [
+    "/response/body/observed_at",
+    "/response/body/details/components/agy:synthetic-daily/source_observed_at"
+  ]
+}

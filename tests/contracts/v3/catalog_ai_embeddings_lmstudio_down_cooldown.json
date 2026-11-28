@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_lmstudio_down_cooldown",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "lms_cooldown",
+  "tags": [
+    "head:15043b5870d461cfb9a31e0a7be1b5e5af0ab23d"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": "synthetic embedding during cooldown"
+    }
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-memory/tools/search_memories",
+        "credential": "operator",
+        "body": {
+          "query": "synthetic query before cooldown"
+        },
+        "expect": "tool_failure"
+      }
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Embedding generation failed: Connection error."
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "embedding"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

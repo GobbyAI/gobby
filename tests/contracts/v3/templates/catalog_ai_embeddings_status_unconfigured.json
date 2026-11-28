@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_status_unconfigured",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "ledger_key": "HTTP GET /api/embeddings/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}
