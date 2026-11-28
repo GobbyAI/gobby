@@ -17,6 +17,10 @@ pub mod tls;
 pub mod waivers;
 pub mod ws;
 
+#[cfg(test)]
+#[path = "admission/tests.rs"]
+mod admission_tests;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
