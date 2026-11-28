@@ -491,6 +491,34 @@
       }
     },
     {
+      "name": "communications-empty-kill-before-start",
+      "cp": 1,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "communications_start"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "envelopes": []
+      },
+      "tables": [],
+      "expected": {
+        "tables": {},
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
       "name": "sessions-stale-no-terminal-kill-before-reconciliation",
       "cp": 2,
       "legs": [

@@ -68,6 +68,12 @@ LIVE_WAKE_VARIABLE = "live_wake_sent_at"
 # The Python leg's readiness is an inline assignment, so its park sits after the last call
 # before it; the Rust leg's readiness op calls the helper.
 TARGETS: dict[str, tuple[tuple[str, str, bool], ...]] = {
+    # The communications start is the first call of the Python leg's recovery task and the Rust
+    # leg's own op. Both run with no communications manager configured, so the park sits at entry.
+    "communications_start": (
+        (SUBSYSTEMS, "_recover_after_restart", False),
+        ("gobby.worker.services", "communications_start", False),
+    ),
     "hook_inbox_drain": (("gobby.hooks.inbox", "drain_hook_inbox_barrier", False),),
     CLASSIFICATION_STEP: ((*CLASSIFICATION, False),),
     "restart_session_reconciliation": (
