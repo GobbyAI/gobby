@@ -230,13 +230,17 @@ def init_cron(runner: GobbyRunner, config: DaemonConfig) -> None:
                 runner.task_manager,
             )
             runner.feedback_review_service = feedback_service
-            recover_feedback_cron(
-                runner,
-                service=feedback_service,
-                cron_executor=cron_executor,
-                config=feedback_review_config,
-                register=register_feedback_review_cron,
-            )
+            if getattr(runner, "worker_form", False) is True:
+                # The worker's recovery op marks and registers in its driver's order.
+                runner.feedback_cron_executor = cron_executor
+            else:
+                recover_feedback_cron(
+                    runner,
+                    service=feedback_service,
+                    cron_executor=cron_executor,
+                    config=feedback_review_config,
+                    register=register_feedback_review_cron,
+                )
         except Exception:
             mark_service_degraded(runner, "feedback_review_cron")
             logger.exception("Failed to register feedback cron handler")

@@ -569,7 +569,8 @@ def init_orchestration(runner: GobbyRunner, config: DaemonConfig) -> None:
 
     init_cron(runner, config)
 
-    if runner.memory_manager is not None:
+    # In worker form the worker's recovery op runs the reconcile in its driver's order.
+    if runner.memory_manager is not None and getattr(runner, "worker_form", False) is not True:
         reconcile_orphaned_memory_dream_runs(runner, runner.memory_manager)
 
     runner.communications_manager = None
