@@ -585,10 +585,14 @@ def load_family_policies(
         _check_admits(policy, document["admits"], name)
         _check_inventory(seen, document, name, policy)
         _check_role_issuers(listed, document, name, names)
-        _check_signed_headers(seen, document, name)
-        _check_issued_tokens(seen, document, name)
         check_family_calls(seen, document, name, policy)
         families[family] = document
+    # A signed header or an issued token may sit on a route a later file lists, so both are
+    # checked once every file's routes are in the inventory, still in file order.
+    for path in paths:
+        document = families[path.stem]
+        _check_signed_headers(seen, document, path.name)
+        _check_issued_tokens(seen, document, path.name)
     return families
 
 
