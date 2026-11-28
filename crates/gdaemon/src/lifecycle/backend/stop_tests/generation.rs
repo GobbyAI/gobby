@@ -389,13 +389,16 @@ async fn restart_in_backoff_respawns_when_the_rename_ends_inside_the_close_allow
     let ops = supervisor.worker_ops();
     let mut status = supervisor.subscribe();
     let life = Lifetime::new();
-    let (exit, (crashed, childless, respawned)) = life
+    let (exit, (crashed, phases, respawned)) = life
         .run(&mut supervisor, async {
             let crashed = ready_ran(home, 1).await && backoff_entered(&mut status).await;
+            let committed = std::time::Instant::now();
             commit(&control, http_restart(false));
             let respawned = respawned(&life, &ops, home).await;
-            // The worker path logs its phases; the backoff's childless stop logs none.
-            (crashed, lines.phases().is_empty(), respawned)
+            // The worker path logs its phases; the backoff's childless stop logs none. Spawn 1's
+            // crash may log its own reap before the commit, and the lifetime's end logs a stop
+            // of spawn 2 after this, so only the phases between them count.
+            (crashed, lines.phases_since(committed), respawned)
         })
         .await;
     assert!(
@@ -403,9 +406,8 @@ async fn restart_in_backoff_respawns_when_the_rename_ends_inside_the_close_allow
         "spawn 1 crashed after its order and the supervisor backed off"
     );
     assert!(
-        childless,
-        "the restart was taken in the backoff, with no worker: {:?}",
-        lines.phases()
+        phases.is_empty(),
+        "the restart was taken in the backoff, with no worker: {phases:?}"
     );
     assert!(
         wait_until(ADMIT_WAIT, || publish.finished.load(Ordering::SeqCst)).await,

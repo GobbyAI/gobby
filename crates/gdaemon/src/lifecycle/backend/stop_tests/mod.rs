@@ -108,6 +108,15 @@ impl Lines {
             .collect()
     }
 
+    /// The stop phase lines logged at or after `since`, in order.
+    fn phases_since(&self, since: std::time::Instant) -> Vec<String> {
+        self.daemon(tracing::Level::INFO)
+            .into_iter()
+            .filter(|line| line.at >= since && line.message.starts_with("stop phase "))
+            .map(|line| line.message)
+            .collect()
+    }
+
     /// When the first `phase` line was logged.
     fn phase_at(&self, phase: &str) -> Option<std::time::Instant> {
         self.daemon(tracing::Level::INFO)
