@@ -61,15 +61,17 @@ def _keyword_password(
     """A keyword-DSN password that is neither empty nor exactly one placeholder.
 
     libpq skips whitespace on both sides of ``=``, so whitespace does not end an empty value.
-    The value is admitted only when the text, the enclosing JSON string (``_STRING_END``) or the
-    parameter (``parameter_end``) ends there, or when it is exactly one placeholder, bare or
-    inside one pair of quotes, followed by whitespace or one of those ends. Any other value,
+    The value is admitted only when the text or the parameter (``parameter_end``) ends there, or
+    when it is exactly one placeholder, bare or inside one pair of quotes, followed by whitespace,
+    one of those ends or the end of the enclosing JSON string (``_STRING_END``). A quote right
+    after ``=`` never ends an empty value, because libpq reads it as the password. Any other value,
     quoted or not, and any text joined to a placeholder, a single quote, a percent-encoded quote
     or a raw ``&`` of the plain form included, is a password.
     """
     quoted = "|".join(f"{q}(?:{held})?{q}" for q in quotes)
-    end = rf"(?:{parameter_end}$|{_STRING_END})"
-    whole = rf"(?:{space})*(?:{end}|(?:{held}|{quoted})(?:{space}|{end}))"
+    empty_end = rf"(?:{parameter_end}$)"
+    end = rf"(?:{empty_end}|{_STRING_END})"
+    whole = rf"(?:{space})*(?:{empty_end}|(?:{held}|{quoted})(?:{space}|{end}))"
     return re.compile(rf"{key}(?!{whole})", re.IGNORECASE)
 
 
