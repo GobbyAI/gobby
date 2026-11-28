@@ -1,0 +1,1181 @@
+//! Native `list_tools` and `get_tool_schema` on `/mcp`, through the real front door.
+//!
+//! The discovery meta-tools are served natively under the same interception conditions as
+//! `call_tool`, with the inner server (for `list_tools`) or server:tool (for
+//! `get_tool_schema`) taking the place of the call's inner tool, and with no policy pass,
+//! as in Python. A server whose every tool is Native is listed from the composed registry;
+//! a server with other entries is listed from Python's own list, fetched through the
+//! internal caller, with the Native entries overlaid. A Native schema is answered from the
+//! registry and records its lease for the resolved caller session. A request failing any
+//! condition is relayed whole, fetches nothing and records no lease, so Python answers it
+//! and Python writes whatever lease it grants.
+//!
+//! The expected wire bytes are Python's: `list_tools` and `get_tool_schema` answer one SSE
+//! event whose result carries the payload as indented JSON text, `isError` false, and the
+//! payload again as `structuredContent`, with `success` kept.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::request::Parts;
+use axum::http::{Method, Response};
+use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
+use gobby_core::family::{
+    BackendStatus, ConfigEpoch, Extensions as ContextExtensions, FamilyContext,
+};
+use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
+use gobby_core::schema::SchemaRunner;
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::discovery;
+use gobby_daemon::mcp::dispatch::{
+    CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
+};
+use gobby_daemon::mcp::intercept::NativeTools;
+use gobby_daemon::mcp::leases::{HubLeases, LeaseError, LeaseStore, Leases};
+use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::runtime::NativeRuntime;
+use gobby_daemon::mcp::session::{EffectBarrier, OwnerKey, SessionTable};
+use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::mcp_intercept::{
+    Answer, CALLER_PROJECT, CALLER_REF, CALLER_SESSION, FixedKey, FixtureSessions, Gap, Probe,
+    Relayed, SESSION, Shared, api_key_owner, auth, json_response, native_headers, send,
+    stub_backend, take,
+};
+use crate::mcp_runtime::{ContextHandles, no_node_name};
+
+/// A synthetic server whose every tool is Native.
+const NATIVE: &str = "fixture-native";
+/// A synthetic server with Native, Proxy and Compare tools.
+const MIXED: &str = "fixture-mixed";
+/// A synthetic server whose only tool is Proxy.
+const RELAYED: &str = "fixture-relayed";
+/// A server no registry holds.
+const UNKNOWN: &str = "fixture-unknown";
+
+// The fixture's tools.
+
+/// A fixture family contributing one server of tools that each count their dispatches.
+struct Family {
+    server: &'static str,
+    description: &'static str,
+    tools: Vec<(&'static str, &'static str, Option<&'static str>)>,
+    dispatched: Shared<usize>,
+}
+
+impl ToolFamily for Family {
+    fn server(&self) -> ToolServer {
+        let tools = self
+            .tools
+            .iter()
+            .map(|(name, description, brief)| {
+                let dispatched = Arc::clone(&self.dispatched);
+                let definition = ToolDefinition::new(
+                    name,
+                    description,
+                    move |_ctx: ToolContext, _arguments: Value| {
+                        *dispatched.lock().expect("dispatches") += 1;
+                        async { Ok(json!({"success": true})) }
+                    },
+                );
+                match brief {
+                    Some(brief) => definition.brief(brief),
+                    None => definition,
+                }
+            })
+            .collect();
+        ToolServer::new(self.server, self.description, tools)
+    }
+}
+
+/// The fixture registry: [`NATIVE`] with a tool that carries its own brief and one that
+/// does not, [`MIXED`] in an order that differs from Python's list of it, and [`RELAYED`].
+fn registry(dispatched: &Shared<usize>) -> ToolRegistry {
+    let family = |server, description, tools| -> Box<dyn ToolFamily> {
+        Box::new(Family {
+            server,
+            description,
+            tools,
+            dispatched: Arc::clone(dispatched),
+        })
+    };
+    ToolRegistry::new(vec![
+        family(
+            NATIVE,
+            "Fixture native server",
+            vec![
+                (
+                    "first_tool",
+                    "First caf\u{e9}. More.",
+                    Some("First caf\u{e9}."),
+                ),
+                ("second_tool", "Second. More text.", None),
+            ],
+        ),
+        family(
+            MIXED,
+            "Fixture mixed server",
+            vec![
+                ("native_late", "Native late. Detail.", None),
+                ("proxy_tool", "Native proxy description.", None),
+                ("native_early", "Native early. Detail.", None),
+                ("compare_tool", "Native compare description.", None),
+                ("native_only", "Native only. Detail.", None),
+            ],
+        ),
+        family(
+            RELAYED,
+            "Fixture relayed server",
+            vec![("relayed_tool", "Relayed tool.", None)],
+        ),
+    ])
+    .expect("the fixture families compose")
+}
+
+fn backend_of(server: &str, tool: &str) -> Backend {
+    match (server, tool) {
+        (MIXED, "proxy_tool") | (RELAYED, _) => Backend::Proxy,
+        (MIXED, "compare_tool") => Backend::Compare,
+        _ => Backend::Native,
+    }
+}
+
+/// A policy that allows every call and counts its passes; discovery must make none.
+struct CountingPolicy {
+    passes: Shared<usize>,
+}
+
+impl PreDispatch for CountingPolicy {
+    fn deadline(&self) -> Duration {
+        Duration::from_millis(200)
+    }
+
+    fn before<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        Box::pin(async move {
+            *self.passes.lock().expect("policy passes") += 1;
+            Ok(PolicyOutcome::Allow)
+        })
+    }
+}
+
+/// A lease store that records every append, or refuses every one while told to fail.
+#[derive(Default)]
+struct RecordingStore {
+    appends: Shared<Vec<(String, String)>>,
+    fail: Mutex<bool>,
+}
+
+impl LeaseStore for RecordingStore {
+    fn append<'a>(
+        &'a self,
+        session_id: &'a str,
+        entry: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async move {
+            if *self.fail.lock().expect("fail switch") {
+                return Err(LeaseError::NotASession);
+            }
+            self.appends
+                .lock()
+                .expect("appends")
+                .push((session_id.to_owned(), entry.to_owned()));
+            Ok(())
+        })
+    }
+}
+
+// Python behind the internal caller.
+
+/// How Python answers the gateway's fetch of its list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listing {
+    /// Python lists [`python_list`].
+    Listed,
+    /// Python does not know the server.
+    NotFound,
+    /// Python answers with a JSON-RPC error.
+    Failed,
+}
+
+/// One request the gateway sent Python through the internal caller, other than a probe:
+/// its method and path, its session header and its JSON-RPC params.
+#[derive(Clone, Debug, PartialEq)]
+struct Fetched {
+    method: Method,
+    path: String,
+    session: Option<String>,
+    params: Value,
+}
+
+/// An in-memory internal caller standing in for Python's `/mcp`: it answers a `ping` with a
+/// result (or 404 while told to), answers a `tools/call` with its scripted [`Listing`] in
+/// Python's wire shape, counts the pings and records every other request.
+struct FakePython {
+    ping_found: Mutex<bool>,
+    listing: Mutex<Listing>,
+    pings: Mutex<usize>,
+    fetched: Shared<Vec<Fetched>>,
+}
+
+impl InternalCall for FakePython {
+    fn forward<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        outbound: OutboundRequest,
+    ) -> BoxFut<'a, Result<Response<Body>, InternalCallError>> {
+        Box::pin(async move {
+            let session = outbound
+                .headers
+                .get("mcp-session-id")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let bytes = outbound
+                .body
+                .collect()
+                .await
+                .map(|body| body.to_bytes())
+                .unwrap_or_default();
+            let message: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            if message.get("method").and_then(Value::as_str) == Some("ping") {
+                *self.pings.lock().expect("pings") += 1;
+                return Ok(if *self.ping_found.lock().expect("ping switch") {
+                    json_response(200, &json!({"jsonrpc": "2.0", "id": id, "result": {}}))
+                } else {
+                    json_response(
+                        404,
+                        &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Session not found"}}),
+                    )
+                });
+            }
+            self.fetched.lock().expect("fetched").push(Fetched {
+                method: outbound.method.clone(),
+                path: outbound.path.clone(),
+                session,
+                params: message.get("params").cloned().unwrap_or(Value::Null),
+            });
+            let listing = *self.listing.lock().expect("listing");
+            Ok(match listing {
+                Listing::Listed => python_answer(&id, &python_list()),
+                Listing::NotFound => python_answer(
+                    &id,
+                    &json!({"success": false, "tools": [], "error": format!("Server '{MIXED}' not found")}),
+                ),
+                Listing::Failed => json_response(
+                    200,
+                    &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}),
+                ),
+            })
+        })
+    }
+}
+
+/// Python's own list of [`MIXED`]: in its order, with its own briefs, naming a tool the
+/// registry does not hold and leaving out one Native tool.
+fn python_list() -> Value {
+    json!({
+        "success": true,
+        "tools": [
+            {"name": "python_only", "brief": "Python only."},
+            {"name": "native_early", "brief": "Python early."},
+            {"name": "proxy_tool", "brief": "Python proxy."},
+            {"name": "compare_tool", "brief": "Python compare."},
+            {"name": "native_late", "brief": "Python late."},
+        ],
+        "tool_count": 5,
+    })
+}
+
+/// The SSE event Python's `/mcp` answers a discovery `tools/call` with: the payload as
+/// indented JSON text, `isError` false, and the payload as `structuredContent`.
+fn python_sse(id: &Value, payload: &Value) -> String {
+    let text = serde_json::to_string_pretty(payload).expect("a payload");
+    let message = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {"content": [{"text": text, "type": "text"}], "isError": false, "structuredContent": payload},
+    });
+    format!("event: message\r\ndata: {message}\r\n\r\n")
+}
+
+/// [`python_sse`] as the internal caller's answer.
+fn python_answer(id: &Value, payload: &Value) -> Response<Body> {
+    Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .body(Body::from(python_sse(id, payload)))
+        .expect("a response")
+}
+
+// The gateway.
+
+/// What one fixture's doors share.
+struct Discovery {
+    context: Arc<FamilyContext>,
+    backend: std::net::SocketAddr,
+    relayed: Shared<Vec<Relayed>>,
+    python: Arc<FakePython>,
+    gap: Arc<Gap>,
+    status: Arc<watch::Sender<BackendStatus>>,
+    passes: Shared<usize>,
+    dispatched: Shared<usize>,
+    leases: Arc<Leases>,
+    registry: ToolRegistry,
+}
+
+/// What a fixture observed for one request, beyond its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Effects {
+    probes: usize,
+    fetches: usize,
+    passes: usize,
+    dispatched: usize,
+    relayed: usize,
+}
+
+impl Discovery {
+    async fn new(store: Arc<dyn LeaseStore>) -> Self {
+        let (backend, relayed) = stub_backend(Arc::new(Mutex::new(200))).await;
+        let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
+        let python = Arc::new(FakePython {
+            ping_found: Mutex::new(true),
+            listing: Mutex::new(Listing::Listed),
+            pings: Mutex::new(0),
+            fetched: Arc::default(),
+        });
+        let gap = Arc::new(Gap::default());
+        let passes: Shared<usize> = Arc::default();
+        let dispatched: Shared<usize> = Arc::default();
+        let composed = registry(&dispatched);
+        let entries: Vec<(ToolKey, Backend)> = composed
+            .servers()
+            .flat_map(|(server, _)| {
+                composed
+                    .tools(server)
+                    .map(move |tool| {
+                        (
+                            ToolKey::new(server, tool.name()),
+                            backend_of(server, tool.name()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let policy = Arc::new(CountingPolicy {
+            passes: Arc::clone(&passes),
+        });
+        let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
+            .expect("Native entries with a bound policy build");
+        let leases = Arc::new(Leases::new(store));
+        let tools = NativeTools::new(registry(&dispatched), table, Arc::new(FixtureSessions))
+            .with_leases(Arc::clone(&leases));
+        let mut extensions = ContextExtensions::new();
+        extensions.insert(Arc::clone(&python) as Arc<dyn InternalCall>);
+        extensions.insert(Arc::clone(&gap) as Arc<dyn EffectBarrier>);
+        extensions.insert(tools);
+        let context = Arc::new(
+            ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
+                .install(extensions, GatewayMount::Native, no_node_name())
+                .await,
+        );
+        Self {
+            context,
+            backend,
+            relayed,
+            python,
+            gap,
+            status: Arc::new(status),
+            passes,
+            dispatched,
+            leases,
+            registry: composed,
+        }
+    }
+
+    fn sessions(&self) -> Option<Arc<SessionTable>> {
+        self.context
+            .extension::<NativeRuntime>()
+            .and_then(|runtime| runtime.sessions().cloned())
+    }
+
+    /// Opens the fixture entry for `owner` unless one is held: whether one is held after.
+    fn ensure_entry(&self, owner: OwnerKey) -> bool {
+        let Some(sessions) = self.sessions() else {
+            return false;
+        };
+        if sessions.entry(SESSION).is_none() {
+            let snapshot = sessions.snapshot();
+            sessions.admit(SESSION, owner, &snapshot);
+        }
+        sessions.entry(SESSION).is_some()
+    }
+
+    /// A native-mount door whose API keys all resolve to key `key` of the fixture user.
+    fn door(&self, key: &'static str) -> FrontDoor {
+        let state = FrontDoorState {
+            context: Arc::clone(&self.context),
+            ..FrontDoorState::new(
+                self.backend,
+                BackendState::Down,
+                auth(Arc::new(FixedKey(key))),
+            )
+        };
+        let table = RouteTable::new(
+            &GatewayMount::Native.families(FAMILIES),
+            &BTreeMap::new(),
+            &state,
+        );
+        FrontDoor::new(state, table)
+    }
+
+    fn listing(&self, listing: Listing) {
+        *self.python.listing.lock().expect("listing") = listing;
+    }
+
+    fn ping_found(&self, found: bool) {
+        *self.python.ping_found.lock().expect("ping switch") = found;
+    }
+
+    /// Publishes a backend change in the gap between the next probe and its commit.
+    fn publish_in_gap(&self) {
+        let status = Arc::clone(&self.status);
+        self.gap.arm(move || {
+            let _ = status.send(BackendStatus::Starting { pid: 101 });
+        });
+    }
+
+    /// Takes what was observed since the last call.
+    fn effects(&self) -> Effects {
+        Effects {
+            probes: std::mem::take(&mut *self.python.pings.lock().expect("pings")),
+            fetches: take(&self.python.fetched).len(),
+            passes: std::mem::take(&mut *self.passes.lock().expect("passes")),
+            dispatched: std::mem::take(&mut *self.dispatched.lock().expect("dispatches")),
+            relayed: take(&self.relayed).len(),
+        }
+    }
+
+    /// The payload Python's `get_tool_schema` answers for a registry tool.
+    fn schema_payload(&self, server: &str, tool: &str) -> Value {
+        let registered = self.registry.tool(server, tool).expect("a fixture tool");
+        let mut described = json!({
+            "name": registered.name(),
+            "description": registered.description(),
+            "inputSchema": registered.input_schema(),
+        });
+        if let (Some(output), Value::Object(map)) = (registered.output_schema(), &mut described) {
+            map.insert("outputSchema".into(), output.clone());
+        }
+        json!({"success": true, "tool": described})
+    }
+}
+
+// Requests.
+
+/// A `tools/call` of discovery tool `tool` with `arguments`, in the fixture session.
+fn discovery_call(id: u64, tool: &str, arguments: Value) -> Probe {
+    Probe::post(
+        &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}),
+    )
+}
+
+/// `list_tools` of `server` as the fixture caller.
+fn list(id: u64, server: &str) -> Probe {
+    discovery_call(
+        id,
+        "list_tools",
+        json!({"server_name": server, "session_id": CALLER_REF}),
+    )
+}
+
+/// `get_tool_schema` of `server:tool` as the fixture caller.
+fn schema(id: u64, server: &str, tool: &str) -> Probe {
+    discovery_call(
+        id,
+        "get_tool_schema",
+        json!({"server_name": server, "tool_name": tool, "session_id": CALLER_REF}),
+    )
+}
+
+/// The effects of a natively answered discovery call that fetched `fetches` lists.
+fn native_effects(fetches: usize) -> Effects {
+    Effects {
+        probes: 1,
+        fetches,
+        passes: 0,
+        dispatched: 0,
+        relayed: 0,
+    }
+}
+
+/// The effects of a request relayed whole, after `probes` probes.
+fn relay_effects(probes: usize) -> Effects {
+    Effects {
+        probes,
+        fetches: 0,
+        passes: 0,
+        dispatched: 0,
+        relayed: 1,
+    }
+}
+
+/// Python's answer to `list_tools` of a server listing `first_tool` and `second_tool`,
+/// request id 2, byte for byte as the SDK sent it (read-only probe of the worktree's
+/// Python, `GobbyDaemonTools.list_tools` on the SDK app).
+const PYTHON_NATIVE_LIST: &str = concat!(
+    "event: message\r\ndata: ",
+    r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"first_tool\",\n      \"brief\": \"First café.\"\n    },\n    {\n      \"name\": \"second_tool\",\n      \"brief\": \"Second.\"\n    }\n  ],\n  \"tool_count\": 2\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"first_tool","brief":"First café."},{"name":"second_tool","brief":"Second."}],"tool_count":2}}}"#,
+    "\r\n\r\n"
+);
+
+/// `list_tools` of a server whose every tool is Native is answered from the composed
+/// registry in Python's wire shape, with Python's briefs and headers: one probe, no fetch
+/// of Python's list, no policy pass, nothing dispatched or relayed, and no lease.
+#[tokio::test]
+async fn list_tools_for_an_all_native_server_answers_the_registry_in_pythons_shape() {
+    let store = Arc::new(RecordingStore::default());
+    let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
+    let door = gateway.door("key-1");
+    let held = gateway.ensure_entry(api_key_owner("key-1"));
+    let answer: Answer = send(&door, &list(2, NATIVE)).await;
+    let payload = json!({
+        "success": true,
+        "tools": [
+            {"name": "first_tool", "brief": "First caf\u{e9}."},
+            {"name": "second_tool", "brief": "Second."},
+        ],
+        "tool_count": 2,
+    });
+    assert_eq!(
+        (
+            held,
+            answer.status,
+            answer.headers,
+            answer.body,
+            python_sse(&json!(2), &payload),
+            gateway.effects(),
+            take(&store.appends),
+        ),
+        (
+            true,
+            200,
+            native_headers(),
+            PYTHON_NATIVE_LIST.to_owned(),
+            PYTHON_NATIVE_LIST.to_owned(),
+            native_effects(0),
+            Vec::new(),
+        )
+    );
+}
+
+/// `list_tools` of a server with Native and other entries fetches Python's list once
+/// through the internal caller, in the caller's session with the caller's arguments, and
+/// overlays it: Python's order and entries are kept, each Native entry takes the registry's
+/// brief, and the Native tools Python does not list follow in registry order. When Python
+/// does not know the server, the Native entries answer alone, in registry order. Any other
+/// answer to the fetch relays the request whole. None runs a policy pass or records a lease.
+#[tokio::test]
+async fn list_tools_for_a_mixed_server_overlays_native_entries_on_pythons_list() {
+    let store = Arc::new(RecordingStore::default());
+    let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
+    let door = gateway.door("key-1");
+    let merged = json!({
+        "success": true,
+        "tools": [
+            {"name": "python_only", "brief": "Python only."},
+            {"name": "native_early", "brief": "Native early."},
+            {"name": "proxy_tool", "brief": "Python proxy."},
+            {"name": "compare_tool", "brief": "Python compare."},
+            {"name": "native_late", "brief": "Native late."},
+            {"name": "native_only", "brief": "Native only."},
+        ],
+        "tool_count": 6,
+    });
+    let alone = json!({
+        "success": true,
+        "tools": [
+            {"name": "native_late", "brief": "Native late."},
+            {"name": "native_early", "brief": "Native early."},
+            {"name": "native_only", "brief": "Native only."},
+        ],
+        "tool_count": 3,
+    });
+    let fetch = Fetched {
+        method: Method::POST,
+        path: "/mcp".into(),
+        session: Some(SESSION.into()),
+        params: json!({"name": "list_tools", "arguments": {"server_name": MIXED, "session_id": CALLER_REF}}),
+    };
+    let rows = [
+        (Listing::Listed, 2, Some(merged), native_effects(1)),
+        (Listing::NotFound, 3, Some(alone), native_effects(1)),
+        (
+            Listing::Failed,
+            4,
+            None,
+            Effects {
+                fetches: 1,
+                ..relay_effects(1)
+            },
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (listing, id, payload, effects) in rows {
+        gateway.ensure_entry(api_key_owner("key-1"));
+        gateway.listing(listing);
+        let probe = list(id, MIXED);
+        let answer = send(&door, &probe).await;
+        let fetched = take(&gateway.python.fetched);
+        let mut seen = gateway.effects();
+        seen.fetches = fetched.len();
+        observed.push((
+            listing,
+            answer.status,
+            answer.body,
+            seen,
+            fetched,
+            take(&store.appends),
+        ));
+        let body = payload.map_or_else(
+            || probe.relayed(),
+            |payload| python_sse(&json!(id), &payload),
+        );
+        wanted.push((listing, 200, body, effects, vec![fetch.clone()], Vec::new()));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// `get_tool_schema` of a Native tool is answered from the registry in Python's wire
+/// shape and records the lease `server:tool` for the resolved caller session, once per
+/// lookup, with one probe, no policy pass and nothing relayed. A lease the store refuses,
+/// and a lease whose session went stale between the probe and the write, are each counted
+/// as not recorded, and the answer is unchanged.
+#[tokio::test]
+async fn get_tool_schema_of_a_native_tool_answers_the_registry_schema_and_records_its_lease() {
+    let store = Arc::new(RecordingStore::default());
+    let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
+    let door = gateway.door("key-1");
+    let lease = |entry: &str| vec![(CALLER_SESSION.to_owned(), entry.to_owned())];
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Step {
+        Plain,
+        StoreFails,
+        StaleBeforeWrite,
+    }
+    let rows = [
+        (
+            "a native tool",
+            Step::Plain,
+            NATIVE,
+            "first_tool",
+            lease("fixture-native:first_tool"),
+            0,
+        ),
+        (
+            "a mixed server's native tool",
+            Step::Plain,
+            MIXED,
+            "native_early",
+            lease("fixture-mixed:native_early"),
+            0,
+        ),
+        (
+            "the store refuses the lease",
+            Step::StoreFails,
+            NATIVE,
+            "second_tool",
+            Vec::new(),
+            1,
+        ),
+        (
+            "the session goes stale before the write",
+            Step::StaleBeforeWrite,
+            NATIVE,
+            "first_tool",
+            Vec::new(),
+            2,
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (label, prep, server, tool, appended, unrecorded)) in (2..).zip(rows) {
+        gateway.ensure_entry(api_key_owner("key-1"));
+        *store.fail.lock().expect("fail switch") = prep == Step::StoreFails;
+        if prep == Step::StaleBeforeWrite {
+            gateway.publish_in_gap();
+        }
+        let answer = send(&door, &schema(id, server, tool)).await;
+        observed.push((
+            label,
+            answer.status,
+            answer.body,
+            gateway.effects(),
+            take(&store.appends),
+            gateway.leases.unrecorded(),
+        ));
+        wanted.push((
+            label,
+            200,
+            python_sse(&json!(id), &gateway.schema_payload(server, tool)),
+            native_effects(0),
+            appended,
+            unrecorded,
+        ));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// What a discovery row expects.
+#[derive(Clone, Debug)]
+enum Expect {
+    /// A native list answer with this payload, recording no lease.
+    List(Value),
+    /// A native schema answer for this server:tool, recording its lease.
+    Schema(&'static str, &'static str),
+    /// The request relayed whole, before the probe or after it.
+    Relay,
+    RelayAfterProbe,
+}
+
+/// How a row prepares the fixture before its request.
+#[derive(Clone, Copy, Debug)]
+enum Prep {
+    None,
+    /// The request comes from another key of the entry owner's user.
+    ForeignKey,
+    /// The probe's `ping` is answered 404.
+    PingNotFound,
+}
+
+/// Discovery is served natively only when every interception condition holds. A schema of
+/// a Proxy, Compare or unregistered tool or of an unknown server, a list of a server with
+/// no Native entry or of an unknown server, a call naming no caller session, a null one, a
+/// list for one or one that does not resolve, another credential naming the session, and a
+/// failed probe each relay the request whole: no list is fetched, no policy pass runs and
+/// no lease is recorded, so Python answers and grants as it does today.
+#[tokio::test]
+async fn discovery_failing_any_condition_relays_whole_with_no_fetch_and_no_lease() {
+    let store = Arc::new(RecordingStore::default());
+    let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
+    let door = gateway.door("key-1");
+    let foreign = gateway.door("key-2");
+    let native_list = json!({
+        "success": true,
+        "tools": [
+            {"name": "first_tool", "brief": "First caf\u{e9}."},
+            {"name": "second_tool", "brief": "Second."},
+        ],
+        "tool_count": 2,
+    });
+    let caller = |id, tool, session: Value| {
+        let mut arguments = json!({"server_name": NATIVE, "tool_name": "first_tool"});
+        if !session.is_null() {
+            arguments["session_id"] = session;
+        }
+        if tool == "list_tools" {
+            arguments
+                .as_object_mut()
+                .expect("an arguments object")
+                .remove("tool_name");
+        }
+        discovery_call(id, tool, arguments)
+    };
+    let rows: Vec<(&str, Prep, Probe, Expect)> = vec![
+        (
+            "a native schema",
+            Prep::None,
+            schema(2, NATIVE, "first_tool"),
+            Expect::Schema(NATIVE, "first_tool"),
+        ),
+        (
+            "a native list",
+            Prep::None,
+            list(3, NATIVE),
+            Expect::List(native_list.clone()),
+        ),
+        (
+            "a Proxy tool's schema",
+            Prep::None,
+            schema(4, MIXED, "proxy_tool"),
+            Expect::Relay,
+        ),
+        (
+            "a Compare tool's schema",
+            Prep::None,
+            schema(5, MIXED, "compare_tool"),
+            Expect::Relay,
+        ),
+        (
+            "an unregistered tool's schema",
+            Prep::None,
+            schema(6, MIXED, "missing_tool"),
+            Expect::Relay,
+        ),
+        (
+            "an unknown server's schema",
+            Prep::None,
+            schema(7, UNKNOWN, "first_tool"),
+            Expect::Relay,
+        ),
+        (
+            "a server with no Native entry",
+            Prep::None,
+            list(8, RELAYED),
+            Expect::Relay,
+        ),
+        (
+            "an unknown server's list",
+            Prep::None,
+            list(9, UNKNOWN),
+            Expect::Relay,
+        ),
+        (
+            "no caller session",
+            Prep::None,
+            caller(10, "list_tools", Value::Null),
+            Expect::Relay,
+        ),
+        (
+            "a null caller session",
+            Prep::None,
+            caller(11, "get_tool_schema", json!("null")),
+            Expect::Relay,
+        ),
+        (
+            "a list as the caller session",
+            Prep::None,
+            caller(12, "list_tools", json!("[1]")),
+            Expect::Relay,
+        ),
+        (
+            "an unresolved caller session",
+            Prep::None,
+            caller(13, "get_tool_schema", json!("#99")),
+            Expect::Relay,
+        ),
+        (
+            "another key of the owner's user",
+            Prep::ForeignKey,
+            schema(14, NATIVE, "first_tool"),
+            Expect::Relay,
+        ),
+        (
+            "the probe answered 404",
+            Prep::PingNotFound,
+            schema(15, NATIVE, "first_tool"),
+            Expect::RelayAfterProbe,
+        ),
+        (
+            "a native schema, again",
+            Prep::None,
+            schema(16, NATIVE, "second_tool"),
+            Expect::Schema(NATIVE, "second_tool"),
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (label, prep, probe, expect)) in (2..).zip(rows) {
+        let held = gateway.ensure_entry(api_key_owner("key-1"));
+        gateway.ping_found(!matches!(prep, Prep::PingNotFound));
+        let answer = send(
+            if matches!(prep, Prep::ForeignKey) {
+                &foreign
+            } else {
+                &door
+            },
+            &probe,
+        )
+        .await;
+        observed.push((
+            label,
+            held,
+            answer.status,
+            answer.body,
+            gateway.effects(),
+            take(&store.appends),
+        ));
+        let (body, effects, appended) = match &expect {
+            Expect::List(payload) => (
+                python_sse(&json!(id), payload),
+                native_effects(0),
+                Vec::new(),
+            ),
+            Expect::Schema(server, tool) => (
+                python_sse(&json!(id), &gateway.schema_payload(server, tool)),
+                native_effects(0),
+                vec![(CALLER_SESSION.to_owned(), format!("{server}:{tool}"))],
+            ),
+            Expect::Relay => (probe.relayed(), relay_effects(0), Vec::new()),
+            Expect::RelayAfterProbe => (probe.relayed(), relay_effects(1), Vec::new()),
+        };
+        wanted.push((label, true, 200, body, effects, appended));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A run database with the schema, the fixture user, machine and project, and the fixture
+/// caller session, or `None` after printing a skip line when no test hub is configured.
+fn lease_database() -> Option<RunDatabase> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => {
+            eprintln!("skipped: DATABASE_URL is not set");
+            return None;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    let run = start_run_database(&guard).expect("start a run database");
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    SchemaRunner::new(&mut client, "public")
+        .expect("a schema runner")
+        .apply()
+        .expect("apply the schema");
+    let user = "4c000000-0000-4000-8000-000000000001";
+    let machine = "4c000000-0000-4000-8000-000000000002";
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash) \
+             VALUES ('{user}', 'discovery@example.test', 'Fixture', 'fixture'); \
+             INSERT INTO machines (id, hostname, owner_user_id) \
+             VALUES ('{machine}', 'fixture-host', '{user}'); \
+             INSERT INTO projects (id, name) VALUES ('{CALLER_PROJECT}', 'fixture-project'); \
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id) \
+             VALUES ('{CALLER_SESSION}', 'fixture-caller', '{machine}', 'codex', '{CALLER_PROJECT}');"
+        ))
+        .expect("seed the caller session");
+    Some(run)
+}
+
+/// The caller session's stored variables, or none when it has no row.
+fn stored_variables(run: &RunDatabase) -> Option<Value> {
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    client
+        .query_opt(
+            "SELECT variables::text FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&CALLER_SESSION],
+        )
+        .expect("read the variables row")
+        .map(|row| serde_json::from_str(&row.get::<_, String>(0)).expect("stored JSON"))
+}
+
+/// On the hub, a native schema lookup appends its lease to the caller session's
+/// `unlocked_tools` row Python's schema gate reads, once and in first-seen order. A relayed
+/// lookup (a Proxy tool, an unresolved caller session), a native list, and a native lookup
+/// whose session went stale before the write add nothing, and the last is counted.
+#[test]
+fn a_native_schema_lookup_writes_the_lease_row_python_reads_and_a_relayed_one_writes_none() {
+    let Some(run) = lease_database() else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    let (observed, wanted, unrecorded) = runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-discovery-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let gateway = Discovery::new(Arc::new(HubLeases::new(pool))).await;
+        let door = gateway.door("key-1");
+        let unresolved = discovery_call(
+            7,
+            "get_tool_schema",
+            json!({"server_name": NATIVE, "tool_name": "second_tool", "session_id": "#99"}),
+        );
+        let native_list = json!({
+            "success": true,
+            "tools": [
+                {"name": "first_tool", "brief": "First caf\u{e9}."},
+                {"name": "second_tool", "brief": "Second."},
+            ],
+            "tool_count": 2,
+        });
+        let rows: Vec<(u64, Probe, Want, bool)> = vec![
+            (
+                2,
+                schema(2, NATIVE, "first_tool"),
+                Want::Schema(NATIVE, "first_tool"),
+                false,
+            ),
+            (
+                3,
+                schema(3, MIXED, "native_early"),
+                Want::Schema(MIXED, "native_early"),
+                false,
+            ),
+            (
+                4,
+                schema(4, NATIVE, "first_tool"),
+                Want::Schema(NATIVE, "first_tool"),
+                false,
+            ),
+            (5, schema(5, MIXED, "proxy_tool"), Want::Relay, false),
+            (6, list(6, NATIVE), Want::List, false),
+            (7, unresolved, Want::Relay, false),
+            (
+                8,
+                schema(8, NATIVE, "second_tool"),
+                Want::Schema(NATIVE, "second_tool"),
+                true,
+            ),
+        ];
+        let mut observed = Vec::new();
+        let mut wanted = Vec::new();
+        for (id, probe, want, stale) in rows {
+            gateway.ensure_entry(api_key_owner("key-1"));
+            if stale {
+                gateway.publish_in_gap();
+            }
+            observed.push(send(&door, &probe).await.body);
+            wanted.push(match want {
+                Want::Schema(server, tool) => {
+                    python_sse(&json!(id), &gateway.schema_payload(server, tool))
+                }
+                Want::List => python_sse(&json!(id), &native_list),
+                Want::Relay => probe.relayed(),
+            });
+        }
+        (observed, wanted, gateway.leases.unrecorded())
+    });
+    assert_eq!(
+        (observed, stored_variables(&run), unrecorded),
+        (
+            wanted,
+            Some(
+                json!({"unlocked_tools": ["fixture-native:first_tool", "fixture-mixed:native_early"]})
+            ),
+            1,
+        )
+    );
+}
+
+/// What a hub row expects: a native schema answer, the native list, or a relay.
+#[derive(Clone, Copy, Debug)]
+enum Want {
+    Schema(&'static str, &'static str),
+    List,
+    Relay,
+}
+
+/// The brief Python's internal registry gives a tool in `list_tools`: the tool's own brief
+/// cut to 100 characters; else the first sentence of its description (or "No
+/// description"), stripped, followed by its required parameters when it has any, cut with
+/// an ellipsis to 100 characters. Every row is Python's `_generate_brief` answer for the
+/// same inputs (read-only probe of the worktree's Python).
+#[test]
+fn the_brief_is_pythons_progressive_discovery_brief() {
+    let x = "x".repeat(85);
+    let y = "y".repeat(89);
+    let z = "z".repeat(80);
+    let p = "p".repeat(30);
+    let b = "B".repeat(120);
+    let e = "\u{e9}".repeat(150);
+    let rows: Vec<(String, Option<String>, Value, String)> = vec![
+        (
+            "First caf\u{e9}. More.".into(),
+            None,
+            json!({"type": "object"}),
+            "First caf\u{e9}.".into(),
+        ),
+        (
+            "No sentence end".into(),
+            None,
+            json!({"type": "object"}),
+            "No sentence end".into(),
+        ),
+        (
+            String::new(),
+            None,
+            json!({"type": "object"}),
+            "No description".into(),
+        ),
+        (
+            "Do it. Extra.".into(),
+            None,
+            json!({"type": "object", "required": ["a", "b"]}),
+            "Do it. Requires: a, b".into(),
+        ),
+        (
+            format!("{x}."),
+            None,
+            json!({"type": "object", "required": ["alpha", "beta", "gamma"]}),
+            format!("{x}. Requires: ..."),
+        ),
+        (
+            format!("{y}."),
+            None,
+            json!({"type": "object", "required": ["a"]}),
+            format!("{y}."),
+        ),
+        (
+            "Short.".into(),
+            Some(b.clone()),
+            json!({"type": "object", "required": ["a"]}),
+            "B".repeat(100),
+        ),
+        (
+            "  Padded. Rest".into(),
+            None,
+            json!({"type": "object"}),
+            "Padded.".into(),
+        ),
+        (
+            e.clone(),
+            None,
+            json!({"type": "object"}),
+            "\u{e9}".repeat(100),
+        ),
+        (
+            "Line one\nline two. x".into(),
+            None,
+            json!({"type": "object", "required": []}),
+            "Line one\nline two.".into(),
+        ),
+        (
+            "Fits. ".into(),
+            None,
+            json!({"type": "object", "required": ["one"]}),
+            "Fits. Requires: one".into(),
+        ),
+        (
+            format!("{z}."),
+            None,
+            json!({"type": "object", "required": [p]}),
+            format!("{z}. Requires: ppppp..."),
+        ),
+    ];
+    let observed: Vec<String> = rows
+        .iter()
+        .map(|(description, brief, schema, _)| {
+            discovery::brief(description, brief.as_deref(), schema)
+        })
+        .collect();
+    let wanted: Vec<String> = rows.into_iter().map(|(_, _, _, brief)| brief).collect();
+    assert_eq!(observed, wanted);
+}

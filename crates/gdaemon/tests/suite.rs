@@ -85,6 +85,10 @@ mod logging;
 #[path = "loopback_network.rs"]
 mod loopback_network;
 
+#[path = "mcp_discovery.rs"]
+#[cfg(unix)]
+mod mcp_discovery;
+
 #[path = "mcp_guards.rs"]
 mod mcp_guards;
 

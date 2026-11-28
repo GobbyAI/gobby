@@ -68,12 +68,12 @@ use crate::mcp_mount::{CLASS_A_USER, class_a_database};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 /// The MCP session every fixture entry is held under.
-const SESSION: &str = "fixture-session-1";
+pub(crate) const SESSION: &str = "fixture-session-1";
 
 /// The caller session reference every served call names, and what it resolves to.
-const CALLER_REF: &str = "#7";
-const CALLER_SESSION: &str = "4b000000-0000-4000-8000-0000000000aa";
-const CALLER_PROJECT: &str = "4b000000-0000-4000-8000-0000000000bb";
+pub(crate) const CALLER_REF: &str = "#7";
+pub(crate) const CALLER_SESSION: &str = "4b000000-0000-4000-8000-0000000000aa";
+pub(crate) const CALLER_PROJECT: &str = "4b000000-0000-4000-8000-0000000000bb";
 
 const PROTOCOL: &str = "2025-06-18";
 const ORIGIN: &str = "http://localhost:5173";
@@ -114,9 +114,9 @@ struct Dispatched {
     project: Option<String>,
 }
 
-type Shared<T> = Arc<Mutex<T>>;
+pub(crate) type Shared<T> = Arc<Mutex<T>>;
 
-fn take<T>(shared: &Shared<Vec<T>>) -> Vec<T> {
+pub(crate) fn take<T>(shared: &Shared<Vec<T>>) -> Vec<T> {
     std::mem::take(&mut *shared.lock().expect("a fixture log"))
 }
 
@@ -274,7 +274,7 @@ impl PreDispatch for FixturePolicy {
 
 /// Resolves [`CALLER_REF`] and [`CALLER_SESSION`] to the fixture caller, in its own project
 /// or the one the call names; any other reference resolves to nothing.
-struct FixtureSessions;
+pub(crate) struct FixtureSessions;
 
 impl CallerSessions for FixtureSessions {
     fn resolve<'a>(
@@ -333,7 +333,7 @@ struct FakeInternal {
     probes: Mutex<usize>,
 }
 
-fn json_response(status: u16, body: &Value) -> Response<Body> {
+pub(crate) fn json_response(status: u16, body: &Value) -> Response<Body> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
@@ -377,12 +377,12 @@ impl InternalCall for FakeInternal {
 
 /// Runs an armed action once, in the gap between probe and commit.
 #[derive(Default)]
-struct Gap {
+pub(crate) struct Gap {
     action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Gap {
-    fn arm(&self, action: impl FnOnce() + Send + 'static) {
+    pub(crate) fn arm(&self, action: impl FnOnce() + Send + 'static) {
         *self.action.lock().expect("gap") = Some(Box::new(action));
     }
 }
@@ -401,7 +401,7 @@ impl EffectBarrier for Gap {
 /// The body the stub backend answers a relayed request with: Python's stand-in. A POST
 /// carrying a JSON-RPC id gets a result naming that id as an SSE event, any other POST and
 /// every GET or DELETE an empty body.
-fn stub_body(method: &Method, body: &[u8]) -> String {
+pub(crate) fn stub_body(method: &Method, body: &[u8]) -> String {
     if *method != Method::POST {
         return String::new();
     }
@@ -417,14 +417,14 @@ fn stub_body(method: &Method, body: &[u8]) -> String {
 
 /// One request the stub backend received.
 #[derive(Clone, Debug, PartialEq)]
-struct Relayed {
+pub(crate) struct Relayed {
     method: Method,
     target: String,
 }
 
 /// A backend standing in for Python: it answers by [`stub_body`], a DELETE with its
 /// scripted status, and records what it received.
-async fn stub_backend(delete: Shared<u16>) -> (SocketAddr, Shared<Vec<Relayed>>) {
+pub(crate) async fn stub_backend(delete: Shared<u16>) -> (SocketAddr, Shared<Vec<Relayed>>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("stub backend");
@@ -477,7 +477,7 @@ async fn stub_backend(delete: Shared<u16>) -> (SocketAddr, Shared<Vec<Relayed>>)
 // The doors.
 
 /// Accepts any well-formed key and names one fixed key of `user-1`.
-struct FixedKey(&'static str);
+pub(crate) struct FixedKey(pub(crate) &'static str);
 
 impl KeyResolver for FixedKey {
     fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
@@ -492,7 +492,7 @@ impl KeyResolver for FixedKey {
     }
 }
 
-fn api_key_owner(key_id: &str) -> OwnerKey {
+pub(crate) fn api_key_owner(key_id: &str) -> OwnerKey {
     OwnerKey::ApiKey {
         user_id: "user-1".into(),
         machine_id: "machine-1".into(),
@@ -500,7 +500,7 @@ fn api_key_owner(key_id: &str) -> OwnerKey {
     }
 }
 
-fn auth(resolver: Arc<dyn KeyResolver>) -> Arc<AuthState> {
+pub(crate) fn auth(resolver: Arc<dyn KeyResolver>) -> Arc<AuthState> {
     Arc::new(
         AuthState::new("boot-secret".into(), Some(resolver), PathBuf::new()).expect("auth state"),
     )
@@ -664,14 +664,14 @@ impl Gateway {
 
 /// A `/mcp` request under construction: by default a POST in [`SESSION`] from an API key,
 /// with every SDK header the native mount checks.
-struct Probe {
+pub(crate) struct Probe {
     method: Method,
     target: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
-fn bearer_key() -> String {
+pub(crate) fn bearer_key() -> String {
     format!("Bearer {}", api_key_format::generate())
 }
 
@@ -686,7 +686,7 @@ fn wrapper(tool: &str, arguments: Value) -> Value {
 }
 
 impl Probe {
-    fn post(body: &Value) -> Self {
+    pub(crate) fn post(body: &Value) -> Self {
         Self {
             method: Method::POST,
             target: "/mcp".into(),
@@ -721,24 +721,24 @@ impl Probe {
         self
     }
 
-    fn set(mut self, name: &str, value: &str) -> Self {
+    pub(crate) fn set(mut self, name: &str, value: &str) -> Self {
         self.headers.retain(|(header, _)| header != name);
         self.headers.push((name.into(), value.into()));
         self
     }
 
-    fn without(mut self, name: &str) -> Self {
+    pub(crate) fn without(mut self, name: &str) -> Self {
         self.headers.retain(|(header, _)| header != name);
         self
     }
 
-    fn raw(mut self, body: &[u8]) -> Self {
+    pub(crate) fn raw(mut self, body: &[u8]) -> Self {
         self.body = body.to_vec();
         self
     }
 
     /// The body Python's stand-in answers this request with.
-    fn relayed(&self) -> String {
+    pub(crate) fn relayed(&self) -> String {
         stub_body(&self.method, &self.body)
     }
 
@@ -766,10 +766,10 @@ impl Probe {
 /// An answer: status, header pairs sorted, and body. A door that gave no answer within 30
 /// seconds reads as status 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Answer {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: String,
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: String,
 }
 
 fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
@@ -786,7 +786,7 @@ fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     pairs
 }
 
-async fn send(door: &FrontDoor, probe: &Probe) -> Answer {
+pub(crate) async fn send(door: &FrontDoor, probe: &Probe) -> Answer {
     let peer: SocketAddr = PEER.parse().expect("a fixture peer");
     let Ok(response) = tokio::time::timeout(
         Duration::from_secs(30),
@@ -835,7 +835,7 @@ fn decoration() -> Vec<(String, String)> {
 
 /// The headers of a native SSE answer in [`SESSION`]: the SDK's own, less `connection`,
 /// which the front door strips from every relayed answer, plus the CORS decoration.
-fn native_headers() -> Vec<(String, String)> {
+pub(crate) fn native_headers() -> Vec<(String, String)> {
     let mut headers = decoration();
     headers.extend(
         [

@@ -37,6 +37,7 @@ use super::dispatch::{
     CallContext, CanonicalCall, NoPostDispatch, PolicyError, PolicyOutcome, PostDispatch,
 };
 use super::guards::{self, Era, HostPolicy, Verdict};
+use super::leases::Leases;
 use super::routing::{BackendTable, Dispatch};
 use super::runtime::NativeRuntime;
 use super::session::{
@@ -58,12 +59,14 @@ pub trait CallerSessions: Send + Sync {
 }
 
 /// What the gateway dispatches to natively: the composed registry, each tool's compiled
-/// backend with the bound policy, the caller-session resolver and the post-dispatch hook.
+/// backend with the bound policy, the caller-session resolver, the post-dispatch hook and
+/// the lease writer of native schema lookups.
 pub struct NativeTools {
     registry: ToolRegistry,
     table: BackendTable,
     sessions: Arc<dyn CallerSessions>,
     post_dispatch: Arc<dyn PostDispatch>,
+    leases: Option<Arc<Leases>>,
 }
 
 impl NativeTools {
@@ -79,6 +82,7 @@ impl NativeTools {
             table,
             sessions,
             post_dispatch: Arc::new(NoPostDispatch),
+            leases: None,
         }
     }
 
@@ -86,6 +90,17 @@ impl NativeTools {
     pub fn with_post_dispatch(mut self, hook: Arc<dyn PostDispatch>) -> Self {
         self.post_dispatch = hook;
         self
+    }
+
+    /// These tools with the leases of native schema lookups recorded by `leases`.
+    pub fn with_leases(mut self, leases: Arc<Leases>) -> Self {
+        self.leases = Some(leases);
+        self
+    }
+
+    /// The lease writer of native schema lookups, when one is bound.
+    pub fn leases(&self) -> Option<&Arc<Leases>> {
+        self.leases.as_ref()
     }
 
     /// The composed registry native dispatch calls into.

@@ -2,9 +2,11 @@
 //! every Native dispatch passes through (docs/contracts/internal-mcp.md).
 
 pub mod call_tool;
+pub mod discovery;
 pub mod dispatch;
 pub mod guards;
 pub mod intercept;
+pub mod leases;
 pub mod routing;
 pub mod runtime;
 pub mod session;
