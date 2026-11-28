@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::full_daemon::python_seed;
 
 mod serving;
+mod wakes;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
