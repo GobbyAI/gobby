@@ -398,6 +398,33 @@ def test_clear_protected_runs_reports_an_unknown_answer_and_refuses_without_forc
     assert any("unknown" in message for message in steps.errors)
 
 
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param(lambda: _gated("unbound", opened_worker_live=True), id="unbound-live"),
+        pytest.param(lambda: _gated("sealed", opened_worker_live=True), id="sealed-live"),
+    ],
+)
+def test_a_gated_refusal_explains_the_possible_earlier_worker_and_names_force(
+    state: Callable[[], MagicMock],
+) -> None:
+    """The stop refusal says why: the supervisor has not seen its own worker exit, so a worker
+    from an earlier supervisor cannot be ruled out. The text the probe raises carries that, so
+    each caller that quotes it (stop, restart, cutover) shows it."""
+    steps = _Steps()
+    with patch("gobby.cli._daemon_protected_runs.httpx.get", side_effect=lambda *a, **k: state()):
+        proceed = clear_protected_runs(60887, force=False, wait=False, step=steps)
+        with pytest.raises(_unknown_answer_error()) as raised:
+            fetch_protected_runs(60887)
+
+    assert proceed is False
+    refusal = " ".join(steps.errors)
+    for text in (refusal, str(raised.value)):
+        assert "earlier supervisor" in text, text
+        assert "exit" in text, text
+    assert "--force" in refusal
+
+
 def test_clear_protected_runs_unknown_answer_with_wait_refuses_without_sleeping() -> None:
     steps = _Steps()
 

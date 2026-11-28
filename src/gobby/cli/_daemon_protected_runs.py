@@ -77,8 +77,15 @@ def fetch_signed_protected_runs(http_port: int) -> list[dict[str, Any]]:
 
 
 def _runs_from(response: httpx.Response) -> list[dict[str, Any]]:
-    if response.status_code == 503 and _never_opened_with_no_live_worker(response):
-        return []
+    admission = _gate_admission(response) if response.status_code == 503 else None
+    if admission is not None:
+        if _never_opened_with_no_live_worker(admission):
+            return []
+        raise ProtectedRunsUnknown(
+            "the daemon's front door is still gated and its supervisor has not yet seen its "
+            "own worker exit, so a worker started by an earlier supervisor, which may be "
+            "running a protected cron job, cannot be ruled out"
+        )
     if response.status_code != 200:
         raise ProtectedRunsUnknown(
             f"the daemon answered {response.status_code} to the protected-run probe"
@@ -98,21 +105,24 @@ def _runs_from(response: httpx.Response) -> list[dict[str, Any]]:
 _NEVER_OPENED_STATES = frozenset({"unbound", "sealed"})
 
 
-def _never_opened_with_no_live_worker(response: httpx.Response) -> bool:
-    """Whether a 503 is gdaemon's gate refusal for a generation that never opened, while no
-    worker an earlier generation opened may still be alive.
+def _gate_admission(response: httpx.Response) -> dict[str, Any] | None:
+    """The admission report of gdaemon's gate refusal, or None for any other answer."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    backend = payload.get("backend") if isinstance(payload, dict) else None
+    admission = backend.get("admission") if isinstance(backend, dict) else None
+    return admission if isinstance(admission, dict) else None
+
+
+def _never_opened_with_no_live_worker(admission: dict[str, Any]) -> bool:
+    """Whether a gate refusal is for a generation that never opened, while no worker an earlier
+    generation opened may still be alive.
 
     Such a refusal holds no protected-run lease. ``opened_worker_live`` must be exactly false:
     a missing flag (an older gdaemon) or any other value leaves the answer unknown.
     """
-    try:
-        payload = response.json()
-    except ValueError:
-        return False
-    backend = payload.get("backend") if isinstance(payload, dict) else None
-    admission = backend.get("admission") if isinstance(backend, dict) else None
-    if not isinstance(admission, dict):
-        return False
     return (
         admission.get("state") in _NEVER_OPENED_STATES
         and admission.get("opened_worker_live") is False
