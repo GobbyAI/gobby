@@ -11,6 +11,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::SchemaRunner;
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, HubAgentAuthority};
+use gobby_daemon::front_door::admission::session_ref;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 
@@ -24,6 +25,11 @@ const PARENT_SESSION: &str = "4a000000-0000-4000-8000-0000000000aa";
 const SEQ_SESSION: &str = "4a000000-0000-4000-8000-0000000000bb";
 const EXTERNAL_SESSION: &str = "4a000000-0000-4000-8000-0000000000cc";
 const FOREIGN_SESSION: &str = "4a000000-0000-4000-8000-0000000000dd";
+/// The other project's session holding [`EXTERNAL_SESSION`]'s external id as well.
+const TWIN_EXTERNAL_SESSION: &str = "4a000000-0000-4000-8000-0000000000ee";
+/// The other project's session whose external id is the UUID [`UUID_EXTERNAL`].
+const UUID_EXTERNAL_SESSION: &str = "4a000000-0000-4000-8000-0000000000ff";
+const UUID_EXTERNAL: &str = "4b000000-0000-4000-8000-0000000000ff";
 
 fn pool_settings(acquire: Duration) -> PoolSettings {
     PoolSettings {
@@ -76,7 +82,11 @@ fn run_database() -> Option<(RunDatabase, postgres::Client)> {
                  ('{EXTERNAL_SESSION}', 'provider-native-id', '{MACHINE}', 'test', \
                   '{PROJECT}', 'active', 43), \
                  ('{FOREIGN_SESSION}', 'ext-foreign', '{MACHINE}', 'test', \
-                  '{OTHER_PROJECT}', 'active', 42); \
+                  '{OTHER_PROJECT}', 'active', 42), \
+                 ('{TWIN_EXTERNAL_SESSION}', 'provider-native-id', '{MACHINE}', 'test', \
+                  '{OTHER_PROJECT}', 'active', 43), \
+                 ('{UUID_EXTERNAL_SESSION}', '{UUID_EXTERNAL}', '{MACHINE}', 'test', \
+                  '{OTHER_PROJECT}', 'active', 44); \
              INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt, \
                                      status) \
                  VALUES ('{RUN}', '{MACHINE}', '{PARENT_SESSION}', 'claude', 'fixture', \
@@ -357,4 +367,51 @@ fn a_session_reference_never_resolves_into_another_project() {
             Some(FOREIGN_SESSION.to_owned())
         ]
     );
+}
+
+#[test]
+fn a_session_reference_with_no_project_resolves_across_projects() {
+    let Some((run, _client)) = run_database() else {
+        return;
+    };
+    let runtime = runtime();
+    let pool = Pool::build(run.url(), pool_settings(Duration::from_secs(5))).expect("a pool");
+    let client = runtime.block_on(pool.get()).expect("a pooled connection");
+    let resolve = |reference: &str, project: Option<&str>| {
+        runtime
+            .block_on(session_ref::resolve(&client, reference, project))
+            .expect("the hub is reachable")
+    };
+    let owned = |id: &str| Some(id.to_owned());
+    // Each row: the reference, then its answer with no project and in the token's project.
+    let rows = [
+        (SEQ_SESSION, owned(SEQ_SESSION), owned(SEQ_SESSION)),
+        (&SEQ_SESSION[..35], owned(SEQ_SESSION), owned(SEQ_SESSION)),
+        // An external id held only in another project.
+        ("ext-foreign", owned(FOREIGN_SESSION), None),
+        (UUID_EXTERNAL, owned(UUID_EXTERNAL_SESSION), None),
+        // An external id held in both projects is ambiguous with no project.
+        ("provider-native-id", None, owned(EXTERNAL_SESSION)),
+        ("provider-native", None, owned(EXTERNAL_SESSION)),
+        // A sequence number needs a project; a qualified one names its own.
+        ("#42", None, owned(SEQ_SESSION)),
+        ("42", None, owned(SEQ_SESSION)),
+        (
+            "agent-other#42",
+            owned(FOREIGN_SESSION),
+            owned(FOREIGN_SESSION),
+        ),
+        ("", None, None),
+    ];
+    let resolved: Vec<_> = rows
+        .iter()
+        .map(|(reference, _, _)| {
+            (
+                *reference,
+                resolve(reference, None),
+                resolve(reference, Some(PROJECT)),
+            )
+        })
+        .collect();
+    assert_eq!(resolved, rows);
 }
