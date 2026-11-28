@@ -1389,6 +1389,93 @@ fn a_native_call_its_input_schema_refuses_writes_no_metrics() {
     );
 }
 
+/// A handler's own INVALID_ARGUMENTS is raised inside the dispatch, so Python's finally block
+/// still records it as a failure (tool_execution.py:691-723): one failure count and one
+/// tool_call event with success false.
+#[test]
+fn a_native_call_its_handler_refuses_writes_a_failure_count_and_event() {
+    let run = lease_database();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    let observed = runtime.block_on(async {
+        let pool = Pool::build(
+            run.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-mcp-metrics-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("a run database pool");
+        let gateway = Discovery::with_context(
+            Arc::new(RecordingStore::default()),
+            Some(Arc::new(pool)),
+            Arc::new(MetricsSessions),
+        )
+        .await;
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let door = gateway.door("key-1");
+        let refused = discovery_call(
+            2,
+            "call_tool",
+            json!({
+                "server_name": NATIVE,
+                "tool_name": "first_tool",
+                "session_id": CALLER_REF,
+                "arguments": {"invalid": true},
+            }),
+        );
+        let answer = send(&door, &refused).await;
+        (
+            answer.status,
+            answer.body.contains("invalid fixture arguments"),
+            answer.body.contains(r#""isError":true"#),
+            gateway.effects().dispatched,
+        )
+    });
+    assert_eq!(
+        observed,
+        (200, true, true, 1),
+        "the handler runs and refuses the call"
+    );
+
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    let row = client
+        .query_one(
+            "SELECT (
+                SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                    project_id, server_name, tool_name, call_count, success_count, failure_count
+                )), '[]')::text FROM tool_metrics
+             ), (
+                SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                    event_type, project_id, session_id, server_name, name, success
+                )), '[]')::text FROM metrics_events
+             )",
+            &[],
+        )
+        .expect("read the metrics written by the gateway");
+    let aggregates: Value = serde_json::from_str(row.get(0)).expect("aggregate rows as JSON");
+    let events: Value = serde_json::from_str(row.get(1)).expect("event rows as JSON");
+    assert_eq!(
+        (aggregates, events),
+        (
+            json!([[CALLER_PROJECT, NATIVE, "first_tool", 1, 0, 1]]),
+            json!([[
+                "tool_call",
+                CALLER_PROJECT,
+                CALLER_SESSION,
+                NATIVE,
+                "first_tool",
+                false
+            ]]),
+        ),
+        "a handler's own refusal writes one failure count and one failed event"
+    );
+}
+
 /// The gateway's answer to [`a_native_call_its_input_schema_refuses_writes_no_metrics`]: the
 /// registry's schema message, flattened with the tool's input schema.
 const SCHEMA_REFUSAL_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"Error: fixture-mixed/native_only: /flag: \"not a boolean\" is not of type \"boolean\"\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{\n  \"type\": \"object\",\n  \"additionalProperties\": {\n    \"type\": \"boolean\"\n  }\n}","type":"text"}],"isError":true}}"#;

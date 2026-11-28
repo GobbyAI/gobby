@@ -408,7 +408,15 @@ async fn invoke(
     let result = AssertUnwindSafe(registry.call(server, tool, context, arguments))
         .catch_unwind()
         .await;
-    if let Some(recorder) = recorder {
+    // Python checks the arguments against the input schema before the dispatch that
+    // records metrics and answers from there (tool_execution.py:499-545), so the
+    // registry's schema refusal records nothing. A handler's own refusal still counts.
+    let refused_by_schema = matches!(
+        &result,
+        Ok(Err(ToolError::InvalidArguments(message)))
+            if is_schema_refusal(message, server, tool)
+    );
+    if let Some(recorder) = recorder.filter(|_| !refused_by_schema) {
         let success = result.as_ref().is_ok_and(Result::is_ok);
         recorder
             .record(server, tool, success, started.elapsed())
@@ -455,6 +463,17 @@ async fn invoke(
         }
         Err(ToolError::Failed { code, message }) => failed(server, tool, &code, message),
     }
+}
+
+/// Whether an InvalidArguments message is the registry's schema refusal, which it
+/// spells `<server>/<tool>: <errors>` before the handler runs. The registry has no
+/// distinct error for it, so its spelling is the only signal.
+fn is_schema_refusal(message: &str, server: &str, tool: &str) -> bool {
+    message
+        .strip_prefix(server)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|rest| rest.strip_prefix(tool))
+        .is_some_and(|rest| rest.starts_with(": "))
 }
 
 /// Python's except-path payload for a tool call that raised.
