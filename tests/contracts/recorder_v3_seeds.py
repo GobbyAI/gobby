@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,13 @@ from tests.contracts.recorder_v3_support import E2E_MACHINE_ID
 
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
 SEED_KINDS = frozenset({"http", "sql", "project", "principal", "git", "team", "file", "symlink"})
-PRINCIPAL_KINDS = frozenset({"session", "agent_run"})
+PRINCIPAL_KINDS = frozenset({"session", "agent_run", "tool", "maintenance"})
+# Principal kinds whose seed also issues a login-capable managed execution through the product.
+MANAGED_PRINCIPAL_KINDS = frozenset({"tool", "maintenance"})
+# A seeded execution's lifetime: past any one case's send, inside the product's role lifetime cap.
+EXECUTION_LIFETIME = timedelta(hours=1)
+# Under the run home, where the daemon keeps its managed executions' bootstrap files.
+EXECUTIONS_DIR = ("runtime", "managed-executions")
 # An agent-run principal's status that completes its run and leaves its session live.
 RUN_COMPLETED = "completed"
 # The stored status of a run that completed.
@@ -110,6 +116,12 @@ def agent_run_id(case_name: str, label: str, *, run_token: str) -> str:
     return str(uuid.UUID(hex=run_token + uuid.uuid5(PILOT_NS, f"{case_name}/{label}").hex[8:]))
 
 
+def managed_execution_id(case_name: str, label: str, *, run_token: str) -> str:
+    """The execution id a tool or maintenance principal's seed issues; managed role names
+    derive from it, so it carries the run token as an agent-run id does."""
+    return agent_run_id(case_name, f"{label}/execution", run_token=run_token)
+
+
 def apply_case_seeds(
     case: Mapping[str, Any],
     *,
@@ -178,7 +190,12 @@ def _apply_case_seeds(
                 if not target:
                     raise SeedError(f"{name}: no seeded project {body['project']!r}")
             principal = _seed_principal(
-                name, body, database=database, project_id=target, run_token=run_token
+                name,
+                body,
+                database=database,
+                project_id=target,
+                run_token=run_token,
+                run_root=run_root,
             )
             principals[principal.label] = principal
         elif kind == "git":
@@ -283,6 +300,7 @@ def _seed_principal(
     database: PostgresHubDatabase,
     project_id: str,
     run_token: str,
+    run_root: Path,
 ) -> Principal:
     from gobby.storage.agents import LocalAgentRunManager
     from gobby.storage.sessions import SessionManager
@@ -320,6 +338,18 @@ def _seed_principal(
         runs.start(run_id)
         if body.get("reverse_link", True):
             sessions.update_terminal_pickup_metadata(session.id, agent_run_id=run_id)
+    execution_id: str | None = None
+    if body["kind"] in MANAGED_PRINCIPAL_KINDS:
+        execution_id = _issue_execution(
+            name,
+            label,
+            str(body["kind"]),
+            database=database,
+            session_id=session.id,
+            project_id=project_id,
+            execution_id=managed_execution_id(name, label, run_token=run_token),
+            run_root=run_root,
+        )
     status = body.get("status")
     if run_id is not None and status == RUN_COMPLETED:
         # One UPDATE ends the run and nothing else: the product's completion would also expire
@@ -344,19 +374,84 @@ def _seed_principal(
         session_ref=f"#{session.seq_num}",
         run_id=run_id,
         project_id=project_id,
+        execution_id=execution_id,
     )
 
 
+def _issue_execution(
+    name: str,
+    label: str,
+    kind: str,
+    *,
+    database: PostgresHubDatabase,
+    session_id: str,
+    project_id: str,
+    execution_id: str,
+    run_root: Path,
+) -> str:
+    """Issue the principal's managed execution through the product's credential manager.
+
+    A tool execution is the tool-chat principal of the principal's session; a maintenance
+    execution is the project's maintenance principal. Either binds a login-capable role, whose
+    bootstrap file the manager writes where the run's daemon keeps its own.
+    """
+    from gobby.storage.managed_credential_types import (
+        CredentialAuthorizationError,
+        CredentialIssuanceError,
+    )
+    from gobby.storage.managed_credentials import ManagedCredentialManager
+
+    manager = ManagedCredentialManager(
+        database=database,
+        machine_id=uuid.UUID(_machine()),
+        runtime_root=run_root.joinpath(HOME_NAME, *EXECUTIONS_DIR),
+    )
+    execution = uuid.UUID(execution_id)
+    expires_at = datetime.now(UTC) + EXECUTION_LIFETIME
+    try:
+        if kind == "tool":
+            manager.issue(
+                managed_execution_id=execution,
+                owner_kind="tool_chat",
+                session_id=uuid.UUID(session_id),
+                agent_run_id=None,
+                expires_at=expires_at,
+            )
+        else:
+            manager.issue_maintenance(
+                managed_execution_id=execution,
+                project_id=uuid.UUID(project_id),
+                expires_at=expires_at,
+            )
+    except (CredentialIssuanceError, CredentialAuthorizationError) as error:
+        raise SeedError(
+            f"{name}: the {kind} execution of principal {label!r} was not issued: {error}"
+        ) from error
+    return execution_id
+
+
 SECRET_VALUE_PLACEHOLDER = "@secret_value@"
+RUN_PAYLOAD_MARKER = "@run_payload:"
 _PLACEHOLDER = re.compile(
-    r"@(run_id|session_id):([a-z][a-z0-9_]*)@|@fail_once_key@|@checkout@|@secret_value@"
+    r"@(run_id|session_id|run_payload):([a-z][a-z0-9_]*)@|@fail_once_key@|@checkout@"
+    r"|@secret_value@"
 )
 
 
+def run_payload_labels(value: Any) -> tuple[str, ...]:
+    """The principal labels the ``@run_payload:<label>@`` placeholders of ``value`` name."""
+    labels = (
+        match.group(2)
+        for match in _PLACEHOLDER.finditer(json.dumps(value))
+        if match.group(1) == "run_payload"
+    )
+    return tuple(dict.fromkeys(labels))
+
+
 def resolve_placeholders(value: Any, *, seeded: SeededCase, case_name: str) -> Any:
-    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@fail_once_key@``,
-    ``@checkout@`` (the case's seeded checkout) and ``@secret_value@`` (the case's run-generated
-    secret value) in a copy."""
+    """Resolve ``@run_id:<label>@``, ``@session_id:<label>@``, ``@run_payload:<label>@`` (the
+    payload of the principal's run token), ``@fail_once_key@``, ``@checkout@`` (the case's seeded
+    checkout) and ``@secret_value@`` (the case's run-generated secret value) in a copy."""
 
     def replace(match: re.Match[str]) -> str:
         if match.group(0) == "@fail_once_key@":
@@ -369,6 +464,11 @@ def resolve_placeholders(value: Any, *, seeded: SeededCase, case_name: str) -> A
             if seeded.checkout is None:
                 raise SeedError(f"{case_name}: @checkout@ needs a project seed for its checkout")
             return str(seeded.checkout)
+        if match.group(1) == "run_payload":
+            payload = seeded.run_payloads.get(match.group(2))
+            if payload is None:
+                raise SeedError(f"{case_name}: no run-token payload for {match.group(2)!r}")
+            return payload
         principal = seeded.principals.get(match.group(2))
         if principal is None:
             raise SeedError(f"{case_name}: no seeded principal {match.group(2)!r}")
