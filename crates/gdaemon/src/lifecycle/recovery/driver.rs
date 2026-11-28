@@ -30,6 +30,7 @@ use super::carry::{
     queued_hold_params, session_params,
 };
 use crate::front_door::FrontDoorState;
+use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
 };
@@ -382,6 +383,9 @@ impl RecoveryDriver {
     pub fn note_child_exited(&self, row: &dyn RecoveryRow) {
         row.pending();
     }
+
+    /// A supervisor lease lifetime ended with `exit`.
+    pub fn after_lifetime(&self, _exit: &anyhow::Result<SupervisorExit>) {}
 
     /// Runs the stored round's pre-spawn steps and then each family's `before_spawn`, with
     /// no worker alive. A fatal error stops the pass and is returned for the supervisor to
