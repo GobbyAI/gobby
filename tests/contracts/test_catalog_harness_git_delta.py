@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.contracts.catalog.daemon_cases import case_boundary, git_delta_items
+from tests.contracts.recorder_v3_support import RecorderError
 
 pytestmark = pytest.mark.unit
 
@@ -112,10 +113,65 @@ def test_git_delta_compares_equivalent_histories_and_detects_extra_commits(repo:
     second = git_delta_items(daemon, effect, before, repo)
     git(repo, "commit", "--allow-empty", "-m", "Synthetic extra")
     with_extra = git_delta_items(daemon, effect, before, repo)
+    git(repo, "checkout", "-B", "trunk", base)
+    with_missing = git_delta_items(daemon, effect, before, repo)
 
     assert first_sha != second_sha
     assert first == second
     assert first != with_extra
+    assert first != with_missing
+
+
+def test_git_delta_names_annotated_tags_and_ids_in_refs_and_messages(repo: Path) -> None:
+    effect = {"channel": "git_delta", "match": {"repos": ["checkout"], "new_commits": "ordinal"}}
+    daemon = SimpleNamespace(home=repo / "home")
+    before = case_boundary(daemon, [effect], repo)[0]
+    git(repo, "commit", "--allow-empty", "-m", "Synthetic first")
+    first = git(repo, "rev-parse", "HEAD")
+    git(repo, "branch", f"synthetic-ref-{first[:12]}")
+    git(repo, "tag", "-a", "synthetic-tag", "-m", "Synthetic annotation")
+    git(repo, "commit", "--allow-empty", "-m", f"Synthetic follow-up to {first} and {first[:4]}")
+
+    delta = git_delta_items(daemon, effect, before, repo)[0]["delta"]
+
+    assert delta["refs"]["added"] == {
+        "refs/heads/synthetic-ref-<new-commit-2>": "<new-commit-2>",
+        "refs/tags/synthetic-tag": "<new-tag-1>",
+    }
+    assert delta["tags"] == {"<new-tag-1>": {"target": "<new-commit-2>"}}
+    assert delta["commits"]["<new-commit-1>"]["message"] == (
+        f"Synthetic follow-up to <new-commit-2> and {first[:4]}"
+    )
+
+
+def test_git_delta_preserves_both_parents_of_a_merge_commit(repo: Path) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    effect = {"channel": "git_delta", "match": {"repos": ["checkout"], "new_commits": "ordinal"}}
+    daemon = SimpleNamespace(home=repo / "home")
+    before = case_boundary(daemon, [effect], repo)[0]
+    git(repo, "checkout", "-b", "synthetic-side")
+    git(repo, "commit", "--allow-empty", "-m", "Synthetic side")
+    git(repo, "checkout", "trunk")
+    git(repo, "merge", "--no-ff", "-m", "Synthetic merge", "synthetic-side")
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+
+    delta = git_delta_items(daemon, effect, before, repo)[0]["delta"]
+
+    assert delta["commits"]["<new-commit-1>"] == {
+        "tree": tree,
+        "parents": [base, "<new-commit-2>"],
+        "message": "Synthetic merge",
+    }
+
+
+@pytest.mark.parametrize("mode", ["unknown", None])
+def test_git_delta_refuses_unknown_ordinal_modes(repo: Path, mode: str | None) -> None:
+    effect = {"channel": "git_delta", "match": {"repos": ["checkout"], "new_commits": mode}}
+    daemon = SimpleNamespace(home=repo / "home")
+    before = case_boundary(daemon, [effect], repo)[0]
+
+    with pytest.raises(RecorderError, match="git_delta new_commits must be 'ordinal'"):
+        git_delta_items(daemon, effect, before, repo)
 
 
 def test_git_delta_without_opt_in_keeps_the_recorded_shape(repo: Path) -> None:

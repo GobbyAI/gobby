@@ -20,6 +20,7 @@ rest:
   per listed repository, ``checkout`` meaning the case's seeded checkout and any other name a
   path under the run root. The effect's optional ``match.paths`` are hashed in each state, so a
   changed tracked file shows in ``delta.files`` even when its refs and status lines do not change.
+  With ``match.new_commits: ordinal``, new commit and annotated tag IDs use ordinal names.
 """
 
 from __future__ import annotations
@@ -307,7 +308,7 @@ def loopback_capture(daemon: Any, effect: Mapping[str, Any]) -> Iterator[Provide
             fakes[name].reset_stub_trigger()
 
 
-_GIT_SHA = re.compile(r"(?<![0-9a-zA-Z])[0-9a-f]{4,40}(?![0-9a-zA-Z])")
+_GIT_SHA = re.compile(r"(?<![0-9a-zA-Z])[0-9a-f]{7,40}(?![0-9a-zA-Z])")
 
 
 def _commit_tips(state: Mapping[str, Any]) -> list[str]:
@@ -345,23 +346,61 @@ def _new_git_commits(
     }
 
 
+def _new_git_tags(
+    repo: Path, before: Mapping[str, Any], after: Mapping[str, Any], run_root: Path
+) -> dict[str, str]:
+    previous = set(before["refs"].values())
+    if set(after["refs"].values()) <= previous:
+        return {}
+    rows = _git(
+        repo,
+        "for-each-ref",
+        "--format=%(objecttype) %(objectname) %(*objectname)",
+        home=run_root,
+    )
+    tags = {}
+    for row in rows.splitlines():
+        kind, _, values = row.partition(" ")
+        if kind != "tag":
+            continue
+        sha, target = values.split(" ", 1)
+        if sha not in previous:
+            tags[sha] = _git(repo, "rev-parse", "--verify", f"{target}^{{}}", home=run_root)
+    return tags
+
+
 def _ordinal_git_delta(
     delta: dict[str, Any],
     commits: Mapping[str, tuple[str, list[str], str]],
-    names: dict[str, str],
+    tags: Mapping[str, str],
+    names: dict[str, dict[str, str]],
 ) -> dict[str, Any]:
-    seen: dict[str, None] = {}
+    objects = commits.keys() | tags.keys()
+    seen: set[str] = set()
+    pending: list[str] = []
 
     def token(sha: str) -> str:
-        if sha not in commits:
+        if sha not in objects:
             return sha
-        seen[sha] = None
-        return names.setdefault(sha, f"<new-commit-{len(names) + 1}>")
+        if sha not in seen:
+            seen.add(sha)
+            pending.append(sha)
+        kind = "commit" if sha in commits else "tag"
+        named = names[kind]
+        return named.setdefault(sha, f"<new-{kind}-{len(named) + 1}>")
 
     def replace(match: re.Match[str]) -> str:
         prefix = match.group()
-        matches = [sha for sha in commits if sha.startswith(prefix)]
+        if len(prefix) == 40:
+            return token(prefix)
+        matches = [sha for sha in objects if sha.startswith(prefix)]
         return token(matches[0]) if len(matches) == 1 else prefix
+
+    def walk_mapping(values: dict[str, Any]) -> dict[str, Any]:
+        items = {_GIT_SHA.sub(replace, key): walk(item) for key, item in values.items()}
+        if len(items) != len(values):
+            raise RecorderError("Git delta keys collide after naming new objects")
+        return items
 
     def walk(value: Any) -> Any:
         if isinstance(value, str):
@@ -369,22 +408,26 @@ def _ordinal_git_delta(
         if isinstance(value, list):
             return [walk(item) for item in value]
         if isinstance(value, dict):
-            return {key: walk(item) for key, item in value.items()}
+            return walk_mapping(value)
         return value
 
-    result = {key: walk(value) for key, value in delta.items()}
+    result = walk_mapping(delta)
     recorded_commits = {}
-    pending = list(seen)
+    recorded_tags = {}
     for sha in pending:
+        if sha in tags:
+            recorded_tags[token(sha)] = {"target": token(tags[sha])}
+            continue
         tree, parents, message = commits[sha]
         recorded_commits[token(sha)] = {
             "tree": tree,
             "parents": [token(parent) for parent in parents],
-            "message": message,
+            "message": walk(message),
         }
-        pending.extend(parent for parent in parents if parent in commits and parent not in pending)
     if recorded_commits:
         result["commits"] = recorded_commits
+    if recorded_tags:
+        result["tags"] = recorded_tags
     return result
 
 
@@ -392,17 +435,21 @@ def git_delta_items(
     daemon: Any, effect: Mapping[str, Any], before: Mapping[str, Any], checkout: Path | None
 ) -> list[dict[str, Any]]:
     """Compare repository state, optionally assigning ordinal names to new commit IDs."""
-    after = _states(daemon, effect, checkout)
     match = effect["match"]
-    names: dict[str, str] = {}
+    mode = match.get("new_commits")
+    if "new_commits" in match and mode != "ordinal":
+        raise RecorderError("git_delta new_commits must be 'ordinal'")
+    after = _states(daemon, effect, checkout)
+    names: dict[str, dict[str, str]] = {"commit": {}, "tag": {}}
+    run_root = Path(daemon.home.parent)
     items = []
     for repo in match["repos"]:
         delta = git_state_delta(before[repo], after[repo])
-        if match.get("new_commits") == "ordinal":
-            commits = _new_git_commits(
-                _repo(daemon, repo, checkout), before[repo], after[repo], Path(daemon.home.parent)
-            )
-            if commits:
-                delta = _ordinal_git_delta(delta, commits, names)
+        if mode == "ordinal":
+            path = _repo(daemon, repo, checkout)
+            commits = _new_git_commits(path, before[repo], after[repo], run_root)
+            tags = _new_git_tags(path, before[repo], after[repo], run_root)
+            if commits or tags:
+                delta = _ordinal_git_delta(delta, commits, tags, names)
         items.append({"repo": repo, "delta": delta})
     return items
