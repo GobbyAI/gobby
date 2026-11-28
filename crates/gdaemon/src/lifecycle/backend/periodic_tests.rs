@@ -1557,8 +1557,12 @@ async fn a_stop_drain_sends_the_signalled_worker_no_periodic_frame() {
         .into_iter()
         .filter(|call| call["ms"].as_u64().is_some_and(|ms| ms > signalled))
         .collect();
+    // The worker stamps a frame when it reads it and the signal when its handler runs, so a
+    // frame gdaemon wrote before the stop can still read as later than the signal. The one
+    // group has at most one exchange in flight, so a correct drain shows at most that one
+    // frame. An exchange left open keeps polling through the 5 s grace and shows several.
     assert!(
-        late.is_empty(),
+        late.len() <= 1,
         "gdaemon sent the signalled worker periodic frames during its drain: {late:?}"
     );
 }
