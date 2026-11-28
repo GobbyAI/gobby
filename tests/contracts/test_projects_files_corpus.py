@@ -77,6 +77,38 @@ DIVERGENCES = {
     "projects.projects-put.cross-store-recovery": "HTTP PUT /api/projects/{project_id}",
     "projects.projects-patch.cross-store-recovery": "HTTP PATCH /api/projects/{project_id}",
 }
+_TREE, _READ, _WRITE = (
+    "HTTP GET /api/files/tree",
+    "HTTP GET /api/files/read",
+    "HTTP POST /api/files/write",
+)
+_CONTENT = "HTTP GET /api/chat/attachments/{attachment_id}/content"
+# Every planned divergence of the contract's table, each with the surface it changes. The waiver
+# fixture holds only the project-route ones; the rest land with their own activation commits.
+PLANNED = {
+    **DIVERGENCES,
+    "projects.attachment-content.held-descriptor": _CONTENT,
+    "projects.files-tree.held-descriptor": _TREE,
+    "projects.files-read.held-descriptor": _READ,
+    "projects.files-image.held-descriptor": "HTTP GET /api/files/image",
+    "projects.files-write.held-descriptor": _WRITE,
+    "projects.files-tree.nul-membership": _TREE,
+    "projects.files-tree.non-utf8-refusal": _TREE,
+    "projects.files-read.safe-io-error": _READ,
+    "projects.files-write.safe-io-error": _WRITE,
+    "projects.files-write.atomic-publication": _WRITE,
+    "projects.files-git-status.safe-spawn-error": "HTTP GET /api/files/git-status",
+    "projects.files-git-diff.safe-spawn-error": "HTTP GET /api/files/git-diff",
+    "projects.user-get.hub-namespace": "HTTP GET /api/files/user-md",
+    "projects.user-put.hub-namespace": "HTTP PUT /api/files/user-md",
+    "projects.attachment-upload.hub-namespace-layout": "HTTP POST /api/chat/attachments",
+    "projects.attachment-limits.hub-namespace": "HTTP GET /api/chat/attachments/limits",
+    "projects.attachment-content.hub-namespace-layout": _CONTENT,
+    "projects.attachment-delete.hub-namespace-layout": (
+        "HTTP DELETE /api/chat/attachments/{attachment_id}"
+    ),
+    "projects.files-migrate.final-layout": "CLI gobby files migrate",
+}
 # The metadata refusals are Python's own answers once the writers refuse, so no entry waives them.
 UNWAIVED = (
     "projects.projects-put.metadata-refusal",
@@ -255,7 +287,7 @@ def test_waivers_are_specific_and_keep_cases_exact(tmp_path: Path) -> None:
         for entry in inventory.get("divergences", [])
         if isinstance(entry, Mapping) and entry.get("lands_in")
     }
-    assert marked == DIVERGENCES, f"the inventory marks the divergences {marked}"
+    assert marked == PLANNED, f"the inventory marks the divergences {marked}"
     waivers = parity_waivers.load_waivers(WAIVER_FIXTURE, surfaces=surfaces)
     assert set(waivers) == set(DIVERGENCES), f"the waiver fixture holds {sorted(waivers)}"
     assert not set(UNWAIVED) & set(waivers), "the fixture waives a metadata refusal"
