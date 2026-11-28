@@ -85,6 +85,7 @@ DECLARED_CLASS = {
     "managed": "agent_session",
     "agent_run": "agent_run",
     "agent_run_unbound": "agent_run",
+    "agent_run_expired": "agent_run",
     "signed": "signed",
     "grant_for": "grant_for",
 }

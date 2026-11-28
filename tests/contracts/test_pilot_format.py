@@ -525,6 +525,22 @@ def test_group_startup_adds_its_definitions_to_the_family_startup() -> None:
     assert pilot_replay.group_startup(FAMILY, FAMILY, manifest) == family
 
 
+OWN_SQL_CASE = "pilot_probe_own_sql"
+
+
+def test_own_daemon_startup_adds_the_entry_named_after_its_case() -> None:
+    family = {"definitions": {"rules": [{"name": "synthetic-a"}]}, "break_glass": True}
+    added = {"sql": ["make_marker.sql", "fill_marker.sql"]}
+    manifest = {"startup": {FAMILY: family}, "groups": {FAMILY: {OWN_SQL_CASE: added}}}
+    group = pilot_replay.group_key(_case(OWN_SQL_CASE, daemon="own"), manifest)
+    merged = dict(pilot_replay.group_startup(group, FAMILY, manifest) or {})
+    assert merged.get("sql") == added["sql"], (
+        f"an own-daemon case's daemon does not apply the sql named after the case: {merged}"
+    )
+    assert merged.get("definitions") == family["definitions"], "the family definitions are dropped"
+    assert merged.get("break_glass") is True, "the family break_glass key is dropped"
+
+
 FIXTURE_SERVER = {
     "name": "corpus-stdio",
     "transport": "stdio",
@@ -645,6 +661,28 @@ def test_group_addition_sql_applies_with_the_family_mcp_servers_and_definitions(
     assert markers == ["applied"], f"the group's startup sql left the markers {markers}"
     assert problems == [], f"the family MCP server row under the group is wrong: {problems}"
     assert rules == ["synthetic-probe-rule"], f"the group startup rules are {rules}"
+
+
+def test_own_daemon_case_sql_applies_with_the_family_mcp_servers_and_definitions(
+    tmp_path: Path,
+) -> None:
+    family = {
+        "mcp_servers": [dict(FIXTURE_SERVER)],
+        "definitions": {"rules": PROBE_DEFINITIONS["rules"]},
+    }
+    added = {"sql": ["make_marker.sql", "fill_marker.sql"]}
+    manifest = {"startup": {FAMILY: family}, "groups": {FAMILY: {OWN_SQL_CASE: added}}}
+    group = pilot_replay.group_key(_case(OWN_SQL_CASE, daemon="own"), manifest)
+    merged = dict(pilot_replay.group_startup(group, FAMILY, manifest) or {})
+    with _migrated(tmp_path) as (database, _token):
+        refusal = _apply_family_startup(merged, tmp_path, database)
+        markers = _startup_markers(database)
+        problems = _stored_fixture_server_problems(database)
+        rules = recorder_v3_startup.definition_inventory(database).get("rules")
+    assert refusal is None, f"an own-daemon startup with the case's sql is refused: {refusal}"
+    assert markers == ["applied"], f"the own-daemon case's startup sql left the markers {markers}"
+    assert problems == [], f"the family MCP server row under the own daemon is wrong: {problems}"
+    assert rules == ["synthetic-probe-rule"], f"the own-daemon startup rules are {rules}"
 
 
 def test_seed_accepts_201() -> None:
