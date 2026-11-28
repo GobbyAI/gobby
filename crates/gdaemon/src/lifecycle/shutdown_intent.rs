@@ -71,16 +71,19 @@ impl IntentMarker {
         Ok(self.fresh(now).await?.map(|marker| marker.intent))
     }
 
-    /// The fresh, unapplied marker's source and the wall-clock second it was written, without
-    /// consuming it.
-    pub async fn origin(&self, now: f64) -> io::Result<Option<(String, f64)>> {
+    pub async fn after_exit(&mut self, now: f64) -> io::Result<Option<Intent>> {
         Ok(self
-            .fresh(now)
+            .after_exit_with_origin(now)
             .await?
-            .map(|marker| (marker.source, marker.timestamp)))
+            .map(|(intent, _, _)| intent))
     }
 
-    pub async fn after_exit(&mut self, now: f64) -> io::Result<Option<Intent>> {
+    /// Consumes the fresh marker as `after_exit` does, with who wrote it and the wall-clock
+    /// second it was written: the caller judges the very record it applies.
+    pub async fn after_exit_with_origin(
+        &mut self,
+        now: f64,
+    ) -> io::Result<Option<(Intent, String, f64)>> {
         if let Some(hold) = &self.hold {
             let mut held = hold.held.clone();
             if *held.borrow() {
@@ -100,7 +103,7 @@ impl IntentMarker {
                 Err(error) => return Err(error),
             }
         }
-        Ok(Some(marker.intent))
+        Ok(Some((marker.intent, marker.source, marker.timestamp)))
     }
 
     /// Decodes the marker when it is fresh and not yet applied to this backend generation.

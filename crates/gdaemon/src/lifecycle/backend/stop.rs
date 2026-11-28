@@ -79,8 +79,12 @@ pub(super) enum StopEnd {
 
 /// How a current Retire ends the attached generation.
 pub(super) enum RetireEnd {
-    /// The Retire's drain reaped the worker; the exit path reads the marker as after any exit.
-    Reaped(ExitStatus),
+    /// The Retire's drain reaped the worker; the exit path reads the marker as after any exit,
+    /// and warns when the one it applies was written after the SIGTERM at `sigterm_wall`.
+    Reaped {
+        status: ExitStatus,
+        sigterm_wall: f64,
+    },
     /// A stop held the reservation, and its driver ended the worker.
     Stop(StopEnd),
 }
@@ -301,20 +305,10 @@ impl BackendSupervisor {
             self.end_taken_generation(generation);
         }
         drop(reservation);
-        // The exit path applies a marker however late it came (J8 option A); the worker could
-        // not have read one written after its SIGTERM.
-        let fresh = pulse.through(None, markers.origin(wall_seconds()?)).await?;
-        if let Some((source, written)) = fresh
-            && written > sigterm_wall
-        {
-            tracing::warn!(
-                target: "gobby.daemon",
-                "marker arrived after the retire's SIGTERM; the worker shut down without it: \
-                 source {source}, written {:.3} s after it",
-                written - sigterm_wall
-            );
-        }
-        Ok(RetireEnd::Reaped(status))
+        Ok(RetireEnd::Reaped {
+            status,
+            sigterm_wall,
+        })
     }
 
     /// After `begin` found a stop reserved: that stop once committed, or None once it is

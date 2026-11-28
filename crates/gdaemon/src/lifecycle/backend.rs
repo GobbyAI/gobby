@@ -581,7 +581,8 @@ impl BackendSupervisor {
             reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The first intent this backend announced, and when the supervisor first saw it.
             let mut announced: Option<(Intent, Instant)> = None;
-            let (status, reaped): (ExitStatus, bool) = loop {
+            // `retired_at` is the wall-clock second of a Retire's SIGTERM, when one ended it.
+            let (status, reaped, retired_at): (ExitStatus, bool, Option<f64>) = loop {
                 tokio::select! { biased;
                     // A committed stop runs its driver to the end inside this arm (Rust mode).
                     Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
@@ -611,7 +612,7 @@ impl BackendSupervisor {
                             }
                         }
                     }
-                    status = backend.wait_and_sweep() => break (status?, false),
+                    status = backend.wait_and_sweep() => break (status?, false, None),
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
@@ -633,7 +634,7 @@ impl BackendSupervisor {
                             && seen.elapsed() >= self.config.exit_grace
                         {
                             let drain = self.drain_child(&mut backend);
-                            break (pulse.through(None, drain).await?, true);
+                            break (pulse.through(None, drain).await?, true, None);
                         }
                     }
                     // A Retire for the attached generation drains its worker through the stop
@@ -645,7 +646,10 @@ impl BackendSupervisor {
                             let retired = self
                                 .retire_worker(&mut requests, &mut backend, &mut markers, pulse);
                             match retired.await? {
-                                RetireEnd::Reaped(status) => break (status, true),
+                                RetireEnd::Reaped {
+                                    status,
+                                    sigterm_wall,
+                                } => break (status, true, Some(sigterm_wall)),
                                 RetireEnd::Stop(StopEnd::Exit(exit)) => return Ok(exit),
                                 RetireEnd::Stop(StopEnd::Respawn) => {
                                     crashes = 0;
@@ -686,7 +690,22 @@ impl BackendSupervisor {
             self.state.send_replace(BackendStatus::Stopped);
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
             // A heartbeat may be in flight here: the read runs beside it, never bare.
-            let intent = pulse.through(None, markers.after_exit(now)).await?;
+            let applied = pulse
+                .through(None, markers.after_exit_with_origin(now))
+                .await?;
+            // The exit path applies a marker however late it came (J8 option A); a Retire's
+            // worker could not have read one written after its SIGTERM.
+            if let (Some((_, source, written)), Some(sigterm_wall)) = (&applied, retired_at)
+                && *written > sigterm_wall
+            {
+                tracing::warn!(
+                    target: "gobby.daemon",
+                    "marker arrived after the retire's SIGTERM; the worker shut down without it: \
+                     source {source}, written {:.3} s after it",
+                    written - sigterm_wall
+                );
+            }
+            let intent = applied.map(|(intent, _, _)| intent);
             if shutdown_requested(shutdown) {
                 return Ok(
                     if matches!(
