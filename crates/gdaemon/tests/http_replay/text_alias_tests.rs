@@ -159,6 +159,28 @@ fn response_time_vectors_mask_each_printed_duration_and_nothing_else() {
 }
 
 #[test]
+fn pack_size_vectors_alias_only_the_run_specific_file_and_its_total() {
+    let file = read_value(&contracts_dir().join("cli_pack_size_vectors.json"));
+    let vectors = file.as_array().expect("pack size vectors");
+    assert!(
+        !vectors.is_empty(),
+        "the vector file has no pack size vectors"
+    );
+    let actual: Vec<Value> = vectors
+        .iter()
+        .map(|vector| {
+            let run = run_text(&vector["roots"], &vector["ports"]).expect("run text");
+            alias_response(&serde_json::json!({"stdout": vector["stdout"]}), &run)["stdout"].clone()
+        })
+        .collect();
+    let expected: Vec<Value> = vectors
+        .iter()
+        .map(|vector| vector["aliased"].clone())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn external_argv_vectors_alias_roots_ports_ids_and_the_account_uid_domain() {
     let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
     let vectors = file["external_argv_vectors"]
