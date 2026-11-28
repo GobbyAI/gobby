@@ -496,11 +496,36 @@ def _alias_units(texts: Sequence[str], units: list[list[_Piece]], run: RunText) 
     return [_joined(text, pieces) for text, pieces in zip(texts, units, strict=True)]
 
 
+_PACK_SIZE = r"(?:[0-9]+B|[0-9]+\.[0-9][KMGT]B)"
+_PACK_BOOTSTRAP = re.compile(rf"(?m)^(  gobby/bootstrap\.yaml \(){_PACK_SIZE}(\))$")
+_PACK_TOTAL = re.compile(rf"(?m)^(Estimated size: ){_PACK_SIZE}( \(before compression\))$")
+
+
+def _alias_pack_sizes(stdout: str, run: RunText) -> str:
+    # Pack lists archive-relative paths. This member is the sealed run's bootstrap,
+    # whose generated contents name the run's aliased roots, ports or database.
+    if not stdout.startswith("Pack contents (dry run):\n") or not any(
+        name == "home" for name, _ in run.roots
+    ):
+        return stdout
+    bootstrap = _PACK_BOOTSTRAP.search(stdout)
+    if bootstrap is None:
+        return stdout
+    return (
+        stdout[: bootstrap.start()]
+        + bootstrap.expand(r"\g<1>@bytes:bootstrap@\g<2>")
+        + _PACK_TOTAL.sub(r"\g<1>@bytes:pack_total@\g<2>", stdout[bootstrap.end() :], count=1)
+    )
+
+
 def alias_cli_response(response: Mapping[str, Any], run: RunText) -> dict[str, Any]:
     """Alias a CLI response's stdout then stderr as one unit; its exit code is kept."""
     keys = [key for key in ("stdout", "stderr") if isinstance(response.get(key), str)]
     aliased = alias_texts([response[key] for key in keys], run)
-    return {**response, **dict(zip(keys, aliased, strict=True))}
+    result = {**response, **dict(zip(keys, aliased, strict=True))}
+    if "stdout" in keys:
+        result["stdout"] = _alias_pack_sizes(result["stdout"], run)
+    return result
 
 
 def alias_external_argv(

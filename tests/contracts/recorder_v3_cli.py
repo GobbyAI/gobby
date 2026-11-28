@@ -45,7 +45,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from tests.contracts.cli_send_policy import check_cli_send
+from tests.contracts.cli_send_policy import RESET_SERVICE_START_KEY, check_cli_send
 from tests.contracts.cli_text_aliases import (
     RunText,
     alias_cli_response,
@@ -573,6 +573,8 @@ def send_cli_case(
         archive_path,
         arm_cli_files,
         open_case_cwd,
+        reset_service_start,
+        stage_transcript_archive,
     )
 
     invocation = case["invocation"]
@@ -589,6 +591,9 @@ def send_cli_case(
     sent = check_cli_send(
         case, home=sandbox.home, cwd=sandbox.cwd, database_url=sandbox.database_url
     )
+    if invocation.get(RESET_SERVICE_START_KEY, False):
+        reset_service_start(sandbox)
+    stage_transcript_archive(sandbox, invocation)
     arm_cli_files(cli_files, sandbox)
     run_roots = cli_run_text(sandbox, archive=archive_path(case, sandbox.cwd))
     for view in _OPEN_ARGV_CAPTURES.get(sandbox.root, ()):

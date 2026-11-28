@@ -162,10 +162,11 @@ fn stdout_values(run: &Value, prefix: &str) -> Vec<String> {
 
 #[test]
 fn the_edge_env_names_the_proxy_the_test_authority_and_keeps_loopback_direct() {
-    let edge = CliEdge {
-        proxy: "127.0.0.1:39119".parse().expect("a loopback address"),
-        ca_file: PathBuf::from("/nonexistent/gobby-edge/edge-ca.pem"),
-    };
+    let edge = CliEdge::new(
+        "127.0.0.1:39119".parse().expect("a loopback address"),
+        PathBuf::from("/nonexistent/gobby-edge/edge-ca.pem"),
+        Arc::default(),
+    );
     let env: BTreeMap<&str, String> = edge_env(&edge).into_iter().collect();
     let names: Vec<&str> = env.keys().copied().collect();
     assert_eq!(
@@ -210,10 +211,8 @@ fn a_sealed_child_reaches_a_provider_through_the_edge_and_its_daemon_directly() 
     let ca = dir.path().join("edge-ca.pem");
     let edge_listener = Listener::start(EDGE_REFUSAL);
     let daemon = Listener::start(DAEMON_REPLY);
-    let edge = CliEdge {
-        proxy: edge_listener.address,
-        ca_file: ca.clone(),
-    };
+    // This listener gives the scripted denial used by the probe.
+    let edge = CliEdge::new(edge_listener.address, ca.clone(), Arc::default());
     let url = format!("http://{}", daemon.address);
     let probe = edge_probe(dir.path(), &ca, PROVIDER_HOST, true);
     let run = run_sealed_through(&named_case("cli_probe_routed"), &probe, &url, &edge);
@@ -267,4 +266,30 @@ fn a_sealed_child_that_reaches_a_provider_with_no_scripted_reply_fails_closed_na
         "a sealed child that reached {UNSCRIPTED_HOST} with no edge is not refused naming the \
          case and the host: {result:?}"
     );
+}
+
+#[test]
+fn a_sealed_child_with_a_caller_edge_fails_closed_on_an_unscripted_host() {
+    let dir = tempfile::tempdir().expect("probe dir");
+    let edge = super::ClosedEdge::start(dir.path()).expect("caller edge");
+    let name = "cli_probe_caller_edge";
+    let probe = edge_probe(dir.path(), &edge.edge().ca_file, UNSCRIPTED_HOST, false);
+
+    let result = run_sealed_through(&named_case(name), &probe, TARGET_URL, edge.edge());
+
+    assert!(
+        matches!(&result, Err(DriverError::Shape(detail))
+            if detail.contains(name) && detail.contains(UNSCRIPTED_HOST)),
+        "the caller edge reached {UNSCRIPTED_HOST} without a typed case refusal: {result:?}"
+    );
+
+    std::fs::write(&probe, "#!/bin/sh\nexit 0\n").expect("write probe without provider calls");
+    let next = run_sealed_through(
+        &named_case("cli_probe_reuse_caller_edge"),
+        &probe,
+        TARGET_URL,
+        edge.edge(),
+    )
+    .expect("an earlier hit does not fail a later case");
+    assert_eq!(next.response["exit"], json!(0));
 }

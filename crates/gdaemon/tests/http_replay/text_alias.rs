@@ -613,6 +613,53 @@ fn alias_units(texts: &[String], mut units: Vec<Unit>, run: &RunText) -> Vec<Str
         .collect()
 }
 
+fn pack_size_field<'a>(line: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    let size = line.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    let amount = size.strip_suffix('B')?;
+    let is_digits = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    let valid = match amount.strip_suffix(['K', 'M', 'G', 'T']) {
+        None => is_digits(amount),
+        Some(decimal) => decimal.split_once('.').is_some_and(|(whole, fraction)| {
+            is_digits(whole) && fraction.len() == 1 && is_digits(fraction)
+        }),
+    };
+    valid.then_some(size)
+}
+
+fn alias_pack_sizes(stdout: String, run: &RunText) -> String {
+    if !stdout.starts_with("Pack contents (dry run):\n")
+        || !run.roots.iter().any(|(name, _)| name == "home")
+    {
+        return stdout;
+    }
+    // The archive-relative bootstrap member holds the sealed run's aliased configuration.
+    let bootstrap_prefix = "  gobby/bootstrap.yaml (";
+    let total_prefix = "Estimated size: ";
+    let total_suffix = " (before compression)";
+    let mut aliased = String::with_capacity(stdout.len());
+    let mut saw_bootstrap = false;
+    let mut saw_total = false;
+    for line in stdout.split_inclusive('\n') {
+        let (body, end) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |body| (body, "\n"));
+        if !saw_bootstrap && pack_size_field(body, bootstrap_prefix, ")").is_some() {
+            aliased.push_str("  gobby/bootstrap.yaml (@bytes:bootstrap@)");
+            saw_bootstrap = true;
+        } else if saw_bootstrap
+            && !saw_total
+            && pack_size_field(body, total_prefix, total_suffix).is_some()
+        {
+            aliased.push_str("Estimated size: @bytes:pack_total@ (before compression)");
+            saw_total = true;
+        } else {
+            aliased.push_str(body);
+        }
+        aliased.push_str(end);
+    }
+    aliased
+}
+
 /// Alias a CLI response's stdout then stderr as one unit; its exit code is kept.
 pub fn alias_response(response: &Value, run: &RunText) -> Value {
     let Some(object) = response.as_object() else {
@@ -628,6 +675,11 @@ pub fn alias_response(response: &Value, run: &RunText) -> Value {
         .collect();
     let mut aliased: Map<String, Value> = object.clone();
     for (key, text) in keys.into_iter().zip(alias_texts(&texts, run)) {
+        let text = if key == "stdout" {
+            alias_pack_sizes(text, run)
+        } else {
+            text
+        };
         aliased.insert(key.to_owned(), Value::String(text));
     }
     Value::Object(aliased)

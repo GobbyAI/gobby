@@ -58,7 +58,7 @@ use super::cli_sandbox::{
     invocation_timeout, run_with_timeout, stub_path, write_machine_id,
 };
 use super::cli_send_policy::{
-    POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
+    POLICY_PATH, RESET_SERVICE_START_KEY, SendRoots, case_document, check_cli_send, load_cli_policy,
 };
 use super::corpus::Case;
 use super::differential::Observation;
@@ -156,8 +156,8 @@ fn missing_entry_point(binary: &Path, cwd: &Path) -> Option<PathBuf> {
     (!cwd.join(interpreter).exists()).then(|| interpreter.to_path_buf())
 }
 
-/// Run the case as [`run_sealed`] does, with its child's provider calls routed through `edge`,
-/// which answers them: what the child reached through it is the edge owner's to judge.
+/// Run the case with its child's provider calls routed through `edge`.
+/// Any provider hit without a scripted reply fails the case.
 pub(super) fn run_sealed_through(
     case: &Case,
     binary: &Path,
@@ -222,6 +222,17 @@ fn sealed(
     };
     let sent = check_cli_send(&case_document(case), &roots, &policy)
         .map_err(|refused| shape(refused.to_string()))?;
+    if invocation[RESET_SERVICE_START_KEY].as_bool() == Some(true) {
+        for name in ["gobby.pid.lock", "gobby.pid.service-nonce"] {
+            match std::fs::remove_file(home.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(DriverError::Io(error)),
+            }
+        }
+    }
+    cwd::stage_transcript_archive(&home, invocation)
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let path = stub_path(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The timeout notice names the case's raw argv, as the Python recorder's does.
     let raw_argv: Vec<String> = invocation["argv"]
@@ -254,14 +265,18 @@ fn sealed(
         .env("GOBBY_DAEMON_URL", url)
         .env("GOBBY_TEST_PROTECT", "1")
         .env("PATH", path);
-    let closed = match edge {
-        Some(_) => None,
-        None => Some(
-            ClosedEdge::start(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?,
-        ),
+    let closed;
+    let routed = match edge {
+        Some(edge) => edge,
+        None => {
+            closed = ClosedEdge::start(&root)
+                .map_err(|error| shape(format!("{}: {error}", case.name)))?;
+            closed.edge()
+        }
     };
-    let routed = edge.or_else(|| closed.as_ref().map(ClosedEdge::edge));
-    command.envs(routed.into_iter().flat_map(edge_env));
+    let edge_error = |error| shape(format!("{}: {error}", case.name));
+    let (edge_case, earlier) = routed.start_case().map_err(edge_error)?;
+    command.envs(edge_env(routed));
     // A not-found spawn of a present entry point is an absent `#!` interpreter.
     let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -273,11 +288,12 @@ fn sealed(
             DriverError::Io(error)
         }
     })?;
-    let reached = closed.map(ClosedEdge::finish).unwrap_or_default();
+    let reached = routed.unscripted_since(earlier).map_err(edge_error)?;
+    drop(edge_case);
     if !reached.is_empty() {
         return Err(shape(format!(
-            "{}: the CLI child reached the provider host(s) {reached:?}, and a replay scripts no \
-             provider reply",
+            "{}: the CLI child reached the provider host(s) {reached:?} through the run's \
+             provider edge, and no edge script answers them",
             case.name
         )));
     }

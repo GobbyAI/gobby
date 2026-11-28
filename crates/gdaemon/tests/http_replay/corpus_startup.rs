@@ -160,12 +160,14 @@ fn check_stubs(stubs: &Value) -> Result<(), String> {
         let stub = object_with_keys(stub, &["name", "replies"])
             .filter(|stub| stub.len() == 2)
             .ok_or("a stub names exactly name and replies")?;
-        let name = stub["name"]
-            .as_str()
+        let name = stub
+            .get("name")
+            .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
             .ok_or("a stub name is a non-empty string")?;
-        let replies = stub["replies"]
-            .as_array()
+        let replies = stub
+            .get("replies")
+            .and_then(Value::as_array)
             .filter(|replies| !replies.is_empty())
             .ok_or_else(|| format!("stub {name} needs a non-empty replies list"))?;
         for reply in replies {
@@ -226,8 +228,9 @@ fn check_fakes(fakes: &Value) -> Result<(), String> {
                 "loopback fake {name} port is an integer port number"
             ));
         }
-        let replies = fake["replies"]
-            .as_array()
+        let replies = fake
+            .get("replies")
+            .and_then(Value::as_array)
             .ok_or_else(|| format!("loopback fake {name} replies must be a list"))?;
         for reply in replies {
             check_fake_reply(reply).map_err(|detail| format!("loopback fake {name}: {detail}"))?;
