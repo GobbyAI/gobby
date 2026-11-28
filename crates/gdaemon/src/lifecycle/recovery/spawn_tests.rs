@@ -14,24 +14,33 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use anyhow::{Context, Result, ensure};
 use axum::Router;
 use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::{ActivationEntry, HookError, SpawnKind};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::{
     DrainFields, NativeRecoveryStep, Reached, RecoveryProgress, RecoveryRegistry, RecoverySlot,
     Registration, StepInput, StepOutput, StepTiming,
 };
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_test_support::database::start_run_database;
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_postgres::NoTls;
 
 use super::RECOVERY_ORDER;
 use super::driver::RecoveryDriver;
 use super::tests::{Completions, capturing};
 use crate::front_door::FrontDoorState;
-use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
+use crate::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
+use crate::lifecycle::backend::{
+    BackendConfig, BackendStatus, BackendSupervisor, LeaseScoped, SupervisorExit,
+};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -1042,6 +1051,102 @@ async fn a_dead_worker_reports_recovery_pending_during_its_backoff() {
         Some(true),
         "the row reports recovery pending during the backoff after the worker died"
     );
+}
+
+struct PausesAtEnd {
+    ending: Arc<Notify>,
+    proceed: Arc<Notify>,
+}
+
+impl LeaseScoped for PausesAtEnd {
+    fn admit(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn end(&mut self, _: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
+        let (ending, proceed) = (Arc::clone(&self.ending), Arc::clone(&self.proceed));
+        async move {
+            ending.notify_one();
+            proceed.notified().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = start_run_database(&guard)?;
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
+    let connection = tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE TABLE deployment_runtime \
+             (deployment_token text PRIMARY KEY, fencing_epoch bigint NOT NULL, \
+             grant_signing_secret text NOT NULL, epoch_updated_at timestamptz NOT NULL)",
+        )
+        .await?;
+    connection.abort();
+
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-recovery-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?);
+    let mut lease = ActiveDaemonLease::new(pool, "recovery-test", "test", LeaseMode::Hub)?;
+    ensure!(lease.try_acquire().await?, "fixture must hold the lease");
+    let loss = lease.loss();
+    let lease = Arc::new(NamedLock::new(lease));
+
+    let home = tempfile::tempdir()?;
+    let config = fixture_config(home.path(), &json!({}));
+    let claim =
+        claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
+    let driver = driver(
+        &FamilyContext::unconfigured(),
+        &RecoveryProgress::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut supervisor =
+        BackendSupervisor::with_runner(Some(lease), claim, config, RunnerMode::Rust)
+            .with_recovery(Arc::new(driver));
+    let (ending, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut scoped = PausesAtEnd {
+        ending: Arc::clone(&ending),
+        proceed: Arc::clone(&proceed),
+    };
+    let (_stop, stop_rx) = watch::channel(false);
+    let observe = async {
+        ensure!(
+            wait_until(SPAWN_WAIT, || {
+                op_call(home.path(), 1, READY).is_some() && !recovery_pending()
+            })
+            .await,
+            "the worker's recovery order must mark the row ready"
+        );
+        loss.publish();
+        timeout(Duration::from_secs(30), ending.notified())
+            .await
+            .context("the lifetime never reached lease-scoped teardown")?;
+        assert!(
+            recovery_pending(),
+            "the startup row still reports ready while lease-scoped teardown is held"
+        );
+        proceed.notify_one();
+        Ok(())
+    };
+    let (exit, ()) = tokio::try_join!(supervisor.run_ending(stop_rx, &mut scoped), observe)?;
+    assert_eq!(exit, SupervisorExit::LeaseLost);
+    assert!(recovery_pending(), "the row stays pending after teardown");
+    Ok(())
 }
 
 /// The pre-spawn step runs once before each of three spawns, each time with no worker alive
