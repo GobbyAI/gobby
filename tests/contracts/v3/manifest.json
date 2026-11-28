@@ -1128,7 +1128,13 @@
     "a1_config_values_ok.json",
     "a1_config_yaml11_bool.json",
     "a1_config_yaml11_octal.json",
-    "a1_config_yaml11_sexagesimal.json"
+    "a1_config_yaml11_sexagesimal.json",
+    "a1_publisher_empty_store_ok.json",
+    "a1_publisher_removed_key_dropped.json",
+    "a1_publisher_restart_key_ok.json",
+    "a1_publisher_stored_revision_ok.json",
+    "a1_publisher_stored_template_ok.json",
+    "a1_publisher_stored_value_ok.json"
   ],
   "families": {
     "cli": {"parity": "proxy", "origin": "python"},
@@ -1144,7 +1150,8 @@
     "closure_nodefault": {"parity": "proxy", "origin": "python"},
     "gateway": {"parity": "proxy", "origin": "python"},
     "callers": {"parity": "proxy", "origin": "python"},
-    "a1_config": {"parity": "proxy", "origin": "python"}
+    "a1_config": {"parity": "proxy", "origin": "python"},
+    "a1_publisher": {"parity": "proxy", "origin": "python"}
   },
   "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "a1_config"],
   "startup": {
@@ -1383,6 +1390,14 @@
     }
   },
   "groups": {
+    "a1_publisher": {
+      "a1_publisher_empty_store_ok": {"sql": ["a1_publisher_empty_store_ok.sql"]},
+      "a1_publisher_removed_key_dropped": {"sql": ["a1_publisher_removed_key_dropped.sql"]},
+      "a1_publisher_restart_key_ok": {"sql": ["a1_publisher_restart_key_ok.sql"]},
+      "a1_publisher_stored_revision_ok": {"sql": ["a1_publisher_stored_revision_ok.sql"]},
+      "a1_publisher_stored_template_ok": {"sql": ["a1_publisher_stored_template_ok.sql"]},
+      "a1_publisher_stored_value_ok": {"sql": ["a1_publisher_stored_value_ok.sql"]}
+    },
     "tasks_http": {
       "configured_origins": {"keep_cors_origins": true},
       "open_children": {

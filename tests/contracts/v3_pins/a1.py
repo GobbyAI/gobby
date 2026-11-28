@@ -32,4 +32,10 @@ A1: tuple[str, ...] = (
     "a1_config_yaml11_bool.json",
     "a1_config_yaml11_octal.json",
     "a1_config_yaml11_sexagesimal.json",
+    "a1_publisher_empty_store_ok.json",
+    "a1_publisher_removed_key_dropped.json",
+    "a1_publisher_restart_key_ok.json",
+    "a1_publisher_stored_revision_ok.json",
+    "a1_publisher_stored_template_ok.json",
+    "a1_publisher_stored_value_ok.json",
 )
