@@ -178,33 +178,6 @@ fn every_sealed_case_home_shares_one_gdaemon_file_instead_of_its_own_copy() {
     );
 }
 
-/// The fixed synthetic machine id every sealed CLI home holds, as the Python sandbox's.
-const SANDBOX_MACHINE_ID: &str = "5a4db0c5-0000-4000-8000-00000000c11a";
-
-#[test]
-fn the_sealed_home_holds_the_fixed_synthetic_machine_id_the_cli_resolves() {
-    // The id is compared inside the probe, because the run's text aliases rewrite any id the
-    // probe prints.
-    let python = checkout_root().join(".venv/bin/python");
-    let body = format!(
-        "id=$('{}' -c 'from gobby.utils.machine_id import get_machine_id; \
-         print(get_machine_id())')\n\
-         if [ \"$id\" = '{SANDBOX_MACHINE_ID}' ]; then printf 'machine_id=fixed\\n'\n\
-         else printf 'machine_id=other\\n'; fi\n",
-        python.to_string_lossy()
-    );
-    let dir = tempfile::tempdir().expect("probe dir");
-    let case = case_with(json!({"argv": ["schema", "--help"]}));
-    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
-
-    assert_eq!(
-        run.response["stdout"],
-        json!("machine_id=fixed\n"),
-        "the sealed home does not hold the fixed synthetic machine id the CLI resolves: {}",
-        run.response
-    );
-}
-
 /// The machine the isolated daemon of a run runs as, pinned by the shared
 /// `tests/contracts/cli_machine_identity.json`, which the Python sandbox reads too
 /// (`tests/contracts/test_cli_machine_identity.py`).

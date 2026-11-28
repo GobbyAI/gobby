@@ -17,7 +17,7 @@
 //! The child runs in the CLI sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
 //! `PATH` whose external tools resolve to argv-capturing stubs, and the case's `timeout_s`, whose
 //! expiry kills the child's process group and comes back as a timed-out run. The home holds the
-//! checkout's own gdaemon at `.gobby/bin/gdaemon` and a fixed synthetic `machine_id`, and the
+//! checkout's own gdaemon at `.gobby/bin/gdaemon` and its isolated daemon's `machine_id`, and the
 //! checkout, its venv and the interpreter prefix are aliased in the run's output as
 //! `@root:checkout@`, `@root:venv@` and `@root:interpreter@`.
 //!

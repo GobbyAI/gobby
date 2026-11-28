@@ -20,8 +20,9 @@
 //!   interpreter's base prefix are declared roots of the run's text aliases ([`host_roots`]).
 //!   A checkout with no venv interpreter is a [`HostRootError::MissingInterpreter`] naming the
 //!   path and `uv sync --frozen`, which the replay reports as its typed missing CLI error.
-//! - The home's `machine_id` file holds the fixed synthetic id Python's `SANDBOX_MACHINE_ID`
-//!   names ([`write_machine_id`]), so every case runs as the machine a family seed registers.
+//! - The home's `machine_id` file holds the machine the isolated daemon of the run runs as,
+//!   Python's `SANDBOX_MACHINE_ID` ([`write_machine_id`]), so the CLI and its daemon run as one
+//!   machine, the one a family seed registers.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -119,8 +120,9 @@ fn publish_shared_gdaemon() -> std::io::Result<PathBuf> {
     }
 }
 
-/// The machine every CLI case runs as, Python's `SANDBOX_MACHINE_ID`.
-const SANDBOX_MACHINE_ID: &str = "5a4db0c5-0000-4000-8000-00000000c11a";
+/// The machine every CLI case runs as, Python's `SANDBOX_MACHINE_ID`: the isolated daemon's own
+/// machine, which `tests/contracts/cli_machine_identity.json` pins for both sides.
+const SANDBOX_MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
 
 /// Write [`SANDBOX_MACHINE_ID`] to `<home>/machine_id` at mode 0600, where the CLI's machine id
 /// resolver reads it.

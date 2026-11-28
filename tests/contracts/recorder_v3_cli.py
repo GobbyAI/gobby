@@ -20,8 +20,9 @@ the response is, with the account uid of a launchctl per-user domain as ``@accou
 is refused when any of those tools resolves anywhere else. The one native binary the home holds
 is the checkout's own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
 binary resolver looks first, so a verb that opens the hub applies schema with the code under test.
-The home's machine_id file (mode 0600) holds a fixed synthetic id, so every case runs as one
-machine for which a family seed can register a project checkout.
+The home's machine_id file (mode 0600) holds the machine the isolated daemon of the run runs as,
+so the CLI and its daemon see one machine's rows, and a family seed registers a project checkout
+for that one machine.
 
 Output that names the checkout, its venv or the venv interpreter's base prefix is aliased as
 ``@root:checkout@``, ``@root:venv@`` and ``@root:interpreter@``, so a recording made in one
@@ -61,7 +62,7 @@ from tests.contracts.comms.fake_edge import EDGE_DIR
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.contracts.recorder_v3_isolation import real_home as real_home
-from tests.contracts.recorder_v3_support import RecorderError
+from tests.contracts.recorder_v3_support import E2E_MACHINE_ID, RecorderError
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
 from tests.fixtures.hub_guard import HARNESS_DATABASE_PATTERN, HubGuardError, check_derived_url
@@ -94,8 +95,9 @@ CAPTURE_FILE_NAME = "external-argv.jsonl"
 ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
 # Where the CLI's native binary resolver looks first, under the sandbox home.
 MANAGED_BIN_DIR = Path(".gobby") / "bin"
-# The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too.
-SANDBOX_MACHINE_ID = "5a4db0c5-0000-4000-8000-00000000c11a"
+# The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too:
+# the isolated daemon's own machine, which cli_machine_identity.json pins for both sides.
+SANDBOX_MACHINE_ID = E2E_MACHINE_ID
 # The variables that route a CLI child through the run's provider edge, as the Rust sealed
 # observer's: the proxy and the loopback exemption in both spellings, and the trust root.
 EDGE_PROXY_VARIABLES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
