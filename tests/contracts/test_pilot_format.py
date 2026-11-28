@@ -41,6 +41,7 @@ from tests.contracts import (
     recorder_v3_seeds,
     recorder_v3_startup,
 )
+from tests.contracts.catalog.harness_startup import HARNESS_STARTUP_KEYS
 from tests.contracts.normalizers_v3 import NormalizationError, Window
 from tests.contracts.pilot_format_cases import FAMILY, _case, _load, _loads, _refused
 from tests.contracts.recorder_daemon_v3 import _apply_schema, _seed_rows
@@ -460,6 +461,8 @@ def test_loader_and_applier_agree_on_the_startup_key_set() -> None:
         landed
         | recorder_v3_startup.PILOT_STARTUP_KEYS
         | set(recorder_v3_startup.DAEMON_VARIABLE_KEYS)
+        # The recorder daemon applies these before the start; the applier refuses them.
+        | HARNESS_STARTUP_KEYS
     )
     assert corpus_v3.STARTUP_KEYS == expected, (
         f"the loader keys {sorted(corpus_v3.STARTUP_KEYS)} differ from {sorted(expected)}"
@@ -815,6 +818,54 @@ def test_a_pattern_rule_points_only_at_an_http_or_mcp_response(tmp_path: Path) -
         elif row["expect"] == "fail" and (refusal is None or row["error"] not in refusal):
             problems[row["id"]] = f"refused with {refusal}" if refusal else "admitted"
     assert problems == {}, f"the loader does not hold these pattern placements: {problems}"
+
+
+def test_a_case_level_pattern_rule_points_under_the_response(tmp_path: Path) -> None:
+    """On an http or mcp case, a pattern rule whose pointer leaves /response is refused."""
+    rules = {rule["id"]: rule["spec"] for rule in PATTERN_VECTORS["rules"]}
+    outside = [
+        row
+        for row in PATTERN_VECTORS["placements"]
+        if row["at"] == "response"
+        and row["kind"] in {"http", "mcp"}
+        and not row["pointer"].startswith("/response")
+    ]
+    assert {row["kind"] for row in outside} == {"http", "mcp"}, (
+        "the placements list needs an http and an mcp row outside /response"
+    )
+    problems: dict[str, str] = {}
+    for row in outside:
+        loaded = _load(tmp_path / row["id"], [_placed_case(row, rules[row["rule"]])])
+        if not isinstance(loaded, str):
+            problems[row["id"]] = "admitted"
+        elif row["error"] not in loaded:
+            problems[row["id"]] = f"refused with {loaded}"
+    assert problems == {}, f"a pattern rule outside /response is not refused: {problems}"
+
+
+def test_a_pointer_that_only_shares_the_response_text_prefix_is_refused(tmp_path: Path) -> None:
+    """/responsefoo and /responses are not under /response, so a pattern rule there is refused."""
+    rules = {rule["id"]: rule["spec"] for rule in PATTERN_VECTORS["rules"]}
+    lookalikes = [
+        row
+        for row in PATTERN_VECTORS["placements"]
+        if row["at"] == "response"
+        and row["kind"] in {"http", "mcp"}
+        and row["pointer"].startswith("/response")
+        and row["pointer"] != "/response"
+        and not row["pointer"].startswith("/response/")
+    ]
+    assert {row["kind"] for row in lookalikes} == {"http", "mcp"}, (
+        "the placements list needs an http and an mcp row that only shares the /response prefix"
+    )
+    problems: dict[str, str] = {}
+    for row in lookalikes:
+        loaded = _load(tmp_path / row["id"], [_placed_case(row, rules[row["rule"]])])
+        if not isinstance(loaded, str):
+            problems[row["id"]] = "admitted"
+        elif row["error"] not in loaded:
+            problems[row["id"]] = f"refused with {loaded}"
+    assert problems == {}, f"a pointer sharing only the /response prefix is admitted: {problems}"
 
 
 def test_tags_key_vocabulary(tmp_path: Path) -> None:

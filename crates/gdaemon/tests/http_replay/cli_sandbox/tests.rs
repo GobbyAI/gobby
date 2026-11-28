@@ -3,20 +3,27 @@
 //! Each probe is a POSIX `sh` script standing in for the gobby entry point. The stub probe uses
 //! only shell builtins and the stubs themselves; the hung probe runs `sleep` from the system
 //! directories, as a grandchild of the observer, so its kill proves the whole group is killed.
-//! The gdaemon probe compares the sealed home's managed gdaemon with the checkout's own build, and
-//! the host-path probe prints paths under the checkout, its venv and the interpreter prefix. The
-//! machine id probe asks the venv interpreter which machine the CLI runs as.
+//! The gdaemon probe compares the sealed home's managed gdaemon with the checkout's own build, the
+//! shared gdaemon probe lists that file's inode and link count in two case homes, and the
+//! host-path probe prints paths under the checkout, its venv and the interpreter prefix. The
+//! machine id probe asks the venv interpreter which machine the CLI runs as. The argv probe calls
+//! the stubs with the sealed home, the archive cwd, its archive and a checkout path, and with the
+//! account uid in launchctl's per-user domain. The missing interpreter tests ask for the base
+//! prefix of an interpreter path that no file holds.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::super::DriverError;
 use super::super::cli_observe::run_sealed;
 use super::super::corpus::{Case, parse_case};
-use super::super::v3_case;
-use super::{CLI_TIMEOUT_SECONDS, invocation_timeout, stub_tools};
+use super::super::{contracts_dir, read_value, v3_case};
+use super::{
+    CLI_TIMEOUT_SECONDS, HostRootError, interpreter_prefix, invocation_timeout, stub_tools,
+};
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
 const TARGET_URL: &str = "http://127.0.0.1:39118";
@@ -130,6 +137,47 @@ fn the_sealed_home_holds_the_checkout_gdaemon_where_the_cli_resolves_it() {
     );
 }
 
+/// The inode and link count of the sealed home's gdaemon, as one run's probe wrote them to `out`
+/// with `ls -li`: `None` when the file is missing or its line does not parse.
+fn gdaemon_link(out: &Path) -> Option<(u64, u64)> {
+    let line = std::fs::read_to_string(out).ok()?;
+    let mut fields = line.split_whitespace();
+    let inode = fields.next()?.parse().ok()?;
+    let links = fields.nth(1)?.parse().ok()?;
+    Some((inode, links))
+}
+
+#[test]
+fn every_sealed_case_home_shares_one_gdaemon_file_instead_of_its_own_copy() {
+    // The probe writes outside the sandbox, because the run's text aliases may rewrite digits
+    // it prints, and the sandbox is removed when its run returns.
+    let dir = tempfile::tempdir().expect("probe dir");
+    let case = case_with(json!({"argv": ["schema", "--help"]}));
+    let links: Vec<Option<(u64, u64)>> = ["first", "second"]
+        .iter()
+        .map(|name| {
+            let out = dir.path().join(format!("{name}.ls"));
+            let body = format!(
+                "/bin/ls -li \"$HOME/.gobby/bin/gdaemon\" > '{}'\n",
+                out.to_string_lossy()
+            );
+            run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+            gdaemon_link(&out)
+        })
+        .collect();
+
+    assert!(
+        links.iter().all(Option::is_some),
+        "a sealed home's gdaemon could not be listed: {links:?}"
+    );
+    let links: Vec<(u64, u64)> = links.into_iter().flatten().collect();
+    assert!(
+        links.iter().all(|&(_, count)| count >= 2) && links[0].0 == links[1].0,
+        "each sealed case home holds its own gdaemon copy instead of one shared file \
+         (inode, link count per case): {links:?}"
+    );
+}
+
 /// The fixed synthetic machine id every sealed CLI home holds, as the Python sandbox's.
 const SANDBOX_MACHINE_ID: &str = "5a4db0c5-0000-4000-8000-00000000c11a";
 
@@ -158,25 +206,64 @@ fn the_sealed_home_holds_the_fixed_synthetic_machine_id_the_cli_resolves() {
 }
 
 #[test]
-fn checkout_venv_and_interpreter_paths_are_aliased_in_cli_output() {
+fn a_missing_venv_interpreter_is_a_typed_error_naming_its_path_and_uv_sync() {
+    let dir = tempfile::tempdir().expect("probe dir");
+    let absent = dir.path().join(".venv/bin/python");
+    let error = interpreter_prefix(&absent).expect_err("a missing interpreter is refused");
+
+    assert!(
+        matches!(&error, HostRootError::MissingInterpreter { path } if *path == absent),
+        "a missing venv interpreter is not the typed MissingInterpreter error: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains(&absent.display().to_string()) && message.contains("uv sync --frozen"),
+        "the error names neither the missing interpreter nor `uv sync --frozen`: {message}"
+    );
+}
+
+#[test]
+fn a_missing_venv_interpreter_reaches_the_replay_as_its_typed_missing_cli_error() {
+    let dir = tempfile::tempdir().expect("probe dir");
+    let absent = dir.path().join(".venv/bin/python");
+    let error = HostRootError::MissingInterpreter {
+        path: absent.clone(),
+    }
+    .into_driver_error("cli_schema_help");
+
+    assert!(
+        matches!(
+            &error,
+            DriverError::MissingCli { case, path } if case == "cli_schema_help" && *path == absent
+        ),
+        "a missing venv interpreter does not reach the replay as MissingCli: {error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("cli_schema_help")
+            && message.contains(&absent.display().to_string())
+            && message.contains("uv sync --frozen"),
+        "the replay error names neither the missing interpreter nor `uv sync --frozen`: {message}"
+    );
+}
+
+/// A checkout with no venv fails here with the interpreter error's own message, which names the
+/// missing path and `uv sync --frozen`.
+#[test]
+fn checkout_venv_and_interpreter_paths_are_aliased_in_cli_output() -> Result<(), String> {
     let checkout = checkout_root();
     let interpreter = checkout.join(".venv/bin/python");
-    let prefix = std::process::Command::new(&interpreter)
-        .args(["-I", "-c", "import sys; print(sys.base_prefix)"])
-        .output()
-        .expect("the venv interpreter reports its base prefix");
-    assert!(prefix.status.success(), "{prefix:?}");
-    let prefix = String::from_utf8(prefix.stdout).expect("a utf-8 prefix");
+    let prefix = interpreter_prefix(&interpreter).map_err(|error| error.to_string())?;
     let checkout = checkout.to_string_lossy();
     let body = format!(
         "printf 'checkout=%s\\n' '{checkout}/src/gobby/cli/app.py'\n\
          printf 'venv=%s\\n' '{checkout}/.venv/bin/gobby'\n\
-         printf 'interpreter=%s\\n' '{}/lib/subprocess.py' >&2\n",
-        prefix.trim_end()
+         printf 'interpreter=%s\\n' '{prefix}/lib/subprocess.py' >&2\n"
     );
     let dir = tempfile::tempdir().expect("probe dir");
     let case = case_with(json!({"argv": ["schema", "--help"]}));
-    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL)
+        .map_err(|error| error.to_string())?;
 
     assert_eq!(
         run.response,
@@ -186,6 +273,69 @@ fn checkout_venv_and_interpreter_paths_are_aliased_in_cli_output() {
             "stderr": "interpreter=@root:interpreter@/lib/subprocess.py\n",
         }),
         "the checkout, its venv and the interpreter prefix are not aliased as Python aliases them"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_stub_argv_a_run_captures_names_its_roots_and_account_uid_as_its_response_does() {
+    let dir = tempfile::tempdir().expect("probe dir");
+    // A directory this run created is owned by the account the run and its child run as.
+    let uid = std::fs::metadata(dir.path())
+        .expect("probe dir metadata")
+        .uid();
+    let other = format!("gui/{}", uid + 1);
+    let fixtures = read_value(&contracts_dir().join("cli_cwd_fixtures.json"));
+    let archive = fixtures["archive"]["file"]
+        .as_str()
+        .expect("the archive file name");
+    let checkout = checkout_root();
+    let checkout = checkout.to_string_lossy();
+    let body = format!(
+        "uid=\"$(/usr/bin/id -u)\"\n\
+         launchctl bootout \"gui/$uid/com.gobby.daemon\"\n\
+         launchctl bootstrap \"gui/$uid\" \"$HOME/Library/LaunchAgents/com.gobby.daemon.plist\"\n\
+         docker run -v \"$PWD/{archive}:/a\" -v \"$PWD:/w\" -v '{checkout}/src:/src' probe\n\
+         launchctl print '{other}'\n\
+         printf 'cwd=%s\\n' \"$PWD\"\n"
+    );
+    let case = case_with(json!({"argv": ["schema", "--help"], "cwd": "archive"}));
+    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+
+    assert_eq!(
+        run.response["stdout"],
+        json!("cwd=@root:cwd@\n"),
+        "{}",
+        run.response
+    );
+    let tools: Vec<&Value> = run.external_argv.iter().map(|call| &call["tool"]).collect();
+    assert_eq!(
+        tools,
+        [
+            &json!("launchctl"),
+            &json!("launchctl"),
+            &json!("docker"),
+            &json!("launchctl")
+        ],
+        "the sealed run does not read back each stub call in call order: {:?}",
+        run.external_argv
+    );
+    assert_eq!(
+        run.external_argv,
+        vec![
+            json!({"tool": "launchctl", "argv": ["bootout", "gui/@account:uid@/com.gobby.daemon"]}),
+            json!({"tool": "launchctl", "argv": [
+                "bootstrap",
+                "gui/@account:uid@",
+                "@root:home@/Library/LaunchAgents/com.gobby.daemon.plist",
+            ]}),
+            json!({"tool": "docker", "argv": [
+                "run", "-v", "@root:archive@:/a", "-v", "@root:cwd@:/w",
+                "-v", "@root:checkout@/src:/src", "probe",
+            ]}),
+            json!({"tool": "launchctl", "argv": ["print", other]}),
+        ],
+        "the captured stub argv is not aliased as the Python recorder aliases it"
     );
 }
 

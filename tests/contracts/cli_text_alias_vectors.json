@@ -462,5 +462,107 @@
         "Response time: 12 ms\nResponse time: 12.5ms\nresponse time: 12ms\nResponse time: 12msec\nResponse time: ms\nElapsed: 12ms\n"
       ]
     }
+  ],
+  "external_argv_description": "The external_argv_vectors pin the aliases of the argv a case's stubbed external tools recorded. Each vector names the run's roots and ports, the account_uid the run ran as, and the calls ({tool, argv}) one case captured, in call order. Every argv string of the case, call by call, is one alias unit of its own, apart from the case's stdout and stderr, and goes through the same passes as response text with the same roots and ports. First, an argument that starts with launchctl's per-user domain gui/<uid> or user/<uid>, whose digits are exactly the account uid in decimal and are followed by the argument's end or a /, has those digits replaced by @account:uid@; the rest of that argument still goes through the passes. The uid anywhere else (a bare number, a port, a path such as /private/tmp/claude-<uid>/), another uid, another domain (pid/, login/) and a domain that does not start the argument all stay literal. Tool names are kept. A fail vector pins a substring of the error an account_uid raises when it is not a non-negative integer; a bool is not one. Rust takes the uid as a u32, so its type refuses what the fail vectors pin.",
+  "external_argv_vectors": [
+    {
+      "id": "X01",
+      "roots": {
+        "sandbox": "/private/var/folders/x7/k2m9q4zn0000gn/T/pytest-of-runner/pytest-3/test_service0/cli/cli_v1a",
+        "home": "/private/var/folders/x7/k2m9q4zn0000gn/T/pytest-of-runner/pytest-3/test_service0/cli/cli_v1a/home",
+        "cwd": "/private/var/folders/x7/k2m9q4zn0000gn/T/pytest-of-runner/pytest-3/test_service0/cli/cli_v1a/cwd",
+        "checkout": "/Users/runner/src/gobby-wt"
+      },
+      "ports": {
+        "daemon": 61234
+      },
+      "account_uid": 501,
+      "calls": [
+        {"tool": "launchctl", "argv": ["bootout", "gui/501/com.gobby.daemon"]},
+        {"tool": "launchctl", "argv": ["bootstrap", "gui/501", "/private/var/folders/x7/k2m9q4zn0000gn/T/pytest-of-runner/pytest-3/test_service0/cli/cli_v1a/home/Library/LaunchAgents/com.gobby.daemon.plist"]},
+        {"tool": "docker", "argv": ["run", "-v", "/private/var/folders/x7/k2m9q4zn0000gn/T/pytest-of-runner/pytest-3/test_service0/cli/cli_v1a/cwd:/w", "-v", "/Users/runner/src/gobby-wt/src:/src", "-p", "61234:61234", "probe"]}
+      ],
+      "expect": "pass",
+      "aliased": [
+        {"tool": "launchctl", "argv": ["bootout", "gui/@account:uid@/com.gobby.daemon"]},
+        {"tool": "launchctl", "argv": ["bootstrap", "gui/@account:uid@", "@root:home@/Library/LaunchAgents/com.gobby.daemon.plist"]},
+        {"tool": "docker", "argv": ["run", "-v", "@root:cwd@:/w", "-v", "@root:checkout@/src:/src", "-p", "@port:daemon@:@port:daemon@", "probe"]}
+      ]
+    },
+    {
+      "id": "X02",
+      "roots": {},
+      "ports": {},
+      "account_uid": 501,
+      "calls": [
+        {"tool": "launchctl", "argv": ["print", "user/501"]},
+        {"tool": "launchctl", "argv": ["print", "gui/5011"]},
+        {"tool": "launchctl", "argv": ["print", "gui/502"]},
+        {"tool": "launchctl", "argv": ["kickstart", "-k", "gui/501x/com.gobby.daemon"]},
+        {"tool": "launchctl", "argv": ["print", "pid/501"]},
+        {"tool": "launchctl", "argv": ["print", "login/501"]},
+        {"tool": "launchctl", "argv": ["asuser", "501", "/bin/true"]},
+        {"tool": "launchctl", "argv": ["print", "--domain=gui/501", "xgui/501"]},
+        {"tool": "docker", "argv": ["run", "-p", "501:501", "-v", "/private/tmp/claude-501/x:/x", "probe"]}
+      ],
+      "expect": "pass",
+      "aliased": [
+        {"tool": "launchctl", "argv": ["print", "user/@account:uid@"]},
+        {"tool": "launchctl", "argv": ["print", "gui/5011"]},
+        {"tool": "launchctl", "argv": ["print", "gui/502"]},
+        {"tool": "launchctl", "argv": ["kickstart", "-k", "gui/501x/com.gobby.daemon"]},
+        {"tool": "launchctl", "argv": ["print", "pid/501"]},
+        {"tool": "launchctl", "argv": ["print", "login/501"]},
+        {"tool": "launchctl", "argv": ["asuser", "501", "/bin/true"]},
+        {"tool": "launchctl", "argv": ["print", "--domain=gui/501", "xgui/501"]},
+        {"tool": "docker", "argv": ["run", "-p", "501:501", "-v", "/private/tmp/claude-501/x:/x", "probe"]}
+      ]
+    },
+    {
+      "id": "X03",
+      "roots": {},
+      "ports": {},
+      "account_uid": 0,
+      "calls": [
+        {"tool": "launchctl", "argv": ["bootstrap", "gui/0", "/Library/LaunchDaemons/probe.plist"]},
+        {"tool": "launchctl", "argv": ["print", "gui/00", "gui/0/probe"]},
+        {"tool": "docker", "argv": ["run", "--label", "id=11111111-1111-4111-8111-111111111111", "--label", "at=2026-01-02T03:04:05Z"]},
+        {"tool": "docker", "argv": ["rm", "22222222-2222-4222-8222-222222222222", "11111111-1111-4111-8111-111111111111"]}
+      ],
+      "expect": "pass",
+      "aliased": [
+        {"tool": "launchctl", "argv": ["bootstrap", "gui/@account:uid@", "/Library/LaunchDaemons/probe.plist"]},
+        {"tool": "launchctl", "argv": ["print", "gui/00", "gui/@account:uid@/probe"]},
+        {"tool": "docker", "argv": ["run", "--label", "id=@uuid:1@", "--label", "at=@ts:1@"]},
+        {"tool": "docker", "argv": ["rm", "@uuid:2@", "@uuid:1@"]}
+      ]
+    },
+    {
+      "id": "X90",
+      "roots": {},
+      "ports": {},
+      "account_uid": -1,
+      "calls": [{"tool": "launchctl", "argv": ["print", "gui/501"]}],
+      "expect": "fail",
+      "error": "account uid must be a non-negative integer"
+    },
+    {
+      "id": "X91",
+      "roots": {},
+      "ports": {},
+      "account_uid": true,
+      "calls": [{"tool": "launchctl", "argv": ["print", "gui/1"]}],
+      "expect": "fail",
+      "error": "account uid must be a non-negative integer"
+    },
+    {
+      "id": "X92",
+      "roots": {},
+      "ports": {},
+      "account_uid": "501",
+      "calls": [{"tool": "launchctl", "argv": ["print", "gui/501"]}],
+      "expect": "fail",
+      "error": "account uid must be a non-negative integer"
+    }
   ]
 }

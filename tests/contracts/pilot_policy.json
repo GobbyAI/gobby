@@ -2164,9 +2164,9 @@
       "owner": "GW-2"
     },
     {
-      "item": "openapi output_validation repair",
+      "item": "Proxied tool result repair against the spec response schema",
       "reason": "The feature is ported and working; only its Python oracle is missing",
-      "owner": "GW-2 (unit vector tests/mcp_proxy/test_output_repair.py)"
+      "owner": "GW-2 (unit vector tests/mcp_proxy/services/test_output_repair.py)"
     },
     {
       "item": "Task broadcast-failure warnings field",

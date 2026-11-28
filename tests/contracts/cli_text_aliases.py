@@ -51,6 +51,14 @@ over: a span an earlier pass aliased still shows its own characters to its neigh
 run that starts right after, or ends right before, an aliased span is bounded by that span's
 characters, and a run that would reach into an aliased span stays literal.
 
+A case's captured stub calls (``alias_external_argv``) are a unit of their own: every argv string
+of every call, in call order, apart from the case's stdout and stderr. Before the passes run, an
+argument that starts with launchctl's per-user domain ``gui/<uid>`` or ``user/<uid>``, whose
+maximal run of digits is the account uid in decimal and is followed by the argument's end or a
+``/``, has those digits aliased as ``@account:uid@``; the rest of that argument still goes through
+the passes. The uid anywhere else stays literal. Tool names and every other key of a call are
+kept. An account uid that is not a non-negative integer is refused.
+
 A run's declarations are refused when a name is not a token name (``[a-z][a-z0-9_]*``), a root
 is not absolute, is ``/`` or ends with ``/``, two names share a root or a port, or a port is not
 an integer from 1 to 65535. A run database URL is refused when it is not a PostgreSQL URL, names
@@ -129,6 +137,9 @@ _WORD = re.compile(r"[A-Za-z0-9_]+")
 _WORD_CHARS = frozenset(string.ascii_letters + string.digits + "_")
 _RESPONSE_TIME = "Response time: "
 _ELAPSED = _Alias("@elapsed@")
+# launchctl's per-user domains, whose uid an argv string's leading domain names.
+_ACCOUNT_DOMAINS = ("gui/", "user/")
+_ACCOUNT_UID = _Alias("@account:uid@")
 
 
 def _check_name(kind: str, name: object) -> None:
@@ -464,7 +475,11 @@ def _joined(text: str, pieces: list[_Piece]) -> str:
 
 def alias_texts(texts: Sequence[str], run: RunText) -> list[str]:
     """Alias one unit's texts, in order, with one set of counters and ranks."""
-    units: list[list[_Piece]] = [[_Literal(0, len(text))] if text else [] for text in texts]
+    return _alias_units(texts, [[_Literal(0, len(text))] if text else [] for text in texts], run)
+
+
+def _alias_units(texts: Sequence[str], units: list[list[_Piece]], run: RunText) -> list[str]:
+    """Run every pass over ``units``, the pieces each text starts with, and join the results."""
     for name, path in sorted(run.roots, key=lambda root: (-len(root[1].encode()), root[0])):
         units = _scan_all(texts, units, _root_matcher(name, path))
     if run.database is not None:
@@ -486,3 +501,43 @@ def alias_cli_response(response: Mapping[str, Any], run: RunText) -> dict[str, A
     keys = [key for key in ("stdout", "stderr") if isinstance(response.get(key), str)]
     aliased = alias_texts([response[key] for key in keys], run)
     return {**response, **dict(zip(keys, aliased, strict=True))}
+
+
+def alias_external_argv(
+    calls: Sequence[Mapping[str, Any]], run: RunText, *, account_uid: int
+) -> list[dict[str, Any]]:
+    """Alias one case's captured stub calls (``{"tool", "argv"}``) for ``run``, as one unit.
+
+    Every string of every call's argv is aliased with one set of counters and ranks; the account
+    uid in a leading launchctl per-user domain becomes ``@account:uid@``. Other keys, and argv
+    items that are not strings, are kept as they are.
+    """
+    if isinstance(account_uid, bool) or not isinstance(account_uid, int) or account_uid < 0:
+        raise TextAliasError("account uid must be a non-negative integer")
+    uid = str(account_uid)
+    out = [dict(call) for call in calls]
+    slots: list[tuple[list[Any], int]] = []
+    for call in out:
+        argv = call.get("argv")
+        if isinstance(argv, list):
+            call["argv"] = argv = list(argv)
+            slots.extend((argv, index) for index, item in enumerate(argv) if isinstance(item, str))
+    texts = [argv[index] for argv, index in slots]
+    aliased = _alias_units(texts, [_argv_pieces(text, uid) for text in texts], run)
+    for (argv, index), text in zip(slots, aliased, strict=True):
+        argv[index] = text
+    return out
+
+
+def _argv_pieces(text: str, uid: str) -> list[_Piece]:
+    """The pieces an argv string starts with: the uid of a leading account domain aliased."""
+    for prefix in _ACCOUNT_DOMAINS:
+        if not text.startswith(prefix):
+            continue
+        start = end = len(prefix)
+        while _char(text, end) in _DIGITS:
+            end += 1
+        if text[start:end] == uid and _char(text, end) in ("", "/"):
+            rest: list[_Piece] = [_Literal(end, len(text))] if end < len(text) else []
+            return [_Literal(0, start), _ACCOUNT_UID, *rest]
+    return [_Literal(0, len(text))] if text else []

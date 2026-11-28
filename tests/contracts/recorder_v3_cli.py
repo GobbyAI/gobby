@@ -12,9 +12,10 @@ under the account's real home.
 
 The child's PATH leads with the sandbox's stub directory. Each external tool a CLI verb shells
 out to resolves there, to a stub that appends its argv to the sandbox's capture file; a case's
-``external_argv`` side effect is the captured calls of the tools it names. A run is refused when
-any of those tools resolves anywhere else. The one native binary the home holds is the checkout's
-own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
+``external_argv`` side effect is the captured calls of the tools it names, their argv aliased as
+the response is, with the account uid of a launchctl per-user domain as ``@account:uid@``. A run
+is refused when any of those tools resolves anywhere else. The one native binary the home holds
+is the checkout's own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
 binary resolver looks first, so a verb that opens the hub applies schema with the code under test.
 The home's machine_id file (mode 0600) holds a fixed synthetic id, so every case runs as one
 machine for which a family seed can register a project checkout.
@@ -39,7 +40,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import yaml
@@ -48,9 +49,11 @@ from tests.contracts.cli_send_policy import check_cli_send
 from tests.contracts.cli_text_aliases import (
     RunText,
     alias_cli_response,
+    alias_external_argv,
     run_text,
     with_run_database,
 )
+from tests.contracts.comms.fake_edge import EDGE_DIR
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.contracts.recorder_v3_isolation import real_home as real_home
@@ -89,10 +92,70 @@ ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
 MANAGED_BIN_DIR = Path(".gobby") / "bin"
 # The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too.
 SANDBOX_MACHINE_ID = "5a4db0c5-0000-4000-8000-00000000c11a"
+# The variables that route a CLI child through the run's provider edge, as the Rust sealed
+# observer's: the proxy and the loopback exemption in both spellings, and the trust root.
+EDGE_PROXY_VARIABLES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+EDGE_NO_PROXY_VARIABLES = ("NO_PROXY", "no_proxy")
+EDGE_TRUST_VARIABLES = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE")
 
 
 class CliSandboxError(RecorderError):
     """A CLI sandbox would reach the operator's daemon, database or real home."""
+
+
+class CliProviderEdgeError(CliSandboxError):
+    """A cli case's child reached a provider host that no script of the run's edge answers."""
+
+
+@runtime_checkable
+class CliProviderEdge(Protocol):
+    """The run's provider edge as the CLI child meets it: its proxy, its test authority and log."""
+
+    @property
+    def address(self) -> tuple[str, int]: ...
+
+    def ca_path(self) -> Path: ...
+
+    def hits(self) -> list[dict[str, Any]]: ...
+
+
+@functools.cache
+def scripted_edge_hosts() -> frozenset[str]:
+    """Every host a script of the provider edge answers, read from the edge's script files."""
+    return frozenset(
+        str(host)
+        for path in sorted(EDGE_DIR.glob("*.json"))
+        for host in json.loads(path.read_text(encoding="utf-8")).get("hosts", [])
+    )
+
+
+def edge_env(edge: CliProviderEdge) -> dict[str, str]:
+    """The variables that route a CLI child through ``edge``, the Rust sealed observer's set.
+
+    Both proxy spellings name the edge, both loopback exemptions keep the run's daemon and the
+    test hub direct, and the trust root, as OpenSSL, httpx and requests read it, is the edge's
+    test authority.
+    """
+    host, port = edge.address
+    proxy = f"http://{host}:{port}"
+    ca = str(edge.ca_path())
+    loopback = ",".join(sorted(LOOPBACK_HOSTS))
+    return {
+        **dict.fromkeys(EDGE_PROXY_VARIABLES, proxy),
+        **dict.fromkeys(EDGE_NO_PROXY_VARIABLES, loopback),
+        **dict.fromkeys(EDGE_TRUST_VARIABLES, ca),
+    }
+
+
+def check_edge_hits(name: str, hits: Sequence[Mapping[str, Any]]) -> None:
+    """Refuse the case ``name`` when any of ``hits`` is to a host no edge script answers."""
+    scripted = scripted_edge_hosts()
+    unscripted = sorted({str(hit["host"]) for hit in hits} - scripted)
+    if unscripted:
+        raise CliProviderEdgeError(
+            f"{name}: the CLI child reached the provider host(s) {unscripted} through the run's "
+            "provider edge, and no edge script answers them"
+        )
 
 
 @dataclass(frozen=True)
@@ -119,14 +182,24 @@ class CliRun:
 
 @dataclass
 class ExternalArgvCapture:
-    """One case's view of the stubs' argv captures, for the tools its side effect names."""
+    """One case's view of the stubs' argv captures, for the tools its side effect names.
+
+    A cli case's send arms the view with the case's run text before its child starts
+    (``send_cli_case``), and an armed view aliases the captured argv as the response is aliased.
+    """
 
     root: Path
     tools: tuple[str, ...]
     offset: int = 0
+    run: RunText | None = None
 
     def drain(self) -> list[dict[str, Any]]:
-        """Each named tool's ``{"tool", "argv"}`` call since the view opened, in call order."""
+        """Each named tool's ``{"tool", "argv"}`` call since the view opened, in call order.
+
+        An armed view aliases every call since it opened as one unit (``alias_external_argv``,
+        with this account's uid) before it keeps the named tools' calls, so the aliases do not
+        depend on which tools a case names.
+        """
         capture = self.root / CAPTURE_FILE_NAME
         if not capture.is_file():
             return []
@@ -134,7 +207,13 @@ class ExternalArgvCapture:
             handle.seek(self.offset)
             lines = handle.read().decode("utf-8").splitlines()
         calls = [json.loads(line) for line in lines if line]
+        if self.run is not None:
+            calls = alias_external_argv(calls, self.run, account_uid=os.getuid())
         return [call for call in calls if call.get("tool") in self.tools]
+
+
+# The capture views open under each sandbox root, which a cli case's send arms with its run text.
+_OPEN_ARGV_CAPTURES: dict[Path, list[ExternalArgvCapture]] = {}
 
 
 @contextmanager
@@ -142,10 +221,19 @@ def external_argv_capture(root: Path, tools: Sequence[str]) -> Iterator[External
     """Open a capture view of the stubs under the family sandbox ``root`` for ``tools``.
 
     The view starts at the capture file's current end, so an earlier case's calls never reach it.
+    While it is open, a cli case sent in that sandbox arms it with the case's run text.
     """
     capture = root / CAPTURE_FILE_NAME
     offset = capture.stat().st_size if capture.is_file() else 0
-    yield ExternalArgvCapture(root=root, tools=tuple(tools), offset=offset)
+    view = ExternalArgvCapture(root=root, tools=tuple(tools), offset=offset)
+    views = _OPEN_ARGV_CAPTURES.setdefault(root, [])
+    views.append(view)
+    try:
+        yield view
+    finally:
+        views.remove(view)
+        if not views:
+            del _OPEN_ARGV_CAPTURES[root]
 
 
 def cli_sandbox_root(scratch: Path, family: str) -> Path:
@@ -374,12 +462,13 @@ def venv_base_prefix(venv: Path) -> str:
     return prefix
 
 
-def cli_env(sandbox: CliSandbox) -> dict[str, str]:
+def cli_env(sandbox: CliSandbox, *, edge: CliProviderEdge | None = None) -> dict[str, str]:
     """The CLI child's whole environment, built from nothing for ``sandbox``.
 
     PATH leads with the sandbox's stub directory, then the checkout's venv, then the isolation
     module's system directories. The database URL and the credential reach the child only
-    through the home's bootstrap.yaml.
+    through the home's bootstrap.yaml. With the run's provider ``edge`` the child's provider
+    calls go through it (``edge_env``) and loopback stays direct; with none it names no proxy.
     """
     path = [str(stub_dir(sandbox)), str(CLI_ENTRY_POINT.parent), *SYSTEM_PATH_DIRS]
     return {
@@ -390,6 +479,7 @@ def cli_env(sandbox: CliSandbox) -> dict[str, str]:
         "GOBBY_DAEMON_URL": sandbox.daemon_url,
         "LANG": "C.UTF-8",
         "COLUMNS": "80",
+        **(edge_env(edge) if edge is not None else {}),
     }
 
 
@@ -411,6 +501,7 @@ def run_cli(
     timeout_s: float,
     binary: Path | None = None,
     shown_argv: Sequence[str] | None = None,
+    edge: CliProviderEdge | None = None,
 ) -> CliRun:
     """Run ``binary`` (the checkout's gobby entry point by default) in ``sandbox``.
 
@@ -419,9 +510,10 @@ def run_cli(
     ``shown_argv`` (by default ``argv``): a cli case passes its raw argv, so no run value a
     placeholder expands to, such as the run database URL, reaches the recorded stderr. A run is
     refused before its child starts when any stubbed external tool resolves outside the stub directory.
+    With the run's provider ``edge`` the child's provider calls go through it.
     """
     command = [str(binary if binary is not None else CLI_ENTRY_POINT), *argv]
-    env = cli_env(sandbox)
+    env = cli_env(sandbox, edge=edge)
     _check_stubs(sandbox, env["PATH"])
     with subprocess.Popen(
         command,
@@ -457,6 +549,7 @@ def send_cli_case(
     daemon: RecorderDaemon,
     scratch: Path,
     cli_files: Sequence[CliFilesCapture] = (),
+    edge: CliProviderEdge | None = None,
 ) -> dict[str, Any]:
     """Run one cli case in its family's sealed home, bound to ``daemon`` and ``run``.
 
@@ -468,8 +561,13 @@ def send_cli_case(
     and SHAs they print, aliased (``cli_text_aliases``), so runs with different homes, ports and
     clocks compare equal. The CLI send policy (``cli_send_policy``) checks the case before its
     child starts and expands the run placeholders in its argv; a refused case runs nothing. Each
-    ``cli_files`` capture is armed once the sandbox and the cwd are open, before the child starts.
-    A timeout notice names the case's raw argv, never the expanded one.
+    ``cli_files`` capture is armed once the sandbox and the cwd are open, before the child starts,
+    and so is each open external argv capture view of the sandbox, with the same run text the
+    response is aliased with. A timeout notice names the case's raw argv, never the expanded one.
+    With the run's provider ``edge`` the child's provider calls go through it, so a case's
+    ``provider_edge`` capture holds them as an HTTP case's holds its daemon's. A request the edge
+    logged while the child ran, to a host no edge script answers, fails the case closed
+    (``CliProviderEdgeError``, naming the case and the host).
     """
     from tests.contracts.recorder_v3_cli_fixtures import (
         archive_path,
@@ -492,12 +590,19 @@ def send_cli_case(
         case, home=sandbox.home, cwd=sandbox.cwd, database_url=sandbox.database_url
     )
     arm_cli_files(cli_files, sandbox)
+    run_roots = cli_run_text(sandbox, archive=archive_path(case, sandbox.cwd))
+    for view in _OPEN_ARGV_CAPTURES.get(sandbox.root, ()):
+        view.run = run_roots
+    # Read, never cleared: the case boundary owns the edge's generation and its capture views.
+    earlier = len(edge.hits()) if edge is not None else 0
     result = run_cli(
         sent.argv,
         sandbox=sandbox,
         stdin=invocation.get("stdin"),
         timeout_s=invocation_timeout(invocation),
         shown_argv=invocation["argv"],
+        edge=edge,
     )
-    run_roots = cli_run_text(sandbox, archive=archive_path(case, sandbox.cwd))
+    if edge is not None:
+        check_edge_hits(str(case["name"]), edge.hits()[earlier:])
     return alias_cli_response(result.response, run_roots)

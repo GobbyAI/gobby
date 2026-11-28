@@ -38,7 +38,7 @@ from tests.contracts.normalizers_v3 import Window, normalize_captures
 from tests.contracts.recorder_daemon_v3 import (
     CORPUS_SLACK_CHANNEL_ID,
     RecorderDaemon,
-    recorder_daemon,
+    own_run_daemon,
 )
 from tests.contracts.recorder_v3_support import ProviderEdgeCapture
 
@@ -298,12 +298,7 @@ def test_comms_routes_answer_once_communications_is_enabled_at_start(tmp_path: P
     assert startup is not None, "the v3 manifest declares no communications startup block"
     with _started_edge(tmp_path) as edge:
         assert edge.address[1] != 0, "the provider edge bound no port"
-        with (
-            recorder_v3.open_run_database() as run,
-            recorder_daemon(
-                base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
-            ) as daemon,
-        ):
+        with own_run_daemon(startup=startup, edge=edge) as (_run, daemon):
             response = httpx.get(
                 f"{daemon.http_url}/api/comms/channels",
                 headers=daemon.operator_headers(),
@@ -321,12 +316,7 @@ def test_corpus_slack_channel_is_live_at_the_first_request(tmp_path: Path) -> No
     assert startup is not None, "the v3 manifest declares no communications startup block"
     with _started_edge(tmp_path) as edge:
         assert edge.address[1] != 0, "the provider edge bound no port"
-        with (
-            recorder_v3.open_run_database() as run,
-            recorder_daemon(
-                base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
-            ) as daemon,
-        ):
+        with own_run_daemon(startup=startup, edge=edge) as (_run, daemon):
             status = _wait_for_active(daemon, CORPUS_SLACK_CHANNEL_ID, timeout_seconds=60.0)
         assert status.get("active") is True, f"the startup Slack channel is not active: {status}"
         assert status.get("init_error") is None, (

@@ -17,12 +17,17 @@ from typing import Any
 
 import pytest
 
-from tests.contracts import pilot_replay, recorder_v3, recorder_v3_cli, recorder_v3_isolation
+from tests.contracts import pilot_replay, recorder_v3, recorder_v3_isolation
 
 pytestmark = pytest.mark.unit
 
 FAMILY = "pilot_scratch"
 CASE = {"name": "pilot_scratch_a", "kind": "cli", "family": FAMILY}
+
+
+def _cli_sandbox(scratch: Path) -> Path:
+    """Where a family's CLI sandbox sits: a directory nested under the case scratch."""
+    return (scratch / "cli" / FAMILY).resolve()
 
 
 class _FakeDaemon:
@@ -105,7 +110,7 @@ def test_a_replayed_cli_sandbox_sees_no_group_project_or_git_repository(
 ) -> None:
     run_root = tmp_path / "group-0"
     scratch = _replay_scratch(monkeypatch, run_root)
-    sandbox = recorder_v3_cli.cli_sandbox_root(scratch, FAMILY)
+    sandbox = _cli_sandbox(scratch)
     top = tmp_path.resolve()
     ancestors = [sandbox, *(parent for parent in sandbox.parents if top in parent.parents)]
     found = [

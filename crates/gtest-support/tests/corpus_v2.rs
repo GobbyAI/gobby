@@ -83,3 +83,62 @@ fn request_target_takes_scalar_and_list_query_values() {
         );
     }
 }
+
+/// The text of a caught panic payload.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    payload
+        .downcast_ref::<&str>()
+        .map_or_else(String::new, |text| (*text).to_owned())
+}
+
+#[test]
+fn request_target_refuses_a_number_the_python_sender_writes_differently() {
+    let file = read_json(Path::new(VECTORS));
+    let rows = file["refused"].as_array().expect("refused list");
+    assert!(
+        !rows.is_empty(),
+        "the shared query vector file holds no refused rows"
+    );
+    let mut admitted = Vec::new();
+    for row in rows {
+        let name = row["name"].as_str().expect("row name");
+        let key = row["key"].as_str().expect("row key");
+        let request = json!({"path": "/probe", "query": row["query"]});
+        match catch_unwind(AssertUnwindSafe(|| request_target(&request))) {
+            Ok(target) => admitted.push(format!("{name}: wrote {target}")),
+            Err(payload) => {
+                let text = panic_text(payload.as_ref());
+                let wanted = format!("query value for {key} is a number the Python sender writes");
+                assert!(
+                    text.contains(&wanted),
+                    "row {name}: refusal {text:?} does not say {wanted:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "request_target admitted numbers it cannot write as the Python sender does: {admitted:?}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "query value for shape_object is not a scalar or a list of scalars")]
+fn request_target_refuses_an_object_query_value() {
+    request_target(&json!({"path": "/probe", "query": {"shape_object": {"a": 1}}}));
+}
+
+#[test]
+#[should_panic(expected = "query value for shape_nested is not a scalar or a list of scalars")]
+fn request_target_refuses_a_nested_list_query_value() {
+    request_target(&json!({"path": "/probe", "query": {"shape_nested": ["x", ["a"]]}}));
+}
+
+#[test]
+#[should_panic(expected = "query value for shape_listed is not a scalar or a list of scalars")]
+fn request_target_refuses_an_object_inside_a_list_query_value() {
+    request_target(&json!({"path": "/probe", "query": {"shape_listed": [{"a": 1}]}}));
+}

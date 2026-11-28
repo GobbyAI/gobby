@@ -7,6 +7,9 @@ the token `gobby rollback hold set` prints. The token boundary vectors pin that 
 an earlier pass aliased is bounded by the printed text, not by the literal fragment left over.
 The run database vectors pin the whole-word aliases of the run database's name and its hub user,
 read from the run's database URL, and the response time vectors pin the printed duration mask.
+The external argv vectors pin the aliases of the argv a case's stubbed tools recorded: the same
+passes and roots as the response, as a unit of its own, plus the account uid in launchctl's
+per-user domain.
 """
 
 from __future__ import annotations
@@ -108,6 +111,35 @@ def test_the_response_time_vectors_mask_each_printed_duration_and_nothing_else()
         for vector in vectors
     }
     assert aliased == {vector["id"]: vector["aliased"] for vector in vectors}
+
+
+def test_the_external_argv_vectors_alias_roots_ports_ids_and_the_account_uid_domain() -> None:
+    vectors = [
+        vector
+        for vector in json.loads(VECTOR_FILE.read_text())["external_argv_vectors"]
+        if vector["expect"] == "pass"
+    ]
+    assert vectors, "the vector file has no external argv pass vectors"
+    aliased = {
+        vector["id"]: cli_text_aliases.alias_external_argv(
+            vector["calls"],
+            cli_text_aliases.run_text(vector["roots"], vector["ports"]),
+            account_uid=vector["account_uid"],
+        )
+        for vector in vectors
+    }
+    assert aliased == {vector["id"]: vector["aliased"] for vector in vectors}
+
+
+@pytest.mark.parametrize("vector", _vectors("fail", "external_argv_vectors"))
+def test_an_external_argv_vector_refuses_an_account_uid_that_is_not_a_uid(
+    vector: dict[str, Any],
+) -> None:
+    run = cli_text_aliases.run_text(vector["roots"], vector["ports"])
+    with pytest.raises(TextAliasError, match=re.escape(vector["error"])):
+        cli_text_aliases.alias_external_argv(
+            vector["calls"], run, account_uid=vector["account_uid"]
+        )
 
 
 def test_every_hold_token_the_generation_store_mints_becomes_an_order_preserving_alias(
