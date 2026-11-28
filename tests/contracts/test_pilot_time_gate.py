@@ -90,7 +90,7 @@ def test_check_times_reads_only_the_second_set_files_it_is_given(tmp_path: Path)
     _write(tmp_path, {**_all(599.0), **dict.fromkeys(second, 100.0)})
     files = pilot_time_gate.junit_files(tmp_path, second)
     assert [path.name for path in files] == [f"pilot-{target}.xml" for target in second]
-    assert pilot_time_gate.check_times(files) == [], "the second set fails under both limits"
+    assert pilot_time_gate.check_times(files) == [], "the second set passes under both limits"
     _write(tmp_path, {second[0]: 600.5})
     problems = pilot_time_gate.check_times(pilot_time_gate.junit_files(tmp_path, second))
     assert problems and f"pilot-{second[0]}.xml" in problems[0], problems
