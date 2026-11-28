@@ -156,7 +156,7 @@ async fn authenticate_once(
     if !*authenticated {
         state
             .auth
-            .authenticate(request.headers_mut())
+            .authenticate(&mut request)
             .await
             .map_err(|response| *response)?;
         *authenticated = true;

@@ -187,6 +187,34 @@ async fn assert_all_forward_anonymous(
 }
 
 #[test]
+fn rust_public_lists_equal_python_lists() {
+    use gobby_daemon::front_door::auth::{PUBLIC_PATHS, PUBLIC_PREFIXES, is_public_path};
+    use std::collections::BTreeSet;
+
+    let (prefixes, paths) = python_public_lists();
+    let set = |items: &[&str]| items.iter().map(|item| item.to_string()).collect();
+    let rust_prefixes: BTreeSet<String> = set(&PUBLIC_PREFIXES);
+    let rust_paths: BTreeSet<String> = set(&PUBLIC_PATHS);
+    assert_eq!(rust_prefixes, prefixes.into_iter().collect());
+    assert_eq!(rust_paths, paths.into_iter().collect());
+    assert_eq!(rust_prefixes.len(), PUBLIC_PREFIXES.len());
+    assert_eq!(rust_paths.len(), PUBLIC_PATHS.len());
+    for public in ["/api/auth", "/api/auth/", "/api/auth/x", "/assets/a/b", "/"] {
+        assert!(is_public_path(public), "{public}");
+    }
+    for private in [
+        "/api/authx",
+        "/assetsx",
+        "/favicon.ico/x",
+        "/api/healthz",
+        "//",
+        "",
+    ] {
+        assert!(!is_public_path(private), "{private}");
+    }
+}
+
+#[test]
 fn python_prefix_match_is_a_segment_boundary_and_paths_are_exact() {
     let source = std::fs::read_to_string(PYTHON_AUTH).expect("auth.py");
     assert!(source.contains(
@@ -230,7 +258,12 @@ async fn foreign_bearer_on_every_python_public_path_forwards_anonymous() {
     let response = door
         .handle(challenge, "127.0.0.1:1234".parse().expect("peer"), false)
         .await;
-    assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+    // The route itself refuses any credential before proof, as Python's route does.
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response_json(response).await["code"],
+        "credential_before_proof"
+    );
     assert!(seen.try_recv().is_err(), "native challenge reached Python");
 }
 
