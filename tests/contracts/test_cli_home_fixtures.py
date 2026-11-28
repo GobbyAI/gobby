@@ -14,7 +14,7 @@ from tests.contracts import recorder_v3, recorder_v3_cli
 from tests.contracts.cli_send_policy import CliSendRefusedError, check_cli_send
 from tests.contracts.recorder_daemon_v3 import _apply_schema
 from tests.contracts.recorder_v3_cli_fixtures import FIXTURES_FILE, CliFilesCapture
-from tests.contracts.test_recorder_v3_cli_fixtures import _daemon
+from tests.contracts.test_recorder_v3_cli_fixtures import _daemon, _run_database, _script
 
 _TRANSCRIPT_KEY = "transcript_archive"
 _EXTERNAL_ID = "cli-fixture-transcript"
@@ -98,3 +98,74 @@ def test_sandboxed_sessions_restore_captures_the_transcript_write(tmp_path: Path
     assert hashlib.sha256(compressed).hexdigest() == variant["sha256"]
     assert gzip.decompress(compressed) == variant["jsonl"].encode()
     assert (home / "restored.jsonl").read_bytes() == variant["jsonl"].encode()
+
+
+_BUILD_KEY = "aged_build_cache"
+_BUILD_NAME = "cli-fixture-stale"
+
+
+def _build_case(variant: object) -> dict[str, Any]:
+    return {
+        "name": "cli_fixture_build_sweep",
+        "kind": "cli",
+        "family": "cli_home_probe",
+        "ledger_key": "CLI gobby build-sweep",
+        "invocation": {
+            "argv": ["build-sweep", "--apply", "--json"],
+            "sandbox": "test_hub",
+            _BUILD_KEY: variant,
+        },
+    }
+
+
+@pytest.mark.parametrize("variant", ["not-listed", "../outside", 3, None])
+def test_send_policy_refuses_undeclared_aged_build_folders(tmp_path: Path, variant: object) -> None:
+    with pytest.raises(CliSendRefusedError) as refused:
+        check_cli_send(_build_case(variant), home=tmp_path, cwd=tmp_path, database_url="")
+    assert "variant" in str(refused.value) and _BUILD_KEY in str(refused.value)
+
+
+def test_the_declared_aged_build_folder_has_shared_bytes_and_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry_point = _script(tmp_path, "gobby", "#!/bin/sh\nexit 0\n")
+    monkeypatch.setattr(recorder_v3_cli, "CLI_ENTRY_POINT", entry_point)
+    case = _build_case(_BUILD_NAME)
+    try:
+        response = recorder_v3_cli.send_cli_case(
+            case, run=_run_database(), daemon=_daemon(tmp_path), scratch=tmp_path
+        )
+    except CliSendRefusedError as error:
+        pytest.fail(f"the CLI recorder refused the listed build fixture: {error}")
+    assert response["exit"] == 0, response
+    spec = json.loads(FIXTURES_FILE.read_text())[_BUILD_KEY]
+    variant = spec["variants"][_BUILD_NAME]
+    home = recorder_v3_cli.cli_sandbox_root(tmp_path, case["family"]) / "home"
+    folder = home / spec["dir"] / _BUILD_NAME
+    built = folder / variant["file"]
+    assert built.is_file(), "the build fixture was never staged"
+    assert built.read_bytes() == variant["text"].encode()
+    assert built.stat().st_mtime_ns == folder.stat().st_mtime_ns == spec["mtime"] * 10**9
+
+
+@pytest.mark.e2e
+def test_sandboxed_build_sweep_captures_the_aged_build_removal(tmp_path: Path) -> None:
+    spec = json.loads(FIXTURES_FILE.read_text())[_BUILD_KEY]
+    folder = f"{spec['dir']}/{_BUILD_NAME}"
+    built = f"{folder}/{spec['variants'][_BUILD_NAME]['file']}"
+    capture = CliFilesCapture("home", f"{folder}/*")
+    case = _build_case(_BUILD_NAME)
+    with recorder_v3.open_run_database() as run:
+        _apply_schema(run.url, tmp_path)
+        try:
+            response = recorder_v3_cli.send_cli_case(
+                case, run=run, daemon=_daemon(tmp_path), scratch=tmp_path, cli_files=[capture]
+            )
+        except CliSendRefusedError as error:
+            pytest.fail(f"the CLI recorder refused the build fixture: {error}")
+    assert response["exit"] == 0, response
+    findings = json.loads(response["stdout"])
+    assert {(row["action"], row["path"]) for row in findings} == {
+        ("removed", f"@root:home@/{folder}")
+    }
+    assert capture.drain() == [{"change": "removed", "path": built}]

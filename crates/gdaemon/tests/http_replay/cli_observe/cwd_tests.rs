@@ -106,6 +106,51 @@ fn invalid_transcript_archive_variants_are_refused() {
     }
 }
 
+#[test]
+fn a_declared_aged_build_folder_has_the_shared_bytes_and_times() {
+    let mut case = case_with_cwd(json!("scratch"));
+    case.invocation.as_mut().expect("CLI invocation")["aged_build_cache"] =
+        json!("cli-fixture-stale");
+    let dir = tempfile::tempdir().expect("probe directory");
+    let binary = probe(
+        dir.path(),
+        "build-age-probe",
+        r#"exec python3 -c 'from pathlib import Path
+import os
+folder = Path(os.environ["GOBBY_HOME"]) / "cache/sandbox/cargo-target/cli-fixture-stale"
+file = folder / "build.txt"
+print(file.stat().st_mtime_ns, folder.stat().st_mtime_ns)
+print(file.read_text(), end="")'"#,
+    );
+    let result = super::run_sealed(&case, &binary, TARGET_URL);
+    assert!(result.is_ok(), "the build fixture was refused: {result:?}");
+    let response = result.expect("sealed replay").response;
+    assert_eq!(response["exit"], 0, "{response}");
+    let spec = &fixtures()["aged_build_cache"];
+    let mtime = spec["mtime"].as_u64().expect("shared mtime") * 1_000_000_000;
+    let body = spec["variants"]["cli-fixture-stale"]["text"]
+        .as_str()
+        .expect("shared file content");
+    assert_eq!(response["stdout"], format!("{mtime} {mtime}\n{body}"));
+}
+
+#[test]
+fn invalid_aged_build_variants_are_refused() {
+    for variant in [
+        json!("not-listed"),
+        json!("../outside"),
+        json!(3),
+        json!(null),
+    ] {
+        let detail = invocation_refusal(json!({"argv": ["status"], "aged_build_cache": variant}))
+            .expect("an undeclared build fixture must be refused");
+        assert!(
+            detail.contains("aged_build_cache") && detail.contains("variant"),
+            "{detail}"
+        );
+    }
+}
+
 /// The policy's refusal of a `status` case whose invocation names `cwd`, or `None`.
 fn policy_refusal(cwd: Value) -> Option<String> {
     invocation_refusal(json!({"argv": ["status"], "stdin": null, "cwd": cwd}))
