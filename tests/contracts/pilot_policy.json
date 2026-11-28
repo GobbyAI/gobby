@@ -1477,6 +1477,14 @@
       "daemon": "own"
     },
     {
+      "state": "the installed users table",
+      "cases": [
+        "agents_http_cancel_foreign_machine"
+      ],
+      "handling": "isolated",
+      "daemon": "own"
+    },
+    {
       "state": "the search index across projects",
       "cases": [
         "tasks_ops_reindex_tasks_all_projects"
