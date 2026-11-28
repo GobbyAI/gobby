@@ -21,5 +21,6 @@
       "sql": "cli_v3_state.sql"
     }
   ],
-  "mask": []
+  "mask": [],
+  "tags": ["known_bad_candidate:cli-clones-legacy-mcp-route"]
 }

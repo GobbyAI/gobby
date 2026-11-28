@@ -2,6 +2,11 @@
   "family": "cli_v3",
   "cannot_record": [
     {
+      "item": "CLI gobby build-sweep success path",
+      "reason": "The --apply success needs an aged build-cache fixture in the sealed build root.",
+      "owner": "REC-CLI engine and lane B"
+    },
+    {
       "item": "CLI gobby sessions approve-dirty-paths",
       "reason": "The path approval command requires the bootstrap operator credential.",
       "owner": "Claude recording lane"
@@ -18,7 +23,7 @@
     },
     {
       "item": "CLI gobby agents spawn success path",
-      "reason": "A successful spawn launches an agent process. This family records spawn refusals only.",
+      "reason": "A successful spawn launches an agent process. This family records only refusal and error paths.",
       "owner": "V3 native CLI"
     },
     {
@@ -43,7 +48,7 @@
     },
     {
       "item": "CLI gobby clones spawn success path",
-      "reason": "A successful clone spawn launches an agent process. This family records spawn refusals only.",
+      "reason": "A successful spawn launches an agent process. This family records only refusal and error paths.",
       "owner": "V3 native CLI"
     },
     {
@@ -53,42 +58,42 @@
     },
     {
       "item": "CLI gobby panes close success path",
-      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
       "owner": "V3 native CLI"
     },
     {
       "item": "CLI gobby panes move success path",
-      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
       "owner": "V3 native CLI"
     },
     {
       "item": "CLI gobby panes read success path",
-      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
       "owner": "V3 native CLI"
     },
     {
       "item": "CLI gobby panes rename success path",
-      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
       "owner": "V3 native CLI"
     },
     {
       "item": "CLI gobby panes send success path",
-      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
       "owner": "V3 native CLI"
     },
     {
       "item": "CLI gobby panes split success path",
-      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "reason": "A successful pane split can spawn a shell. This family records its refusal and error paths only.",
       "owner": "V3 native CLI"
     },
     {
       "item": "CLI gobby panes swap success path",
-      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
       "owner": "V3 native CLI"
     },
     {
       "item": "CLI gobby panes wait success path",
-      "reason": "Pane recording is restricted to refusal and error paths. Live terminal operations are covered by the native CLI tests.",
+      "reason": "This verb operates on live terminal panes. This family records only refusal and error paths.",
       "owner": "V3 native CLI"
     },
     {

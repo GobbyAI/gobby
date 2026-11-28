@@ -1,4 +1,6 @@
-"""Coverage pins for the session and workspace CLI family."""
+"""CLI pins for agents, clones, merge, nodes, panes, sessions, workspaces, worktrees,
+and build-sweep.
+"""
 
 import json
 import os
@@ -43,9 +45,12 @@ REFUSAL_ONLY = {
     "sessions terminate-terminal",
 }
 DEFERRED_ROWS = {f"{KEY_PREFIX}{row} success path" for row in REFUSAL_ONLY} | {
-    "CLI gobby sessions approve-dirty-paths"
+    "CLI gobby build-sweep success path",
+    "CLI gobby sessions approve-dirty-paths",
 }
 RESTORE_SUCCESS = "CLI gobby sessions restore success path"
+LEGACY_CLONE_TAG = "known_bad_candidate:cli-clones-legacy-mcp-route"
+LEGACY_CLONE_ROWS = {"clones create", "clones delete", "clones merge", "clones sync"}
 WRITE_EFFECTS = {
     "agents cleanup": {"agent_runs"},
     "agents kill": {"agent_runs"},
@@ -67,6 +72,7 @@ WRITE_EFFECTS = {
     "panes send": {"workspace_panes"},
     "panes split": {"workspace_panes", "workspace_tabs"},
     "panes swap": {"workspace_panes", "workspace_tabs"},
+    "sessions approve-dirty-paths": {"session_variables"},
     "sessions backfill-context-windows": {"sessions"},
     "sessions delete": {"sessions"},
     "sessions renumber": {"sessions"},
@@ -106,6 +112,10 @@ def _cannot_record() -> set[str]:
     return {entry["item"] for entry in policy["cannot_record"]}
 
 
+def _is_deferred(key: str, cannot_record: set[str]) -> bool:
+    return key in cannot_record or f"{key} success path" in cannot_record
+
+
 def test_v3_cases_cover_every_owned_cli_row() -> None:
     owned = _owned_rows()
     assert len(owned) == ROW_COUNT, f"V3 owns {len(owned)} CLI rows, expected {ROW_COUNT}"
@@ -142,7 +152,7 @@ def test_v3_leaves_record_an_exit_zero_verb_run() -> None:
     by_row = _recorded_by_row()
     missing = []
     for key in sorted(rows - _group_rows(rows)):
-        if key in cannot_record or f"{key} success path" in cannot_record:
+        if _is_deferred(key, cannot_record):
             continue
         if not any(
             case["response"]["exit"] == 0 and "--help" not in case["invocation"]["argv"]
@@ -152,18 +162,27 @@ def test_v3_leaves_record_an_exit_zero_verb_run() -> None:
     assert not missing, f"V3 leaves missing successful verb runs: {missing}"
 
 
-def test_v3_write_rows_declare_their_effects() -> None:
+def _records_required_effects(case: dict[str, Any], required: set[str]) -> bool:
+    delta = [entry for entry in case.get("db_delta", []) if entry["table"] in required]
+    effects = [entry for entry in case.get("side_effects", []) if entry["channel"] in required]
+    declared = {entry["table"] for entry in delta} | {entry["channel"] for entry in effects}
+    return required <= declared and (
+        pilot_family.has_recorded_delta({"db_delta": delta})
+        or any(entry.get("recorded") for entry in effects)
+    )
+
+
+def test_v3_write_rows_record_their_effects() -> None:
     by_row = _recorded_by_row()
+    cannot_record = _cannot_record()
     missing = []
     for row, required in WRITE_EFFECTS.items():
-        declarations = [
-            {entry["table"] for entry in case.get("db_delta", [])}
-            | {entry["channel"] for entry in case.get("side_effects", [])}
-            for case in by_row.get(f"{KEY_PREFIX}{row}", [])
-        ]
-        if not any(required <= case_effects for case_effects in declarations):
+        key = f"{KEY_PREFIX}{row}"
+        if _is_deferred(key, cannot_record):
+            continue
+        if not any(_records_required_effects(case, required) for case in by_row.get(key, [])):
             missing.append(f"{row}: {sorted(required)}")
-    assert not missing, f"V3 write rows missing effect declarations: {missing}"
+    assert not missing, f"V3 write rows missing recorded effects: {missing}"
 
 
 def test_v3_cases_pass_the_cli_send_policy(tmp_path: Path) -> None:
@@ -197,8 +216,24 @@ def test_v3_session_restore_records_its_two_refusals() -> None:
     )
 
 
+def test_v3_legacy_clone_routes_record_nonzero_refusals() -> None:
+    cases = [
+        case
+        for case in pilot_family.family_cases(FAMILY)
+        if LEGACY_CLONE_TAG in case.get("tags", [])
+    ]
+    expected = {f"{KEY_PREFIX}{row}" for row in LEGACY_CLONE_ROWS}
+    assert {case["ledger_key"] for case in cases} == expected, (
+        "V3 must tag the legacy route refusal for each affected clone verb"
+    )
+    assert all(case["response"]["exit"] != 0 for case in cases), (
+        "V3 legacy clone route refusals must exit nonzero"
+    )
+
+
 def test_v3_goldens_are_pinned_in_manifest_order() -> None:
     cases = pilot_family.family_cases(FAMILY)
+    assert cases, "V3 has no recorded cases to pin"
     assert pilot_family.pin(FAMILY, "CLI_V3") == tuple(pilot_family.case_file_names(cases)), (
         "CLI_V3 differs from the manifest order"
     )

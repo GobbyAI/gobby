@@ -17,5 +17,6 @@
     "stdin": "",
     "cwd": "project"
   },
-  "mask": []
+  "mask": [],
+  "tags": ["known_bad_candidate:cli-clones-legacy-mcp-route"]
 }
