@@ -359,10 +359,13 @@ class SlackAdapter(BaseChannelAdapter):
                     ts = item.get("ts")
 
                     if channel and reaction and ts and user:
+                        reaction_id = f"reaction:added:{channel}:{ts}:{user}:{reaction}"
                         metadata = {
                             **event,
                             "platform_channel_id": channel,
                             "external_username": external_username,
+                            "reaction_target_message_id": str(ts),
+                            "reaction_action": "added",
                         }
                         messages.append(
                             CommsMessage(
@@ -372,7 +375,7 @@ class SlackAdapter(BaseChannelAdapter):
                                 content=reaction,
                                 created_at=utc_now(),
                                 identity_id=user,
-                                platform_message_id=ts,  # ID of message being reacted to
+                                platform_message_id=reaction_id,
                                 content_type="reaction",
                                 metadata_json=metadata,
                             )

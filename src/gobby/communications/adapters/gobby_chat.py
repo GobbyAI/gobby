@@ -170,7 +170,6 @@ class GobbyChatAdapter(BaseChannelAdapter):
             return None
 
         from datetime import UTC, datetime
-        from uuid import uuid4
 
         metadata = {
             k: v
@@ -188,14 +187,16 @@ class GobbyChatAdapter(BaseChannelAdapter):
         metadata.setdefault("platform_channel_id", "gobby_chat")
         metadata["external_username"] = data.get("username") or user_id
 
+        message_id = data.get("message_id")
         return CommsMessage(
-            id=data.get("message_id") or str(uuid4()),
+            id="",
             channel_id="",
             direction="inbound",
             content=content,
             created_at=datetime.now(UTC),
             session_id=data.get("conversation_id"),
             identity_id=user_id,
+            platform_message_id=message_id if isinstance(message_id, str) and message_id else None,
             content_type="text",
             metadata_json=metadata,
         )

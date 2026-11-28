@@ -564,10 +564,14 @@ class DiscordAdapter(BaseChannelAdapter):
             external_username = reaction_user.get("username") or user_id
 
             if channel_id and reaction and msg_id and user_id:
+                emoji_id = emoji.get("id") or reaction
+                reaction_id = f"reaction:added:{channel_id}:{msg_id}:{user_id}:{emoji_id}"
                 metadata = {
                     **d,
                     "platform_channel_id": channel_id,
                     "external_username": external_username,
+                    "reaction_target_message_id": str(msg_id),
+                    "reaction_action": "added",
                 }
                 messages.append(
                     CommsMessage(
@@ -577,7 +581,7 @@ class DiscordAdapter(BaseChannelAdapter):
                         content=reaction,
                         created_at=utc_now(),
                         identity_id=user_id,
-                        platform_message_id=msg_id,
+                        platform_message_id=reaction_id,
                         content_type="reaction",
                         metadata_json=metadata,
                     )
