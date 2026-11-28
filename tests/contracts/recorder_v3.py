@@ -49,7 +49,7 @@ from tests.contracts import (
     pilot_writer,
     recorder_v3_pins,
 )
-from tests.contracts.catalog import daemon_cases
+from tests.contracts.catalog import daemon_cases, post_answer_wait
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.normalizers_v3 import (
@@ -628,6 +628,10 @@ def _run_case(
                 after_pass_observation=after_pass_observation,
                 response_secret_fields=response_secret_fields,
                 window_start=window_start if context is not None else None,
+            )
+            # A declared wait polls its condition after the answer, before captures drain.
+            post_answer_wait.settle_case(
+                case, run_url=run.url, run_root=daemon.home.parent, seeded=prepared.seeded
             )
             drained = {index: capture.drain() for index, capture in captures.items()}
         finished = datetime.now(UTC)

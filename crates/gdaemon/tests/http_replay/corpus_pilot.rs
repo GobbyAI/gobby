@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::corpus::CorpusError;
 
 /// Schema 3 keys in the order the loader requires (Python `V3_KEY_ORDER`).
-pub const V3_KEY_ORDER: [&str; 23] = [
+pub const V3_KEY_ORDER: [&str; 24] = [
     "schema_version",
     "name",
     "kind",
@@ -26,6 +26,7 @@ pub const V3_KEY_ORDER: [&str; 23] = [
     "response",
     "db_delta",
     "side_effects",
+    super::post_answer_wait::WAIT_KEY,
     "cors_headers",
     "normalizers",
     "b64json_answers",

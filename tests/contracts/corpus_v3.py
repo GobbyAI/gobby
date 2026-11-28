@@ -19,6 +19,7 @@ from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     harness_startup_problem,
 )
+from tests.contracts.catalog.post_answer_wait import WAIT_KEY, wait_problem
 from tests.contracts.http_corpus import (
     BACKEND_VALUES,
     CORPUS_DIR,
@@ -127,6 +128,7 @@ V3_KEY_ORDER = (
     "response",
     "db_delta",
     "side_effects",
+    WAIT_KEY,
     "cors_headers",
     "normalizers",
     ANSWERS_KEY,
@@ -321,6 +323,8 @@ def _validate_schema_3(case: Mapping[str, Any], file_name: str) -> None:
         if name in case:
             _check_optional(case, name, file_name)
     if ANSWERS_KEY in case and (problem := answers_problem(case[ANSWERS_KEY])) is not None:
+        raise CorpusError(f"{file_name}: {problem}")
+    if WAIT_KEY in case and (problem := wait_problem(case[WAIT_KEY])) is not None:
         raise CorpusError(f"{file_name}: {problem}")
     for entry in case.get("db_delta", []):
         _check_db_delta(entry, file_name)
