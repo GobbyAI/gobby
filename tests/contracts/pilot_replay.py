@@ -728,11 +728,24 @@ class ReplayGroups:
 
     def close(self) -> None:
         """Stop every group daemon this cache started, then the provider edge."""
+        from concurrent.futures import ThreadPoolExecutor
+
         daemons, self._daemons = list(self._daemons.values()), {}
         edge, self._edge = self._edge, None
+        first_error: BaseException | None = None
         try:
-            for daemon in daemons:
-                daemon.close()
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                closes = [pool.submit(daemon.close) for daemon in daemons]
+                for close in closes:
+                    error = close.exception()
+                    if first_error is None:
+                        first_error = error
         finally:
             if edge is not None:
-                edge.stop()
+                try:
+                    edge.stop()
+                except BaseException:
+                    if first_error is None:
+                        raise
+        if first_error is not None:
+            raise first_error
