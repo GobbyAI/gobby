@@ -10,11 +10,6 @@
       "item": "Daemon case: cancel_expansion_run on a run the daemon is still executing in the background",
       "reason": "A daemon case cannot hold a run in flight: a run started by a seed step gets a fresh run id the case cannot name, and renaming its row detaches it from the daemon's scheduled task; the scheduled cancel with its notify and wake is recorded in process (catalog/catalog_plans, cancel_scheduled_run_notifies)",
       "owner": "PLANS (#25987) native tests"
-    },
-    {
-      "item": "Daemon case: the background compile outcome of start_expansion_run (the run's terminal status and error, and the stub coverage manifest the compile writes into the plan file)",
-      "reason": "The daemon answers the start before its background compile runs, and the recorder takes the after-snapshot when the answer and its capture drains return (tests/contracts/recorder_v3.py:616-620), with no wait on a row or file condition, so any later state would record a race; the daemon cases record the accepted start (start_expansion_run_contract_plan_start_accepted, _contract_plan_compile_only_start_accepted, _invalid_contract_plan_start_accepted), and the compile outcomes with the stub manifest are recorded in process (catalog/catalog_plans, start_contract_plan_skips_model, start_contract_plan_compiled_only, start_contract_plan_invalid)",
-      "owner": "PLANS (#25987) native tests"
     }
   ],
   "admits": [],

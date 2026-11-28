@@ -1461,6 +1461,9 @@
         "agents": [
           {"name": "synthetic-plain", "definition": {"name": "synthetic-plain", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": ["name:synthetic-plans-*"], "exclude": []}}}}
         ]
+      },
+      "git_histories": {
+        "synthetic-plan": {"commits": [{"branch": "trunk", "message": "synthetic-base", "files": {"README.md": "Synthetic base.\n"}}], "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"]}
       }
     }
   },

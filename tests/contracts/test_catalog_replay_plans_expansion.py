@@ -46,10 +46,8 @@ OUTCOMES: dict[str, tuple[str, ...]] = {
         "two_plans_on_one_ancestor",
         "organizational_child_rebinds_root",
         "explicit_plan_file_selects_ancestor",
-        # The daemon answers a start before its background compile runs, and the recorder
-        # snapshots at that answer, so these record the accepted start of a valid, a
-        # compile-only and an invalid contract plan. The compile outcome and the stub
-        # manifest the compile writes are in-process cases (a cannot_record row says so).
+        # These answers describe an accepted start. The recorder waits for the settled run
+        # before it snapshots the run row and the stub manifest write.
         "contract_plan_start_accepted",
         "contract_plan_compile_only_start_accepted",
         "invalid_contract_plan_start_accepted",
