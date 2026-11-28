@@ -1,0 +1,155 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_render_synthetic_template_missing_variable",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "daemon": "own",
+  "tags": [
+    "head:0fb9cd700517d89a715252073920dc69f37ff9f9"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "start_expansion_run",
+    "arguments": {
+      "task_id": "#1",
+      "project": "22fdae0e-b7ed-5411-8b14-e0fc3617e9b7",
+      "subscribe_caller": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "git": "synthetic-plan"
+    },
+    {
+      "http": {
+        "method": "PUT",
+        "path": "/api/config/prompts/expansion/system",
+        "credential": "operator",
+        "body": {
+          "content": "Synthetic expansion instructions."
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "PUT",
+        "path": "/api/config/prompts/expansion/user",
+        "credential": "operator",
+        "body": {
+          "content": "Synthetic expansion template for {{ synthetic_missing_variable }}."
+        }
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_render_synthetic_template_missing_variable.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "run_id": "@uuid:1@",
+      "status": "running",
+      "reused": false,
+      "run": {
+        "run_id": "@uuid:1@",
+        "id": "@uuid:1@",
+        "parent_task_id": "d2c6dd25-db55-5a1c-8ac3-3020ab7f8a00",
+        "project_id": "22fdae0e-b7ed-5411-8b14-e0fc3617e9b7",
+        "triggering_session_id": "@uuid:2@",
+        "status": "pending",
+        "input_source": "task",
+        "plan_file": null,
+        "provider": null,
+        "model": null,
+        "options": {
+          "auto_apply": true
+        },
+        "compiled_spec": null,
+        "qa_result": null,
+        "task_id_map": null,
+        "created_task_ids": null,
+        "error": null,
+        "logs": null,
+        "checkpoints": null,
+        "started_at": "@mask@",
+        "completed_at": "@mask@",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "compiled_summary": {
+          "phase_count": 0,
+          "task_count": 0,
+          "dependency_count": 0
+        }
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "expansion_runs",
+      "key": [
+        "parent_task_id"
+      ],
+      "columns": [
+        "parent_task_id",
+        "status",
+        "error",
+        "plan_file"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "parent_task_id": "d2c6dd25-db55-5a1c-8ac3-3020ab7f8a00",
+            "status": "failed",
+            "error": "'synthetic_missing_variable' is undefined",
+            "plan_file": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [],
+  "post_answer_wait": {
+    "row": {
+      "table": "expansion_runs",
+      "where": {
+        "project_id": "22fdae0e-b7ed-5411-8b14-e0fc3617e9b7"
+      },
+      "column": "status",
+      "in": [
+        "failed",
+        "completed",
+        "cancelled"
+      ]
+    },
+    "deadline_seconds": 30
+  },
+  "normalizers": {
+    "/response/result/run_id": "uuid_ordinal",
+    "/response/result/run/id": "uuid_ordinal",
+    "/response/result/run/run_id": "uuid_ordinal",
+    "/response/result/run/triggering_session_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/result/run/created_at",
+    "/response/result/run/updated_at",
+    "/response/result/run/started_at",
+    "/response/result/run/completed_at"
+  ]
+}

@@ -1,0 +1,150 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_checkpoint_plan_review_lesson_mint_ok",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:alpha",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-plans:checkpoint_plan_review_lesson_mint",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-plans",
+    "tool": "checkpoint_plan_review_lesson_mint",
+    "arguments": {
+      "evidence_id": "97895562-97df-568b-8972-5251187e183a",
+      "status": "none",
+      "detail": {
+        "reason": "synthetic"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "alpha",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "beta",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "gamma",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_checkpoint_plan_review_lesson_mint_ok.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/prepare_plan_review_round",
+        "credential": "session:alpha",
+        "body": {
+          "plan_path": "@checkout@/.gobby/plans/task-1-synthetic.md",
+          "round_number": 2,
+          "project": "cecbb243-5d46-5402-816f-505dc22179a3",
+          "session_id": "@session_id:alpha@"
+        }
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_checkpoint_plan_review_lesson_mint_ok_rename.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-plans/tools/bind_static_review_seats",
+        "credential": "session:alpha",
+        "body": {
+          "evidence_id": "97895562-97df-568b-8972-5251187e183a",
+          "writer_session_id": "@session_id:beta@",
+          "coordinator_session_id": "@session_id:gamma@"
+        }
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_checkpoint_plan_review_lesson_mint_ok_state.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "evidence_id": "97895562-97df-568b-8972-5251187e183a",
+      "lesson_mint_status": "none",
+      "lesson_mint_detail": {
+        "reason": "synthetic"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "plan_review_evidence",
+      "key": [
+        "evidence_id"
+      ],
+      "columns": [
+        "evidence_id",
+        "project_id",
+        "plan_path",
+        "plan_hash",
+        "round_number",
+        "finalized_at",
+        "expired_at",
+        "round_result",
+        "lesson_mint_status",
+        "lesson_mint_detail",
+        "manifest_state"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "evidence_id": "97895562-97df-568b-8972-5251187e183a"
+            },
+            "column": "lesson_mint_detail",
+            "before": null,
+            "after": {
+              "reason": "synthetic"
+            }
+          },
+          {
+            "key": {
+              "evidence_id": "97895562-97df-568b-8972-5251187e183a"
+            },
+            "column": "lesson_mint_status",
+            "before": "pending",
+            "after": "none"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [],
+  "mask": []
+}

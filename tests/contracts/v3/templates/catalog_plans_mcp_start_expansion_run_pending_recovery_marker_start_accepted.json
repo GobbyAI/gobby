@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_start_expansion_run_pending_recovery_marker_start_accepted",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "daemon": "own",
+  "ledger_key": "MCP gobby-tasks-ops:start_expansion_run",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "start_expansion_run",
+    "arguments": {
+      "task_id": "#1",
+      "project": "72660235-491a-5bdf-988a-5542aa63b328"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Phase\n`kind: framing`\n\n### 1.1 Work [category: docs]\n`kind: deliverable`\n\nTarget: `docs/synthetic.md`\n\nBody.\n\n**Acceptance:**\n- 1.1.1 — Docs exist. file: `docs/synthetic.md`\n"
+      }
+    },
+    {
+      "file": {
+        "path": ".project-update-recovery/pending.json",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "{\"state\": \"pending\"}\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_start_expansion_run_pending_recovery_marker_start_accepted.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "expansion_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "parent_task_id",
+        "input_source",
+        "plan_file",
+        "options_json",
+        "triggering_session_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "parent_task_id": "uuid_ordinal",
+        "triggering_session_id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [],
+  "normalizers": {
+    "/response/result/run_id": "uuid_ordinal",
+    "/response/result/run/id": "uuid_ordinal",
+    "/response/result/run/run_id": "uuid_ordinal",
+    "/response/result/run/triggering_session_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/result/run/created_at",
+    "/response/result/run/updated_at",
+    "/response/result/run/started_at",
+    "/response/result/run/completed_at"
+  ]
+}

@@ -1,0 +1,117 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_validate_plan_file_compile_regression_fixture",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:33f09387f722ad4628771062b3e19fcac0fead9e"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:validate_plan_file",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "validate_plan_file",
+    "arguments": {
+      "plan_file": ".gobby/plans/task-1-synthetic.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Foundation\n`kind: framing`\n\n### 1.1 Storage Shape [category: code]\n`kind: deliverable`\n\nAdd the storage shape the synthetic queue reads.\n\n**Acceptance:**\n- 1.1.1 - The shape is stored. file: `src/synthetic/schema.py`\n- 1.1.2 - The shape is tested. test: `tests/synthetic/test_schema.py::test_shape_round_trip`\n\n### 1.2 Lease Helper [category: code] (depends: 1.1)\n`kind: deliverable`\n\nAdd the lease helper.\n\n**Acceptance:**\n- 1.2.1 - Leases are atomic. file: `src/synthetic/lease.py`\n\n### 1.3a Notes [category: docs] (depends: 1.2)\n`kind: deliverable`\n\nDocument recovery.\n\n**Acceptance:**\n- 1.3a.1 - The notes list recovery steps. file: `docs/synthetic-notes.md`\n\n## P2 Surfaces\n`kind: framing`\n\n### 2.1 Status Command [category: config] (depends: 1.3a, 1.2)\n`kind: deliverable`\n\nWire the status command.\n\n**Acceptance:**\n- 2.1.1 - The command prints status. file: `src/synthetic/status.py`\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_validate_plan_file_compile_regression_fixture.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "valid": false,
+      "errors": [
+        "target-coverage: section 1.1: line 6: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/synthetic/schema.py. Inventory entries must directly follow the Target/Targets line with no blank line between them — a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+        "target-coverage: section 1.2: line 15: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/synthetic/lease.py. Inventory entries must directly follow the Target/Targets line with no blank line between them — a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+        "target-coverage: section 1.3a: line 23: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: docs/synthetic-notes.md. Inventory entries must directly follow the Target/Targets line with no blank line between them — a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+        "target-coverage: section 2.1: line 34: concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/synthetic/status.py. Inventory entries must directly follow the Target/Targets line with no blank line between them — a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'."
+      ],
+      "warnings": [],
+      "semantic_lint": {
+        "valid": false,
+        "issues": [
+          {
+            "code": "target-coverage",
+            "section_id": "1.1",
+            "message": "concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/synthetic/schema.py. Inventory entries must directly follow the Target/Targets line with no blank line between them — a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+            "line": 6,
+            "details": {
+              "missing_paths": [
+                "src/synthetic/schema.py"
+              ],
+              "targets": []
+            }
+          },
+          {
+            "code": "target-coverage",
+            "section_id": "1.2",
+            "message": "concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/synthetic/lease.py. Inventory entries must directly follow the Target/Targets line with no blank line between them — a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+            "line": 15,
+            "details": {
+              "missing_paths": [
+                "src/synthetic/lease.py"
+              ],
+              "targets": []
+            }
+          },
+          {
+            "code": "target-coverage",
+            "section_id": "1.3a",
+            "message": "concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: docs/synthetic-notes.md. Inventory entries must directly follow the Target/Targets line with no blank line between them — a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+            "line": 23,
+            "details": {
+              "missing_paths": [
+                "docs/synthetic-notes.md"
+              ],
+              "targets": []
+            }
+          },
+          {
+            "code": "target-coverage",
+            "section_id": "2.1",
+            "message": "concrete file paths are mentioned in the deliverable body or acceptance refs but missing from Target/Targets: src/synthetic/status.py. Inventory entries must directly follow the Target/Targets line with no blank line between them — a blank line ends the block, so bullets after it are not read as targets. A mentioned path containing '/' must match a target entry exactly; a bare filename matches any target sharing that basename. See docs/contracts/plan-coverage.md, 'Target Inventory'.",
+            "line": 34,
+            "details": {
+              "missing_paths": [
+                "src/synthetic/status.py"
+              ],
+              "targets": []
+            }
+          }
+        ]
+      },
+      "symbol_validation": {
+        "status": "skipped",
+        "checked_targets": [],
+        "checked_symbols": [],
+        "issues": []
+      }
+    }
+  },
+  "db_delta": [],
+  "side_effects": [],
+  "mask": []
+}

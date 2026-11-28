@@ -1,0 +1,55 @@
+{
+  "family": "catalog_plans",
+  "cannot_record": [
+    {
+      "item": "The rendered bytes of a synthetic template on a successful expansion render",
+      "reason": "A successful render's bytes go only to the model call, and no case matches on the fake model's received arguments; the stored override and the render refusals (missing variable, sandbox refusal) are cases of their own",
+      "owner": "PLANS (#25987) native tests"
+    }
+  ],
+  "admits": [],
+  "tools": {
+    "registry": [
+      {"server": "gobby-plans", "tool": "create_plan"},
+      {"server": "gobby-plans", "tool": "get_plan"},
+      {"server": "gobby-plans", "tool": "list_plans"},
+      {"server": "gobby-plans", "tool": "archive_plan"},
+      {"server": "gobby-plans", "tool": "update_plan_hash"},
+      {"server": "gobby-plans", "tool": "regenerate_coverage_manifest"},
+      {"server": "gobby-plans", "tool": "delete_plan"},
+      {"server": "gobby-plans", "tool": "validate_plan"}
+    ],
+    "review_evidence": [
+      {"server": "gobby-plans", "tool": "prepare_plan_review_round"},
+      {"server": "gobby-plans", "tool": "get_plan_review_snapshot"},
+      {"server": "gobby-plans", "tool": "bind_static_review_seats", "cannot_port_as_written": "Python binds the review attempt to fixed identity slots and refuses any other caller; recorded as Python answers. See session-22918/hardcoded-role-sweep-2026-11-24.md row 45, row 48."},
+      {"server": "gobby-plans", "tool": "expire_plan_review_evidence", "cannot_port_as_written": "Python requires the caller to be a bound identity of the attempt; recorded as Python answers. See session-22918/hardcoded-role-sweep-2026-11-24.md row 45."},
+      {"server": "gobby-plans", "tool": "verify_plan_unchanged"},
+      {"server": "gobby-plans", "tool": "derive_plan_review_manifest"},
+      {"server": "gobby-plans", "tool": "derive_plan_handoff_manifest"},
+      {"server": "gobby-plans", "tool": "apply_plan_handoff_manifest"},
+      {"server": "gobby-plans", "tool": "validate_plan_review_coverage"},
+      {"server": "gobby-plans", "tool": "apply_plan_review_manifest", "cannot_port_as_written": "Python authorizes the current attempt against its bound identities; recorded as Python answers. See session-22918/hardcoded-role-sweep-2026-11-24.md row 45."},
+      {"server": "gobby-plans", "tool": "render_plan_changelog_round"},
+      {"server": "gobby-plans", "tool": "append_plan_changelog_round", "cannot_port_as_written": "Python admits only the attempt's bound writing identity; recorded as Python answers. See session-22918/hardcoded-role-sweep-2026-11-24.md row 46."},
+      {"server": "gobby-plans", "tool": "finalize_plan_review_evidence", "cannot_port_as_written": "Python admits only the evidence owner's bound identity; recorded as Python answers. See session-22918/hardcoded-role-sweep-2026-11-24.md row 47."},
+      {"server": "gobby-plans", "tool": "apply_plan_review_repairs", "cannot_port_as_written": "Python admits only the attempt's bound writing identity; recorded as Python answers. See session-22918/hardcoded-role-sweep-2026-11-24.md row 46."},
+      {"server": "gobby-plans", "tool": "checkpoint_plan_review_lesson_mint", "cannot_port_as_written": "Python admits only the evidence owner's bound identity; recorded as Python answers. See session-22918/hardcoded-role-sweep-2026-11-24.md row 47."}
+    ],
+    "plan_file": [
+      {"server": "gobby-tasks-ops", "tool": "validate_plan_file"},
+      {"server": "gobby-tasks-ops", "tool": "start_expansion_run"},
+      {"server": "gobby-tasks-ops", "tool": "get_latest_expansion_run"}
+    ],
+    "expansion": [
+      {"server": "gobby-tasks-ops", "tool": "resume_expansion_run"},
+      {"server": "gobby-tasks-ops", "tool": "cancel_expansion_run"},
+      {"server": "gobby-tasks-ops", "tool": "get_expansion_run"},
+      {"server": "gobby-tasks-ops", "tool": "reset_expansion_output"},
+      {"server": "gobby-tasks-ops", "tool": "validate_expansion_run"},
+      {"server": "gobby-tasks-ops", "tool": "save_expansion_qa_result"},
+      {"server": "gobby-tasks-ops", "tool": "run_expansion_qa_coverage"},
+      {"server": "gobby-tasks-ops", "tool": "check_expansion_qa_result"}
+    ]
+  }
+}

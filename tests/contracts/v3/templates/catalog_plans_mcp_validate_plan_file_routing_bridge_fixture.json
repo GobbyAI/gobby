@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "catalog_plans_mcp_validate_plan_file_routing_bridge_fixture",
+  "kind": "mcp",
+  "family": "catalog_plans",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-tasks-ops:validate_plan_file",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "validate_plan_file",
+    "arguments": {
+      "plan_file": ".gobby/plans/task-1-synthetic.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "file": {
+        "path": ".gobby/plans/task-1-synthetic.md",
+        "mtime": "2026-01-01T00:00:00+00:00",
+        "text": "> **Plan ID:** task-1-synthetic\n\n## P1 Overview\n`kind: framing`\n\nThe manifest pins the section's routing.\n\n## P2 Implementation\n`kind: framing`\n\n### 2.1 Synthetic Panel [category: code]\n`kind: deliverable`\n\nBuild a synthetic panel.\n\n**Acceptance:**\n- 2.1.1 - The panel renders. file: `web/src/SyntheticPanel.tsx`\n\n## M1 Task Manifest\n`kind: manifest`\n\n```yaml\n- title: \"Build Synthetic Panel\"\n  category: code\n  implementation_domain: backend\n  task_type: feature\n  depends_on: []\n  validation_criteria: \"web/src/SyntheticPanel.tsx exists\"\n  labels:\n    - \"covers:task-1-synthetic:2.1:2.1.1\"\n  assigned_agent: synthetic-plain\n  tdd: true\n  source_section: \"2.1\"\n```\n"
+      }
+    },
+    {
+      "sql": "catalog_plans_mcp_validate_plan_file_routing_bridge_fixture.sql"
+    }
+  ],
+  "db_delta": [],
+  "side_effects": [],
+  "mask": []
+}
