@@ -300,9 +300,10 @@ impl BackendSupervisor {
             let mut pulse = Pulse::new(self);
             let result = self.supervise(&mut shutdown, &mut pulse).await;
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
+            // The drivers drain and join before the scoped end.
             let exit = result.as_ref().ok().copied();
-            pulse.through(exit, scoped.end(exit)).await;
             pulse.through(exit, self.end_lease_work(exit)).await;
+            pulse.through(exit, scoped.end(exit)).await;
             // No heartbeat is left in flight past this point, on any exit.
             if let Err(error) = pulse.settle().await {
                 tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");

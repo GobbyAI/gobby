@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING, Any, Literal
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 
+from gobby.scheduler.manual_gate import (
+    RETRY_AFTER_SECONDS,
+    CronReconciliationPending,
+    refuse_unless_reconciled,
+)
 from gobby.scheduler.scheduler import CronRunRejected
 from gobby.storage.cron import SystemRowProtected
 from gobby.storage.cron_display import effective_cron_display_name
@@ -295,7 +300,14 @@ def create_cron_router(server: "HTTPServer") -> APIRouter:
             scheduler = server.services.cron_scheduler
             if scheduler is not None:
                 try:
+                    refuse_unless_reconciled()
                     run = await scheduler.run_now(job_id)
+                except CronReconciliationPending as exc:
+                    raise HTTPException(
+                        status_code=503,
+                        detail={"code": exc.code, "message": str(exc), "retryable": True},
+                        headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+                    ) from exc
                 except CronRunRejected as exc:
                     status_code = 409 if exc.code == "cron_job_already_running" else 429
                     raise HTTPException(

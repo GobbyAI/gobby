@@ -19,6 +19,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Literal
 
 from gobby.mcp_proxy.tools.internal import InternalToolRegistry
+from gobby.scheduler.manual_gate import CronReconciliationPending, refuse_unless_reconciled
 from gobby.scheduler.scheduler import CronRunRejected
 from gobby.utils.session_context import get_request_principal
 
@@ -332,7 +333,15 @@ def create_cron_registry(
         try:
             if cron_scheduler is not None:
                 try:
+                    refuse_unless_reconciled()
                     run = await cron_scheduler.run_now(job_id)
+                except CronReconciliationPending as exc:
+                    return {
+                        "success": False,
+                        "error_code": exc.code,
+                        "error": str(exc),
+                        "retryable": True,
+                    }
                 except CronRunRejected as exc:
                     return {"success": False, "error_code": exc.code, "error": str(exc)}
                 if not run:

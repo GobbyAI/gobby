@@ -422,12 +422,16 @@ def _worker_imports(tree: ast.Module, package: str) -> Iterator[tuple[str, str]]
 
 STORAGE_MODULE = "src/gobby/runner_init/storage.py"
 SERVICES_MODULE = "src/gobby/runner_init/services.py"
+MANUAL_GATE_MODULE = "src/gobby/scheduler/manual_gate.py"
 
 
 def _may_import_worker(rel: str) -> bool:
-    return rel in ("src/gobby/runner.py", STORAGE_MODULE, SERVICES_MODULE) or rel.startswith(
-        "src/gobby/worker/"
-    )
+    return rel in (
+        "src/gobby/runner.py",
+        STORAGE_MODULE,
+        SERVICES_MODULE,
+        MANUAL_GATE_MODULE,
+    ) or rel.startswith("src/gobby/worker/")
 
 
 def test_only_runner_imports_worker() -> None:
@@ -465,6 +469,13 @@ def test_only_runner_imports_worker() -> None:
     # create-time OAuth keepalive unscheduled in a marked worker.
     services_hits = {(module, scope) for rel, module, scope in hits if rel == SERVICES_MODULE}
     assert services_hits == {("gobby.worker.gate", "_build_mcp_manager")}
+    # The manual cron-run gate reads the stdlib-only gate at call time, and the cron module's
+    # reconcile flag only once the gate says the process serves a worker channel.
+    gate_hits = {(module, scope) for rel, module, scope in hits if rel == MANUAL_GATE_MODULE}
+    assert gate_hits == {
+        ("gobby.worker.gate", "refuse_unless_reconciled"),
+        ("gobby.worker.periodic.cron", "refuse_unless_reconciled"),
+    }
 
 
 _PROBE = """

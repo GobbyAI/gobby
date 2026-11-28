@@ -138,6 +138,11 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"barrier_complete": Bool(), "held_session_ids": StrArray()},
     ),
     DomainOp(
+        name="cron.startup_reconcile",
+        func="gobby.worker.periodic.cron:startup_reconcile",
+        params={},
+    ),
+    DomainOp(
         name="periodic.schedule",
         func="gobby.worker.periodic.runtime:periodic_schedule",
         params={"generation": Int(), "bound_natives": StrArray()},

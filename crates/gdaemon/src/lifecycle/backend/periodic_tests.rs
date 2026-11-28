@@ -32,6 +32,7 @@ use tokio::time::Instant;
 use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::recovery::RECOVERY_ORDER;
+use crate::lifecycle::recovery::cron::CRON_RECONCILE_OP;
 use crate::lifecycle::recovery::driver::{HorizonRule, RecoveryDriver, RecoveryRow, Round};
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_channel::WorkerLink;
@@ -1400,19 +1401,29 @@ fn default_reply(op: &str) -> Value {
         READY => json!(true),
         // The two ops whose replies carry step records for the startup row: none here.
         MONITOR | PIPELINE => json!({ "completed": [], "errors": [] }),
+        CRON_RECONCILE_OP => json!({
+            "_type": "CronReconcileOutput",
+            "linked": 0,
+            "held": [],
+            "interrupted": 0,
+            "requeued": 0,
+        }),
         _ => Value::Null,
     }
 }
 
 /// One clean reply for each worker op the compiled order runs in `mode`, in order, numbered
-/// as the session numbers its invokes.
+/// as the session numbers its invokes. The cron slot sends the cron startup reconcile op.
 fn clean_order_channel(generation: u64, mode: RunMode) -> ScriptedChannel {
     let node = mode == RunMode::Node;
     let ops: Vec<&str> = RECOVERY_ORDER
         .iter()
         .filter(|entry| !entry.slot.pre_spawn())
         .filter(|entry| !((entry.hub_only && node) || (entry.node_only && !node)))
-        .filter_map(|entry| entry.python_op)
+        .filter_map(|entry| match entry.slot {
+            RecoverySlot::CronScheduler => Some(CRON_RECONCILE_OP),
+            _ => entry.python_op,
+        })
         .collect();
     ScriptedChannel::replying(ops.into_iter().enumerate().map(|(index, op)| {
         Ok(json!({
@@ -1502,4 +1513,147 @@ async fn the_node_machine_local_lifecycle_slot_succeeds_on_a_node() {
             "the hub-only slot {slot:?} is skipped on a node"
         );
     }
+}
+
+// The daemon's own lease, read from the bootstrap file under its home.
+
+/// A worker port whose `periodic.schedule` builds every op group of `groups` with one Python
+/// segment and a first run of 0, and which records the group of each `periodic.start` and
+/// answers it closed.
+struct BuildsEveryGroup {
+    groups: Vec<String>,
+    started: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl crate::periodic::WorkerPort for BuildsEveryGroup {
+    fn request(&self, request: crate::periodic::PeriodicRequest) -> crate::periodic::PortFuture {
+        use crate::periodic::{Delivered, PeriodicRequest, PortError};
+        let answer = match request {
+            PeriodicRequest::Schedule { .. } => {
+                let groups: Vec<Value> = self
+                    .groups
+                    .iter()
+                    .map(|group| {
+                        json!({
+                            "group": group,
+                            "first_run_ms": 0,
+                            "segments": [{"segment": 0, "kind": "python"}],
+                        })
+                    })
+                    .collect();
+                Ok(Delivered {
+                    reply: json!({ "groups": groups }),
+                    dispatched_at: Instant::now(),
+                    received_at: Instant::now(),
+                })
+            }
+            PeriodicRequest::Start { group, .. } => {
+                lock(&self.started).insert(group);
+                Err(PortError::Closed)
+            }
+            _ => Err(PortError::Closed),
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+/// What the daemon's lease under `home` admits.
+struct DaemonLease {
+    hub: bool,
+    bound_natives: usize,
+    /// The op groups a generation with every slot succeeded admitted.
+    admitted: BTreeSet<String>,
+    /// The hub-only op groups of the table.
+    hub_only: BTreeSet<String>,
+}
+
+/// Builds the daemon's lease from `home`, attaches one generation whose every slot succeeded,
+/// and returns what it admitted once some op group started.
+async fn daemon_lease_under(home: &Path) -> DaemonLease {
+    let (registry, deps) = super::daemon_lease(home);
+    let bound_natives = registry.bound_natives().len();
+    let op_specs: Vec<GroupSpec> = registry
+        .groups()
+        .iter()
+        .filter(|spec| !spec.is_native_only())
+        .cloned()
+        .collect();
+    let hub_only = op_specs
+        .iter()
+        .filter(|spec| spec.hub_only)
+        .map(|spec| spec.group.clone())
+        .collect();
+    let succeeded: BTreeSet<RecoverySlot> = op_specs
+        .iter()
+        .flat_map(|spec| {
+            spec.slots
+                .iter()
+                .chain(spec.node_slots.iter().flatten())
+                .copied()
+        })
+        .collect();
+    let started = Arc::new(Mutex::new(BTreeSet::new()));
+    let handle = crate::periodic::start(RunnerMode::Rust, Arc::clone(&registry), deps)
+        .expect("a Rust-mode driver starts");
+    handle.attach(crate::periodic::Attachment {
+        generation: 1,
+        port: Arc::new(BuildsEveryGroup {
+            groups: op_specs.iter().map(|spec| spec.group.clone()).collect(),
+            started: Arc::clone(&started),
+        }),
+        succeeded,
+    });
+    let admitted = wait_until(ADMIT_WAIT, || !lock(&started).is_empty()).await;
+    // Every admitted group is marked enabled in one pass, so the enabled set is the admission.
+    let enabled: BTreeSet<String> = registry
+        .statuses()
+        .groups
+        .into_iter()
+        .filter(|status| status.enabled)
+        .map(|status| status.group)
+        .collect();
+    handle.drain().await;
+    assert!(admitted, "an op group started");
+    DaemonLease {
+        hub: deps.hub,
+        bound_natives,
+        admitted: enabled,
+        hub_only,
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_bootstrap_binds_no_native_and_admits_no_hub_only_group() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    // A directory where the bootstrap file belongs: it exists, and it does not read.
+    std::fs::create_dir(home.path().join("bootstrap.yaml")).expect("the unreadable bootstrap");
+    let lease = daemon_lease_under(home.path()).await;
+    assert!(!lease.hub, "an unreadable bootstrap is not a hub");
+    assert_eq!(lease.bound_natives, 0, "no native step is bound");
+    assert!(
+        lease.admitted.is_disjoint(&lease.hub_only),
+        "no hub-only group is admitted: {:?}",
+        lease.admitted
+    );
+    assert!(
+        !lease.admitted.is_empty(),
+        "the groups a node runs are admitted"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_bootstrap_is_a_hub_that_admits_the_hub_only_groups() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let lease = daemon_lease_under(home.path()).await;
+    assert!(lease.hub, "the default mode is a hub");
+    assert_eq!(
+        lease.bound_natives, 0,
+        "no database URL binds no native step"
+    );
+    assert!(!lease.hub_only.is_empty(), "the table has hub-only groups");
+    assert!(
+        lease.hub_only.is_subset(&lease.admitted),
+        "every hub-only group is admitted: {:?}",
+        lease.admitted
+    );
 }
