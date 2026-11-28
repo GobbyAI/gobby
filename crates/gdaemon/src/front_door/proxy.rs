@@ -14,7 +14,8 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use super::FrontDoorState;
-use super::health::{bad_gateway, unavailable_waiting};
+use super::admission;
+use super::health::bad_gateway;
 use crate::startup::StartForm;
 
 /// A listener's HTTP client to its backend target, built for the daemon's start form.
@@ -87,10 +88,7 @@ impl ForwardError {
     /// The typed 503 for a refused connection, else the 502.
     pub fn into_response(self, state: &FrontDoorState) -> Response<Body> {
         match self {
-            Self::Unavailable => {
-                let wait = state.backend_wait();
-                unavailable_waiting(state.target, state.backend_state, wait.as_deref())
-            }
+            Self::Unavailable => state.backend_unavailable(),
             Self::BadGateway(error) => bad_gateway(state.target, &*error),
         }
     }
@@ -102,7 +100,15 @@ pub async fn try_forward(
     state: &FrontDoorState,
     request: Request<Body>,
 ) -> Result<Response<Body>, ForwardError> {
-    if !state.client.forwards() {
+    if !state.client.forwards()
+        || admission::admit(
+            state.admission.as_ref(),
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+        )
+        .is_err()
+    {
         return Err(ForwardError::Unavailable);
     }
     let target = state.target;

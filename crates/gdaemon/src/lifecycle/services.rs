@@ -155,6 +155,16 @@ pub async fn run_start_list<C: WorkerChannel>(
     list: &[StartEntry],
     lifespan: &[LifespanEntry],
 ) -> Result<StartListOutcome, WorkerStartError> {
+    run_start_list_with_bind(channel, session, list, lifespan, None).await
+}
+
+async fn run_start_list_with_bind<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    list: &[StartEntry],
+    lifespan: &[LifespanEntry],
+    driver: Option<&RecoveryDriver>,
+) -> Result<StartListOutcome, WorkerStartError> {
     let mut outcome = StartListOutcome {
         entries: Vec::new(),
         bound: false,
@@ -199,6 +209,9 @@ pub async fn run_start_list<C: WorkerChannel>(
             StartEntry::HttpServe => {
                 outcome.bound = true;
                 outcome.bound_ms = Some(now_ms());
+                if let Some(driver) = driver {
+                    driver.listener_bound();
+                }
             }
             StartEntry::CodeIndexBm25 => bm25_ready = ran && result == Value::Bool(true),
             _ => {}
@@ -283,7 +296,7 @@ pub async fn run_worker_start<C: WorkerChannel>(
     driver: Option<&RecoveryDriver>,
     row: &dyn RecoveryRow,
 ) -> Result<StartListOutcome, WorkerStartError> {
-    let outcome = run_start_list(channel, session, list, lifespan).await?;
+    let outcome = run_start_list_with_bind(channel, session, list, lifespan, driver).await?;
     let Some(bound_ms) = outcome.bound_ms.filter(|_| outcome.bound) else {
         return Err(before_bind(StartEntry::HttpServe));
     };

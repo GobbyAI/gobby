@@ -44,6 +44,7 @@ from gobby.utils.session_context import SESSION_ID_HEADER, SESSION_SELECTOR_HEAD
 logger = logging.getLogger(__name__)
 _DRAIN_LOCK_STATE_KEY = "_gobby_hook_inbox_drain_lock"
 _SETTLE_LISTENERS_STATE_KEY = "_gobby_hook_inbox_settle_listeners"
+HOOK_REPLAY_HEADER = "X-Gobby-Hook-Replay"
 
 # The per-hook receipt sweep skips files it already decoded as some other kind
 # instead of decoding them again on every hook (#23359). An entry holds the file's
@@ -347,7 +348,12 @@ def _replay_headers(
     not select a session, and the envelope body names its session.
     """
     headers = envelope.get("headers")
-    dropped = {"authorization", *(name.lower() for name in SESSION_SELECTOR_HEADERS)}
+    dropped = {
+        "authorization",
+        ENVELOPE_ID_HEADER.lower(),
+        HOOK_REPLAY_HEADER.lower(),
+        *(name.lower() for name in SESSION_SELECTOR_HEADERS),
+    }
     if bind_session:
         dropped.discard(SESSION_ID_HEADER.lower())
     request_headers = (
@@ -355,6 +361,7 @@ def _replay_headers(
         if isinstance(headers, dict)
         else {}
     )
+    request_headers[HOOK_REPLAY_HEADER] = "1"
     request_headers["Authorization"] = f"Bearer {bearer}"
     if envelope_id:
         request_headers[ENVELOPE_ID_HEADER] = envelope_id

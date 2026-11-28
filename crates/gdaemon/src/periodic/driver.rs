@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 
+use crate::front_door::admission::AdmissionHandle;
 use crate::periodic::AdmissionDeps;
 use crate::periodic::admission::{Admission, AdmittedGroup, PlanSegment, admit_generation};
 use crate::periodic::registry::{GroupSpec, LastResult, NativeStop, Registry, SegmentSpec};
@@ -124,7 +125,7 @@ enum Mode {
 }
 
 enum Command {
-    Attach(Attachment),
+    Attach(Attachment, Option<(AdmissionHandle, u64)>),
     Detach(u64),
     Drain,
     LeaseLost,
@@ -146,7 +147,18 @@ impl DriverHandle {
 
     /// Spawns `attachment`'s admission task.
     pub fn attach(&self, attachment: Attachment) {
-        let _ = self.commands.send(Command::Attach(attachment));
+        let _ = self.commands.send(Command::Attach(attachment, None));
+    }
+
+    pub(crate) fn attach_after_open(
+        &self,
+        attachment: Attachment,
+        admission: AdmissionHandle,
+        round: u64,
+    ) {
+        let _ = self
+            .commands
+            .send(Command::Attach(attachment, Some((admission, round))));
     }
 
     /// Aborts `generation`'s admission task and drops its cursors and queue.
@@ -217,7 +229,7 @@ async fn command_loop(
     let end = loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(Command::Attach(attachment)) => lease.attach(attachment),
+                Some(Command::Attach(attachment, admission)) => lease.attach(attachment, admission),
                 Some(Command::Detach(generation)) => lease.detach(generation),
                 Some(Command::Drain) => break Mode::Drain,
                 Some(Command::LeaseLost) | None => break Mode::LeaseLost,
@@ -276,7 +288,7 @@ impl Lease {
         }
     }
 
-    fn attach(&mut self, attachment: Attachment) {
+    fn attach(&mut self, attachment: Attachment, gate: Option<(AdmissionHandle, u64)>) {
         if let Some(previous) = self.current.take() {
             previous.abort();
         }
@@ -291,8 +303,15 @@ impl Lease {
         let admitted = self.admitted.clone();
         let admission_port = Arc::clone(&port);
         let admission = tokio::spawn(async move {
-            let admission =
-                admit_generation(generation, &*admission_port, &succeeded, &registry, deps).await;
+            let admission = admit_generation(
+                generation,
+                &*admission_port,
+                &succeeded,
+                &registry,
+                deps,
+                gate,
+            )
+            .await;
             if let Some(admission) = admission {
                 let _ = admitted.send(admission);
             }
