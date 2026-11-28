@@ -10,12 +10,16 @@ provider edge, Python-written mailbox rows, Slack webhook requests the recorder 
 time with the run's own key), so each needs a recorded case, and a row in the family's
 cannot-record file never closes one.
 
+Only a daemon-run pipeline step may compose a status report, so its success is recorded through
+the pipeline run route: one case runs a synthetic pipeline, declared in the family file, whose
+single step composes the report. That case is the one family case off the comms surfaces.
+
 The behaviours in ``OWED`` follow in a later commit, because each needs a send the recorder
 does not build yet: an Ed25519-signed interaction ping, a decision click carrying the callback
-token the daemon minted, a daemon-run pipeline step (the compose_status_report success) or a
-signed Teams inbound (send_proactive_message). Until then an owed behaviour has no case and no
-cannot-record row, and the later commit moves it into ``MUST_RECORD``. ``MAY_INDEX``, the behaviours a cannot-record
-row may close, is empty. The compose_status_report forbidden refusal stays recorded. Every test
+token the daemon minted, or a signed Teams inbound (send_proactive_message). Until then an owed
+behaviour has no case and no cannot-record row, and the later commit moves it into
+``MUST_RECORD``. ``MAY_INDEX``, the behaviours a cannot-record row may close, is empty. The
+compose_status_report forbidden refusal stays recorded. Every test
 first requires the family's cases, so none passes on an absent corpus. The operator CLI rows are
 recorded by the CLI family, so this family holds no CLI case.
 """
@@ -37,6 +41,9 @@ PIN = ("comms_ext", "COMMS_EXT")
 SERVER = "gobby-communications"
 FAMILY_POLICY = pilot_family.CONTRACTS_DIR / "family_policy" / f"{FAMILY}.json"
 COMPOSE_TOOL = "compose_status_report"
+# The one case that composes a report, through a synthetic pipeline run.
+COMPOSE_CASE = "comms_ext_pipeline_compose_report"
+PIPELINE_RUN_KEY = "HTTP POST /api/pipelines/run"
 COMMS_KEY = re.compile(rf"^(HTTP (GET|POST|PUT|DELETE) /api/comms/\S+|MCP {SERVER}:\w+)$")
 WEBHOOK_KEY = "HTTP POST /api/comms/webhooks/{channel_name}"
 ATTACHMENT_KEY = "HTTP POST /api/comms/attachment"
@@ -229,6 +236,49 @@ def _is_redelivered(case: Mapping[str, Any]) -> bool:
     )
 
 
+def _added(case: Mapping[str, Any], table: str) -> list[Mapping[str, Any]]:
+    return [row for name, row in pilot_family.recorded_rows(case, "added") if name == table]
+
+
+def _composes_report(case: Mapping[str, Any]) -> bool:
+    """Whether ``case`` is the pipeline run whose completed step composed one report: the step's
+    output names the report run, and that run's row was added for the requested project."""
+    body = _response(case).get("body")
+    request = pilot_family.request_body(case)
+    if not (
+        case.get("name") == COMPOSE_CASE
+        and case.get("ledger_key") == PIPELINE_RUN_KEY
+        and pilot_family.http_status(case) == 200
+        and isinstance(body, Mapping)
+        and body.get("status") == "completed"
+        and isinstance(request, Mapping)
+    ):
+        return False
+    steps = _added(case, "step_executions")
+    runs = _added(case, "status_report_runs")
+    if len(steps) != 1 or len(runs) != 1:
+        return False
+    output = steps[0].get("output_json")
+    return (
+        steps[0].get("status") == "completed"
+        and isinstance(output, Mapping)
+        and output.get("run_id") == runs[0].get("id")
+        and output.get("mode") == runs[0].get("mode")
+        and isinstance(output.get("nominal"), bool)
+        and runs[0].get("project_id") == request.get("project_id")
+    )
+
+
+def _tool_succeeded(tool: str, cases: list[dict[str, Any]]) -> bool:
+    """Whether some case records ``tool``'s success: the compose tool through its pipeline run,
+    every other tool through its own MCP call."""
+    if tool == COMPOSE_TOOL:
+        return any(_composes_report(case) for case in cases)
+    return any(
+        c.get("ledger_key") == f"MCP {SERVER}:{tool}" and pilot_family.succeeded(c) for c in cases
+    )
+
+
 @dataclass(frozen=True)
 class Behaviour:
     """A behaviour the family must record: its name and the cases that show it."""
@@ -291,15 +341,13 @@ BEHAVIOURS = frozenset(
 )
 # The behaviours a later commit records, each needing a send the recorder does not build yet: the
 # Ed25519-signed interaction ping, the decision click with its daemon-minted callback token (its
-# claim side runs an agent turn as well), the daemon-run pipeline step that composes a status
-# report, and the signed Teams inbound that a proactive send needs. Each has no case and no
-# cannot-record row until that commit moves it to MUST_RECORD.
+# claim side runs an agent turn as well), and the signed Teams inbound that a proactive send
+# needs. Each has no case and no cannot-record row until that commit moves it to MUST_RECORD.
 OWED = frozenset(
     {
         f"{WEBHOOK_KEY} interaction_ping",
         _join_item("decision answer claim"),
         _join_item("decision answer block"),
-        _success_item(COMPOSE_TOOL),
         _success_item("send_proactive_message"),
     }
 )
@@ -360,10 +408,12 @@ def test_comms_ext_family_declared_with_communications_on() -> None:
 
 
 def test_comms_ext_records_only_communications_surfaces() -> None:
+    # Only the compose case runs off the comms surfaces, and only on the pipeline run route.
     outside = [
         str(case["name"])
         for case in _cases()
         if not COMMS_KEY.match(str(case.get("ledger_key", "")))
+        and not (case["name"] == COMPOSE_CASE and case.get("ledger_key") == PIPELINE_RUN_KEY)
     ]
     assert not outside, (
         f"{FAMILY} cases on surfaces other than the comms routes and tools: {outside}"
@@ -389,10 +439,7 @@ def test_each_refusal_only_tool_records_its_success() -> None:
     missing = [
         problem
         for tool in REFUSAL_ONLY_TOOLS
-        if not any(
-            c.get("ledger_key") == f"MCP {SERVER}:{tool}" and pilot_family.succeeded(c)
-            for c in cases
-        )
+        if not _tool_succeeded(tool, cases)
         and (problem := _entry_problem(_success_item(tool), entries)) is not None
     ]
     assert not missing, f"refusal-only tools without a success case: {missing}"
@@ -403,6 +450,26 @@ def test_each_refusal_only_tool_records_its_success() -> None:
         if c.get("ledger_key") == compose_key and _response(c).get("code") == "forbidden"
     ]
     assert forbidden, f"no case records the {COMPOSE_TOOL} forbidden refusal"
+
+
+def test_compose_success_runs_a_declared_synthetic_pipeline_with_no_provider_request() -> None:
+    composed = [case for case in _cases() if _composes_report(case)]
+    assert len(composed) == 1, f"cases composing a report: {[c['name'] for c in composed]}"
+    case = composed[0]
+    pipeline = str((pilot_family.request_body(case) or {}).get("name"))
+    document = json.loads(FAMILY_POLICY.read_text(encoding="utf-8"))
+    step = {"kind": "pipeline_mcp_step", "pipeline": pipeline, "server": SERVER}
+    assert pipeline in document.get("pipelines", []), f"{pipeline} is not a family pipeline"
+    assert {**step, "tool": COMPOSE_TOOL} in document.get("daemon_side", []), (
+        f"{FAMILY_POLICY.name} declares no compose step for {pipeline}"
+    )
+    assert pipeline not in pilot_family.bundled_definition_names(), f"{pipeline} is bundled"
+    edge = [
+        effect.get("recorded")
+        for effect in case.get("side_effects", []) or []
+        if isinstance(effect, Mapping) and effect.get("channel") == "provider_edge"
+    ]
+    assert edge == [[]], f"{COMPOSE_CASE} provider requests: {edge}"
 
 
 def test_family_cannot_record_rows_close_no_must_record_behaviour() -> None:
@@ -434,10 +501,7 @@ def _owed_case_found(item: str, cases: list[dict[str, Any]]) -> bool:
     if item in joins:
         return any(str(case["name"]) == joins[item] for case in cases)
     tools = {_success_item(tool): tool for tool in REFUSAL_ONLY_TOOLS}
-    return any(
-        c.get("ledger_key") == f"MCP {SERVER}:{tools[item]}" and pilot_family.succeeded(c)
-        for c in cases
-    )
+    return _tool_succeeded(tools[item], cases)
 
 
 def test_owed_behaviours_have_no_case_and_no_row_until_their_commit() -> None:

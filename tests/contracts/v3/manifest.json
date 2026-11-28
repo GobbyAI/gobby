@@ -1140,6 +1140,7 @@
     "comms_ext_webhook_url_verification.json",
     "comms_ext_webhook_message_received.json",
     "comms_ext_webhook_message_redelivered.json",
+    "comms_ext_pipeline_compose_report.json",
     "chat_history_get_full.json",
     "chat_history_get_page.json",
     "chat_history_get_out_of_range.json",
@@ -1435,6 +1436,9 @@
           {"name": "synthetic-comms-seat", "definition": {"name": "synthetic-comms-seat", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}}},
           {"name": "synthetic-comms-admin", "definition": {"name": "synthetic-comms-admin", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "communications_admin": true}},
           {"name": "synthetic-comms-operator", "definition": {"name": "synthetic-comms-operator", "prompts": {"agent": "Synthetic seat."}, "workflows": {"rule_selectors": {"include": [], "exclude": []}}, "operator_messaging": true, "capabilities": ["auto_attach_operator_conversations"]}}
+        ],
+        "pipelines": [
+          {"name": "synthetic-compose-report", "definition": {"name": "synthetic-compose-report", "operator_messaging": true, "steps": [{"id": "compose", "mcp": {"server": "gobby-communications", "tool": "compose_status_report", "arguments": {"channel": "corpus-telegram", "integration_branch": "main", "operator_timezone": "UTC", "load_threshold": 1000000.0}}}]}}
         ]
       }
     },

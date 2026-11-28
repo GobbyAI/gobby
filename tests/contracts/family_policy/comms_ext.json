@@ -38,6 +38,15 @@
       "secret": "corpus_slack_signing_secret"
     }
   },
+  "pipelines": ["synthetic-compose-report"],
+  "daemon_side": [
+    {
+      "kind": "pipeline_mcp_step",
+      "pipeline": "synthetic-compose-report",
+      "server": "gobby-communications",
+      "tool": "compose_status_report"
+    }
+  ],
   "tools": {
     "comms_tools": [
       {"server": "gobby-communications", "tool": "add_channel"},

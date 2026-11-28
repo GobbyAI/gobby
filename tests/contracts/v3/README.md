@@ -184,11 +184,21 @@ keeps the Telegram channel in webhook mode, so it never polls. Record it with
   `comms_ext_webhook_message_redelivered` seeds the same signed delivery first, so the repeat
   answers `messages: 1` with no new row and no push. The event users differ from the bot user the
   edge's `auth.test` names, so no recorded event is the bot's own.
+- `comms_ext_pipeline_compose_report` records the `compose_status_report` success, which only a
+  daemon-run pipeline step may reach, through `POST /api/pipelines/run`. It is the one family
+  case off the comms surfaces. The family startup defines the synthetic pipeline
+  `synthetic-compose-report` (one compose step, `operator_messaging` granted), and
+  `family_policy/comms_ext.json` declares that pipeline name and its compose step. The case binds
+  the Telegram channel to its project and seeds the operator's DM, as the operator-tool cases do.
+  The step's load threshold is set far above any host load, so the verdict is nominal and the
+  report snapshot holds no load entry; a first compose has no baseline, so its mode is `full` at
+  any minute. The report path (the run's checkout and a random file suffix), the step input's
+  checkout path and the report digest (its text holds the clock and the host load) are masked.
+  No request reaches the Telegram edge.
 - Owed to a later commit, with no case and no cannot-record row: the Discord interaction ping (an
   Ed25519-signed request), the decision-answer claim and block (a decision click carries a
-  callback token the daemon mints), the `compose_status_report` success (only a daemon-run
-  pipeline step may call it) and the `send_proactive_message` success (it needs a signed Teams
-  inbound).
+  callback token the daemon mints) and the `send_proactive_message` success (it needs a signed
+  Teams inbound).
 - The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
   `../comms/retention_vectors.json`, not as cases.
 
