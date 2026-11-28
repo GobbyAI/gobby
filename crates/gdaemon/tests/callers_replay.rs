@@ -115,8 +115,9 @@ const MINTED_KEY_SEED: [u8; 32] = [0x2b; 32];
 
 /// Recorded answers that Python's browser-confinement checks write as an `{error}` body with no
 /// code (`src/gobby/servers/middleware/auth.py:134-151`): the session, body and project refusals.
-/// Any other error-only body comes from a route handler, which the admission replay does not
-/// compare as a refusal.
+/// The middleware can also write an error-only body for a hub-database refusal or a decision
+/// with no code (`auth.py:155-158`, `184-194`); no recorded case carries one, and a case that
+/// did would be read as admitted and fail the replay as a mismatch.
 const MIDDLEWARE_REFUSALS: [&str; 3] = [
     "Browser session mismatch",
     "Browser body refused",
@@ -649,7 +650,7 @@ fn expected_class(credential: &str) -> Option<CallerClass> {
 }
 
 /// Whether Python's `AuthMiddleware` passes `path` on without authenticating it when the request
-/// carries no browser cookie (`middleware/auth.py:34-56`, `84-90`). Such a request has no caller
+/// carries no browser cookie (`middleware/auth.py:34-56`, `88-92`). Such a request has no caller
 /// class, whatever credential it sends; the recorded answer comes from the handler.
 fn middleware_public(path: &str) -> bool {
     const PUBLIC_PATHS: [&str; 7] = [
@@ -708,9 +709,9 @@ enum Expect {
 }
 
 /// Whether a recorded answer is one Python's authentication layer wrote. Its refusals render
-/// `{error, code}`, with the code omitted when there is none, and the middleware writes its
-/// confinement refusals as error-only bodies. A route handler writes the other shapes: a `detail`
-/// body, or a body with more keys, such as the handshake's claims mismatch.
+/// `{error, code}`, with the code omitted when there is none; of its error-only bodies, only the
+/// confinement refusals in `MIDDLEWARE_REFUSALS` are recorded. A route handler writes the other
+/// shapes: a `detail` body, or a body with more keys, such as the handshake's claims mismatch.
 fn is_admission_refusal(response: &Value) -> bool {
     let Some(body) = response.get("body").and_then(Value::as_object) else {
         return false;
