@@ -4,18 +4,21 @@ Every test reads the committed corpus. Each one first requires the family or its
 so none passes on an absent corpus, and each required set is built from the route inventory (the
 pilot's policy merged with ``family_policy/sessions_http.json``), never from the recorded cases,
 so a test cannot pass on an empty subset. An item the daemon cannot reach is satisfied by a
-``cannot_record`` row of the family file that names it, with its reason. Synthetic definitions
-only: the one bundled name the startup may declare is ``default``.
+``cannot_record`` row of the family file that names it, with its reason; the injected fault of a
+row is named ``fault <METHOD> <route>``. Synthetic definitions only: the one bundled name the
+startup may declare is ``default``.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from gobby.utils.session_context import SESSION_SELECTOR_HEADERS
 from gobby.workflows.agent_models import AgentDefinitionBody
 from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_time_gate
 from tests.contracts.admission_matrix import (
@@ -43,6 +46,31 @@ TERMINAL_TABLE_PREFIX = "terminal"
 REACH_TABLES = (RUN_TABLE, TERMINAL_TABLE)
 PREFLIGHT_CALLER = "cors_preflight"
 PREFLIGHT_METHOD = "OPTIONS"
+ALLOW_ORIGIN = "access-control-allow-origin"
+# Each caller class and the credential kinds (the part before ``:``) a cell of it may send.
+CALLER_CREDENTIALS: dict[str, frozenset[str]] = {
+    "none": frozenset({"none"}),
+    "api_key": frozenset({"api_key"}),
+    "local_operator": frozenset({"operator"}),
+    "cookie": frozenset({"cookie"}),
+    "managed_cookie": frozenset({"browser"}),
+    "agent_token": frozenset({"agent_run"}),
+    "own_session_token": frozenset({"session"}),
+    "machine_key_selector": frozenset({"operator", "machine"}),
+    "api_key_selector": frozenset({"api_key"}),
+    "break_glass_selector": frozenset({"break_glass"}),
+    PREFLIGHT_CALLER: frozenset({"none"}),
+}
+# The operator-only extras share the ``invalid`` kind, so each is told apart by its whole label.
+CALLER_LABELS: dict[str, str] = {
+    "forged_identity": "invalid:front_door_forged",
+    "wrong_break_glass": "invalid:break_glass_wrong",
+}
+# The caller classes that carry a session selector header.
+SELECTOR_CALLERS = frozenset({"machine_key_selector", "api_key_selector", "break_glass_selector"})
+# A cannot-record row names the injected fault of a row as ``fault <METHOD> <route>``.
+FAULT_ITEM = "fault"
+FAULT_PREFIX = f"{FAMILY}_fault_"
 _HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", PREFLIGHT_METHOD})
 _VARIABLE = re.compile(r"\{[^{}/]+\}")
 
@@ -321,26 +349,75 @@ def test_stop_signal_cases_record_the_signal_row() -> None:
     assert not bare, f"signaled stop cases that record no stop signal row: {bare}"
 
 
+def _lowered(headers: Any) -> dict[str, Any]:
+    """A header mapping keyed by lower-case name; anything else reads as no headers."""
+    if not isinstance(headers, Mapping):
+        return {}
+    return {str(name).lower(): value for name, value in headers.items()}
+
+
+def _request(case: Mapping[str, Any]) -> Mapping[str, Any]:
+    request = case.get("request")
+    return request if isinstance(request, Mapping) else {}
+
+
 def _preflight_mismatch(case: Mapping[str, Any], cell: Cell) -> list[str]:
-    """How a preflight cell's case misses its row: the OPTIONS key and the asked method.
+    """How a preflight cell's case misses its row or the credentialed CORS shape.
 
     The preflights of one route share its ``HTTP OPTIONS <route>`` ledger key, so only the
-    request's ``Access-Control-Request-Method`` tells the row's method apart.
+    request's ``Access-Control-Request-Method`` tells the row's method apart. A credentialed
+    preflight also sends an ``Origin``, asks the recorder for the CORS headers and records the
+    answer allowing that origin.
     """
     wrong: list[str] = []
     if _case_shape(case) != _shape(PREFLIGHT_METHOD, cell.route):
         wrong.append(f"{cell.case_name} is not keyed as the row's preflight")
-    request = case.get("request")
-    request = request if isinstance(request, Mapping) else {}
+    request = _request(case)
     if request.get("method") != PREFLIGHT_METHOD:
         wrong.append(f"{cell.case_name} sends {request.get('method')!r}, not a preflight")
-    headers = request.get("headers")
-    asked = {
-        str(name).lower(): value
-        for name, value in (headers.items() if isinstance(headers, Mapping) else ())
-    }.get("access-control-request-method")
+    sent = _lowered(request.get("headers"))
+    asked = sent.get("access-control-request-method")
     if asked != cell.method:
         wrong.append(f"{cell.case_name} asks for {asked!r}, not the row's {cell.method}")
+    origin = sent.get("origin")
+    if not origin:
+        wrong.append(f"{cell.case_name} sends no Origin")
+    if case.get("cors_headers") is not True:
+        wrong.append(f"{cell.case_name} does not record the CORS headers")
+    response = case.get("response")
+    answered = _lowered(response.get("headers") if isinstance(response, Mapping) else None)
+    if not origin or answered.get(ALLOW_ORIGIN) != origin:
+        wrong.append(f"{cell.case_name} records no answer allowing its Origin")
+    return wrong
+
+
+def _sends_selector(case: Mapping[str, Any]) -> bool:
+    sent = _lowered(_request(case).get("headers"))
+    return any(header.lower() in sent for header in SESSION_SELECTOR_HEADERS)
+
+
+def _credential_mismatch(case: Mapping[str, Any], cell: Cell) -> list[str]:
+    """How a cell's case misses its caller class: the credential and the selector header."""
+    wrong: list[str] = []
+    credential = str(case.get("credential", "none"))
+    label = CALLER_LABELS.get(cell.caller)
+    if label is not None:
+        if credential != label:
+            wrong.append(f"{cell.case_name} sends {credential!r}, not {label!r}")
+    elif credential.partition(":")[0] not in CALLER_CREDENTIALS[cell.caller]:
+        wrong.append(f"{cell.case_name} sends a {credential!r} credential, not a {cell.caller} one")
+    if _sends_selector(case) != (cell.caller in SELECTOR_CALLERS):
+        wrong.append(f"{cell.case_name} does not match its caller's session selector header")
+    return wrong
+
+
+def _cell_mismatch(case: Mapping[str, Any], cell: Cell) -> list[str]:
+    """How a recorded cell's case misses its row, its caller's credential or its CORS shape."""
+    wrong = _credential_mismatch(case, cell)
+    if cell.caller == PREFLIGHT_CALLER:
+        wrong.extend(_preflight_mismatch(case, cell))
+    elif _case_shape(case) != _shape(cell.method, cell.route):
+        wrong.append(f"{cell.case_name} is sent to another row")
     return wrong
 
 
@@ -355,11 +432,70 @@ def test_every_sessions_admission_cell_recorded() -> None:
             if cell.case_name not in exempt:
                 missing.append(cell.case_name)
             continue
-        if cell.caller == PREFLIGHT_CALLER:
-            missing.extend(_preflight_mismatch(case, cell))
-        elif _case_shape(case) != _shape(cell.method, cell.route):
-            missing.append(f"{cell.case_name} is sent to another row")
+        missing.extend(_cell_mismatch(case, cell))
     assert not missing, f"{len(missing)} of {len(cells)} sessions admission cells: {missing}"
+
+
+def _recorded_cell(caller: str) -> tuple[dict[str, Any], Cell]:
+    """A copy of the first recorded cell of this caller class, and its cell."""
+    by_name = {str(case["name"]): case for case in _cases()}
+    for cell in _cells():
+        if cell.caller == caller and cell.case_name in by_name:
+            return copy.deepcopy(by_name[cell.case_name]), cell
+    raise AssertionError(f"no {caller} cell is recorded")
+
+
+def test_cell_matcher_flags_a_preflight_without_the_cors_shape() -> None:
+    case, cell = _recorded_cell(PREFLIGHT_CALLER)
+    assert _cell_mismatch(case, cell) == [], f"{cell.case_name} is flagged as recorded"
+    bare = copy.deepcopy(case)
+    bare["request"]["headers"] = {
+        name: value for name, value in bare["request"]["headers"].items() if name != "Origin"
+    }
+    unasked = {**copy.deepcopy(case), "cors_headers": False}
+    other = copy.deepcopy(case)
+    other["response"]["headers"][ALLOW_ORIGIN] = "http://synthetic.invalid"
+    for variant, expected in (
+        (bare, "sends no Origin"),
+        (unasked, "does not record the CORS headers"),
+        (other, "records no answer allowing its Origin"),
+    ):
+        found = _cell_mismatch(variant, cell)
+        assert any(expected in item for item in found), f"{expected!r} not flagged: {found}"
+
+
+def test_cell_matcher_flags_a_case_sent_with_another_callers_credential() -> None:
+    case, cell = _recorded_cell("wrong_break_glass")
+    assert _cell_mismatch(case, cell) == [], f"{cell.case_name} is flagged as recorded"
+    unauthenticated = {**copy.deepcopy(case), "credential": "none"}
+    forged = {**copy.deepcopy(case), "credential": CALLER_LABELS["forged_identity"]}
+    for variant in (unauthenticated, forged):
+        found = _cell_mismatch(variant, cell)
+        assert any("sends" in item for item in found), f"a wrong credential passes: {found}"
+    selector_case, selector_cell = _recorded_cell("machine_key_selector")
+    selector_case["request"]["headers"] = {}
+    found = _cell_mismatch(selector_case, selector_cell)
+    assert any("selector header" in item for item in found), f"a bare selector passes: {found}"
+
+
+def test_every_sessions_row_fault_recorded_or_named() -> None:
+    cases = _cases()
+    named = {
+        _key_shape(name.removeprefix(f"{FAULT_ITEM} "))
+        for name in _exempt_names()
+        if name.startswith(f"{FAULT_ITEM} ")
+    }
+    missing: list[str] = []
+    for method, route in _rows():
+        shape = _shape(method, route)
+        faults = [
+            case
+            for case in cases
+            if str(case["name"]).startswith(FAULT_PREFIX) and _case_shape(case) == shape
+        ]
+        if not faults and shape not in named:
+            missing.append(f"{method} {route}")
+    assert not missing, f"sessions rows without an injected fault case or its row: {missing}"
 
 
 def test_sessions_admission_cases_are_cells_of_the_inventory() -> None:

@@ -176,12 +176,16 @@ SESSIONS_HTTP: tuple[str, ...] = (
     "sessions_http_admission_post_sessions_session_id_acp_delete_break_glass_selector.json",
     "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_none.json",
     "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_local_operator.json",
-    "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_machine_key_selector.json",
-    "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_break_glass_selector.json",
+    "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_"
+    "machine_key_selector.json",
+    "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_"
+    "break_glass_selector.json",
     "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_none.json",
     "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_local_operator.json",
-    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_machine_key_selector.json",
-    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_break_glass_selector.json",
+    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_"
+    "machine_key_selector.json",
+    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_"
+    "break_glass_selector.json",
     "sessions_http_admission_post_sessions_variables_get_cookie.json",
     "sessions_http_admission_post_sessions_variables_get_managed_cookie.json",
     "sessions_http_admission_post_sessions_variables_get_agent_token.json",
@@ -296,7 +300,8 @@ SESSIONS_HTTP: tuple[str, ...] = (
     "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_cookie.json",
     "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_managed_cookie.json",
     "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_agent_token.json",
-    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_own_session_token.json",
+    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_"
+    "own_session_token.json",
     "sessions_http_admission_post_sessions_variables_get_cors_preflight.json",
     "sessions_http_admission_post_sessions_variables_set_cors_preflight.json",
     "sessions_http_admission_get_sessions_cors_preflight.json",
@@ -327,7 +332,8 @@ SESSIONS_HTTP: tuple[str, ...] = (
     "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_cors_preflight.json",
     "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_wrong_break_glass.json",
     "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_cors_preflight.json",
-    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_wrong_break_glass.json",
+    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_"
+    "wrong_break_glass.json",
     "sessions_http_admission_post_sessions_variables_get_api_key.json",
     "sessions_http_admission_post_sessions_variables_get_api_key_selector.json",
     "sessions_http_admission_post_sessions_variables_set_api_key.json",
@@ -386,7 +392,11 @@ SESSIONS_HTTP: tuple[str, ...] = (
     "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_api_key_selector.json",
     "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_forged_identity.json",
     "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_api_key.json",
-    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_api_key_selector.json",
-    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_forged_identity.json",
+    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_"
+    "api_key_selector.json",
+    "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_"
+    "forged_identity.json",
     "sessions_http_admission_get_sessions_cookie_case.json",
+    "sessions_http_update_status_unknown.json",
+    "sessions_http_update_status_missing_fields.json",
 )

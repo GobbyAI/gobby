@@ -38,10 +38,10 @@
     },
     {
       "item": "The successful answer of the transcript restore tool",
-      "reason": "A restore decompresses the archive under the run home's session_transcripts directory, which only the background transcript processing writes, and no seed kind writes there; recorded: the unresolvable-session refusal and the no-archive refusal",
+      "reason": "A restore decompresses the archive under the run home's session_transcripts directory, which only the background transcript processing writes, and no seed kind writes there; recorded: the unresolvable-session refusal and the no-archive refusal (no transcript file and no archive)",
       "owner": "SES-3A native tests (sessions plan leaf 3.10)",
       "rows": [
-        "MCP gobby-sessions:restore_session_transcript"
+        "success MCP gobby-sessions:restore_session_transcript"
       ]
     },
     {
@@ -49,7 +49,7 @@
       "reason": "A release needs a live terminal row bound to the target session and the daemon's bound composer ledger, and a daemon case seeds no terminal; recorded: the self_release, session_not_found and no_live_terminal refusals",
       "owner": "terminal family native tests",
       "rows": [
-        "MCP gobby-sessions:release_composer"
+        "success MCP gobby-sessions:release_composer"
       ]
     },
     {

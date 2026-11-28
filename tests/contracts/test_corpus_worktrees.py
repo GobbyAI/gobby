@@ -578,6 +578,9 @@ def test_schema_cases_precede_every_tool_call() -> None:
     cases = _cases()
     first_call = next((i for i, case in enumerate(cases) if _called(case) is not None), None)
     assert first_call is not None, "no worktrees case calls a tool"
+    assert any(_schema_target(case) is not None for case in cases[:first_call]), (
+        "no schema case is recorded before the first tool call"
+    )
     late = [str(case["name"]) for case in cases[first_call:] if _schema_target(case) is not None]
     assert not late, f"schema cases recorded after a tool call changed the run: {late}"
 
@@ -688,7 +691,10 @@ def test_tool_writes_compare_their_table() -> None:
         if tool in READ_TOOLS:
             continue
         table = _tool_table(tool)
-        for case in _calls(cases, tool):
+        calls = _calls(cases, tool)
+        if not calls:
+            wrong.append(f"{tool[0]}:{tool[1]}: no case calls the write tool")
+        for case in calls:
             if not _compared(case, table):
                 wrong.append(f"{case['name']}: no {table} delta is compared")
             elif tool in CREATE_TOOLS and not _refused(case) and _added(case, table) != 1:
@@ -773,7 +779,10 @@ def test_source_control_writes_compare_their_table() -> None:
         if method in READ_METHODS:
             continue
         table = _row_table(route)
-        for case in _row_cases(cases, (method, route)):
+        sent = _row_cases(cases, (method, route))
+        if not sent:
+            wrong.append(f"{method} {route}: no case is sent to the write row")
+        for case in sent:
             if not _compared(case, table):
                 wrong.append(f"{case['name']}: no {table} delta is compared")
     assert not wrong, f"source-control writes without their compared table: {wrong}"
@@ -801,11 +810,9 @@ def test_every_source_control_admission_cell_recorded() -> None:
 
 def test_source_control_admission_cases_are_cells_of_the_inventory() -> None:
     names = {cell.case_name for cell in _cells()}
-    stray = sorted(
-        str(case["name"])
-        for case in _cases()
-        if str(case["name"]).startswith(ADMISSION) and str(case["name"]) not in names
-    )
+    admission = [str(case["name"]) for case in _cases() if str(case["name"]).startswith(ADMISSION)]
+    assert admission, "no source-control admission case is recorded"
+    stray = sorted(name for name in admission if name not in names)
     assert not stray, f"source-control admission cases outside the inventory's cells: {stray}"
 
 

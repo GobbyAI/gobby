@@ -83,7 +83,7 @@ def test_gate_runs_as_a_script_on_the_scratch_directory(tmp_path: Path) -> None:
     assert failing.returncode == 1 and "pilot-a1.xml" in failing.stderr, failing.stderr
 
 
-def test_second_target_set_is_gated_apart_from_the_pilot_six(tmp_path: Path) -> None:
+def test_check_times_reads_only_the_second_set_files_it_is_given(tmp_path: Path) -> None:
     second = pilot_time_gate.SESSIONS_AGENTS_TARGETS
     assert second and not set(second) & set(TARGETS), second
     # The pilot's six are far over the sum; the second set's files alone are read.

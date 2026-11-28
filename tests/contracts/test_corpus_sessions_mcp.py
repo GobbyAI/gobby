@@ -7,7 +7,8 @@ none passes on an absent corpus, and each required set is built from the tool in
 so a test cannot pass on an empty subset. An item the daemon cannot reach is satisfied only by a
 ``cannot_record`` row of the family file that names it, in ``item`` or in ``rows``:
 
-- a tool row as its ledger key, ``MCP <server>:<tool>``;
+- one half of a tool row as ``success MCP <server>:<tool>`` or ``refusal MCP <server>:<tool>``;
+  the other half is still required;
 - a debt entry as its waiver id (hyphenated);
 - the injected fault of a tool row as ``fault MCP <server>:<tool>``;
 - a ``set_handoff`` gate as ``set_handoff <error_code>``, its staged success as
@@ -48,9 +49,12 @@ SCHEMA_ONLY = frozenset(
         ("gobby-sessions", "terminate_terminal"),
     }
 )
-# Every ``set_handoff`` refusal, by error code, in the order the tool reaches them; those from
-# terminal_target_not_live on follow the live pane check. The reconcile of an expired caller
-# answers compact_identity_conflict, or compact_identity_reconciliation_failed by default.
+# Every refusal the ``set_handoff`` tool itself answers, by error code, in the order the tool
+# reaches them; those from terminal_target_not_live on follow the live pane check. The reconcile
+# of an expired caller answers compact_identity_conflict, or compact_identity_reconciliation_failed
+# by default. A staged call ends the tool's answer; the codes of the compact command's later
+# delivery into the pane (composer_not_clean, interrupt_unconfirmed and the like) are answered by
+# that delivery, not by this tool, so they are not listed here.
 HANDOFF_GATES = (
     "compact_unconfirmed",
     "session_context_required",
@@ -182,6 +186,20 @@ def _called(case: Mapping[str, Any]) -> tuple[str, str] | None:
         arguments = _arguments(case)
         return str(arguments.get("server_name")), str(arguments.get("tool_name"))
     return server, tool
+
+
+def _tool_arguments(case: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The arguments the called tool receives: the proxy's inner ``arguments`` (or its ``args``
+    alias) for a ``call_tool`` case, else the invocation's own arguments."""
+    arguments = _arguments(case)
+    invocation = case.get("invocation")
+    if not isinstance(invocation, Mapping) or (
+        str(invocation.get("server")),
+        str(invocation.get("tool")),
+    ) != ("gobby", "call_tool"):
+        return arguments
+    inner = arguments.get("arguments", arguments.get("args"))
+    return inner if isinstance(inner, Mapping) else {}
 
 
 def _answer(case: Mapping[str, Any]) -> Any:
@@ -377,10 +395,15 @@ def test_every_sessions_tool_has_success_and_refusal() -> None:
     exempt = _exempt_names()
     missing: list[str] = []
     for tool in _behaviour_tools():
-        if tool == HANDOFF or _row(tool) in exempt:
+        if tool == HANDOFF:
             continue
+        needed = {
+            outcome
+            for outcome, half in ((True, "success"), (False, "refusal"))
+            if f"{half} {_row(tool)}" not in exempt
+        }
         outcomes = {pilot_family.succeeded(case) for case in _calls(cases, tool)}
-        if not {True, False} <= outcomes:
+        if not needed <= outcomes:
             missing.append(_row(tool))
     assert not missing, f"sessions tools without a success and a refusal case: {missing}"
 
@@ -497,7 +520,7 @@ def test_set_handoff_refuses_each_clear_session_value() -> None:
     exempt = _exempt_names()
     missing: list[str] = []
     for value in CLEAR_VALUES:
-        sent = [case for case in calls if _arguments(case).get(CLEAR_SELECTOR) is value]
+        sent = [case for case in calls if _tool_arguments(case).get(CLEAR_SELECTOR) is value]
         if not sent:
             if f"set_handoff {CLEAR_SELECTOR} {json.dumps(value)}" not in exempt:
                 missing.append(f"{CLEAR_SELECTOR}={json.dumps(value)}: no case")
@@ -508,6 +531,29 @@ def test_set_handoff_refuses_each_clear_session_value() -> None:
             if not _refused(case) or _staged(case)
         )
     assert not missing, f"set_handoff selector values not recorded as refused: {missing}"
+
+
+def test_proxied_set_handoff_arguments_are_read_from_the_inner_call() -> None:
+    proxy: dict[str, Any] = {"server": "gobby", "tool": "call_tool"}
+    direct: dict[str, Any] = {
+        "invocation": {
+            "server": HANDOFF[0],
+            "tool": HANDOFF[1],
+            "arguments": {CLEAR_SELECTOR: True},
+        }
+    }
+    inner = {"server_name": HANDOFF[0], "tool_name": HANDOFF[1]}
+    proxied: dict[str, Any] = {
+        "invocation": {**proxy, "arguments": {**inner, "arguments": {CLEAR_SELECTOR: False}}}
+    }
+    aliased: dict[str, Any] = {
+        "invocation": {**proxy, "arguments": {**inner, "args": {CLEAR_SELECTOR: True}}}
+    }
+    bare: dict[str, Any] = {"invocation": {**proxy, "arguments": {CLEAR_SELECTOR: True}}}
+    assert _tool_arguments(direct).get(CLEAR_SELECTOR) is True, "direct arguments are not read"
+    assert _tool_arguments(proxied).get(CLEAR_SELECTOR) is False, "inner arguments are not read"
+    assert _tool_arguments(aliased).get(CLEAR_SELECTOR) is True, "the args alias is not read"
+    assert CLEAR_SELECTOR not in _tool_arguments(bare), "the proxy's own arguments are read"
 
 
 def test_set_handoff_staged_success_recorded_or_named() -> None:

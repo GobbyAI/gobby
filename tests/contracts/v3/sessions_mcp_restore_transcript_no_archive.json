@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:4ff63c55e052bcaeffb6df942b8a080144c92191"
+    "head:deb42f39f7646453ccbd35db1baba4689e147b4f"
   ],
   "ledger_key": "MCP gobby-sessions:restore_session_transcript",
   "invocation": {
@@ -20,12 +20,6 @@
   "seed": [
     {
       "project": {}
-    },
-    {
-      "git": "base",
-      "dirty": {
-        "synthetic/transcript.jsonl": "{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic question.\"}}\n{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000002\", \"parentUuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:05.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic follow-up.\"}}\n"
-      }
     },
     {
       "sql": "sessions_mcp_restore_transcript_no_archive.sql"

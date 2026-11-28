@@ -12,7 +12,8 @@ cannot reach is satisfied only by a ``cannot_record`` row of the family file tha
 - the injected fault of a tool row as ``fault MCP <server>:<tool>``;
 - a refusal of a tool as ``<tool> <item>`` (the items of ``REFUSALS``);
 - a send to one target kind as ``send_message target <kind>``, one wake value as
-  ``send_message wake <json value>``, the fanout that withholds a recipient as
+  ``send_message wake <json value>`` (the omitted wake as ``send_message wake null``), the
+  fanout that withholds a recipient as
   ``send_message fanout withheld``, a stored attachment as ``send_attachment stored``, the
   inbox direction alias as ``get_inter_session_messages direction inbox`` and a team-scoped seat
   check as ``check_runbook_seats team``;
@@ -749,6 +750,23 @@ def _live_seat_map(case: Mapping[str, Any]) -> Mapping[str, Any]:
     return live if isinstance(live, Mapping) else {}
 
 
+def _team_seats(case: Mapping[str, Any]) -> set[str]:
+    """The seat names the case's ``team`` seed steps declare."""
+    seats: set[str] = set()
+    for step in case.get("seed") or []:
+        team = step.get("team") if isinstance(step, Mapping) else None
+        declared = team.get("seats") if isinstance(team, Mapping) else None
+        if isinstance(declared, Mapping):
+            seats.update(str(name) for name in declared)
+    return seats
+
+
+def _maps_only_seeded_seats(case: Mapping[str, Any]) -> bool:
+    """Whether the answer's live map is non-empty and names only seats of the seeded team."""
+    live = _live_seat_map(case)
+    return bool(live) and set(map(str, live)) <= _team_seats(case)
+
+
 def test_team_scoped_seat_check_answered_or_named() -> None:
     checks = [
         case
@@ -756,11 +774,26 @@ def test_team_scoped_seat_check_answered_or_named() -> None:
         if _team_seeded(case)
         and _arguments(case).get("team_id")
         and not _refused(case)
-        and _live_seat_map(case)
+        and _maps_only_seeded_seats(case)
     ]
     assert checks or "check_runbook_seats team" in _exempt_names(), (
         "no seat check maps a live seat of a seeded team, and no row names it"
     )
+
+
+def test_seat_map_naming_a_seat_outside_the_seeded_team_is_not_counted() -> None:
+    team: dict[str, Any] = {"seats": {"synthetic-seat": {"agent": "synthetic-team-seat"}}}
+    seeded: dict[str, Any] = {
+        "seed": [{"team": team}],
+        "response": {"success": True, "result": {"live": {"synthetic-seat": "@uuid:1@"}}},
+    }
+    stray = copy.deepcopy(seeded)
+    stray["response"]["result"]["live"] = {"synthetic-other-seat": "@uuid:1@"}
+    empty = copy.deepcopy(seeded)
+    empty["response"]["result"]["live"] = {}
+    assert _maps_only_seeded_seats(seeded), "a live seat of the seeded team is not counted"
+    assert not _maps_only_seeded_seats(stray), "a live seat outside the seeded team is counted"
+    assert not _maps_only_seeded_seats(empty), "an empty live map is counted"
 
 
 def test_agents_mcp_replay_target_in_the_time_gate() -> None:

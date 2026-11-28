@@ -1486,6 +1486,8 @@
     "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_api_key_selector.json",
     "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_forged_identity.json",
     "sessions_http_admission_get_sessions_cookie_case.json",
+    "sessions_http_update_status_unknown.json",
+    "sessions_http_update_status_missing_fields.json",
     "sessions_mcp_schema_get_session.json",
     "sessions_mcp_schema_get_current_session.json",
     "sessions_mcp_schema_list_sessions.json",
