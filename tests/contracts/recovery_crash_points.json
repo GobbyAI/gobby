@@ -3369,7 +3369,7 @@
         "runs": [
           {
             "label": "drain-run",
-            "agent_name": "r5-drain-agent",
+            "agent_name": "drain-probe-agent",
             "status": "running",
             "terminal": {
               "state": "exited"
@@ -3481,7 +3481,7 @@
         "runs": [
           {
             "label": "drain-run",
-            "agent_name": "r5-drain-agent",
+            "agent_name": "drain-probe-agent",
             "status": "running",
             "terminal": {
               "state": "exited"
@@ -3593,7 +3593,7 @@
         "runs": [
           {
             "label": "drain-run",
-            "agent_name": "r5-drain-agent",
+            "agent_name": "drain-probe-agent",
             "status": "running",
             "terminal": {
               "state": "exited"

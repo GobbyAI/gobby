@@ -42,7 +42,7 @@ LIVE_WAKE_VARIABLE = "live_wake_sent_at"
 STAGED_HANDOFF_VARIABLE = "set_handoff_pending"
 HANDOFF_GATE_VARIABLE = "context_compact_handoff_result"
 # The owner a dead daemon's dispatch claim names: never the live daemon's.
-DEAD_DISPATCH_OWNER = "r3-dead-dispatch-owner"
+DEAD_DISPATCH_OWNER = "dead-dispatch-owner"
 NOTICE_TYPE = "daemon_notice"
 # A stop kill parks the stop where the test kills it; before any SIGTERM nothing is parked.
 BEFORE_SIGTERM = "before_sigterm"
