@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_qdrant_install_bad_port",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby qdrant install",
+  "invocation": {
+    "argv": [
+      "qdrant",
+      "install",
+      "--port",
+      "not-a-port"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby qdrant install [OPTIONS]\nTry 'gobby qdrant install --help' for help.\n\nError: Invalid value for '--port': 'not-a-port' is not a valid integer.\n"
+  },
+  "mask": []
+}

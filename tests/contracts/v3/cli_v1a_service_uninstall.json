@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_service_uninstall",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby service uninstall",
+  "invocation": {
+    "argv": [
+      "service",
+      "uninstall",
+      "--yes"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Service uninstalled (macos)\nThe daemon will no longer start on boot.\nUse `gobby start` to run it manually.\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "launchctl",
+          "systemctl"
+        ]
+      },
+      "recorded": [
+        {
+          "tool": "launchctl",
+          "argv": [
+            "bootout",
+            "gui/@account:uid@/com.gobby.daemon"
+          ]
+        }
+      ]
+    },
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "home",
+        "glob": "Library/LaunchAgents/*"
+      },
+      "recorded": [
+        {
+          "change": "removed",
+          "path": "Library/LaunchAgents/com.gobby.daemon.plist"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

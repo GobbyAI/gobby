@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_unpack_no_postgres",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby unpack",
+  "invocation": {
+    "argv": [
+      "unpack",
+      "@root:cwd@/gobby-pack-fixture.tar.gz",
+      "--no-docker",
+      "--no-postgres"
+    ],
+    "stdin": null,
+    "sandbox": "stub",
+    "cwd": "archive",
+    "archive": "with_manifest"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Unpacking @root:cwd@/gobby-pack-fixture.tar.gz...\n  Source: cli-fixture-host\n  Created: @ts:1@\n  Restored: session_summaries/cli-fixture.md\n\nUnpack complete.\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "docker",
+          "launchctl",
+          "systemctl"
+        ]
+      },
+      "recorded": []
+    },
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "home",
+        "glob": "session_summaries/*"
+      },
+      "recorded": [
+        {
+          "change": "created",
+          "path": "session_summaries/cli-fixture.md"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

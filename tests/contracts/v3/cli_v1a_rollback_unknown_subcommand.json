@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby rollback",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "no-such-verb"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby rollback [OPTIONS] COMMAND [ARGS]...\nTry 'gobby rollback --help' for help.\n\nError: No such command 'no-such-verb'.\n"
+  },
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_restore_missing_dump",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby postgres restore",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "restore",
+      "@root:cwd@/no-such-dump"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby postgres restore [OPTIONS] DUMP_OR_DIR\nTry 'gobby postgres restore --help' for help.\n\nError: Invalid value for 'DUMP_OR_DIR': Path '@root:cwd@/no-such-dump' does not exist.\n"
+  },
+  "mask": []
+}

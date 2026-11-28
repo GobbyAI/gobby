@@ -10,7 +10,7 @@
     "argv": [
       "rollback",
       "restore",
-      "1"
+      "999"
     ],
     "stdin": null
   },

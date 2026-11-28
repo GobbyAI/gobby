@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_help",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby postgres",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby postgres [OPTIONS] COMMAND [ARGS]...\n\n  Manage the local PostgreSQL hub database.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  backup             Create a verified logical PostgreSQL backup.\n  force-revoke-run   Force-revoke every scoped role for one managed...\n  install            Install or configure PostgreSQL.\n  repair-code-index  Verify and selectively rebuild damaged code-index...\n  restore            Restore a verified PostgreSQL backup into the...\n  scoped-roles       List active run-scoped PostgreSQL roles without...\n  status             Show PostgreSQL health, extension, and ownership...\n",
+    "stderr": ""
+  },
+  "mask": []
+}

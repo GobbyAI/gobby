@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_pin_extend_missing_until",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby rollback pin extend",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "pin",
+      "extend",
+      "1"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby rollback pin extend [OPTIONS] GENERATION\nTry 'gobby rollback pin extend --help' for help.\n\nError: Missing option '--until'.\n"
+  },
+  "mask": []
+}

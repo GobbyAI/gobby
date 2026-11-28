@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_schema_apply",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby schema apply",
+  "invocation": {
+    "argv": [
+      "schema",
+      "apply"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Schema is at version 503\n",
+    "stderr": ""
+  },
+  "mask": []
+}

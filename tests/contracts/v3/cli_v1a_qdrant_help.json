@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_qdrant_help",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby qdrant",
+  "invocation": {
+    "argv": [
+      "qdrant",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby qdrant [OPTIONS] COMMAND [ARGS]...\n\n  Manage Qdrant vector database service.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  install  Install or reinstall Qdrant via Docker Compose.\n  status   Check Qdrant service status.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

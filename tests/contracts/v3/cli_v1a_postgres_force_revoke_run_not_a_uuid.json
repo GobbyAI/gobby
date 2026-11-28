@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_force_revoke_run_not_a_uuid",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby postgres force-revoke-run",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "force-revoke-run",
+      "not-a-uuid"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby postgres force-revoke-run [OPTIONS] MANAGED_EXECUTION_ID\nTry 'gobby postgres force-revoke-run --help' for help.\n\nError: Invalid value for 'MANAGED_EXECUTION_ID': 'not-a-uuid' is not a valid UUID.\n"
+  },
+  "mask": []
+}

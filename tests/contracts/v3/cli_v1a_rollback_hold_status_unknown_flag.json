@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_hold_status_unknown_flag",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby rollback hold status",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "hold",
+      "status",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby rollback hold status [OPTIONS]\nTry 'gobby rollback hold status --help' for help.\n\nError: No such option '--no-such-option'.\n"
+  },
+  "mask": []
+}

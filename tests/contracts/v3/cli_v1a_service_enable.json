@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_service_enable",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby service enable",
+  "invocation": {
+    "argv": [
+      "service",
+      "enable"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Service enabled (macos)\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "launchctl",
+          "systemctl"
+        ]
+      },
+      "recorded": [
+        {
+          "tool": "launchctl",
+          "argv": [
+            "print",
+            "gui/@account:uid@/com.gobby.daemon"
+          ]
+        },
+        {
+          "tool": "launchctl",
+          "argv": [
+            "bootout",
+            "gui/@account:uid@/com.gobby.daemon"
+          ]
+        },
+        {
+          "tool": "launchctl",
+          "argv": [
+            "bootstrap",
+            "gui/@account:uid@",
+            "@root:home@/Library/LaunchAgents/com.gobby.daemon.plist"
+          ]
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

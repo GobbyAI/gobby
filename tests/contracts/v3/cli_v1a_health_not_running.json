@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_health_not_running",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby health",
+  "invocation": {
+    "argv": [
+      "health"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "Gobby daemon: not running\n",
+    "stderr": ""
+  },
+  "mask": []
+}

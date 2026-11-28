@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_service_status_not_installed",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby service status",
+  "invocation": {
+    "argv": [
+      "service",
+      "status"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Service: not installed (macos)\nRun `gobby service install` to set up auto-start on boot.\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "launchctl",
+          "systemctl"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_backup_refused",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby postgres backup",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "backup",
+      "--output",
+      "@root:home@/backups/postgres"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: PostgreSQL backup and restore require the Gobby-managed production database or protected @run:hub_user@ database; got host=127.0.0.1, port=60892, user=@run:hub_user@, database=@run:database@.\n"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "docker"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

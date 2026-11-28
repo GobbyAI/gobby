@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_hub_backup_help",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby hub-backup",
+  "invocation": {
+    "argv": [
+      "hub-backup",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby hub-backup [OPTIONS] [COMMAND] [ARGS]...\n\n  Back up every hub datastore and prove each artifact restores.\n\nOptions:\n  --output DIRECTORY  Backup directory (default: ~/.gobby/backups/hub/<UTC\n                      timestamp>).\n  --json              Print the manifest path and a store summary as JSON.\n  --force             Interrupt an active restart-protected cron run and\n                      bypass unresolved session handoffs (the run resumes\n                      after the next start)\n  --wait              Wait for protected cron runs and unresolved session\n                      handoffs before backing up\n  --help              Show this message and exit.\n\nCommands:\n  restore  Restore PostgreSQL from a verified hub backup into an explicit...\n",
+    "stderr": ""
+  },
+  "mask": []
+}

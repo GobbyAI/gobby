@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_unpack_missing_archive",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby unpack",
+  "invocation": {
+    "argv": [
+      "unpack",
+      "@root:cwd@/no-such-archive.tar.gz"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby unpack [OPTIONS] ARCHIVE\nTry 'gobby unpack --help' for help.\n\nError: Invalid value for 'ARCHIVE': Path '@root:cwd@/no-such-archive.tar.gz' does not exist.\n"
+  },
+  "mask": []
+}

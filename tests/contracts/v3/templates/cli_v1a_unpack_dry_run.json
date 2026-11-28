@@ -9,10 +9,12 @@
   "invocation": {
     "argv": [
       "unpack",
-      "@root:cwd@/cli-v1a-pack.tar.gz",
+      "@root:cwd@/gobby-pack-fixture.tar.gz",
       "--dry-run"
     ],
-    "stdin": null
+    "stdin": null,
+    "cwd": "archive",
+    "archive": "with_manifest"
   },
   "mask": []
 }

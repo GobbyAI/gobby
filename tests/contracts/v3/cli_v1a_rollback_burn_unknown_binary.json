@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_burn_unknown_binary",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby rollback burn",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "burn",
+      "1",
+      "--bin",
+      "no-such-binary"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby rollback burn [OPTIONS] GENERATION\nTry 'gobby rollback burn --help' for help.\n\nError: Invalid value for '--bin': 'no-such-binary' is not one of 'gcode', 'gdaemon', 'ghook', 'gclient', 'gmcp', 'gterm'.\n"
+  },
+  "mask": []
+}

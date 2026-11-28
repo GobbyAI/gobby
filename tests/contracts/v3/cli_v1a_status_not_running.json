@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_status_not_running",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+  ],
+  "ledger_key": "CLI gobby status",
+  "invocation": {
+    "argv": [
+      "status"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "mixed installed binary set: installed schema identity pin is unreadable: [Errno 2] No such file or directory: '@root:home@/.gobby/bin/.gdaemon-schema-identity.json'\n======================================================================\nGOBBY DAEMON STATUS\n======================================================================\n\nRuntime:\n  Status:           Stopped\n\n======================================================================\n",
+    "stderr": ""
+  },
+  "mask": []
+}

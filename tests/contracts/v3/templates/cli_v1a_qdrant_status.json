@@ -5,6 +5,9 @@
   "family": "cli_v1a",
   "backend": "up",
   "credential": "none",
+  "tags": [
+    "known_bad_candidate:cli-qdrant-status-reports-installed-after-a-refused-install"
+  ],
   "ledger_key": "CLI gobby qdrant status",
   "invocation": {
     "argv": [
