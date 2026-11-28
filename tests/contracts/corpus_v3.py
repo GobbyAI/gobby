@@ -19,6 +19,7 @@ from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     harness_startup_problem,
 )
+from tests.contracts.catalog.post_answer_wait import WAIT_KEY, wait_problem
 from tests.contracts.http_corpus import (
     BACKEND_VALUES,
     CORPUS_DIR,
@@ -31,7 +32,7 @@ from tests.contracts.http_corpus import (
     check_multipart,
     is_known_credential,
 )
-from tests.contracts.normalizers_v3 import NormalizationError, pattern_of
+from tests.contracts.normalizers_v3 import FIELD_NORMALIZERS, NormalizationError, pattern_of
 from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
@@ -52,9 +53,6 @@ CHANNELS = frozenset(
 # The run home directories a files_home_write capture may snapshot; a match without a root names
 # the first.
 HOME_CAPTURE_ROOTS = ("files", "backups", "runtime")
-FIELD_NORMALIZERS = frozenset(
-    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
-)
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
@@ -130,6 +128,7 @@ V3_KEY_ORDER = (
     "response",
     "db_delta",
     "side_effects",
+    WAIT_KEY,
     "cors_headers",
     "normalizers",
     ANSWERS_KEY,
@@ -324,6 +323,8 @@ def _validate_schema_3(case: Mapping[str, Any], file_name: str) -> None:
         if name in case:
             _check_optional(case, name, file_name)
     if ANSWERS_KEY in case and (problem := answers_problem(case[ANSWERS_KEY])) is not None:
+        raise CorpusError(f"{file_name}: {problem}")
+    if WAIT_KEY in case and (problem := wait_problem(case[WAIT_KEY])) is not None:
         raise CorpusError(f"{file_name}: {problem}")
     for entry in case.get("db_delta", []):
         _check_db_delta(entry, file_name)

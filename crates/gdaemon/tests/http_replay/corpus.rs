@@ -325,6 +325,10 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         check_normalizers(normalizers, case, false, true, pattern_kind)?;
         check_pointer_keys(normalizers, case)?;
     }
+    use super::post_answer_wait::{WAIT_KEY, wait_problem};
+    if let Some(problem) = value.get(WAIT_KEY).and_then(wait_problem) {
+        return Err(shape(case, problem));
+    }
     for entry in entries(value, case, "db_delta")? {
         check_db_delta(case, &entry)?;
     }

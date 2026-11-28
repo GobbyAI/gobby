@@ -25,7 +25,12 @@ mod large_body;
 mod normalize;
 #[cfg(test)]
 mod pilot_format_tests;
+mod post_answer_wait;
+#[cfg(test)]
+mod post_answer_wait_tests;
 mod side_effects;
+#[cfg(test)]
+mod skill_reference_tests;
 mod soak;
 mod summary;
 

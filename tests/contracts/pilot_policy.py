@@ -597,6 +597,39 @@ def _json_body(request: httpx.Request) -> Any:
         raise SendRefusedError("the request body is not JSON") from error
 
 
+WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+MULTIPART_TYPE = "multipart/form-data"
+
+
+def _write_body(request: httpx.Request, case: Mapping[str, Any], run_root: Path) -> Any:
+    """A write request's JSON body; a multipart/form-data body is checked part by part instead.
+
+    The body is parsed as JSON only under a JSON content type, and any other content type is
+    refused. ``read`` keeps a streamed body replayable, so the transport sends the same bytes.
+    """
+    request.read()
+    if not request.content:
+        return None
+    media, _, params = request.headers.get("content-type", "").partition(";")
+    media = media.strip().lower()
+    if media == "application/json" or (
+        media.startswith("application/") and media.endswith("+json")
+    ):
+        return _json_body(request)
+    if media == MULTIPART_TYPE:
+        # Imported here: the multipart check imports this module's refusal type.
+        from tests.contracts.pilot_policy_multipart import check_multipart_body
+
+        operator = _operator_key(run_root)
+        check_multipart_body(
+            request.content, params, case=case, run_root=run_root, operator=operator
+        )
+        return None
+    raise _refuse(
+        case, f"the write body's content type {media or '(none)'} is not JSON or multipart"
+    )
+
+
 def _tool_entries(policy: Mapping[str, Any]) -> set[tuple[str, str]]:
     return {
         (str(entry["server"]), str(entry["tool"]))
@@ -773,7 +806,7 @@ def check_send(
     _check_credential(declared, effective, case)
     landed = str(case.get("name")) in policy.get("landed", {}).get("cases", [])
     _check_headers(request, case, policy, landed)
-    body = _json_body(request) if method in ("POST", "PUT", "PATCH", "DELETE") else None
+    body = _write_body(request, case, run_root) if method in WRITE_METHODS else None
     if landed and _landed_pairs(policy, method, path):
         tools = {(str(t["server"]), str(t["tool"])) for t in policy["landed"].get("tools", [])}
         for server, tool, _arguments in _inner_calls(path, route_shape(path), body):

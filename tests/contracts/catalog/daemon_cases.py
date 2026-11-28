@@ -8,8 +8,13 @@ Qdrant URL at the proxy. The rest of the entry goes on to the startup applier. `
 hands what was started to the cases on the daemon itself, and the case sequence then calls the
 rest:
 
+- ``case_scope`` around each whole case, seeds included, in every case loop that goes on after a
+  failed case: however the case ends, every fake's held replies are released when it ends, also
+  when it fails before any capture opens;
 - ``case_boundary`` once per case, after its seeds: every fake's log and reply sequences restart,
-  and each ``git_delta`` effect's repositories are snapshotted;
+  and each ``git_delta`` effect's repositories are snapshotted. A case whose ``provider_loopback``
+  effects leave out a fake that scripts a held reply is refused, since no capture of that fake
+  would release its holds when the case ends;
 - ``loopback_capture`` for each ``provider_loopback`` effect, around the send;
 - ``git_delta_items`` for each ``git_delta`` effect, after the send: one ``{repo, delta}`` item
   per listed repository, ``checkout`` meaning the case's seeded checkout and any other name a
@@ -102,6 +107,7 @@ def _fake(name: str, entry: Mapping[str, Any]) -> LoopbackProvider:
             status=int(reply.get("status", 200)),
             body=reply.get("body"),
             headers=dict(reply.get("headers") or {}),
+            hold=bool(reply.get("hold", False)),
         )
         for reply in entry["replies"]
     ]
@@ -205,14 +211,40 @@ def _states(daemon: Any, effect: Mapping[str, Any], checkout: Path | None) -> di
     }
 
 
+@contextmanager
+def case_scope(daemon: Any) -> Iterator[None]:
+    """One whole case, seeds included: every held reply of the daemon's fakes is released when
+    it ends, however it ends."""
+    try:
+        yield
+    finally:
+        for fake in _fakes_of(daemon).values():
+            fake.release_held()
+
+
 def case_boundary(
     daemon: Any, effects: Sequence[Mapping[str, Any]], checkout: Path | None
 ) -> dict[int, dict[str, Any]]:
     """Open one case: restart every fake, and snapshot each ``git_delta`` effect's repositories.
 
-    Returns the before states by effect index, for ``git_delta_items``.
+    A case whose ``provider_loopback`` effects leave out a fake that scripts a held reply is
+    refused with ``RecorderError``. Returns the before states by effect index, for
+    ``git_delta_items``.
     """
-    for fake in _fakes_of(daemon).values():
+    fakes = _fakes_of(daemon)
+    captured = {
+        str(name)
+        for effect in effects
+        if effect["channel"] == "provider_loopback"
+        for name in effect["match"]["fakes"]
+    }
+    left_out = sorted(name for name, fake in fakes.items() if fake.holds and name not in captured)
+    if left_out:
+        raise RecorderError(
+            f"the loopback fake {left_out[0]} scripts a held reply, so a case on this daemon"
+            " lists it in a provider_loopback side effect, whose capture releases the hold"
+        )
+    for fake in fakes.values():
         fake.clear()
     return {
         index: _states(daemon, effect, checkout)
