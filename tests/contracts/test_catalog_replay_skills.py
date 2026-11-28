@@ -140,6 +140,27 @@ MCP_BEHAVIOUR = {
     "search_skills": ("keyword", "embedding_fallback", "invalid_mode"),
     "update_skill": ("local_refresh", "unknown"),
 }
+
+CONSUMER_SCENARIOS = (
+    ("get_skill", "batch_request_order"),
+    ("get_skill", "batch_whole_body_first_page"),
+    ("get_skill", "batch_whole_body_continuation"),
+    ("get_skill", "batch_oversized_first_page"),
+    ("get_skill", "batch_oversized_final_page"),
+    ("get_skill", "batch_levels_by_name"),
+    ("get_skill", "batch_invalid_level"),
+    ("get_skill", "batch_unavailable_identities"),
+    ("get_skill", "batch_single_arguments_refused"),
+    ("get_skill", "batch_cursor_stale"),
+    ("get_skill_file", "batch_cursor_refused"),
+    ("get_skill", "caller_project_row"),
+    ("install_skill", "caller_project_override_refused"),
+    ("install_skill", "caller_project_override_matching"),
+    ("install_skill", "soft_deleted_project_slot_reinstall"),
+    ("move_skill_to_project", "soft_deleted_destination_slot"),
+    ("move_skill_to_installed", "soft_deleted_destination_slot"),
+)
+
 # The paged delivery cursor cases: tool, case, and the argument the request must send.
 CURSOR = {
     ("get_skill", "cursor_first_page"): None,
@@ -203,6 +224,7 @@ def _named() -> dict[str, str]:
     named |= {f"{FAMILY}_mcp_schema_{tool}": SCHEMA_ROW for tool in MCP_TOOLS}
     for tool, cases in MCP_BEHAVIOUR.items():
         named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for case in cases}
+    named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for tool, case in CONSUMER_SCENARIOS}
     named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for tool, case in CURSOR}
     return {_case_id(name): row for name, row in named.items()}
 
