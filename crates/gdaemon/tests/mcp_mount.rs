@@ -661,11 +661,39 @@ fn too_large() -> Answer {
 }
 
 /// Python's 401 with the login guidance and `code` for a protected path: `missing_auth`
-/// with no credential, `invalid_token` for a bearer that is neither an agent token nor an
-/// API key.
+/// with no credential or a bare `Bearer`, `invalid_token` for a bearer that is neither an
+/// agent token nor an API key.
 fn login_refusal(code: &str) -> Answer {
     let body = json!({"error": LOGIN_GUIDANCE, "code": code}).to_string();
     front_door_answer(401, Some("application/json"), &body)
+}
+
+/// Python's answers to bearers the front door cannot parse, recorded from Python's own
+/// authentication with no front-door proof; the fixture names the capture command.
+const UNPARSABLE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/unparsable_bearer.json"
+));
+
+/// Python's recorded answer to `authorization` on a protected native route, as the front
+/// door makes it: the recorded status, content-type and body bytes with the CORS
+/// decoration. Python answers such a bearer alike on every protected route, so the native
+/// route's recording is the answer `/mcp` owes.
+fn pythons_refusal(authorization: &str) -> Answer {
+    let document: Value = serde_json::from_str(UNPARSABLE).expect("the recorded fixture");
+    let row = document["rows"]
+        .as_array()
+        .expect("recorded rows")
+        .iter()
+        .find(|row| row["role"] == "native" && row["authorization"] == authorization)
+        .unwrap_or_else(|| panic!("a recorded native answer for {authorization:?}"));
+    let status =
+        u16::try_from(row["status"].as_u64().expect("a recorded status")).expect("a status code");
+    front_door_answer(
+        status,
+        row["content_type"].as_str(),
+        row["body"].as_str().expect("a recorded body"),
+    )
 }
 
 /// Every entry of `observed` that differs from `expected`, by label, with both values in
@@ -878,10 +906,11 @@ async fn only_the_native_mount_claims_the_exact_mcp_and_cancel_rows() {
 
 /// The compiled default answers every dormancy row exactly as a front door built without
 /// the gateway, and Python receives the same bytes. On the native mount the same rows relay
-/// identically, every upgrade included, except that a request with no credential, or with a
-/// bearer that is neither an agent token nor an API key, on a claimed path that is not an
-/// upgrade gets the front door's own 401 with Python's code and never reaches Python. The
-/// native preflight is pinned by its own test.
+/// identically, every upgrade included, except that a request with no credential, a bare
+/// `Bearer`, or a bearer that is neither an agent token nor an API key, on a claimed path
+/// that is not an upgrade gets the front door's own 401 with Python's code and never
+/// reaches Python. Where Python's answer to the bearer is recorded, the expected bytes are
+/// that recording. The native preflight is pinned by its own test.
 #[tokio::test]
 async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_mount() {
     let (backend, seen) = stub_backend().await;
@@ -898,9 +927,9 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
         ("authorization", key.as_str()),
     ];
     let cancel_body = json_rpc(&json!({"call_id": "fixture-call"}));
-    // Each row: a label, the listener state, the request, and the code of the front door's
-    // own 401 when the native mount refuses the request rather than relaying it.
-    let rows: Vec<(&str, Configure, Probe, Option<&str>)> = vec![
+    // Each row: a label, the listener state, the request, and the front door's own answer
+    // when the native mount refuses the request rather than relaying it.
+    let rows: Vec<(&str, Configure, Probe, Option<Answer>)> = vec![
         (
             "preflight with origin",
             keep,
@@ -924,7 +953,29 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
                 &rpc_headers(&[("authorization", "Bearer not-a-key")]),
                 call.clone(),
             ),
-            Some("invalid_token"),
+            Some(login_refusal("invalid_token")),
+        ),
+        (
+            "bearer neither agent nor api key shaped",
+            keep,
+            Probe::new(
+                Method::POST,
+                "/mcp",
+                &rpc_headers(&[("authorization", "Bearer not-a-token")]),
+                call.clone(),
+            ),
+            Some(pythons_refusal("Bearer not-a-token")),
+        ),
+        (
+            "bare bearer",
+            keep,
+            Probe::new(
+                Method::POST,
+                "/mcp",
+                &rpc_headers(&[("authorization", "Bearer")]),
+                call.clone(),
+            ),
+            Some(pythons_refusal("Bearer")),
         ),
         (
             "well-formed api key the resolver refuses",
@@ -990,7 +1041,7 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
             "no credential",
             keep,
             Probe::new(Method::POST, "/mcp", &rpc_headers(&[]), call.clone()),
-            Some("missing_auth"),
+            Some(login_refusal("missing_auth")),
         ),
         (
             "/mcp",
@@ -1043,7 +1094,7 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
             "cancel with no credential",
             keep,
             Probe::new(Method::POST, CANCEL, &rpc_headers(&[]), cancel_body),
-            Some("missing_auth"),
+            Some(login_refusal("missing_auth")),
         ),
     ];
     let mut dormant = Vec::new();
@@ -1082,9 +1133,9 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
             probe,
         )
         .await;
-        if let Some(code) = refused_natively {
+        if let Some(refusal) = refused_natively {
             native.push((label.to_string(), (answer.literal(), received)));
-            native_expected.push((label.to_string(), (login_refusal(code), Vec::new())));
+            native_expected.push((label.to_string(), (refusal.clone(), Vec::new())));
         } else {
             native.push((label.to_string(), (answer, received)));
             native_expected.push((label.to_string(), without));
