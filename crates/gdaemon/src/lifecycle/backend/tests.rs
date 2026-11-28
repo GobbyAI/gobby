@@ -407,6 +407,111 @@ fn rust_mode_supervisor(home: &tempfile::TempDir) -> BackendSupervisor {
     BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust)
 }
 
+async fn assert_admission_resets_on_exit(
+    lease: Option<ActiveDaemonLease>,
+    expected_exit: SupervisorExit,
+) -> Result<()> {
+    use crate::front_door::admission::{AdmissionState, AdmissionWriter};
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
+
+    let home = tempfile::tempdir()?;
+    let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
+        .context("claim the test PID file")?;
+    // Keep the worker alive without replying to the handshake, so neither a handshake
+    // failure nor an ordinary child exit can reset the admission snapshot first.
+    let mut config = BackendConfig::from_command_json(home.path(), Some(r#"["/bin/sleep","60"]"#))?;
+    config.drain_timeout = Duration::from_millis(10);
+    config.heartbeat_interval = Duration::from_millis(100);
+    let loss = lease.as_ref().map(ActiveDaemonLease::loss);
+    let (writer, admission) = AdmissionWriter::new();
+    let driver = RecoveryDriver::new(
+        &[],
+        Vec::new(),
+        Vec::new(),
+        FamilyContext::unconfigured(),
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        0,
+    )
+    .with_admission(writer.clone());
+    let lease = lease.map(|lease| Arc::new(NamedLock::new(lease)));
+    let mut supervisor = BackendSupervisor::with_runner(lease, claim, config, RunnerMode::Rust)
+        .with_recovery(Arc::new(driver));
+    let mut states = supervisor.subscribe();
+    let (stop, shutdown) = watch::channel(false);
+    let interrupt = async {
+        states
+            .wait_for(|state| matches!(state, BackendStatus::Starting { .. }))
+            .await?;
+        let generation = admission.snapshot().generation;
+        assert_ne!(generation, 0);
+        writer.bound(generation);
+        writer.carry_set(generation, true, None);
+        assert!(writer.slot_ok(generation, RecoverySlot::DeadHandoffResume));
+        assert_eq!(admission.snapshot().state, AdmissionState::Open);
+        if let Some(loss) = loss {
+            loss.publish();
+        } else {
+            stop.send_replace(true);
+        }
+        Ok::<_, anyhow::Error>(generation)
+    };
+    let (exit, generation) = timeout(Duration::from_secs(30), async {
+        tokio::join!(supervisor.run(shutdown), interrupt)
+    })
+    .await?;
+    assert_eq!(exit?, expected_exit);
+    let snapshot = admission.snapshot();
+    assert_eq!(snapshot.generation, generation?);
+    assert_eq!(snapshot.state, AdmissionState::Unbound);
+    Ok(())
+}
+
+#[tokio::test]
+async fn admission_resets_when_the_backend_drains() -> Result<()> {
+    assert_admission_resets_on_exit(None, SupervisorExit::Stopped).await
+}
+
+#[tokio::test]
+async fn admission_resets_when_the_handshake_loses_its_lease() -> Result<()> {
+    use crate::lease::LeaseMode;
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_test_support::{
+        database::start_run_database,
+        hub_guard::{check_test_hub, database_url_for_tests},
+    };
+
+    let url = database_url_for_tests().context("lease test requires the isolated test hub")?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = start_run_database(&guard)?;
+    let (client, connection) =
+        tokio_postgres::connect(database.url(), tokio_postgres::NoTls).await?;
+    let connection = tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE TABLE deployment_runtime (deployment_token text PRIMARY KEY, \
+             fencing_epoch bigint NOT NULL, grant_signing_secret text NOT NULL, \
+             epoch_updated_at timestamptz NOT NULL)",
+        )
+        .await?;
+    drop(client);
+    connection.await??;
+    let pool = Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-admission-lease-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let mut lease =
+        ActiveDaemonLease::new(Arc::new(pool), "admission-test", "test", LeaseMode::Hub)?;
+    assert!(lease.try_acquire().await?);
+    assert_admission_resets_on_exit(Some(lease), SupervisorExit::LeaseLost).await
+}
+
 /// A protocol violation in the handshake refuses the supervisor, and the refusal names the
 /// handshake as its reason.
 #[test]

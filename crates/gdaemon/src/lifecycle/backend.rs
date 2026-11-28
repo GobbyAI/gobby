@@ -462,6 +462,7 @@ impl BackendSupervisor {
                             .await;
                     }
                     HandshakeStep::LeaseLost => {
+                        self.reset_admission();
                         backend.drain(self.config.drain_timeout).await?;
                         self.state.send_replace(BackendStatus::Stopped);
                         return Ok(SupervisorExit::LeaseLost);
@@ -506,6 +507,7 @@ impl BackendSupervisor {
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                            self.reset_admission();
                             // The link is retired before the worker is drained.
                             self.end_generation();
                             backend.drain(self.config.drain_timeout).await?;
@@ -601,6 +603,12 @@ impl BackendSupervisor {
         }
     }
 
+    fn reset_admission(&self) {
+        if let Some(driver) = self.recovery_driver() {
+            driver.reset_admission();
+        }
+    }
+
     /// Drains a child after a shutdown was observed, and returns the exit its intent asks for.
     async fn drain_for_shutdown(
         &self,
@@ -608,6 +616,7 @@ impl BackendSupervisor {
         markers: &mut IntentMarker,
         pulse: &mut Pulse<'_>,
     ) -> Result<SupervisorExit> {
+        self.reset_admission();
         // The lease keeps its heartbeat through the drain, as through the pre-release end.
         pulse
             .through(None, backend.drain(self.config.drain_timeout))
