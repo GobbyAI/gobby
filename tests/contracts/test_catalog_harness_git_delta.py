@@ -10,6 +10,7 @@ import pytest
 
 from tests.contracts.catalog import daemon_cases
 from tests.contracts.catalog.daemon_cases import case_boundary, git_delta_items
+from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3_git import GitHistoryError
 from tests.contracts.recorder_v3_support import RecorderError
 
@@ -356,3 +357,67 @@ def test_git_delta_refuses_an_ambiguous_response_prefix(
 
     with pytest.raises(RecorderError, match=f"ambiguous.*{prefix}"):
         git_delta_items(daemon, effect, before, repo, response={"commit_sha": prefix})
+
+
+@pytest.fixture
+def startup_git() -> dict[str, object]:
+    return {
+        "startup_git": {"history": "seeded"},
+        "git_histories": {
+            "seeded": {
+                "commits": [
+                    {
+                        "branch": "trunk",
+                        "message": "synthetic-base",
+                        "files": {"README.md": "Synthetic base.\n"},
+                    }
+                ],
+                "expected_shas": ["370f771a3f7ab6bab858639c83ba753c408b9a05"],
+            }
+        },
+    }
+
+
+def test_startup_checkout_replaces_the_initial_git_state(
+    repo: Path, startup_git: dict[str, object]
+) -> None:
+    daemon = RecorderDaemon("http://127.0.0.1", 0, repo / "home", repo, 0)
+    unpinned = git(repo, "rev-parse", "HEAD")
+    git(repo, "branch", "synthetic-before-seed")
+    (repo / "README.md").write_text("Unpinned checkout.\n")
+    git(repo, "add", "README.md")
+    effect = {
+        "channel": "git_delta",
+        "match": {
+            "repos": ["."],
+            "new_commits": "ordinal",
+            "ordinal_response_paths": ["/response/commit_sha"],
+        },
+    }
+    with daemon_cases.harness_startup(startup_git, repo) as (applied, started):
+        assert applied is not None and "startup_git" not in applied
+        daemon_cases.with_fakes(daemon, started)
+
+    assert git(repo, "show-ref").splitlines() == [
+        "370f771a3f7ab6bab858639c83ba753c408b9a05 refs/heads/trunk"
+    ]
+    assert git(repo, "status", "--porcelain") == ""
+    assert (repo / "README.md").read_text() == "Synthetic base.\n"
+    before = case_boundary(daemon, [effect], None)[0]
+    git(repo, "commit", "--allow-empty", "-m", "Synthetic new commit")
+    response = {"commit_sha": git(repo, "rev-parse", "HEAD")}
+
+    delta = git_delta_items(daemon, effect, before, None, response=response)
+
+    assert response == {"commit_sha": "<new-commit-1>"}
+    assert delta[0]["delta"]["head"]["after"]["sha"] == response["commit_sha"]
+    assert unpinned not in str((before, delta, response))
+
+
+def test_startup_checkout_refuses_a_project_dir_outside_the_run_root(
+    repo: Path, startup_git: dict[str, object]
+) -> None:
+    daemon = RecorderDaemon("http://127.0.0.1", 0, repo / "home", repo.parent, 0)
+    with daemon_cases.harness_startup(startup_git, repo) as (_, started):
+        with pytest.raises(RecorderError, match="startup checkout.*run root"):
+            daemon_cases.with_fakes(daemon, started)
