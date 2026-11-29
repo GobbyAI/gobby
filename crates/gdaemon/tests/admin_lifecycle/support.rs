@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +37,11 @@ pub(crate) struct Script {
     pub protected: Result<Vec<Value>, Failure>,
     pub proof: Result<Option<String>, Failure>,
     pub blocked_handoff: Option<String>,
+    pub handoff_unavailable: bool,
+    pub preflight_recovered: AtomicBool,
+    pub protected_calls: AtomicUsize,
+    pub proof_calls: AtomicUsize,
+    pub handoff_calls: AtomicUsize,
     pub managed_requests: Mutex<Vec<ManagedRequest>>,
     pub cookies: Mutex<Vec<String>>,
 }
@@ -48,6 +54,11 @@ impl Default for Script {
             protected: Ok(Vec::new()),
             proof: Ok(None),
             blocked_handoff: None,
+            handoff_unavailable: false,
+            preflight_recovered: AtomicBool::default(),
+            protected_calls: AtomicUsize::default(),
+            proof_calls: AtomicUsize::default(),
+            handoff_calls: AtomicUsize::default(),
             managed_requests: Mutex::default(),
             cookies: Mutex::default(),
         }
@@ -87,12 +98,20 @@ impl ProtectedRunsPort for Script {
         &self,
         _caller: &Caller,
     ) -> BoxFuture<'_, Result<Vec<Value>, PortUnavailable>> {
+        self.protected_calls.fetch_add(1, Ordering::Relaxed);
+        if self.preflight_recovered.load(Ordering::Relaxed) {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
         Box::pin(answer(self.protected.clone()))
     }
 }
 
 impl StartProofPort for Script {
     fn refusal(&self) -> BoxFuture<'_, Result<Option<String>, PortUnavailable>> {
+        self.proof_calls.fetch_add(1, Ordering::Relaxed);
+        if self.preflight_recovered.load(Ordering::Relaxed) {
+            return Box::pin(async { Ok(None) });
+        }
         Box::pin(answer(self.proof.clone()))
     }
 }
@@ -111,7 +130,14 @@ impl BlockerCounts for Script {
 
 impl HandoffGuardPort for Script {
     fn try_guard(&self, _machine_id: &str) -> BoxFuture<'_, Result<HandoffGuard, GuardRefusal>> {
+        self.handoff_calls.fetch_add(1, Ordering::Relaxed);
         Box::pin(async {
+            if self.preflight_recovered.load(Ordering::Relaxed) {
+                return Ok(HandoffGuard::new(Box::new(ScriptLease)));
+            }
+            if self.handoff_unavailable {
+                return Err(GuardRefusal::Unavailable);
+            }
             match &self.blocked_handoff {
                 Some(message) => Err(GuardRefusal::Blocked(message.clone())),
                 None => Ok(HandoffGuard::new(Box::new(ScriptLease))),

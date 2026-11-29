@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use axum::body::Body;
 use axum::http::header::{AUTHORIZATION, RETRY_AFTER};
@@ -23,6 +24,7 @@ struct Restart {
     home: tempfile::TempDir,
     stop: StopControl,
     door: FrontDoor,
+    script: Arc<Script>,
 }
 
 impl Restart {
@@ -36,7 +38,8 @@ impl Restart {
     ) -> (Self, StopRequests) {
         let home = tempfile::tempdir().unwrap();
         let (stop, requests) = StopControl::new();
-        let mut bindings = ports(Arc::new(script), stop.clone());
+        let script = Arc::new(script);
+        let mut bindings = ports(script.clone(), stop.clone());
         configure(&mut bindings);
         let mut state = state(
             peer(),
@@ -44,7 +47,15 @@ impl Restart {
         );
         state.client = client_for(StartForm::NoWorker);
         let door = native_door(state, FAMILIES);
-        (Self { home, stop, door }, requests)
+        (
+            Self {
+                home,
+                stop,
+                door,
+                script,
+            },
+            requests,
+        )
     }
 
     async fn send(&self, path: &str, status: StatusCode) -> Value {
@@ -58,6 +69,27 @@ impl Restart {
             assert_eq!(response.headers()[RETRY_AFTER], "1");
         }
         response_json(response).await
+    }
+
+    fn assert_preflight_calls(&self, counts: [usize; 3]) {
+        assert_eq!(
+            [
+                self.script.protected_calls.load(Ordering::Relaxed),
+                self.script.proof_calls.load(Ordering::Relaxed),
+                self.script.handoff_calls.load(Ordering::Relaxed),
+            ],
+            counts,
+        );
+    }
+
+    async fn assert_restart_after_refusal(&self, requests: &mut StopRequests) {
+        self.assert_no_stop(requests);
+        self.script
+            .preflight_recovered
+            .store(true, Ordering::Relaxed);
+        let body = self.send(RESTART_PATH, StatusCode::OK).await;
+        assert_eq!(body["status"], "restarting");
+        assert!(requests.try_recv().is_some(), "follow-up restart committed");
     }
 
     fn assert_no_stop(&self, requests: &mut StopRequests) {
@@ -90,7 +122,7 @@ async fn unavailable(script: Script) {
         .send(RESTART_PATH, StatusCode::SERVICE_UNAVAILABLE)
         .await;
     assert_eq!(body, typed_unavailable());
-    fixture.assert_no_stop(&mut requests);
+    fixture.assert_restart_after_refusal(&mut requests).await;
 }
 
 #[tokio::test]
@@ -145,7 +177,7 @@ async fn proof_refusal(message: &str) {
     });
     let body = fixture.send(FORCE, StatusCode::CONFLICT).await;
     assert_eq!(body, json!({"status": "start_refused", "message": message}));
-    fixture.assert_no_stop(&mut requests);
+    fixture.assert_restart_after_refusal(&mut requests).await;
 }
 
 #[tokio::test]
@@ -340,4 +372,77 @@ async fn already_restarting_then_shutdown_in_progress_until_the_generation_ends(
         "restarting"
     );
     assert!(requests.try_recv().is_some());
+}
+
+#[tokio::test]
+async fn restart_commits_terminal_flag_and_source() {
+    for (path, terminals) in [
+        (RESTART_PATH, false),
+        ("/api/admin/restart?terminals=true", true),
+    ] {
+        let (fixture, mut requests) = Restart::new(Script::default());
+        assert_eq!(
+            fixture.send(path, StatusCode::OK).await["status"],
+            "restarting"
+        );
+        let committed = requests.try_recv().expect("restart committed");
+        assert_eq!(committed.request.intent, StopIntent::Restart);
+        assert_eq!(committed.request.drain_terminals, terminals);
+        assert_eq!(committed.request.source, "http_restart");
+    }
+}
+
+#[tokio::test]
+async fn protected_runs_refusal_precedes_start_proof() {
+    let runs = vec![json!({"job_name": "protected fixture"})];
+    let (fixture, mut requests) = Restart::new(Script {
+        protected: Ok(runs.clone()),
+        proof: Ok(Some("scripted proof refusal".into())),
+        ..Script::default()
+    });
+    let body = fixture.send(RESTART_PATH, StatusCode::CONFLICT).await;
+    assert_eq!(body["status"], "restart_protected");
+    assert_eq!(body["protected_runs"], json!(runs));
+    fixture.assert_preflight_calls([1, 0, 0]);
+    fixture.assert_restart_after_refusal(&mut requests).await;
+}
+
+#[tokio::test]
+async fn start_proof_refusal_precedes_handoff() {
+    let (fixture, mut requests) = Restart::new(Script {
+        proof: Ok(Some("scripted proof refusal".into())),
+        blocked_handoff: Some("scripted handoff refusal".into()),
+        ..Script::default()
+    });
+    let body = fixture.send(RESTART_PATH, StatusCode::CONFLICT).await;
+    assert_eq!(
+        body,
+        json!({"status": "start_refused", "message": "scripted proof refusal"})
+    );
+    fixture.assert_preflight_calls([1, 1, 0]);
+    fixture.assert_restart_after_refusal(&mut requests).await;
+}
+
+#[tokio::test]
+async fn handoff_refusal_releases_the_restart_gate() {
+    let (fixture, mut requests) = Restart::new(Script {
+        blocked_handoff: Some("scripted handoff refusal".into()),
+        ..Script::default()
+    });
+    let body = fixture.send(RESTART_PATH, StatusCode::CONFLICT).await;
+    assert_eq!(
+        body,
+        json!({"status": "handoff_pending", "message": "scripted handoff refusal"})
+    );
+    fixture.assert_preflight_calls([1, 1, 1]);
+    fixture.assert_restart_after_refusal(&mut requests).await;
+}
+
+#[tokio::test]
+async fn handoff_unavailable_answers_typed_503_and_releases_the_restart_gate() {
+    unavailable(Script {
+        handoff_unavailable: true,
+        ..Script::default()
+    })
+    .await;
 }
