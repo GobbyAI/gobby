@@ -785,6 +785,116 @@
       }
     },
     {
+      "name": "sessions-stale-with-terminal-idled",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [
+        "terminal_host"
+      ],
+      "point": {
+        "kind": "kill",
+        "step": "restart_session_reconciliation"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "stale",
+            "status": "active",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null,
+            "pane": true
+          }
+        ],
+        "messages": [],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions",
+        "terminals"
+      ],
+      "probe": "idle_empty",
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "stale",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": false
+            }
+          ],
+          "terminals": [
+            {
+              "session": "stale",
+              "states": [
+                "live"
+              ]
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "panes": [
+          {
+            "subject": {
+              "session_status": "active",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
+        "restart_recovery_pending": false
+      },
+      "rust_leg": {
+        "reason": "The Rust leg's first boot sends the stale session no live wake before the kill, so the session is still active when the relaunch starts and the relaunch's session step is what idles it. The full runner's first boot already idled it through the restart notice's wake. The tables are the same on both legs; only the relaunch's pane record differs.",
+        "panes": [
+          {
+            "subject": {
+              "session_status": "active",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "session_status": "active",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ]
+      }
+    },
+    {
       "name": "handoff-nothing-staged-kill-before-resume",
       "cp": 2,
       "legs": [
@@ -881,6 +991,96 @@
           "processed": {},
           "quarantined": {}
         },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "handoff-dead-dispatch-redelivered",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [
+        "hook_manager",
+        "terminal_host"
+      ],
+      "point": {
+        "kind": "kill",
+        "step": "dead_handoff_resume"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "staged",
+            "status": "idle",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null,
+            "pane": true,
+            "handoff": {
+              "claimed_minutes_ago": 5
+            }
+          }
+        ],
+        "messages": [],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions",
+        "terminals"
+      ],
+      "agent_cli": "claude",
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "staged",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": true,
+              "handoff_claim": "other"
+            }
+          ],
+          "terminals": [
+            {
+              "session": "staged",
+              "states": [
+                "live"
+              ]
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "panes": [
+          {
+            "subject": {
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": "dead"
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": "dead"
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
         "restart_recovery_pending": false
       }
     },
@@ -1011,6 +1211,110 @@
           "processed": {},
           "quarantined": {}
         },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "wake-undelivered-replayed",
+      "cp": 2,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [
+        "terminal_host"
+      ],
+      "point": {
+        "kind": "kill",
+        "step": "wake_replay_open"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "sessions": [
+          {
+            "label": "recipient",
+            "status": "idle",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null,
+            "pane": true
+          }
+        ],
+        "messages": [
+          {
+            "label": "wake",
+            "to": "recipient",
+            "wake_requested": true,
+            "delivered": false
+          }
+        ],
+        "envelopes": []
+      },
+      "tables": [
+        "sessions",
+        "inter_session_messages",
+        "terminals",
+        "live_wake"
+      ],
+      "agent_cli": "claude",
+      "expected": {
+        "tables": {
+          "sessions": [
+            {
+              "label": "recipient",
+              "present": true,
+              "status": "idle",
+              "handoff_staged": false
+            }
+          ],
+          "inter_session_messages": [
+            {
+              "label": "wake",
+              "present": true,
+              "delivered": false
+            }
+          ],
+          "terminals": [
+            {
+              "session": "recipient",
+              "states": [
+                "live"
+              ]
+            }
+          ],
+          "live_wake": [
+            "recipient"
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "panes": [
+          {
+            "subject": {
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
         "restart_recovery_pending": false
       }
     },
@@ -1876,6 +2180,88 @@
       }
     },
     {
+      "name": "agent-run-with-terminal-refreshed",
+      "cp": 3,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [
+        "terminal_host"
+      ],
+      "point": {
+        "kind": "kill",
+        "step": "agent_run_reconciliation"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "active",
+            "status": "running",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": {
+              "pane": true
+            }
+          }
+        ],
+        "envelopes": []
+      },
+      "tables": [
+        "agent_runs",
+        "terminals"
+      ],
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "active",
+              "present": true,
+              "status": "running",
+              "terminal_reason": null,
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": true,
+              "reconciliation_pending": false
+            }
+          ],
+          "terminals": [
+            {
+              "run": "active",
+              "present": true,
+              "state": "live"
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "panes": [
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
+        "restart_recovery_pending": false
+      }
+    },
+    {
       "name": "sandbox-nothing-orphaned-kill-before-reaping",
       "cp": 3,
       "legs": [
@@ -1985,6 +2371,153 @@
           "quarantined": {}
         },
         "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "completion-subscriber-notified",
+      "cp": 3,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [
+        "terminal_host"
+      ],
+      "point": {
+        "kind": "kill",
+        "step": "completion_subscriber_recovery"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [
+          {
+            "label": "terminal-run",
+            "status": "success",
+            "age_minutes": 0,
+            "agent_name": "r3-probe-agent",
+            "resume_metadata": {},
+            "terminal": null
+          }
+        ],
+        "sessions": [
+          {
+            "label": "subscriber",
+            "status": "idle",
+            "session_type": "terminal",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null,
+            "pane": true
+          }
+        ],
+        "subscribers": [
+          {
+            "run": "terminal-run",
+            "session": "subscriber"
+          }
+        ],
+        "messages": [],
+        "envelopes": []
+      },
+      "tables": [
+        "agent_runs",
+        "completion_subscribers",
+        "completion_notifications",
+        "terminals",
+        "live_wake"
+      ],
+      "agent_cli": "claude",
+      "expected": {
+        "tables": {
+          "agent_runs": [
+            {
+              "label": "terminal-run",
+              "present": true,
+              "status": "success",
+              "terminal_reason": null,
+              "error": null,
+              "pending_terminal_action": null,
+              "has_terminal": false,
+              "reconciliation_pending": false
+            }
+          ],
+          "completion_subscribers": [],
+          "completion_notifications": [
+            {
+              "session": "subscriber",
+              "completion": "terminal-run",
+              "wake_requested": false
+            }
+          ],
+          "terminals": [
+            {
+              "session": "subscriber",
+              "states": [
+                "live"
+              ]
+            }
+          ],
+          "live_wake": [
+            "subscriber"
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "panes": [
+          {
+            "subject": {
+              "subscriptions": 1,
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "subscriptions": 1,
+              "session_status": "idle",
+              "live_wake": true,
+              "handoff_claim": null
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
+        "restart_recovery_pending": false
+      },
+      "rust_leg": {
+        "reason": "The Rust leg's first boot sends the subscriber no live wake before the kill, so the relaunch's completion-subscriber step sends the only one. The full runner's first boot already sent one. The tables are the same on both legs; only the relaunch's pane record differs.",
+        "panes": [
+          {
+            "subject": {
+              "subscriptions": 1,
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "subscriptions": 1,
+              "session_status": "idle",
+              "live_wake": false,
+              "handoff_claim": null
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ]
       }
     },
     {
@@ -2826,7 +3359,9 @@
         "python",
         "rust"
       ],
-      "needs": [],
+      "needs": [
+        "terminal_host"
+      ],
       "point": {
         "kind": "stop_kill",
         "step": "before_sigterm"
@@ -2836,10 +3371,10 @@
         "runs": [
           {
             "label": "drain-run",
-            "agent_name": "r5-drain-agent",
+            "agent_name": "drain-probe-agent",
             "status": "running",
             "terminal": {
-              "state": "exited"
+              "pane": true
             },
             "resume_metadata": {},
             "age_minutes": 1
@@ -2892,8 +3427,8 @@
             {
               "label": "drain-run",
               "present": true,
-              "status": "cancelled",
-              "terminal_reason": "daemon_stop",
+              "status": "running",
+              "terminal_reason": null,
               "error": null,
               "pending_terminal_action": null,
               "has_terminal": true,
@@ -2919,7 +3454,7 @@
             {
               "run": "drain-run",
               "present": true,
-              "state": "exited"
+              "state": "live"
             }
           ]
         },
@@ -2928,6 +3463,24 @@
           "processed": {},
           "quarantined": {}
         },
+        "panes": [
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
         "restart_recovery_pending": false
       }
     },
@@ -2938,7 +3491,9 @@
         "python",
         "rust"
       ],
-      "needs": [],
+      "needs": [
+        "terminal_host"
+      ],
       "point": {
         "kind": "stop_kill",
         "step": "admission_closed"
@@ -2948,10 +3503,10 @@
         "runs": [
           {
             "label": "drain-run",
-            "agent_name": "r5-drain-agent",
+            "agent_name": "drain-probe-agent",
             "status": "running",
             "terminal": {
-              "state": "exited"
+              "pane": true
             },
             "resume_metadata": {},
             "age_minutes": 1
@@ -3004,8 +3559,8 @@
             {
               "label": "drain-run",
               "present": true,
-              "status": "cancelled",
-              "terminal_reason": "daemon_stop",
+              "status": "running",
+              "terminal_reason": null,
               "error": null,
               "pending_terminal_action": null,
               "has_terminal": true,
@@ -3031,7 +3586,7 @@
             {
               "run": "drain-run",
               "present": true,
-              "state": "exited"
+              "state": "live"
             }
           ]
         },
@@ -3040,6 +3595,24 @@
           "processed": {},
           "quarantined": {}
         },
+        "panes": [
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
         "restart_recovery_pending": false
       }
     },
@@ -3050,7 +3623,9 @@
         "python",
         "rust"
       ],
-      "needs": [],
+      "needs": [
+        "terminal_host"
+      ],
       "point": {
         "kind": "stop_kill",
         "step": "terminal_delivery_finalizers"
@@ -3060,10 +3635,10 @@
         "runs": [
           {
             "label": "drain-run",
-            "agent_name": "r5-drain-agent",
+            "agent_name": "drain-probe-agent",
             "status": "running",
             "terminal": {
-              "state": "exited"
+              "pane": true
             },
             "resume_metadata": {},
             "age_minutes": 1
@@ -3116,8 +3691,8 @@
             {
               "label": "drain-run",
               "present": true,
-              "status": "cancelled",
-              "terminal_reason": "daemon_stop",
+              "status": "running",
+              "terminal_reason": null,
               "error": null,
               "pending_terminal_action": null,
               "has_terminal": true,
@@ -3143,7 +3718,7 @@
             {
               "run": "drain-run",
               "present": true,
-              "state": "exited"
+              "state": "live"
             }
           ]
         },
@@ -3152,6 +3727,24 @@
           "processed": {},
           "quarantined": {}
         },
+        "panes": [
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": true,
+            "state": "live",
+            "error": null
+          },
+          {
+            "subject": {
+              "run_status": "running"
+            },
+            "opened": false,
+            "state": "live",
+            "error": null
+          }
+        ],
         "restart_recovery_pending": false
       }
     }

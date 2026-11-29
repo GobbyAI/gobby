@@ -22,8 +22,9 @@ fn a_python_mode_stop_runs_no_admission_event() {
     }
     let worker = drain.daemon.current_worker_pid().expect("a worker");
     let mut blocks = Vec::new();
-    if let Some(health) = drain.health() {
-        blocks.push(health["gdaemon"].clone());
+    match drain.health() {
+        Some(health) => blocks.push(health["gdaemon"].clone()),
+        None => failures.push("/api/health answers before the stop".to_owned()),
     }
     if let Err(error) = drain.daemon.request_stop() {
         failures.push(format!("request_stop: {error}"));
@@ -49,6 +50,8 @@ fn a_python_mode_stop_runs_no_admission_event() {
     if !exited {
         failures.push(format!("gdaemon exited after the stop{}", drain.notes()));
     }
+    // Python closes its HTTP admission when the stop begins, so whether any read in the drain is
+    // answered varies; the read before the stop keeps the check from passing with no sample.
     let seen: Vec<_> = blocks.iter().filter(|block| !block.is_null()).collect();
     if !seen.is_empty() {
         failures.push(format!(

@@ -1,14 +1,17 @@
 //! `gobby stop` and `gobby restart` against a Rust-mode worker. The CLI takes the admin routes,
-//! which Python serves: the stop runs Python's own shutdown sequence in the worker, gdaemon sends
-//! the stopping worker no frame, and a restart reaches a new open generation.
+//! which Python serves: the stop runs Python's own shutdown sequence in the worker, any frame that
+//! reached the stopping worker is answered `worker_unusable` and runs nothing, and a restart
+//! reaches a new open generation.
 
 use std::thread;
 
+use gobby_test_support::full_daemon::pid_alive;
 use gobby_test_support::http_sender::post_json;
 use serde_json::{Value, json};
 
 use super::{
-    Drain, Leg, assert_clean, case, frames_while_stopping, gobby_cli, start, test_hub, wait_until,
+    Drain, Leg, assert_clean, case, gobby_cli, http_stop_frame_failures, start, test_hub,
+    wait_until,
 };
 
 /// The two sessions a message goes between, both live.
@@ -36,11 +39,16 @@ fn pair() -> Value {
 /// A Stop hook for the listener session, as a CLI's hook sends it.
 fn stop_hook(drain: &Drain) -> (u16, Value) {
     let body = json!({
+        "schema_version": 1,
         "hook_type": "stop",
         "source": "claude",
+        "critical": false,
+        "response_capability": "hook-response.v1",
         "input_data": {
-            "session_id": drain.session_ids["listener"],
+            "session_id": drain.external_ids["listener"],
             "hook_event_name": "Stop",
+            "machine_id": drain.machine_id,
+            "terminal_context": {"gobby_session_id": drain.session_ids["listener"]},
         },
     });
     let url = format!("{}/api/hooks/execute", drain.daemon.front_door());
@@ -79,8 +87,9 @@ fn inbox_count(snapshot: &Value, label: &str, kind: &str) -> Option<u64> {
 /// worker holds back.
 fn cli_thread(drain: &Drain, command: &'static str) -> thread::JoinHandle<Result<String, String>> {
     let home = drain.home.clone();
+    let bin_dir = drain.bin.dir.clone();
     thread::spawn(move || {
-        let output = gobby_cli(&home, &[command])?;
+        let output = gobby_cli(&home, &bin_dir, &[command])?;
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -139,6 +148,14 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
                 "a Stop hook in the grace is forwarded and served: {status} {body}"
             ));
         }
+        let listener = drain.session_ids["listener"].clone();
+        let dispatched = drain.stop_hooks();
+        if dispatched != [listener.clone()] {
+            failures.push(format!(
+                "the worker's hook manager dispatched the Stop hook for {listener} once: \
+                 {dispatched:?}; the hook route answered {status} {body}"
+            ));
+        }
         let (status, body) = send_message(&drain);
         if status != 200 {
             failures.push(format!(
@@ -149,8 +166,21 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
             failures.push(failure);
         }
     }
-    match drain.wait_daemon_exit() {
-        Ok(_) => {}
+    // Admission is read until gdaemon exits; once the worker has exited, the exit's reset leaves
+    // it unbound.
+    match drain.sample_until_exit(worker) {
+        Ok(samples) => {
+            let after: Vec<_> = samples
+                .iter()
+                .filter(|sample| !sample.worker_alive && sample.state.is_some())
+                .filter(|sample| sample.state.as_deref() != Some("unbound"))
+                .collect();
+            if !after.is_empty() {
+                failures.push(format!(
+                    "the worker's exit resets admission to unbound: {after:?}"
+                ));
+            }
+        }
         Err(failure) => failures.push(failure),
     }
     if let Err(failure) = join(stop) {
@@ -162,15 +192,7 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
             "the route stopped the worker: no signal, one shutdown, a clean exit: {events:?}"
         ));
     }
-    let stopping = frames_while_stopping(&drain.frames())
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    if !stopping.is_empty() {
-        failures.push(format!(
-            "gdaemon sends the stopping worker no frame: {stopping:?}"
-        ));
-    }
+    failures.extend(http_stop_frame_failures(&drain.frames()));
     if drain.boots() != 1 {
         failures.push(format!(
             "the stop replaces no worker: {} boots",
@@ -261,11 +283,13 @@ fn gobby_stop_dispatches_nothing_after_the_admission_close() {
 #[test]
 fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
     let Some(_url) = test_hub() else { return };
+    // The worker's restart proof runs the sandbox preflight, which needs the host's Node.js.
+    let node = super::node_dir().map(|dir| dir.display().to_string());
     let drain = case(
         "drain-restart",
         pair(),
         &["sessions", "session_inbox"],
-        json!({}),
+        json!({"path": node}),
     );
     let drain = start(&drain, Leg::Rust).expect("start");
     let mut failures = Vec::new();
@@ -276,31 +300,44 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
     }
     let worker = drain.daemon.current_worker_pid().expect("a worker");
     let generation = drain.generation();
-    match drain.cli(&["restart"]) {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => failures.push(format!(
-            "gobby restart exited with {}:\n{}{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )),
-        Err(failure) => failures.push(failure),
+    let restart = cli_thread(&drain, "restart");
+    // Admission is read from the restart until the new generation opens: the retired worker's
+    // exit resets it, so a read after that exit and before the new open finds it unbound.
+    let mut reset_seen = false;
+    let replaced = wait_until(super::OPEN_WAIT, || {
+        let state = drain.admission();
+        if !pid_alive(worker) && state.as_deref() == Some("unbound") {
+            reset_seen = true;
+        }
+        drain.boots() == 2 && state.as_deref() == Some("open")
+    });
+    if !replaced {
+        failures.push(format!(
+            "the restart replaced the worker once and the new one opened: {} boots, admission \
+             {:?}",
+            drain.boots(),
+            drain.admission()
+        ));
+    }
+    if !reset_seen {
+        failures.push(
+            "admission was read unbound after the retired worker exited and before the new \
+             generation opened"
+                .to_owned(),
+        );
+    }
+    if let Err(failure) = join(restart) {
+        failures.push(failure);
     }
     if let Err(failure) = drain.wait_served(Leg::Rust) {
         failures.push(failure);
     }
-    let replaced = wait_until(super::OPEN_WAIT, || drain.boots() == 2);
-    if !replaced {
-        failures.push(format!(
-            "the restart replaced the worker once: {} boots",
-            drain.boots()
-        ));
-    }
     let reopened = drain.generation();
-    if reopened <= generation {
-        failures.push(format!(
+    match (generation, reopened) {
+        (Some(before), Some(after)) if after > before => {}
+        _ => failures.push(format!(
             "the new worker opened a later generation: {generation:?} then {reopened:?}"
-        ));
+        )),
     }
     let events = drain.events_of(worker);
     if events != ["shutdown", "exit"] {
@@ -308,15 +345,12 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
             "the route retired the worker: no signal, one shutdown, a clean exit: {events:?}"
         ));
     }
-    let stopping = frames_while_stopping(&drain.frames())
+    let retired: Vec<Value> = drain
+        .frames()
         .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    if !stopping.is_empty() {
-        failures.push(format!(
-            "gdaemon sends the retiring worker no frame: {stopping:?}"
-        ));
-    }
+        .filter(|frame| frame["pid"] == json!(worker))
+        .collect();
+    failures.extend(http_stop_frame_failures(&retired));
     match drain.snapshot(Leg::Rust) {
         Ok(snapshot) => {
             for label in ["listener", "peer"] {
