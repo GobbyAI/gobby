@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-pub(crate) use backend::Door;
+pub(crate) use backend::{AgentBearer, Door, Presents};
 use backend::{Backends, Leg, WsHop, start_door_task, start_ws_hop};
 use compare::{first_difference, normalized_document, recorded_document};
 use corpus::{
@@ -348,8 +348,10 @@ async fn observe_request(
     door: &Door,
 ) -> Result<Observation, DriverError> {
     let (mut request, recording, lengths) = large_body::expanded_exchange(request, recording);
-    if door.replay_key && case.target != "backend" {
-        request["headers"]["authorization"] = Value::String(mcp_session::replay_bearer());
+    if case.target != "backend"
+        && let Some(bearer) = door.bearer()
+    {
+        request["headers"]["authorization"] = Value::String(bearer);
     }
     let request = &request;
     let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
@@ -893,7 +895,9 @@ async fn v3_cases_proxy_self_replay() {
     let cases = corpus::load_manifest(&v3_manifest()).expect("v3 manifest");
     let listed = manifest_len(&v3_manifest());
     // The stdio MCP cases are not replayed yet: the driver refuses them rather than replay them
-    // over another transport. Adding or removing one moves this list and its count.
+    // over another transport, whatever family recorded them, until it drives the stdio
+    // transport itself. Adding or removing one moves this list and its count, and the change
+    // that moves it names who replays the case it adds.
     const STDIO_NOT_YET_REPLAYED: [&str; 3] = [
         "mcp_stdio_gobby_list_tools",
         "projects_stdio_init_project",

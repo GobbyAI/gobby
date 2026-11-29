@@ -7,13 +7,13 @@
 //! mount answers each one as recorded. The native mount, over a family context whose native
 //! runtime holds a synthetic fixture tool family, a fixture policy, a fixture caller
 //! resolver and an internal caller answering the liveness ping, answers each one as
-//! recorded too: no recorded case names a fixture tool, so each is relayed, with no native
-//! dispatch and no policy pass. The native mount authenticates a `/mcp` request itself, so
-//! an HTTP case recorded with the API key presents the replay key in its place; the one
-//! `/mcp` case recorded with an agent-run token the driver does not mint is pinned, and its
-//! native answer is the admission's own refusal. A call of the fixture tool through the same
-//! door, in a session the relayed `initialize` opened, is served natively and never reaches
-//! the stub.
+//! recorded too, with no native dispatch and no policy pass: no recorded case names a
+//! fixture tool, so each one the mount admits is relayed. The native mount authenticates a
+//! `/mcp` request itself, so an HTTP case recorded with the API key presents the replay key
+//! in its place, and one recorded with an agent-run token presents an agent-run bearer
+//! signed with the key the mount's admission reads, which refuses it as Python did. A call
+//! of the fixture tool through the same door, in a session the relayed `initialize` opened,
+//! is served natively and never reaches the stub.
 //! Each daemon-facing request of the gmcp wire contract reaches the backend unchanged
 //! through either mount, and its answer is the same on both.
 //!
@@ -30,12 +30,13 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Request, Response};
 use bytes::Bytes;
-use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest};
+use gobby_core::admission::{AgentClaims, InternalCall, InternalCallError, OutboundRequest};
 use gobby_core::family::{
     BackendStatus, ConfigEpoch, Extensions as ContextExtensions, FamilyContext,
 };
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::mcp::dispatch::{
     CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
@@ -44,6 +45,9 @@ use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
@@ -58,7 +62,8 @@ use crate::http_replay::mcp_session::{
     replay_bearer, session_call_as, session_door, stub_answer, transport,
 };
 use crate::http_replay::{
-    Door, Replay, Transports, classify, no_waivers, observe_on, open_window, v3_manifest,
+    AgentBearer, Door, Presents, Replay, Transports, classify, no_waivers, observe_on, open_window,
+    v3_manifest,
 };
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
@@ -188,6 +193,8 @@ struct Native {
     passes: Shared<Vec<CanonicalCall>>,
     probes: Shared<Vec<()>>,
     _status: watch::Sender<BackendStatus>,
+    /// The Gobby home holding [`SIGNING_KEY`], which the mount verifies an agent bearer with.
+    signing_home: tempfile::TempDir,
 }
 
 impl Native {
@@ -226,29 +233,87 @@ impl Native {
                 .is_some(),
             "the native runtime holds a session table, so the mount can serve natively"
         );
+        let signing_home = tempfile::tempdir().expect("a temporary gobby home");
+        write_capability_signing_key(signing_home.path(), &SIGNING_KEY)
+            .expect("write the signing key");
         Self {
             context,
             dispatched,
             passes,
             probes,
             _status: status,
+            signing_home,
         }
     }
 
-    /// The native mount's door, presenting the replay key when `replay_key` is set.
-    fn door(&self, replay_key: bool) -> Door {
+    /// The native mount's door, presenting `presents`.
+    fn door(&self, presents: Presents) -> Door {
         Door {
             families: GatewayMount::Native.families(FAMILIES),
             context: Some(Arc::clone(&self.context)),
-            replay_key,
+            presents,
         }
     }
 
-    /// The door `case` enters through on the native mount: one that authenticates a
-    /// `/mcp` request itself, so an HTTP case recorded with the API key presents the
-    /// replay key in its place.
+    /// The door `case` enters through on the native mount, which authenticates a `/mcp`
+    /// request itself: an HTTP case recorded with the API key presents the replay key in its
+    /// place, and one recorded with an agent-run token presents an agent-run bearer the
+    /// mount's admission verifies.
     fn door_for(&self, case: &Case) -> Door {
-        self.door(recorded_credential(case) == API_KEY_CREDENTIAL)
+        let credential = recorded_credential(case);
+        let presents = if credential == API_KEY_CREDENTIAL {
+            Presents::ReplayKey
+        } else if credential.starts_with(AGENT_RUN_CREDENTIAL) {
+            Presents::Agent(AgentBearer {
+                home: self.signing_home.path().to_owned(),
+                authority: Arc::new(EveryAgentLive),
+                bearer: agent_run_bearer(),
+            })
+        } else {
+            Presents::AsRecorded
+        };
+        self.door(presents)
+    }
+}
+
+/// The key [`agent_run_bearer`] is signed with.
+const SIGNING_KEY: [u8; 32] = [9; 32];
+
+/// A well-signed agent-run bearer, live for years, as Python issues one for a run.
+fn agent_run_bearer() -> String {
+    let token = mint_agent_token(
+        &SIGNING_KEY,
+        &AgentTokenClaims {
+            session_id: "4d000000-0000-4000-8000-000000000001",
+            project_id: "4d000000-0000-4000-8000-000000000002",
+            machine_id: "4d000000-0000-4000-8000-000000000003",
+            iat: 1_700_000_000,
+            exp: 4_000_000_000,
+            agent_run_id: Some("4d000000-0000-4000-8000-000000000004"),
+            managed_execution_id: None,
+            kind: Some("agent_run"),
+        },
+    );
+    format!("Bearer {token}")
+}
+
+/// Hub state under which every agent capability is live and no session reference resolves.
+struct EveryAgentLive;
+
+impl AgentAuthority for EveryAgentLive {
+    fn is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn resolve_session<'a>(
+        &'a self,
+        _reference: &'a str,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -260,10 +325,9 @@ fn proxy_door() -> Door {
 /// The credential a recorded case declares for the API key the recorder presented.
 const API_KEY_CREDENTIAL: &str = "operator";
 
-/// The recorded cases the native mount cannot replay as recorded: each was sent with a
-/// credential the replay driver does not mint, so the native mount's own admission refuses
-/// it before any relay.
-const NATIVE_UNPRESENTED_CREDENTIAL: [&str; 1] = ["gateway_mcp_agent_run_rejected"];
+/// The prefix of the credential a recorded case declares for an agent-run token the recorder
+/// minted for one of its seeded principals.
+const AGENT_RUN_CREDENTIAL: &str = "agent_run:";
 
 /// The `credential` a case's recording declares, read from its file.
 fn recorded_credential(case: &Case) -> String {
@@ -302,16 +366,9 @@ fn gateway_cases() -> Vec<Case> {
     cases
 }
 
-/// One case whose replay did not answer its recording: how it differed, and what it answered.
-#[derive(Debug)]
-struct Mismatch {
-    difference: String,
-    answered: Value,
-}
-
 /// The cases whose replay through the door `door` names for each does not answer the
-/// recording, by name.
-async fn mismatches(cases: &[Case], door: impl Fn(&Case) -> Door) -> BTreeMap<String, Mismatch> {
+/// recording, by name, each with how it differed and what it answered.
+async fn mismatches(cases: &[Case], door: impl Fn(&Case) -> Door) -> BTreeMap<String, String> {
     let home = tempfile::tempdir().expect("home");
     let window = open_window();
     let mut differ = BTreeMap::new();
@@ -332,10 +389,7 @@ async fn mismatches(cases: &[Case], door: impl Fn(&Case) -> Door) -> BTreeMap<St
         };
         differ.insert(
             case.name.clone(),
-            Mismatch {
-                difference,
-                answered: observed.response,
-            },
+            format!("{difference}, answered {}", observed.response),
         );
     }
     differ
@@ -372,23 +426,10 @@ async fn every_gateway_case_answers_its_recording_on_the_native_mount_with_a_fix
     let cases = gateway_cases();
     let native = Native::new().await;
     let differ = mismatches(&cases, |case| native.door_for(case)).await;
-    let names: Vec<&str> = differ.keys().map(String::as_str).collect();
-    assert_eq!(
-        names, NATIVE_UNPRESENTED_CREDENTIAL,
-        "every other gateway case replays as recorded through the native mount: {differ:#?}"
+    assert!(
+        differ.is_empty(),
+        "every gateway case replays as recorded through the native mount: {differ:#?}"
     );
-    for (name, mismatch) in &differ {
-        assert_eq!(
-            (
-                &mismatch.answered["status"],
-                &mismatch.answered["body"]["code"]
-            ),
-            (&json!(401), &json!("missing_auth")),
-            "{name} is refused by the native mount's admission, as sent without its credential \
-             ({})",
-            mismatch.difference
-        );
-    }
     assert_eq!(
         count(&native.dispatched),
         0,
@@ -467,7 +508,7 @@ async fn a_fixture_tool_call_is_served_natively_in_a_session_the_relayed_initial
     let relayed = json!({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "relayed"}], "isError": false}});
     let (stub, received) = counting_stub(relayed).await;
     let home = tempfile::tempdir().expect("home");
-    let (addr, task) = session_door(&native.door(true), stub, home.path()).await;
+    let (addr, task) = session_door(&native.door(Presents::ReplayKey), stub, home.path()).await;
     let invocation = json!({
         "tool": "call_tool",
         "arguments": {
@@ -644,7 +685,7 @@ async fn each_gmcp_wire_request_reaches_the_backend_unchanged_on_either_mount() 
     let sent = wire_requests();
     let (proxy_answers, proxy_received) = wire_replay(&proxy_door()).await;
     let native = Native::new().await;
-    let (native_answers, native_received) = wire_replay(&native.door(true)).await;
+    let (native_answers, native_received) = wire_replay(&native.door(Presents::ReplayKey)).await;
     assert_eq!(
         proxy_received, sent,
         "the compiled mount relays each wire request unchanged"
