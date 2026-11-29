@@ -831,6 +831,11 @@ def test_running_roster_projects_child_lifecycle_and_definition(
         project_id=sample_project["id"],
     )
     SessionVariableManager(temp_db).set_variable(child.id, "_agent_type", "fixture-worker")
+    roster = AttentionStateManager(temp_db)
+    rows = roster.load_roster_rows(live_session_statuses=(child.status,))
+    session_row = next(row for row in rows if row.kind == "session" and row.session_id == child.id)
+    assert session_row.definition == "fixture-worker"
+
     manager = LocalAgentRunManager(temp_db)
     run = manager.create(
         parent_session_id=child.id,
@@ -843,12 +848,11 @@ def test_running_roster_projects_child_lifecycle_and_definition(
     session_manager.update_session_status(child.id, status)
 
     entry = _live_roster_entry(temp_db, f"run:{run.id}")
-    rows = AttentionStateManager(temp_db).load_roster_rows(live_session_statuses=(status,))
-    session_row = next(row for row in rows if row.kind == "session" and row.session_id == child.id)
+    rows = roster.load_roster_rows(live_session_statuses=(status,))
 
     assert entry["lifecycle_status"] == status
     assert entry["definition"] == "fixture-worker"
-    assert session_row.definition == "fixture-worker"
+    assert [row.kind for row in rows if row.session_id == child.id] == ["run"]
     stored_run = manager.get(run.id)
     assert stored_run is not None
     assert stored_run.status == "running"
@@ -887,6 +891,11 @@ def test_roster_names_the_definition_without_placement_titles(
         project_id=sample_project["id"],
     )
     SessionVariableManager(temp_db).set_variable(child.id, "_agent_type", "fixture-worker")
+    roster = AttentionStateManager(temp_db)
+    rows = roster.load_roster_rows(live_session_statuses=(child.status,))
+    session_row = next(row for row in rows if row.kind == "session" and row.session_id == child.id)
+    assert session_row.definition == "fixture-worker"
+
     run = LocalAgentRunManager(temp_db).create(
         parent_session_id=child.id,
         child_session_id=child.id,
@@ -897,11 +906,10 @@ def test_roster_names_the_definition_without_placement_titles(
     )
 
     entry = _live_roster_entry(temp_db, f"run:{run.id}")
-    rows = AttentionStateManager(temp_db).load_roster_rows(live_session_statuses=(child.status,))
-    session_row = next(row for row in rows if row.kind == "session" and row.session_id == child.id)
+    rows = roster.load_roster_rows(live_session_statuses=(child.status,))
 
     assert entry["definition"] == "fixture-worker"
-    assert session_row.definition == "fixture-worker"
+    assert [row.kind for row in rows if row.session_id == child.id] == ["run"]
 
 
 def test_roster_run_entries_carry_the_task_title(
