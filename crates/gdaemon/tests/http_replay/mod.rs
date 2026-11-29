@@ -40,8 +40,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-pub(crate) use backend::{AgentBearer, Door, Presents};
-use backend::{Backends, Leg, WsHop, start_door_task, start_ws_hop};
+pub(crate) use backend::{AgentBearer, Backends, Door, Presents, start_door_task};
+use backend::{Leg, WsHop, start_ws_hop};
 use compare::{first_difference, normalized_document, recorded_document};
 use corpus::{
     Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects, under_response,

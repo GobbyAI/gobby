@@ -44,7 +44,7 @@ use tokio::task::JoinHandle;
 
 use crate::common::{close_read_client, serve_http1};
 
-use super::backend::{Backends, Door, Leg};
+use super::backend::{Backends, Door, Leg, Presents};
 use super::corpus::{Case, Kind};
 use super::differential::{
     Accept, DifferentialError, Extras, Observation, RecordedTarget, spawn_listener_target,
@@ -121,14 +121,20 @@ pub(super) fn replay_resolver() -> Arc<dyn KeyResolver> {
     })
 }
 
-/// A compare listener built as `door` says, proxying to `target`, built as the driver's other
-/// listeners are, whose authentication resolves the replay key.
+/// A compare listener built from the families and family context of `door`, proxying to
+/// `target`, built as the driver's other listeners are, whose authentication resolves the
+/// replay key. Every session message carries the replay key, so a door presenting an agent
+/// bearer is refused here: its bearer would never be sent.
 async fn session_listener(
     door: &Door,
     backends: &Backends,
     target: SocketAddr,
     home: &Path,
 ) -> (SocketAddr, JoinHandle<()>) {
+    assert!(
+        !matches!(door.presents, Presents::Agent(_)),
+        "a session door presents the replay key; an agent bearer is presented on an HTTP door"
+    );
     let auth = Arc::new(
         AuthState::new(
             "driver-secret".into(),

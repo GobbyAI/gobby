@@ -11,7 +11,8 @@
 //! fixture tool, so each one the mount admits is relayed. The native mount authenticates a
 //! `/mcp` request itself, so an HTTP case recorded with the API key presents the replay key
 //! in its place, and one recorded with an agent-run token presents an agent-run bearer
-//! signed with the key the mount's admission reads, which refuses it as Python did. A call
+//! signed with the key the mount's admission reads. On `/mcp` that admission refuses it as
+//! Python did, and the backend never receives it. A call
 //! of the fixture tool through the same door, in a session the relayed `initialize` opened,
 //! is served natively and never reaches the stub.
 //! Each daemon-facing request of the gmcp wire contract reaches the backend unchanged
@@ -62,8 +63,8 @@ use crate::http_replay::mcp_session::{
     replay_bearer, session_call_as, session_door, stub_answer, transport,
 };
 use crate::http_replay::{
-    AgentBearer, Door, Presents, Replay, Transports, classify, no_waivers, observe_on, open_window,
-    v3_manifest,
+    AgentBearer, Backends, Door, Presents, Replay, Transports, classify, no_waivers, observe_on,
+    open_window, start_door_task, v3_manifest,
 };
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
@@ -442,6 +443,58 @@ async fn every_gateway_case_answers_its_recording_on_the_native_mount_with_a_fix
     );
 }
 
+#[tokio::test]
+async fn the_native_mount_refuses_each_agent_run_mcp_case_itself_and_relays_nothing() {
+    let native = Native::new().await;
+    let mut refused = Vec::new();
+    for case in gateway_cases() {
+        let door = native.door_for(&case);
+        let Presents::Agent(agent) = &door.presents else {
+            continue;
+        };
+        let bearer = agent.bearer.clone();
+        let path = v3_manifest().with_file_name(format!("{}.json", case.name));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} is read: {error}", path.display()));
+        let recorded: Value = serde_json::from_str(&text).expect("a case file is JSON");
+        let request = &recorded["request"];
+        if request["path"] != "/mcp" {
+            continue;
+        }
+        let sent = (
+            request["method"].as_str().expect("a method").to_owned(),
+            request["path"].as_str().expect("a path").to_owned(),
+            serde_json::to_vec(&request["body"]).expect("a body"),
+        );
+        let (backend, received) = recording_backend().await;
+        let home = tempfile::tempdir().expect("home");
+        let (addr, task) = start_door_task(&door, &Backends::new([]), backend, home.path()).await;
+        let (status, body) = send(addr, &bearer, &sent).await;
+        task.abort();
+        let body: Value = serde_json::from_slice(&body).expect("a JSON answer");
+        assert_eq!(
+            (status, body),
+            (
+                u16::try_from(recorded["response"]["status"].as_u64().expect("a status"))
+                    .expect("an HTTP status"),
+                recorded["response"]["body"].clone(),
+            ),
+            "{} answers its recording",
+            case.name
+        );
+        assert!(
+            received.lock().expect("received").is_empty(),
+            "{} never reaches the backend",
+            case.name
+        );
+        refused.push(case.name);
+    }
+    assert!(
+        !refused.is_empty(),
+        "the corpus holds a /mcp gateway case recorded with an agent-run token"
+    );
+}
+
 /// The `tools/call` messages a counting session stub received.
 type Calls = Shared<Vec<Value>>;
 
@@ -636,14 +689,15 @@ fn wire_requests() -> Vec<Received> {
     requests
 }
 
-/// Send one request to `addr` with the replay key as its bearer, and read its status and body.
-async fn send(addr: SocketAddr, (method, target, body): &Received) -> (u16, Vec<u8>) {
+/// Send one request to `addr` with `bearer` as its `authorization`, and read its status and
+/// body.
+async fn send(addr: SocketAddr, bearer: &str, (method, target, body): &Received) -> (u16, Vec<u8>) {
     let mut request = Request::builder()
         .method(method.as_str())
         .uri(target.as_str())
         .header("host", "localhost")
         .header("connection", "close")
-        .header("authorization", replay_bearer());
+        .header("authorization", bearer);
     if !body.is_empty() {
         request = request.header("content-type", "application/json");
     }
@@ -672,8 +726,9 @@ async fn wire_replay(door: &Door) -> (Vec<(u16, Vec<u8>)>, Vec<Received>) {
     let home = tempfile::tempdir().expect("home");
     let (addr, task) = session_door(door, backend, home.path()).await;
     let mut answers = Vec::new();
+    let bearer = replay_bearer();
     for request in wire_requests() {
-        answers.push(send(addr, &request).await);
+        answers.push(send(addr, &bearer, &request).await);
     }
     task.abort();
     let received = received.lock().expect("received").clone();
