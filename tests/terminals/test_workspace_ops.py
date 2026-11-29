@@ -669,58 +669,54 @@ async def test_pane_rename_stores_bare_title_and_keeps_tab_title(harness: _Harne
     assert h.workspaces.list_tabs(workspace.id)[0].title == "Fixed tab"
 
 
-@pytest.mark.parametrize("release_before_rebind", [False, True])
-async def test_pane_title_clears_for_a_new_session_on_the_same_terminal(
-    harness: _Harness, release_before_rebind: bool
+@pytest.mark.parametrize(
+    ("case", "keep_title"),
+    [
+        ("first_bind", True),
+        ("revive_after_expiry", True),
+        ("displace_dead_holder", False),
+        ("replace_after_normal_end", False),
+        ("replace_after_killed_cli", False),
+        ("resume_older_session", False),
+    ],
+)
+async def test_pane_title_tracks_last_bound_session(
+    harness: _Harness, case: str, keep_title: bool
 ) -> None:
     h = harness
-    first = _session(h, "first-pane-owner", h.project_id)
-    second = _session(h, "second-pane-owner", h.project_id)
-    terminal = _live_terminal(h.terminals, h.project_id, "native", session_id=first.id)
+    first = _session(h, "older-pane-session", h.project_id)
+    second = _session(h, "later-pane-session", h.project_id)
+    owner = second if case == "resume_older_session" else first
+    incoming = (
+        first if case in {"first_bind", "revive_after_expiry", "resume_older_session"} else second
+    )
+    terminal = _live_terminal(h.terminals, h.project_id, "native")
+    if case == "resume_older_session":
+        assert h.terminals.bind_session(terminal.id, first.id, h.project_id) is not None
+        assert h.terminals.release_session(terminal.id, first.id) is not None
+    if case != "first_bind":
+        assert h.terminals.bind_session(terminal.id, owner.id, h.project_id) is not None
     workspace = await h.ops.workspace_create(OPERATOR, "seat-rebind")
     created = await h.ops.tab_create(OPERATOR, workspace.id, h.project_id, terminal_id=terminal.id)
     pane = created.panes[0]
     await h.ops.pane_rename(OPERATOR, pane.id, "Field notes")
 
-    assert h.terminals.bind_session(terminal.id, first.id, h.project_id) is not None
-    original = h.workspaces.get_pane_for_terminal(terminal.id)
-    assert original is not None and original.label == "Field notes"
-
-    h.sessions.update_status(first.id, "expired")
-    if release_before_rebind:
-        assert h.terminals.release_session(terminal.id, first.id) is not None
+    if case in {"revive_after_expiry", "replace_after_killed_cli", "resume_older_session"}:
+        h.sessions.update_status(owner.id, "expired")
+    if case in {"revive_after_expiry", "replace_after_normal_end", "replace_after_killed_cli"}:
+        assert h.terminals.release_session(terminal.id, owner.id) is not None
     resets: list[str] = []
     set_pane_label_observer(h.db, resets.append)
     with h.db.transaction():
-        assert h.terminals.bind_session(terminal.id, second.id, h.project_id) is not None
+        assert h.terminals.bind_session(terminal.id, incoming.id, h.project_id) is not None
         assert not resets
     rebound = h.workspaces.get_pane_for_terminal(terminal.id)
-    assert rebound is not None and rebound.label is None
-    assert resets == [pane.id]
-    await h.ops.publish_pane_label(pane.id)
-    assert h.events[-1]["kind"] == "pane.renamed"
-    assert h.events[-1]["panes"][0]["label"] is None
-
-
-@pytest.mark.parametrize("rebind", [False, True])
-async def test_pane_title_survives_binding_the_same_or_first_session(
-    harness: _Harness, rebind: bool
-) -> None:
-    h = harness
-    session = _session(h, "resuming-pane-owner", h.project_id)
-    terminal = _live_terminal(h.terminals, h.project_id, "native")
-    if rebind:
-        assert h.terminals.bind_session(terminal.id, session.id, h.project_id) is not None
-    workspace = await h.ops.workspace_create(OPERATOR, "seat-resume")
-    created = await h.ops.tab_create(OPERATOR, workspace.id, h.project_id, terminal_id=terminal.id)
-    pane = created.panes[0]
-    await h.ops.pane_rename(OPERATOR, pane.id, "Explicit name")
-    if rebind:
-        assert h.terminals.release_session(terminal.id, session.id) is not None
-
-    assert h.terminals.bind_session(terminal.id, session.id, h.project_id) is not None
-    bound = h.workspaces.get_pane_for_terminal(terminal.id)
-    assert bound is not None and bound.label == "Explicit name"
+    assert rebound is not None and rebound.label == ("Field notes" if keep_title else None)
+    assert resets == ([] if keep_title else [pane.id])
+    if not keep_title:
+        await h.ops.publish_pane_label(pane.id)
+        assert h.events[-1]["kind"] == "pane.renamed"
+        assert h.events[-1]["panes"][0]["label"] is None
 
 
 async def test_managed_pane_title_clears_when_the_runs_child_session_changes(
