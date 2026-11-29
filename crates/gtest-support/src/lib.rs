@@ -2,6 +2,7 @@
 
 pub mod corpus_v2;
 pub mod database;
+pub mod falkor_store;
 pub mod full_daemon;
 pub mod http_sender;
 pub mod hub_guard;

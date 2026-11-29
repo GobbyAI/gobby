@@ -356,25 +356,51 @@ fn live_graph_read_is_env_gated() {
     );
 }
 
+#[test]
+fn live_fixture_refuses_live_port() {
+    let lookup = |name: &str| match name {
+        "GOBBY_TEST_FALKOR_PORT" => Some("16379".to_string()),
+        "GOBBY_TEST_FALKOR_PASSWORD" => Some("fixture-only".to_string()),
+        _ => None,
+    };
+    let result = live_falkor_fixture_from(&lookup);
+    let refused = matches!(&result, Err(error) if error.to_string().contains("16379"));
+    assert!(
+        refused,
+        "the live fixture must refuse the live store port 16379, got {result:?}"
+    );
+}
+
 fn live_falkor_fixture() -> Option<(FalkorConfig, String)> {
-    let path = std::env::var("GOBBY_MANAGED_EXECUTION_BOOTSTRAP").ok()?;
-    let grant = crate::grant::load_grant_file(std::path::Path::new(&path)).ok()?;
+    live_falkor_fixture_from(&|name| std::env::var(name).ok()).unwrap_or(None)
+}
+
+/// The live test's store and graph, resolved from `lookup` (an environment reader).
+fn live_falkor_fixture_from(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<(FalkorConfig, String)>> {
+    let Some(path) = lookup("GOBBY_MANAGED_EXECUTION_BOOTSTRAP") else {
+        return Ok(None);
+    };
+    let Ok(grant) = crate::grant::load_grant_file(std::path::Path::new(&path)) else {
+        return Ok(None);
+    };
     let crate::grant::FalkorCapability::Direct {
         host,
         port,
         password,
     } = grant.capabilities.falkordb
     else {
-        return None;
+        return Ok(None);
     };
-    Some((
+    Ok(Some((
         FalkorConfig {
             host,
             port: u16::try_from(port).unwrap_or(16379),
             password: (!password.is_empty()).then_some(password),
         },
         "gobby_core_live_test".to_string(),
-    ))
+    )))
 }
 
 #[test]
