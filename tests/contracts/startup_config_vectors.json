@@ -202,7 +202,7 @@
     {
       "name": "loopback_reply_extra_key",
       "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"extra": 0}]}}}}},
-      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply names only ['body', 'headers', 'hold', 'method', 'path', 'status']"
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply names only ['body', 'delay_ms', 'headers', 'hold', 'method', 'path', 'status']"
     },
     {
       "name": "loopback_reply_missing_method",

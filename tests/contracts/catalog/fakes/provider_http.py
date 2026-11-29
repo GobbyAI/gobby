@@ -60,6 +60,9 @@ class ScriptedReply:
 
     A ``hold`` reply is kept back from its request until the case boundary releases it
     (``release_held``) or the fake stops; the request itself is logged when it arrives.
+    A ``delay_ms`` reply is paced: it is written no sooner than that many milliseconds after its
+    request arrived (a held one, once its hold is released and that time has passed). The
+    request is logged when it arrives, as for any reply.
     """
 
     method: str
@@ -68,6 +71,7 @@ class ScriptedReply:
     body: Any = None
     headers: Mapping[str, str] = field(default_factory=dict)
     hold: bool = False
+    delay_ms: int = 0
 
 
 class _Server(ThreadingHTTPServer):
@@ -269,6 +273,7 @@ class LoopbackProvider:
             def _serve(self) -> None:
                 length = int(self.headers.get("content-length") or 0)
                 raw = self.rfile.read(length) if length else b""
+                arrived = time.monotonic()
                 arrival, reply = fake._answer(
                     self.command, self.path, self.headers.get("content-type"), raw
                 )
@@ -276,6 +281,9 @@ class LoopbackProvider:
                     status, body, headers = UNSCRIPTED_STATUS, UNSCRIPTED_BODY, {}
                 else:
                     status, body, headers = reply.status, reply.body, dict(reply.headers)
+                    paced = arrived + reply.delay_ms / 1000 - time.monotonic()
+                    if paced > 0:
+                        time.sleep(paced)
                 payload = b"" if body is None else json.dumps(body).encode()
                 try:
                     self.send_response(status)

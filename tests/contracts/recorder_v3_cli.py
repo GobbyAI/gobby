@@ -18,8 +18,11 @@ out to resolves there, to a stub that appends its argv to the sandbox's capture 
 ``external_argv`` side effect is the captured calls of the tools it names, their argv aliased as
 the response is, with the account uid of a launchctl per-user domain as ``@account:uid@``. A run
 is refused when any of those tools resolves anywhere else. The one native binary the home holds
-is the checkout's own gdaemon build, copied (never linked) to ``<home>/.gobby/bin/gdaemon``, where the CLI's native
-binary resolver looks first, so a verb that opens the hub applies schema with the code under test.
+is the checkout's own gdaemon build, copied (never symlinked) to ``<home>/.gobby/bin/gdaemon``,
+where the CLI's native binary resolver looks first, so a verb that opens the hub applies schema
+with the code under test, and hard-linked to ``<home>/bin/gdaemon``, where its install check
+looks, so both name one file inside the run root. The home holds its isolated daemon's synthetic envelope key as its own
+``.secret_kek`` (mode 0600), so ``gobby secrets`` unwraps the data key that daemon wrapped.
 The home's machine_id file (mode 0600) holds the machine the isolated daemon of the run runs as,
 so the CLI and its daemon see one machine's rows, and a family seed registers a project checkout
 for that one machine.
@@ -32,6 +35,7 @@ worktree replays in another. A case run beside the ``archive`` cwd fixture's arc
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -50,6 +54,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from gobby.utils.env import E2E_ISOLATED_HOME_ENV
+from tests.contracts.cli_edge_relay import ChildEdgeRelay
 from tests.contracts.cli_send_policy import RESET_SERVICE_START_KEY, check_cli_send
 from tests.contracts.cli_text_aliases import (
     RunText,
@@ -62,6 +67,7 @@ from tests.contracts.comms.fake_edge import EDGE_DIR
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 from tests.contracts.recorder_v3_isolation import real_home as real_home
+from tests.contracts.recorder_v3_redact import KEK_NAME
 from tests.contracts.recorder_v3_support import E2E_MACHINE_ID, RecorderError
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
@@ -98,6 +104,8 @@ ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
 SEALED_BOOTSTRAP_FILE = Path(__file__).resolve().parent / "cli_sealed_bootstrap.json"
 # Where the CLI's native binary resolver looks first, under the sandbox home.
 MANAGED_BIN_DIR = Path(".gobby") / "bin"
+# Where the CLI's install check looks for gdaemon, GOBBY_HOME/bin under the sandbox home.
+INSTALL_BIN_DIR = Path("bin")
 # The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too:
 # the isolated daemon's own machine, which cli_machine_identity.json pins for both sides.
 SANDBOX_MACHINE_ID = E2E_MACHINE_ID
@@ -156,10 +164,15 @@ def edge_env(edge: CliProviderEdge) -> dict[str, str]:
     }
 
 
-def check_edge_hits(name: str, hits: Sequence[Mapping[str, Any]]) -> None:
-    """Refuse the case ``name`` when any of ``hits`` is to a host no edge script answers."""
+def check_edge_hits(
+    name: str, hits: Sequence[Mapping[str, Any]], child_hosts: frozenset[str]
+) -> None:
+    """Refuse the case ``name`` when any of ``hits`` is to a host no edge script answers and
+    the CLI child itself asked for (``child_hosts``, its relay's log). A hit whose host only the
+    run's daemon asked for while the child ran is the daemon's, never the child's."""
     scripted = scripted_edge_hosts()
-    unscripted = sorted({str(hit["host"]) for hit in hits} - scripted)
+    reached = {str(hit["host"]) for hit in hits} & child_hosts
+    unscripted = sorted(reached - scripted)
     if unscripted:
         raise CliProviderEdgeError(
             f"{name}: the CLI child reached the provider host(s) {unscripted} through the run's "
@@ -311,15 +324,43 @@ def _check_run_database(run: RunDatabase) -> None:
         raise CliSandboxError(f"the CLI database URL is not the run's own database: {exc}") from exc
 
 
-def _write_private(path: Path, text: str) -> None:
+def _write_private(path: Path, text: str | bytes) -> None:
     """Write ``path`` at mode 0600 through a sibling file, so no reader sees a partial file."""
     staged = path.with_name(f".{path.name}.staged")
     staged.unlink(missing_ok=True)
     descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w") as handle:
-        handle.write(text)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(text.encode("utf-8") if isinstance(text, str) else text)
     staged.chmod(0o600)
     os.replace(staged, path)
+
+
+def _check_envelope_key(envelope_key: Path) -> None:
+    """Refuse an envelope key file that is a link, lies under the account's real home, or is
+    not a regular file. The refusal names the path, never the key.
+    """
+    if envelope_key.is_symlink():
+        raise CliSandboxError(f"the envelope key {envelope_key} is a link, not a file of its own")
+    resolved = envelope_key.resolve()
+    if resolved.is_relative_to(real_home().resolve()):
+        raise CliSandboxError(f"the envelope key {resolved} lies under the real home")
+    if not resolved.is_file():
+        raise CliSandboxError(f"the envelope key {resolved} is not a file")
+
+
+def _check_bin_layout(root: Path, home: Path) -> None:
+    """Refuse a home whose managed bin directories, ``bin`` (where the CLI's install check looks)
+    or ``.gobby/bin`` (where its native binary resolver looks), or ``.gobby`` itself, is a link or
+    leads out of the run ``root``, so no gdaemon is ever installed outside it.
+    """
+    for relative in (INSTALL_BIN_DIR, MANAGED_BIN_DIR.parent, MANAGED_BIN_DIR):
+        path = home / relative
+        if path.is_symlink():
+            raise CliSandboxError(
+                f"the CLI home's {relative} is a link that may leave the run root"
+            )
+        if path.exists() and not path.resolve().is_relative_to(root):
+            raise CliSandboxError(f"the CLI home's {relative} leaves the run root {root}")
 
 
 def _write_bootstrap(path: Path, values: Mapping[str, Any]) -> None:
@@ -358,7 +399,9 @@ def checkout_gdaemon() -> Path:
 
 
 def _install_gdaemon(home: Path, gdaemon: Path) -> None:
-    """Copy ``gdaemon`` to the home's managed bin directory through a sibling file.
+    """Copy ``gdaemon`` to the home's managed bin directory through a sibling file, and hard-link
+    that copy into the home's install bin directory, so the CLI's install check and its native
+    binary resolver name one file.
 
     A copy whose size and modification time already match the source is kept, so reopening a
     family's home does not copy the binary again for every case.
@@ -367,15 +410,25 @@ def _install_gdaemon(home: Path, gdaemon: Path) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     installed = bin_dir / "gdaemon"
     source = gdaemon.stat()
-    if installed.is_file() and not installed.is_symlink():
-        current = installed.stat()
-        if (current.st_size, current.st_mtime_ns) == (source.st_size, source.st_mtime_ns):
-            return
-    staged = bin_dir / ".gdaemon.staged"
-    staged.unlink(missing_ok=True)
-    shutil.copy2(gdaemon, staged)
-    staged.chmod(0o755)
-    os.replace(staged, installed)
+    current = installed.stat() if installed.is_file() and not installed.is_symlink() else None
+    if current is None or (current.st_size, current.st_mtime_ns) != (
+        source.st_size,
+        source.st_mtime_ns,
+    ):
+        staged = bin_dir / ".gdaemon.staged"
+        staged.unlink(missing_ok=True)
+        shutil.copy2(gdaemon, staged)
+        staged.chmod(0o755)
+        os.replace(staged, installed)
+    install_dir = home / INSTALL_BIN_DIR
+    install_dir.mkdir(parents=True, exist_ok=True)
+    checked = install_dir / "gdaemon"
+    if checked.is_file() and not checked.is_symlink() and os.path.samefile(checked, installed):
+        return
+    linked = install_dir / ".gdaemon.staged"
+    linked.unlink(missing_ok=True)
+    os.link(installed, linked)
+    os.replace(linked, checked)
 
 
 def open_cli_sandbox(
@@ -386,18 +439,24 @@ def open_cli_sandbox(
     credential: str,
     websocket_port: int | None = None,
     gdaemon: Path | None = None,
+    envelope_key: Path | None = None,
 ) -> CliSandbox:
     """Seal a CLI home under ``root`` bound to ``daemon_url``, ``run`` and ``credential``.
 
     Refuses a daemon URL that is not loopback or names an operator port, a database other than
     the run's own derived harness database, a root at or under the account's real home, and a
     bootstrap that does not name each key ``SEALED_BOOTSTRAP_FILE`` pins with its value, the
-    file the Rust replay's sealed bootstrap is held to too. The checks run before anything is
+    file the Rust replay's sealed bootstrap is held to too, an envelope key that is a link, lies
+    under the real home or is no file, and a home whose ``bin``, ``.gobby`` or ``.gobby/bin`` is
+    a link or leads out of the run root. The checks run before anything is
     written. Reopening a family's root rewrites its bootstrap.yaml
-    for the daemon and database it is bound to now and its machine_id file with
-    ``SANDBOX_MACHINE_ID``; the home's other files are kept. The
+    for the daemon and database it is bound to now, its machine_id file with
+    ``SANDBOX_MACHINE_ID`` and its envelope key; the home's other files are kept. The
     websocket and UI ports are the family daemon's or free ones, never an operator default.
-    ``gdaemon`` is the binary the home's managed bin directory is to hold as its gdaemon.
+    ``gdaemon`` is the binary the home's managed bin directory is to hold as its gdaemon, hard
+    linked into the home's ``bin`` where the CLI's install check looks.
+    ``envelope_key`` is the isolated daemon's envelope key file, which the home holds as its own
+    ``.secret_kek`` copy at mode 0600, so the CLI unwraps the data key its daemon wrapped.
     """
     port = _daemon_port(daemon_url)
     _check_run_database(run)
@@ -426,11 +485,16 @@ def open_cli_sandbox(
         bootstrap,
         {"@port:daemon@": str(port), "@run:database_url@": run.url, "@root:home@": str(home)},
     )
+    if envelope_key is not None:
+        _check_envelope_key(envelope_key)
+    _check_bin_layout(resolved, home)
     for directory in (files_home, cwd):
         directory.mkdir(parents=True, exist_ok=True)
     _write_stubs(resolved)
     if gdaemon is not None:
         _install_gdaemon(home, gdaemon)
+    if envelope_key is not None:
+        _write_private(home / KEK_NAME, envelope_key.read_bytes())
     _write_private(home / "machine_id", SANDBOX_MACHINE_ID)
     _write_bootstrap(home / "bootstrap.yaml", bootstrap)
     return CliSandbox(
@@ -604,9 +668,11 @@ def send_cli_case(
     and so is each open external argv capture view of the sandbox, with the same run text the
     response is aliased with. A timeout notice names the case's raw argv, never the expanded one.
     With the run's provider ``edge`` the child's provider calls go through it, so a case's
-    ``provider_edge`` capture holds them as an HTTP case's holds its daemon's. A request the edge
-    logged while the child ran, to a host no edge script answers, fails the case closed
-    (``CliProviderEdgeError``, naming the case and the host).
+    ``provider_edge`` capture holds them as an HTTP case's holds its daemon's. The child reaches
+    the edge through its own relay (``cli_edge_relay``). A request the edge logged while the
+    child ran, to a host no edge script answers and that the child's relay was asked for, fails
+    the case closed (``CliProviderEdgeError``, naming the case and the host); one only the run's
+    daemon sent meanwhile does not.
     """
     from tests.contracts.recorder_v3_cli_fixtures import (
         archive_path,
@@ -625,6 +691,7 @@ def send_cli_case(
         credential=daemon.operator_token(),
         websocket_port=daemon.ws_port,
         gdaemon=checkout_gdaemon(),
+        envelope_key=getattr(daemon, "envelope_key", None),
     )
     project_dir = getattr(daemon, "project_dir", None)
     sandbox = replace(opened, cwd=open_case_cwd(opened, case, project_dir=project_dir))
@@ -641,14 +708,18 @@ def send_cli_case(
         view.run = run_roots
     # Read, never cleared: the case boundary owns the edge's generation and its capture views.
     earlier = len(edge.hits()) if edge is not None else 0
-    result = run_cli(
-        sent.argv,
-        sandbox=sandbox,
-        stdin=invocation.get("stdin"),
-        timeout_s=invocation_timeout(invocation),
-        shown_argv=invocation["argv"],
-        edge=edge,
-    )
-    if edge is not None:
-        check_edge_hits(str(case["name"]), edge.hits()[earlier:])
+    with contextlib.ExitStack() as stack:
+        # The child reaches the edge through a relay of its own, so the relay's log says which
+        # of the edge's hits are the child's and which the run's daemon sent meanwhile.
+        relay = stack.enter_context(ChildEdgeRelay(edge)) if edge is not None else None
+        result = run_cli(
+            sent.argv,
+            sandbox=sandbox,
+            stdin=invocation.get("stdin"),
+            timeout_s=invocation_timeout(invocation),
+            shown_argv=invocation["argv"],
+            edge=relay,
+        )
+    if edge is not None and relay is not None:
+        check_edge_hits(str(case["name"]), edge.hits()[earlier:], relay.hosts())
     return alias_cli_response(result.response, run_roots)
