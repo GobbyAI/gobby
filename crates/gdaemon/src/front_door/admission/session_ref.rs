@@ -163,12 +163,13 @@ async fn resolve_project(client: &Client, project_ref: &str) -> Result<Option<St
 
 /// The project and sequence number of a `<project>#N` reference: Python's
 /// `^(?P<project>[^#\s].*)#(?P<seq>[0-9]+)$`. Digits hold no `#`, so the split is at the
-/// last one.
+/// last one. The pattern's `.` takes no newline, so a project part holding one is no match.
 fn qualified(reference: &str) -> Option<(&str, &str)> {
     let (project, seq) = reference.rsplit_once('#')?;
     let first = project.chars().next()?;
     let seq_ok = !seq.is_empty() && seq.bytes().all(|byte| byte.is_ascii_digit());
-    (seq_ok && first != '#' && !is_py_space(first)).then_some((project, seq))
+    let project_ok = first != '#' && !is_py_space(first) && !project.contains('\n');
+    (seq_ok && project_ok).then_some((project, seq))
 }
 
 /// Python's `str.isdigit` over the latin-1 range a decoded header can hold: ASCII digits
@@ -282,7 +283,17 @@ mod tests {
     fn a_qualified_reference_splits_at_its_last_hash() {
         assert_eq!(qualified("gobby#42"), Some(("gobby", "42")));
         assert_eq!(qualified("a#b#7"), Some(("a#b", "7")));
-        for refused in ["#42", "##42", " x#42", "gobby#", "gobby#4a", "gobby"] {
+        // Python's `.` takes no newline, so a project part holding one is no match.
+        for refused in [
+            "#42",
+            "##42",
+            " x#42",
+            "gobby#",
+            "gobby#4a",
+            "gobby",
+            "gob\nby#42",
+            "gobby\n#42",
+        ] {
             assert_eq!(qualified(refused), None, "{refused}");
         }
     }
