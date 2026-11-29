@@ -46,6 +46,9 @@ KEK_NAME = ".secret_kek"
 GRANT_FILE_NAME = "grant.json"
 ANY_ROUTE = "*"
 PASSWORD_COMPONENT = "password"
+# libpq reads a conninfo string as a URI only when it starts with one of these, case-sensitive;
+# any other string, `://` inside a value included, is a keyword string.
+DSN_URI_PREFIXES = ("postgresql://", "postgres://")
 _KIND_SEPARATORS = re.compile(r"[^a-z0-9]+")
 
 
@@ -362,7 +365,7 @@ def dsn_password(value: Any) -> str | None:
     """The decoded password of a DSN in URL or libpq keyword form, or None when it has none."""
     if not isinstance(value, str):
         return None
-    if "://" in value:
+    if value.startswith(DSN_URI_PREFIXES):
         password = urlsplit(value).password
         return unquote(password) if password else None
     try:

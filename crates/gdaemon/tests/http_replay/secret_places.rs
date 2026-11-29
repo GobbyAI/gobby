@@ -26,6 +26,10 @@ use super::corpus::Case;
 
 /// The pointer field selector that names a DSN's password component.
 const PASSWORD_COMPONENT: &str = "password";
+/// libpq reads a conninfo string as a URI only when it starts with one of these, case-sensitive
+/// (Python `DSN_URI_PREFIXES`); any other string, `://` inside a value included, is a keyword
+/// string.
+const DSN_URI_PREFIXES: [&str; 2] = ["postgresql://", "postgres://"];
 /// The route of a field that applies to every response.
 const ANY_ROUTE: &str = "*";
 
@@ -187,7 +191,10 @@ pub fn dsn_password(dsn: &str) -> Option<String> {
 /// The text of a DSN's password as it is written in the DSN, with the password it reads as. The
 /// written text is the URL userinfo password, or the keyword value without its quotes.
 fn dsn_password_span(dsn: &str) -> Option<(String, String)> {
-    if let Some((_, rest)) = dsn.split_once("://") {
+    if let Some(rest) = DSN_URI_PREFIXES
+        .iter()
+        .find_map(|prefix| dsn.strip_prefix(prefix))
+    {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let (userinfo, _) = authority.rsplit_once('@')?;
         let (_, password) = userinfo.split_once(':')?;
