@@ -33,7 +33,6 @@ from gobby.runtime_grants.signed_request import (
 from gobby.runtime_grants.signing import sign_grant, signature_matches
 from gobby.utils import local_token
 from gobby.utils.break_glass import break_glass_path
-from tests.contracts.pilot_key_set import RunKey
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_seeds import EXECUTIONS_DIR, Principal
 
@@ -55,7 +54,6 @@ CREDENTIAL_KINDS = frozenset(
         "managed",
         "signed",
         "grant_for",
-        "issued",
     }
 )
 # The invalid forms that present the operator bearer with a grant the daemon mints and then
@@ -146,9 +144,6 @@ class RecipeContext:
     principals: Mapping[str, Principal] = field(default_factory=dict)
     project_id: str = ""
     owned: dict[str, str] = field(default_factory=dict, repr=False)
-    # Every family's issued token declarations and the run's key for each, by block name.
-    issued_tokens: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
-    issued_keys: Mapping[str, RunKey] = field(default_factory=dict, repr=False)
 
 
 def parse_credential(name: str) -> Credential:
@@ -717,9 +712,6 @@ def credential_headers(
         return _bearer(context.operator)
     if kind in MINTED_KEY_KINDS:
         return _bearer(_minted_key(context, parsed.label or ""))
-    if kind == "issued":
-        # Not minted yet: the kind parses and sends nothing until its recipe lands.
-        return {}
     principal = _principal(context, parsed)
     # A bound credential names its caller project, as the hook and CLI clients send it: an
     # identity-binding route refuses a token whose caller project or session is not named.
