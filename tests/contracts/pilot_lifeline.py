@@ -22,7 +22,6 @@ design, so neither goes away without someone left to stop it.
 from __future__ import annotations
 
 import importlib
-import math
 import selectors
 import signal
 import subprocess
@@ -43,7 +42,6 @@ EXIT_SECONDS = 10.0
 STAGE_SECONDS = 15.0
 # A starter handing the run over waits out both stages, the final kill and the exit.
 HANDOVER_SECONDS = 2 * STAGE_SECONDS + 2 * EXIT_SECONDS
-CREATE_TIME_TOLERANCE_SECONDS = 1.0
 TEARDOWN_MODULES = ("tests.contracts.pilot_teardown", "tests.e2e.conftest")
 
 
@@ -165,22 +163,32 @@ def _report(message: str) -> None:
     print(f"daemon watchdog: {message}", file=sys.stderr, flush=True)
 
 
-def _same_process(pid: int, created: float) -> bool:
-    """Whether ``pid`` still names the daemon started at ``created``, not a reused pid."""
+def _same_process(pid: int, created: float) -> psutil.Process | None:
+    """The process ``pid`` names when it is the daemon started at ``created``, else None.
+
+    The create time must match exactly: a process started on a reused pid, however soon after
+    the daemon, is not the daemon. ``created`` crosses to the watchdog as its ``repr``, which
+    round-trips the float exactly. psutil reads one process start the same way in every process
+    on macOS; on Linux it adds the boot time each process reads once and then caches, so the
+    watchdog checks the daemon before it reports ready, milliseconds after the starter's read,
+    and every later check in the watchdog uses that same boot time. That is why exact comparison
+    holds on Linux too, where the starter's and the watchdog's boot-time reads could only differ
+    across a wall-clock step in those milliseconds; no record says why the earlier one-second
+    tolerance existed.
+    """
     try:
-        actual = psutil.Process(pid).create_time()
+        process = psutil.Process(pid)
+        return process if process.create_time() == created else None
     except psutil.Error:
-        return False
-    return math.isclose(actual, created, rel_tol=0.0, abs_tol=CREATE_TIME_TOLERANCE_SECONDS)
+        return None
 
 
 def _kill_run_processes(run_root: Path) -> None:
     from tests.contracts import pilot_teardown
 
     leftovers: list[psutil.Process] = []
-    for pid in pilot_teardown._run_processes(run_root):
+    for process in pilot_teardown.living_run_processes(run_root):
         try:
-            process = psutil.Process(pid)
             process.kill()
         except psutil.Error:
             continue
@@ -196,9 +204,10 @@ def stop_orphaned_run(pid: int, created: float, run_root: Path, socket_dir: Path
     """The teardown the starter owed: the daemon tree, then the run's hosts."""
     from tests.contracts import pilot_teardown
 
-    if _same_process(pid, created):
+    daemon = _same_process(pid, created)
+    if daemon is not None:
         try:
-            pilot_teardown.stop_daemon_tree(pid, timeout=STAGE_SECONDS)
+            pilot_teardown.stop_process_tree(daemon, timeout=STAGE_SECONDS)
         except RuntimeError as error:
             _report(f"the daemon tree did not stop: {error}")
     if socket_dir is not None:
@@ -217,6 +226,9 @@ def main(argv: list[str]) -> int:
     # cannot run them fails the start instead of failing silently later.
     for module in TEARDOWN_MODULES:
         importlib.import_module(module)
+    if _same_process(pid, created) is None:
+        _report(f"pid {pid} is not the daemon started at {created!r}, so nothing guards it")
+        return 1
     sys.stdout.buffer.write(READY_LINE)
     sys.stdout.buffer.flush()
     if sys.stdin.buffer.readline() == STOP_LINE:

@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_tool_submit_no_session",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-feedback:submit_review",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-feedback",
+    "tool": "submit_review",
+    "arguments": {
+      "run_id": "0b5f0000-0000-4000-8000-000000000fa1",
+      "findings": {
+        "clusters": []
+      },
+      "summary_md": "Synthetic summary."
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "An assigned reviewer session is required"
+  },
+  "mask": []
+}

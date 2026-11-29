@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_image_not_image",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/image",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/image",
+    "query": {
+      "project_id": "411b5c75-0964-5a5f-9b30-16ca458d281c",
+      "path": "README.md"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Not an image file"
+    }
+  },
+  "mask": []
+}

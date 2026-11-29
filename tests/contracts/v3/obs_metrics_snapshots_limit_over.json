@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "obs_metrics_snapshots_limit_over",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/metrics/snapshots",
+  "request": {
+    "method": "GET",
+    "path": "/api/metrics/snapshots",
+    "query": {
+      "limit": "1441"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "less_than_equal",
+          "loc": [
+            "query",
+            "limit"
+          ],
+          "msg": "Input should be less than or equal to 1440",
+          "input": "1441",
+          "ctx": {
+            "le": 1440
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_tree_special_names",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/tree",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/tree",
+    "query": {
+      "project_id": "88b3d4be-6fc4-5a1b-a636-53ec915adc24"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files",
+      "dirty": {
+        "plain.txt": "control\n",
+        "line\nbreak.txt": "newline\n",
+        "tab\there.txt": "tab\n",
+        "quote\".txt": "quote\n",
+        "back\\slash.txt": "backslash\n",
+        "caf\u00e9.txt": "non-ascii\n"
+      }
+    }
+  ],
+  "mask": []
+}

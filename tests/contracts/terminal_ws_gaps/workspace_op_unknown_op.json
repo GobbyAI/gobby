@@ -1,0 +1,17 @@
+{
+  "name": "workspace_op_unknown_op",
+  "ledger_key": "WS message workspace_op",
+  "frames": [
+    {
+      "type": "workspace_op",
+      "op": "synthetic.op",
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"invalid_op\",\"reason\":\"Unknown workspace op: 'synthetic.op'\",\"request_id\":\"r1\",\"type\":\"workspace_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

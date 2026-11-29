@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_revoke_cookie",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP DELETE /api/auth/keys/{key_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/auth/keys/6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0101",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "auth_keys_revoke_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "11"
+    },
+    "body": {
+      "ok": true
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

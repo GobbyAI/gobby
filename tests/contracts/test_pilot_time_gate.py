@@ -55,8 +55,25 @@ def test_gate_fails_a_total_over_its_limit(tmp_path: Path) -> None:
         ("<testsuites>", "not readable XML"),
         (f"<testsuites>{_suite(0, 1.0)}</testsuites>", "reports no test"),
         ('<testsuite tests="x" time="1"></testsuite>', "not a number"),
+        (f'<testsuites>{_suite(3, 1.0)}<testsuite tests="3"></testsuite></testsuites>', "no time"),
+        (f"<testsuites>{_suite(3, 400.0)}{_suite(3, -350.0)}</testsuites>", "negative time"),
+        (f"<testsuites>{_suite(3, float('nan'))}</testsuites>", "not finite"),
+        (f"<testsuites>{_suite(3, float('inf'))}</testsuites>", "not finite"),
+        (f"<testsuites>{_suite(3, float('-inf'))}</testsuites>", "not finite"),
+        (f"<testsuites>{_suite(-2, 1.0)}{_suite(3, 1.0)}</testsuites>", "negative test count"),
     ],
-    ids=["missing", "malformed", "empty", "non-numeric"],
+    ids=[
+        "missing",
+        "malformed",
+        "empty",
+        "non-numeric",
+        "no-time",
+        "negative-time",
+        "nan-time",
+        "infinite-time",
+        "negative-infinite-time",
+        "negative-test-count",
+    ],
 )
 def test_gate_fails_a_missing_or_unusable_file(
     tmp_path: Path, body: str | None, reason: str

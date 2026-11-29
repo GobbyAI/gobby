@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_failing_tools_threshold",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-metrics:get_failing_tools",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_failing_tools",
+    "arguments": {
+      "project_id": "e209d335-f64b-56a3-8457-1bc9b4b1bd17",
+      "threshold": 0.5,
+      "limit": 5
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_metrics_failing_tools_threshold.sql"
+    }
+  ],
+  "mask": []
+}

@@ -209,6 +209,16 @@ def recorder_credential_headers(
     return http_corpus.credential_headers(credential, operator=operator, grant={})
 
 
+def _seed_expected_status(step: Mapping[str, Any]) -> int | None:
+    """The status a seed step declares it answers, or None when it declares none."""
+    if "expected_status" not in step:
+        return None
+    declared = step["expected_status"]
+    if isinstance(declared, bool) or not isinstance(declared, int) or not 100 <= declared <= 599:
+        raise RecorderError(f"seed {step['path']} declares status {declared!r}, not an HTTP status")
+    return int(declared)
+
+
 def send_seed_http(
     client: httpx.Client,
     step: Mapping[str, Any],
@@ -219,13 +229,14 @@ def send_seed_http(
 ) -> dict[str, str]:
     """Send one seed step, refuse a failed answer and return the header values it captures.
 
-    Every seed answers HTTP 200, 201 for a create, or 202 for an accepted notification. A seed on
-    the REST tool route must also answer a JSON body whose ``success`` is true, because that route
-    answers a tool-level failure with HTTP 200 as well. A REST tool seed that declares
-    ``expect: tool_failure`` must instead answer HTTP 200 with ``success`` false, and the key is
-    refused on any other path. With a
-    recipe ``context`` the step's credential sends its recipe's headers, then the step's own
-    headers.
+    Every seed answers HTTP 200, 201 for a create, or 202 for an accepted notification, unless it
+    declares the one status it must answer in ``expected_status``, as a seeded refusal does; a
+    declaration that is not an HTTP status integer is refused before anything is sent. A 200,
+    201 or 202 seed on the REST tool route must also answer a JSON body whose ``success`` is
+    true, because that route answers a tool-level failure with HTTP 200 as well. A REST tool
+    seed that declares ``expect: tool_failure`` must instead answer HTTP 200 with ``success``
+    false, and the key is refused on any other path. With a recipe ``context`` the step's
+    credential sends its recipe's headers, then the step's own headers.
 
     A step's ``capture_header`` maps response header names to placeholders. Each named header
     must be in the answer; its value is registered in ``registry`` as a run-generated value and
@@ -235,6 +246,7 @@ def send_seed_http(
     from tests.contracts.recorder_v3_case import case_headers
 
     path = step["path"]
+    expected = _seed_expected_status(step)
     expects_failure = _expects_tool_failure(step)
     capture: Mapping[str, str] = step.get("capture_header") or {}
     with declared_step(client, step["method"], path, step["credential"]):
@@ -252,10 +264,12 @@ def send_seed_http(
         raise RecorderError(
             f"seed {path} expected a tool failure and answered HTTP {response.status_code}"
         )
-    if response.status_code not in SEED_STATUSES:
+    if expected is not None and response.status_code != expected:
+        raise RecorderError(f"seed {path} answered {response.status_code}, not {expected}")
+    if expected is None and response.status_code not in SEED_STATUSES:
         raise RecorderError(f"seed {path} answered {response.status_code}")
     captured = _captured_headers(response, capture, path=path, registry=registry)
-    if not path.startswith(REST_TOOL_PREFIX):
+    if response.status_code not in SEED_STATUSES or not path.startswith(REST_TOOL_PREFIX):
         return captured
     try:
         body = response.json()
@@ -325,16 +339,18 @@ def send_mcp_rest(
 ) -> Any:
     """Call one proxied tool through its REST route and return the JSON body the route answers.
 
-    The body is the recording. Only a non-200 answer is refused here; what a tool-level result
-    means is left to the case.
+    The body is the recording. Only an answer other than the invocation's ``expected_status``
+    (200 when it declares none) is refused here; what a tool-level result means is left to the
+    case.
     """
     server, tool = invocation["server"], invocation["tool"]
+    expected = invocation.get("expected_status", 200)
     response = client.post(
         f"{REST_TOOL_PREFIX}{server}/tools/{tool}",
         headers=dict(operator),
         json=invocation["arguments"],
     )
-    if response.status_code != 200:
+    if response.status_code != expected:
         raise RecorderError(f"REST tool {server}:{tool} answered {response.status_code}")
     try:
         return response.json()

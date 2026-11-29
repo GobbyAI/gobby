@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "projects_put_metadata_non_object",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP PUT /api/projects/{project_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/projects/76ef6434-5e51-53f5-9f6e-d49695710c8f",
+    "query": {},
+    "headers": {},
+    "body": {
+      "approval_rules": []
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        ".gobby/project.json": "[]\n"
+      }
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Project metadata is invalid"
+    }
+  },
+  "mask": []
+}

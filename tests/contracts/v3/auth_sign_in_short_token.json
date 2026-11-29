@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "auth_sign_in_short_token",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP GET /api/auth/sign-in",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/sign-in",
+    "query": {
+      "token": "short"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json",
+      "referrer-policy": "no-referrer",
+      "content-length": "43"
+    },
+    "body": {
+      "error": "Invalid or expired sign-in link"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}
