@@ -335,6 +335,22 @@ async def serve(worker: _Worker, channel_fd: int, credential: str) -> None:
     reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=channel_fd))
     try:
         while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
+            fault = worker.script.get("recovery_frame_fault")
+            record_frames = worker.script.get("record_frames")
+            decoded = json.loads(request) if fault or record_frames else {}
+            if record_frames:
+                worker.record({"kind": "worker_frame", "name": decoded["command"]})
+            if fault and decoded["body"].get("op") == fault["op"]:
+                if fault["partial"]:
+                    frame = encode_frame(await facade.handle(request))
+                    writer.write(frame[: len(frame) // 2])
+                    await writer.drain()
+                worker.record({"kind": "recovery_fault", "name": fault["op"]})
+                # Keep reading this attachment without finishing the pending frame. A second
+                # request is evidence that the supervisor reused the interrupted exchange.
+                while (later := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
+                    worker.record({"kind": "after_recovery_fault", "name": json.loads(later)["command"]})
+                break
             writer.write(encode_frame(await facade.handle(request)))
             await writer.drain()
             if worker.exit_status is not None:

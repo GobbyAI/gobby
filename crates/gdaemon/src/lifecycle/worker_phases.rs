@@ -41,6 +41,10 @@ pub enum WorkerStartError {
 /// Why the recovery order ended a start.
 #[derive(Debug)]
 pub enum RecoveryFailure {
+    /// An in-progress worker start was interrupted by a stop or lost lease.
+    Interrupted,
+    /// The order could not start another exchange on its fenced attachment.
+    Aborted,
     /// A recovery call failed with a crash-class error.
     Call(WorkerCallError),
     /// A native step failed fatally.

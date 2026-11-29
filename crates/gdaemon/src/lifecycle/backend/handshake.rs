@@ -3,6 +3,7 @@
 
 use tokio::sync::watch;
 
+use super::stop::InFlight;
 use super::{BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse, shutdown_signal};
 use crate::family_start::{Disposition, disposition};
 use crate::lifecycle::{
@@ -16,7 +17,7 @@ use crate::lifecycle::{
 use crate::startup::progress::shared;
 
 /// How a child's handshake ended.
-pub(super) enum HandshakeStep {
+pub(super) enum HandshakeStep<'a> {
     /// The worker answered, and its session is bound.
     Ready,
     /// The start failed. Its classification decides what the supervisor does next.
@@ -25,6 +26,18 @@ pub(super) enum HandshakeStep {
     Shutdown,
     /// The lease was lost before the handshake ended.
     LeaseLost,
+    /// The start exchange moves to the stop driver.
+    #[allow(
+        dead_code,
+        reason = "the stop select constructs this during implementation"
+    )]
+    Interrupted { in_flight: InFlight<'a> },
+    /// The worker's readiness deadline ended its attempt.
+    #[allow(
+        dead_code,
+        reason = "the readiness select constructs this during implementation"
+    )]
+    NeverReady { in_flight: InFlight<'a> },
 }
 
 impl BackendSupervisor {
@@ -40,7 +53,7 @@ impl BackendSupervisor {
         attachment: &mut WorkerAttachment,
         shutdown: &mut watch::Receiver<bool>,
         pulse: &mut Pulse<'_>,
-    ) -> HandshakeStep {
+    ) -> HandshakeStep<'_> {
         let progress = shared();
         progress.begin_spawn();
         let start = async {
@@ -117,6 +130,10 @@ impl BackendSupervisor {
             }
             // The phase sequence logged it and recorded the fixed error.
             WorkerStartError::PhaseFailed { .. } => return None,
+            WorkerStartError::Recovery {
+                cause: RecoveryFailure::Interrupted | RecoveryFailure::Aborted,
+                ..
+            } => return Some(SupervisorExit::Stopped),
             // A recovery call's crash: the next spawn reruns the order from the top.
             WorkerStartError::Recovery {
                 cause: RecoveryFailure::Call(_),

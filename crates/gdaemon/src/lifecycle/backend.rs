@@ -165,6 +165,12 @@ pub struct BackendSupervisor {
     /// A test's injected W2 SIGTERM failure, as this errno; production sets none.
     #[cfg(test)]
     sigterm_error: Option<i32>,
+    /// The result of W2 and W3 for process timing tests.
+    #[cfg(test)]
+    last_drain: watch::Sender<Option<stop::DrainOutcome>>,
+    /// Holds the spawn await at its return point so a request can arrive while it is pending.
+    #[cfg(test)]
+    spawn_hold: Option<ExitReadHold>,
 }
 
 impl BackendSupervisor {
@@ -210,6 +216,10 @@ impl BackendSupervisor {
             marker_publish: Arc::new(stop::FsMarkerPublish),
             #[cfg(test)]
             sigterm_error: None,
+            #[cfg(test)]
+            last_drain: watch::channel(None).0,
+            #[cfg(test)]
+            spawn_hold: None,
         }
     }
 
@@ -551,6 +561,11 @@ impl BackendSupervisor {
                 }
             }
             let mut backend = BackendChild::spawn(&self.config, self.spawn_generations()).await?;
+            #[cfg(test)]
+            if let Some(ExitReadHold { mut held, parked }) = self.spawn_hold.clone() {
+                parked.notify_one();
+                let _ = held.wait_for(|held| !*held).await;
+            }
             if let Some(driver) = self.recovery_driver() {
                 driver.note_spawned();
             }
@@ -561,6 +576,11 @@ impl BackendSupervisor {
             if let Some(attachment) = backend.worker.as_mut() {
                 match self.await_handshake(attachment, shutdown, pulse).await {
                     HandshakeStep::Ready => self.attach_generation(backend.worker.take()),
+                    HandshakeStep::Interrupted { in_flight }
+                    | HandshakeStep::NeverReady { in_flight } => {
+                        drop(in_flight);
+                        return Ok(SupervisorExit::Stopped);
+                    }
                     HandshakeStep::Shutdown => {
                         return self
                             .drain_for_shutdown(&mut backend, &mut markers, pulse)

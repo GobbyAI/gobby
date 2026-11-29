@@ -12,6 +12,8 @@
 //! is busy. It runs W2 and W3 from SIGTERM, releases after the reap, and leaves W5 to the
 //! supervise loop's exit path.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::process::ExitStatus;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{io, path::Path, sync::Arc};
@@ -162,7 +164,13 @@ impl BackendSupervisor {
         let pending = request.marker.is_some() && self.close_marker_slot(stop_id);
         let signalled = signalled?;
         let reap_end = budget.reap_end(sigterm_at);
-        drain_from_sigterm(backend, exchange, signalled, budget, sigterm_at, pulse).await?;
+        let outcome = drain_from_sigterm(
+            backend, exchange, None, signalled, budget, sigterm_at, pulse,
+        )
+        .await?;
+        tracing::debug!(target: "gobby.daemon", in_flight = ?outcome.in_flight, "worker stop drain complete");
+        #[cfg(test)]
+        self.last_drain.send_replace(Some(outcome));
         // The worker is reaped: no caller reaches its generation any more.
         self.wait.send_replace(None);
         if let Some(driver) = self.recovery_driver() {
@@ -307,8 +315,11 @@ impl BackendSupervisor {
         let sigterm_at = Instant::now();
         let sigterm_wall = wall_seconds()?;
         let budget = reservation.budget();
-        let status =
-            drain_from_sigterm(backend, exchange, signalled, budget, sigterm_at, pulse).await?;
+        let status = drain_from_sigterm(
+            backend, exchange, None, signalled, budget, sigterm_at, pulse,
+        )
+        .await?
+        .status;
         // The release lifts the registered flag, so the reaped generation ends first (P9.2).
         if let Some(generation) = generation {
             self.end_taken_generation(generation);
@@ -387,14 +398,33 @@ fn wall_seconds() -> Result<f64> {
 /// Python's shutdown. Its driver task runs throughout, so a reply in flight reaches its caller
 /// even when the reap comes first (P9.4). `drain_by` ends by the worker deadline plus its join
 /// slack, inside `reap_end`.
+pub(super) type InFlight<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FlightDisposition {
+    #[allow(
+        dead_code,
+        reason = "the pre-Ready hand-off is implemented in the next commit"
+    )]
+    Moved,
+    None,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DrainOutcome {
+    pub(super) status: ExitStatus,
+    pub(super) in_flight: FlightDisposition,
+}
+
 async fn drain_from_sigterm(
     backend: &mut BackendChild,
     exchange: Option<ExchangeDriver>,
+    _in_flight: Option<InFlight<'_>>,
     signalled: bool,
     budget: StopBudget,
     sigterm_at: Instant,
     pulse: &mut Pulse<'_>,
-) -> Result<ExitStatus> {
+) -> Result<DrainOutcome> {
     let worker_deadline = budget.worker_deadline(sigterm_at);
     let reap_end = budget.reap_end(sigterm_at);
     let (terminated, on_terminated) = tokio::sync::oneshot::channel();
@@ -409,7 +439,10 @@ async fn drain_from_sigterm(
     pulse
         .through(None, async {
             let (ended, ()) = tokio::join!(ended, drain);
-            ended
+            ended.map(|status| DrainOutcome {
+                status,
+                in_flight: FlightDisposition::None,
+            })
         })
         .await
 }

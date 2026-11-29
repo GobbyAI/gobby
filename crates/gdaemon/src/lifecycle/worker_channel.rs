@@ -10,6 +10,7 @@
 use std::fmt;
 use std::io;
 
+use super::worker_exchange::StopFlag;
 use super::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 
 #[cfg(unix)]
@@ -25,6 +26,42 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
 #[cfg(unix)]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+/// Pre-Ready exchanges use the same fence as the attached generation.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the start path installs this fence during implementation"
+    )
+)]
+pub(crate) struct FencedChannel<'a, C> {
+    inner: &'a mut C,
+    _stop: StopFlag,
+}
+
+impl<'a, C> FencedChannel<'a, C> {
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the start path installs this fence during implementation"
+        )
+    )]
+    pub(crate) fn new(inner: &'a mut C, stop: StopFlag) -> Self {
+        Self { inner, _stop: stop }
+    }
+}
+
+impl<C: WorkerChannel> WorkerChannel for FencedChannel<'_, C> {
+    fn exchange(
+        &mut self,
+        request: &[u8],
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, ChannelError>> + Send {
+        self.inner.exchange(request, limit)
+    }
+}
 
 /// Set only by gdaemon, and only in Rust mode, to mark a start that serves the worker channel.
 pub const WORKER_MARKER_ENV: &str = "GOBBY_WORKER_MARKER";
