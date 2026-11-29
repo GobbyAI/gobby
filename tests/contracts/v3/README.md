@@ -47,6 +47,13 @@ gives each case its group:
 
 - A case with `"daemon": "own"` gets a group of its own.
 - A case of a family that is not in `shared_families` gets a group of its own, named by the case.
+- A case whose seed names `terminal_context` (in an `sql` file or in an inline step) gets a group
+  of its own. The liveness monitor expires such a session row on its 30 s poll, so on a shared
+  daemon the expiry would land in a later case's `db_delta`. On its own daemon the case must
+  close before the monitor's first poll: the harness reads the monitor's logged start
+  (`SessionLivenessMonitor started` in the daemon's `logs/daemon.log`) and raises
+  `LivenessWindowError` when the case ends one poll interval or more after it, or when the log
+  holds no readable start.
 - A case with `"group": "<name>"` in a shared family joins the family's group `<name>`.
 - Every other case of a shared family joins the family's main group.
 
