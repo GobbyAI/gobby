@@ -22,6 +22,8 @@ from httpx import ASGITransport, AsyncClient
 from gobby.agents.prompt_detector import PromptDetector
 from gobby.servers.http import HTTPServer
 from gobby.servers.routes.attention import AttentionAnswer, AttentionPane, create_attention_router
+from gobby.sessions.processor import SessionMessageProcessor
+from gobby.sessions.transcripts.base import ParsedMessage
 from gobby.sessions.turn_lifecycle import TurnEvidence, TurnLifecycleReducer
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.attention import (
@@ -1543,7 +1545,7 @@ def test_roster_session_rows_carry_the_status_line_or_null(
     assert lines[bare.id] is None
 
 
-def test_roster_rows_without_a_status_line_carry_the_last_message_line(
+def test_roster_rows_without_an_override_carry_the_whole_last_message(
     temp_db: HubDatabase,
     sample_project: dict[str, Any],
     session_manager: SessionManager,
@@ -1560,7 +1562,7 @@ def test_roster_rows_without_a_status_line_carry_the_last_message_line(
         source="codex",
         project_id=sample_project["id"],
     )
-    message = "Reading the roster query.\n\n  Running the focused tests now.  \n\n"
+    message = "Reading the roster query.\n\n  Running the focused tests now."
     session_manager.update_stats(talking.id, last_assistant_content=message)
     session_manager.update_stats(stated.id, last_assistant_content=message)
     session_manager.set_status_line(stated.id, "Waiting on review")
@@ -1586,11 +1588,62 @@ def test_roster_rows_without_a_status_line_carry_the_last_message_line(
     )
     lines = {row.session_id: row.status_line for row in rows if row.kind == "session"}
 
-    assert lines[talking.id] == "Running the focused tests now."
+    assert lines[talking.id] == message
     assert lines[stated.id] == "Waiting on review"
-    assert _live_roster_entry(temp_db, f"run:{run.id}")["status_line"] == (
-        "Running the focused tests now."
+    assert _live_roster_entry(temp_db, f"run:{run.id}")["status_line"] == message
+
+
+@pytest.mark.asyncio
+async def test_roster_tracks_new_assistant_text_and_expires_overrides(
+    temp_db: HubDatabase,
+    sample_project: dict[str, Any],
+    session_manager: SessionManager,
+) -> None:
+    session = session_manager.register(
+        external_id="roster-transcript",
+        machine_id=require_machine_id(),
+        source="codex",
+        project_id=sample_project["id"],
     )
+    processor = SessionMessageProcessor(temp_db, session_manager=session_manager)
+    roster = AttentionStateManager(temp_db)
+    full_text = "Working on the roster.\n\n" + "é" * 8192 + "\nFinished the latest check."
+
+    def status() -> str | None:
+        rows = roster.load_roster_rows(live_session_statuses=LIVE_SESSION_STATUS_ORDER)
+        return next(row.status_line for row in rows if row.session_id == session.id)
+
+    def text(index: int, role: str, content: str) -> ParsedMessage:
+        return ParsedMessage(
+            index=index,
+            role=role,
+            content=content,
+            content_type="text",
+            tool_name=None,
+            tool_input=None,
+            tool_result=None,
+            timestamp=datetime.now(UTC),
+            raw_json={},
+            source="codex",
+        )
+
+    assert status() is None
+    stats = await processor._process_parsed_batch(
+        session.id, [text(0, "assistant", "A preceding block."), text(1, "assistant", full_text)]
+    )
+    assert status() == full_text
+    assert stats["last_assistant_content"] == full_text[-500:]
+    current = session_manager.get(session.id)
+    assert current is not None
+    assert current.to_dict()["last_assistant_content"] == full_text[-500:]
+
+    session_manager.set_status_line(session.id, "Waiting on review")
+    await processor._process_parsed_batch(session.id, [text(2, "user", "Continue.")])
+    assert status() == "Waiting on review"
+    await processor._process_parsed_batch(session.id, [text(3, "assistant", full_text)])
+    assert status() == full_text
+    await processor._process_parsed_batch(session.id, [text(4, "assistant", "Review finished.")])
+    assert status() == "Review finished."
 
 
 def test_roster_rows_carry_the_spawning_session(

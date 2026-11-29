@@ -541,6 +541,42 @@ fn list_scroll_clamps_to_the_last_page() {
     assert!(!should_show_scrollbar(list_metrics(3, 4, 0)));
 }
 
+#[test]
+fn full_multiline_agent_message_scrolls_across_one_rendered_line() {
+    use crate::ui::sidebar_rows::{row_travel, TICKER_PAUSE, TICKER_STEP};
+
+    let mut chrome = current_project_chrome();
+    let row = SidebarRow {
+        id: "assistant-message".into(),
+        definition: "Synthetic".into(),
+        kind: RowKind::Agent,
+        status_line: Some(format!("Start\r\nnext\nblock{} finished", " testing".repeat(80))),
+        ..SidebarRow::default()
+    };
+    let area = Rect::new(0, 0, 30, 5);
+    let draw = |chrome: &Chrome| {
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_section_rows(
+                    frame,
+                    area,
+                    SidebarSection::Agents,
+                    std::slice::from_ref(&row),
+                    chrome,
+                    &mut SidebarHits::default(),
+                );
+            })
+            .unwrap();
+        screen(&terminal)
+    };
+    let at_start = draw(&chrome);
+    chrome.ticker = (TICKER_PAUSE + row_travel(&row, area.width) as u64) * TICKER_STEP;
+    let at_end = draw(&chrome);
+    assert!(at_start.contains("Start next block"), "{at_start}");
+    assert!(at_end.contains("testing finished"), "{at_end}");
+}
+
 /// Every drawn cell of an agent's quiet lines (its status line, the
 /// model) and of a selected project's accent name meets AA against the fill
 /// it actually sits on: the ground or the selection fill, which the active
