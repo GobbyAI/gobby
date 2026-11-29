@@ -1711,10 +1711,15 @@
     "catalog_ai_decisions_utf8_byte_limit.json",
     "catalog_ai_decisions_long_context.json",
     "catalog_ai_decisions_transport_failure.json",
+    "catalog_ai_decisions_box.json",
+    "catalog_ai_decisions_box_dimensions.json",
     "catalog_ai_decisions_invalid_box_image.json",
     "catalog_ai_status_endpoint_capabilities.json",
     "catalog_ai_status_decision_routes.json",
     "catalog_ai_status_openai_audio_config.json",
+    "catalog_ai_vision_local_upload.json",
+    "catalog_ai_vision_error_mapping.json",
+    "catalog_ai_vision_invalid_description.json",
     "catalog_ai_vision_unavailable.json",
     "catalog_ai_vision_unproven_provider.json",
     "catalog_ai_vision_upload_limit.json",
@@ -2672,6 +2677,51 @@
     },
     "catalog_ai": {
       "llm_baseline": {},
+      "llm_binary_images": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0,
+          "ai.decisions.wire_api": "openrouter-decisions",
+          "ai.generation.endpoints.synthetic-vision.api_base": "@loopback:vision@/v1",
+          "ai.generation.endpoints.synthetic-vision.model": "synthetic-vision-model",
+          "ai.generation.endpoints.synthetic-vision.input_modalities": ["text","image"],
+          "ai.generation.endpoints.synthetic-vision-error.api_base": "@loopback:vision-error@/v1",
+          "ai.generation.endpoints.synthetic-vision-error.model": "synthetic-vision-model",
+          "ai.generation.endpoints.synthetic-vision-error.input_modalities": ["text","image"],
+          "ai.generation.endpoints.synthetic-vision-sentinel.api_base": "@loopback:vision-sentinel@/v1",
+          "ai.generation.endpoints.synthetic-vision-sentinel.model": "synthetic-vision-model",
+          "ai.generation.endpoints.synthetic-vision-sentinel.input_modalities": ["text","image"]
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/alpha/decisions","body":{"model":"synthetic-decision-response","answers":{"logo":{"type":"box","box":{"top":0.1,"bottom":0.4,"left":0.2,"right":0.6},"confidence":0.95},"button":{"type":"box","box":{"top":0.5,"bottom":0.9,"left":0.05,"right":0.3},"confidence":0.8}},"usage":{"input_tokens":42,"output_tokens":10}}}
+          ]},
+          "vision": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"data":[{"id":"synthetic-vision-model"}]}},
+            {"method":"POST","path":"/v1/chat/completions","body":{"id":"synthetic-vision","object":"chat.completion","model":"synthetic-vision-model","choices":[{"index":0,"message":{"role":"assistant","content":"A synthetic square."},"finish_reason":"stop"}]}}
+          ]},
+          "vision-error": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"data":[{"id":"synthetic-vision-model"}]}},
+            {"method":"POST","path":"/v1/chat/completions","status":400,"body":{"error":{"message":"Synthetic provider failure.","type":"invalid_request_error"}}}
+          ]},
+          "vision-sentinel": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"data":[{"id":"synthetic-vision-model"}]}},
+            {"method":"POST","path":"/v1/chat/completions","body":{"id":"synthetic-vision","object":"chat.completion","model":"synthetic-vision-model","choices":[{"index":0,"message":{"role":"assistant","content":"Image description failed: synthetic provider sentinel"},"finish_reason":"stop"}]}}
+          ]}
+        }
+      },
       "llm_voice_disabled": {
         "config": {
           "databases.qdrant.url": "@loopback:vectors@",

@@ -57,6 +57,10 @@ EXPECTED: tuple[str, ...] = (
     "switch_start_journal_round_trip",
     "switch_abort_running_staging",
     "config_switch_mutation_blocked",
+    "vision_claude_upload",
+    "vision_codex_responses",
+    "vision_hostile_filename",
+    "vision_temp_mode_and_cleanup",
 )
 
 

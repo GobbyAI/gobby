@@ -26,22 +26,6 @@ DEFERRED = {
         )
     },
     **{
-        f"{FAMILY}_{surface}_{name}": "A binary file seed is required."
-        for surface, names in {
-            "vision": (
-                "claude_upload",
-                "local_upload",
-                "codex_responses",
-                "hostile_filename",
-                "error_mapping",
-                "invalid_description",
-                "temp_mode_and_cleanup",
-            ),
-            "decisions": ("box", "box_dimensions"),
-        }.items()
-        for name in names
-    },
-    **{
         f"{FAMILY}_switch_start_{name}": (
             "The daemon harness needs a Qdrant hold seed and a post-answer Qdrant state capture."
         )
@@ -67,6 +51,10 @@ DEFERRED = {
 CANNOT_RECORD = {
     f"{FAMILY}_chat_claude_tool_callback": "chat_claude_tool_callback",
     f"{FAMILY}_chat_droid_tool_callback": "chat_droid_tool_callback",
+    f"{FAMILY}_vision_claude_upload": "vision_claude_upload",
+    f"{FAMILY}_vision_codex_responses": "vision_codex_responses",
+    f"{FAMILY}_vision_hostile_filename": "vision_hostile_filename",
+    f"{FAMILY}_vision_temp_mode_and_cleanup": "vision_temp_mode_and_cleanup",
     f"{FAMILY}_vision_startup_sweep": "vision_startup_sweep",
     f"{FAMILY}_switch_start_lmstudio_missing_base": "switch_lmstudio_missing_base",
     f"{FAMILY}_decisions_malformed_reply": "decisions_malformed_reply",

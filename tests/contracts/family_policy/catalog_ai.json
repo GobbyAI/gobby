@@ -22,6 +22,26 @@
       "owner": "Rust AI chunk"
     },
     {
+      "item": "Daemon case: catalog_ai_vision_claude_upload",
+      "reason": "The vision adapter uses a stateful SDK exchange (src/gobby/ai/vision.py:117–129), while executable stubs print fixed argv-selected stdout and exit (tests/contracts/catalog/fakes/stubs.py:84–109). The in-process case vision_claude_upload records the SDK image message and returned description.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_vision_codex_responses",
+      "reason": "The vision adapter starts a thread and streams a turn over app-server stdio (src/gobby/ai/vision.py:180–206), which the static executable stub cannot exchange (tests/contracts/catalog/fakes/stubs.py:84–109). The in-process case vision_codex_responses records thread and turn inputs and the mapped result.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_vision_hostile_filename",
+      "reason": "The multipart send policy refuses parent segments in filenames before the request is sent (tests/contracts/pilot_policy_multipart.py:81–98). The in-process case vision_hostile_filename records that refusal as python_observed.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_vision_temp_mode_and_cleanup",
+      "reason": "The route creates a random temporary file and removes it before returning (src/gobby/servers/routes/llm.py:403–462, 486–521). The in-process case vision_temp_mode_and_cleanup observes file and directory modes during extraction and verifies removal after success and input rejection.",
+      "owner": "Rust AI chunk"
+    },
+    {
       "item": "Daemon startup: catalog_ai_vision_startup_sweep",
       "reason": "Catalog startup cannot pin one daemon's TMPDIR and seed files outside the project checkout before startup; the in-process case vision_startup_sweep exercises the startup sweep with a confined temp directory.",
       "owner": "Rust AI chunk"
