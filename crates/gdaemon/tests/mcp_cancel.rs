@@ -12,26 +12,57 @@
 //!
 //! The orderings run through the call entry on every backend a call reaches: a Native
 //! fixture tool, and a Proxy and a Compare tool, both sent through a counting upstream.
+//!
+//! The call entry's Native leg answers as the `/mcp` call does after its dispatch: a call
+//! Python's own argument check refuses runs no post-dispatch hook, and an
+//! `INVALID_ARGUMENTS` result carrying a schema records the tool's schema lease for the
+//! caller session after the hook. A call sent upstream records no lease at the gateway.
+//!
+//! At the front door, an agent bearer cancels in the namespace of the session its token is
+//! bound to, presenting that session's identity headers; without them, or with another
+//! session's, the front door refuses it before the route.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::Request;
+use axum::body::Body;
 use axum::http::request::Parts;
-use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement};
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
+use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, REQUEST_REJECTED};
+use gobby_core::family::{ConfigEpoch, Extensions as ContextExtensions};
+use gobby_core::mcp::{
+    ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer,
+};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::auth::AuthState;
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::mcp::cancel::{
     CallEntry, EntryCall, PER_SCOPE, RETENTION, Refused, Registry, SWEEP_EVERY, Scope, Upstream,
 };
 use gobby_daemon::mcp::dispatch::{
-    CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
+    CallContext, CanonicalCall, PolicyError, PolicyOutcome, PostDispatch, PreDispatch,
 };
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
+use gobby_daemon::mcp::runtime::NativeRuntime;
+use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+};
+use http_body_util::BodyExt;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
+
+use crate::mcp_intercept::{stub_backend, take};
+use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 /// The synthetic server every fixture tool is registered on.
 const SERVER: &str = "fixture-cancel";
@@ -45,12 +76,15 @@ const CALLER_PROJECT: &str = "4c000000-0000-4000-8000-0000000000bb";
 const TOOLS: [&str; 3] = ["native_tool", "proxy_tool", "compare_tool"];
 
 /// The bound sessions of two scoped callers.
+const SESSION_A: &str = "4c000000-0000-4000-8000-00000000000a";
+const SESSION_B: &str = "4c000000-0000-4000-8000-00000000000b";
+
 fn session_a() -> Scope {
-    Scope::new("4c000000-0000-4000-8000-00000000000a")
+    Scope::new(SESSION_A)
 }
 
 fn session_b() -> Scope {
-    Scope::new("4c000000-0000-4000-8000-00000000000b")
+    Scope::new(SESSION_B)
 }
 
 /// A point a fixture stops at, once armed, until released.
@@ -94,7 +128,26 @@ struct Shared {
     upstream: Park,
     dispatched: AtomicUsize,
     sent: AtomicUsize,
+    /// Each post-dispatch hook call and each lease append, in the order they happened.
+    after: Mutex<Vec<String>>,
 }
+
+impl Shared {
+    fn note(&self, entry: String) {
+        self.after
+            .lock()
+            .expect("the after-dispatch log")
+            .push(entry);
+    }
+
+    fn take_after(&self) -> Vec<String> {
+        std::mem::take(&mut *self.after.lock().expect("the after-dispatch log"))
+    }
+}
+
+/// The fixture's tools that only the call entry's Native leg reaches, beside [`TOOLS`]:
+/// `ranged_tool` takes two required integers, and `refusing_tool` refuses its arguments.
+const NATIVE_ONLY_TOOLS: [&str; 2] = ["ranged_tool", "refusing_tool"];
 
 /// The fixture family: `native_tool` answers after passing the native park; the Proxy and
 /// Compare tools are registered so the table names them, and are never dispatched here.
@@ -126,11 +179,77 @@ impl ToolFamily for FixtureFamily {
                 },
             )
         };
+        let ranged = {
+            let shared = Arc::clone(&self.shared);
+            ToolDefinition::new(
+                "ranged_tool",
+                "Fixture tool",
+                move |_ctx: ToolContext, _range: std::ops::Range<i64>| {
+                    shared.dispatched.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(json!({"success": true, "via": "native"})) }
+                },
+            )
+        };
+        let refusing = {
+            let shared = Arc::clone(&self.shared);
+            ToolDefinition::new(
+                "refusing_tool",
+                "Fixture tool",
+                move |_ctx: ToolContext, _arguments: Value| {
+                    shared.dispatched.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        Err(ToolError::InvalidArguments(
+                            "fixture refuses its arguments".into(),
+                        ))
+                    }
+                },
+            )
+        };
         ToolServer::new(
             SERVER,
             "Fixture cancel server",
-            vec![native, unreached("proxy_tool"), unreached("compare_tool")],
+            vec![
+                native,
+                unreached("proxy_tool"),
+                unreached("compare_tool"),
+                ranged,
+                refusing,
+            ],
         )
+    }
+}
+
+/// A post-dispatch hook that notes the tool of every call it sees.
+struct NotingHook {
+    shared: Arc<Shared>,
+}
+
+impl PostDispatch for NotingHook {
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        call: &'a CanonicalCall,
+        _result: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.shared.note(format!("hook {}", call.tool)) })
+    }
+}
+
+/// A lease store that notes every append.
+struct NotingStore {
+    shared: Arc<Shared>,
+}
+
+impl LeaseStore for NotingStore {
+    fn append<'a>(
+        &'a self,
+        session_id: &'a str,
+        entry: &'a str,
+    ) -> BoxFut<'a, Result<(), LeaseError>> {
+        Box::pin(async move {
+            self.shared.note(format!("lease {session_id} {entry}"));
+            Ok(())
+        })
     }
 }
 
@@ -173,7 +292,8 @@ impl CallerSessions for FixtureSessions {
     }
 }
 
-/// An upstream that counts each send, passes the upstream park, and answers.
+/// An upstream that counts each send, passes the upstream park, and answers; a call whose
+/// arguments carry `invalid: true` is answered with an argument refusal carrying a schema.
 struct CountingUpstream {
     shared: Arc<Shared>,
 }
@@ -188,9 +308,24 @@ impl Upstream for CountingUpstream {
         Box::pin(async move {
             self.shared.sent.fetch_add(1, Ordering::SeqCst);
             self.shared.upstream.pass().await;
+            if call.arguments.get("invalid") == Some(&Value::Bool(true)) {
+                return upstream_refusal(&call.tool);
+            }
             json!({"success": true, "via": "upstream", "tool": call.tool})
         })
     }
+}
+
+/// The argument refusal the upstream answers for `tool`, carrying a schema.
+fn upstream_refusal(tool: &str) -> Value {
+    json!({
+        "success": false,
+        "error": "upstream refuses the arguments",
+        "error_code": "INVALID_ARGUMENTS",
+        "server_name": SERVER,
+        "tool_name": tool,
+        "schema": {"type": "object"},
+    })
 }
 
 /// One call entry over the fixture backends, with its registry.
@@ -210,6 +345,11 @@ fn backend_of(tool: &str) -> Backend {
 
 impl Fixture {
     fn new() -> Arc<Self> {
+        Self::over(Arc::new(Registry::new()))
+    }
+
+    /// A fixture whose call entry admits every call in `cancel`.
+    fn over(cancel: Arc<Registry>) -> Arc<Self> {
         let shared = Arc::new(Shared::default());
         let registry = ToolRegistry::new(vec![Box::new(FixtureFamily {
             shared: Arc::clone(&shared),
@@ -217,6 +357,7 @@ impl Fixture {
         .expect("the fixture family composes");
         let entries: Vec<(ToolKey, Backend)> = TOOLS
             .iter()
+            .chain(NATIVE_ONLY_TOOLS.iter())
             .map(|tool| (ToolKey::new(SERVER, *tool), backend_of(tool)))
             .collect();
         let table = BackendTable::new(entries, Some(Arc::new(AllowAll) as Arc<dyn PreDispatch>))
@@ -227,8 +368,13 @@ impl Fixture {
             Arc::new(FixtureSessions {
                 shared: Arc::clone(&shared),
             }),
-        );
-        let cancel = Arc::new(Registry::new());
+        )
+        .with_post_dispatch(Arc::new(NotingHook {
+            shared: Arc::clone(&shared),
+        }))
+        .with_leases(Arc::new(Leases::new(Arc::new(NotingStore {
+            shared: Arc::clone(&shared),
+        }))));
         let entry = CallEntry::new(
             Arc::new(tools),
             Arc::clone(&cancel),
@@ -254,7 +400,23 @@ impl Fixture {
     /// Calls `tool` in `scope` with `call_id` through the call entry, with any failure's
     /// message text read as [`MESSAGE`].
     async fn call(&self, scope: &Scope, call_id: &str, tool: &str) -> Option<Value> {
+        self.call_with(scope, call_id, tool, json!({})).await
+    }
+
+    /// Calls `tool` with `arguments` in `scope` with `call_id` through the call entry, with
+    /// any failure's message text read as [`MESSAGE`].
+    async fn call_with(
+        &self,
+        scope: &Scope,
+        call_id: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Option<Value> {
         let (inbound, ()) = Request::new(()).into_parts();
+        let arguments = match arguments {
+            Value::Object(arguments) => arguments,
+            _ => Map::new(),
+        };
         let result = self
             .entry
             .call(EntryCall {
@@ -266,7 +428,7 @@ impl Fixture {
                 call: CanonicalCall {
                     server: SERVER.into(),
                     tool: tool.into(),
-                    arguments: Map::new(),
+                    arguments,
                 },
             })
             .await;
@@ -730,4 +892,290 @@ async fn a_dropped_call_leaves_a_completed_marker_and_no_running_registration() 
         ));
     }
     assert_eq!(observed, expected);
+}
+
+/// Python's after-tool step runs only inside the dispatch (tool_execution.py:570-626), so a
+/// call its own argument check refuses before the dispatch (tool_execution.py:520-543) runs
+/// it zero times, and so does a call that meets its tombstone. A dispatched call runs it
+/// once.
+#[tokio::test(start_paused = true)]
+async fn a_call_entry_refusal_before_the_dispatch_runs_no_post_dispatch_hook() {
+    let fixture = Fixture::new();
+    fixture.registry.cancel(&session_a(), "stoned");
+    let rows = [
+        (
+            "a missing required property",
+            "call-1",
+            json!({"start": 1}),
+            Vec::<String>::new(),
+        ),
+        (
+            "a property outside the schema",
+            "call-2",
+            json!({"start": 1, "end": 2, "step": 3}),
+            vec![],
+        ),
+        (
+            "a tombstoned id",
+            "stoned",
+            json!({"start": 1, "end": 2}),
+            vec![],
+        ),
+        (
+            "a dispatched call",
+            "call-3",
+            json!({"start": 1, "end": 2}),
+            vec!["hook ranged_tool".to_owned()],
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (label, call_id, arguments, hooked) in rows {
+        fixture
+            .call_with(&session_a(), call_id, "ranged_tool", arguments)
+            .await;
+        observed.push((label, fixture.shared.take_after()));
+        expected.push((label, hooked));
+    }
+    assert_eq!(observed, expected);
+}
+
+/// The call entry's Native leg latches the schema lease of a result that is
+/// `INVALID_ARGUMENTS` and carries a schema, as the `/mcp` call does: once, for the resolved
+/// caller session, keyed `<server>:<tool>`, after the post-dispatch hook
+/// (tool_execution.py:222-234). A call sent upstream records no lease at the gateway, even
+/// when its answer is such a refusal.
+#[tokio::test(start_paused = true)]
+async fn a_native_argument_refusal_with_a_schema_latches_its_lease_after_the_hook() {
+    let fixture = Fixture::new();
+    let native = fixture
+        .call_with(&session_a(), "call-1", "refusing_tool", json!({}))
+        .await;
+    let native_shape = native.as_ref().map(|result| {
+        (
+            result["error_code"].clone(),
+            result.get("schema").is_some_and(Value::is_object),
+        )
+    });
+    let native_after = fixture.shared.take_after();
+    let upstream = fixture
+        .call_with(
+            &session_a(),
+            "call-2",
+            "proxy_tool",
+            json!({"invalid": true}),
+        )
+        .await;
+    let upstream_after = fixture.shared.take_after();
+    assert_eq!(
+        (native_shape, native_after, upstream, upstream_after),
+        (
+            Some((json!("INVALID_ARGUMENTS"), true)),
+            vec![
+                "hook refusing_tool".to_owned(),
+                format!("lease {CALLER_SESSION} {SERVER}:refusing_tool"),
+            ],
+            Some(with_any_message(upstream_refusal("proxy_tool"))),
+            Vec::<String>::new(),
+        )
+    );
+}
+
+// The cancel route at the front door.
+
+/// The key the door's agent bearers are signed with.
+const DOOR_SIGNING_KEY: [u8; 32] = [11; 32];
+
+/// The project the door's agent bearers are bound to.
+const DOOR_PROJECT: &str = "4c000000-0000-4000-8000-0000000000cc";
+
+/// Hub state under which every agent capability is live and no session reference
+/// resolves.
+struct EveryAgentLive;
+
+impl AgentAuthority for EveryAgentLive {
+    fn is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn resolve_session<'a>(
+        &'a self,
+        _reference: &'a str,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// A live session bearer bound to `session_id`, signed with [`DOOR_SIGNING_KEY`].
+fn session_bearer(session_id: &str) -> String {
+    let token = mint_agent_token(
+        &DOOR_SIGNING_KEY,
+        &AgentTokenClaims {
+            session_id,
+            project_id: DOOR_PROJECT,
+            machine_id: "4c000000-0000-4000-8000-0000000000dd",
+            iat: 1_700_000_000,
+            exp: 4_000_000_000,
+            agent_run_id: None,
+            managed_execution_id: None,
+            kind: Some("session"),
+        },
+    );
+    format!("Bearer {token}")
+}
+
+/// The status, content type and body bytes of one answer, and how many requests reached
+/// the backend for it.
+type DoorAnswer = (u16, Option<String>, String, usize);
+
+async fn post_cancel(
+    door: &FrontDoor,
+    relayed: &crate::mcp_intercept::Shared<Vec<crate::mcp_intercept::Relayed>>,
+    pairs: &[(&str, &str)],
+    call_id: &str,
+) -> DoorAnswer {
+    let body = json!({"call_id": call_id}).to_string();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", HeaderValue::from_static("127.0.0.1:60887"));
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    headers.insert("content-length", HeaderValue::from(body.len()));
+    for (name, value) in pairs {
+        headers.append(
+            HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+            HeaderValue::from_str(value).expect("a header value"),
+        );
+    }
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/mcp/tools/cancel")
+        .body(Body::from(body))
+        .expect("a request");
+    *request.headers_mut() = headers;
+    let peer: SocketAddr = "127.0.0.1:4000".parse().expect("a fixture peer");
+    let response = door.handle(request, peer, false).await;
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("the answer body")
+        .to_bytes();
+    (
+        status,
+        content_type,
+        String::from_utf8_lossy(&bytes).into_owned(),
+        take(relayed).len(),
+    )
+}
+
+/// On the native mount an agent bearer that presents its bound session's identity headers
+/// is admitted to the cancel route, and its cancel lands in that session's namespace only:
+/// a later call with that id in that session answers `CANCELLED` and reaches no backend,
+/// and the same id in another session runs. With no session header, or with another
+/// session's, the front door refuses the bearer before the route with Python's identity
+/// refusal (auth_service.py:185-233, :654-674), and no tombstone is left.
+#[tokio::test]
+async fn an_agent_bearer_cancels_only_in_its_bound_sessions_namespace_at_the_door() {
+    let home = tempfile::tempdir().expect("a temporary gobby home");
+    write_capability_signing_key(home.path(), &DOOR_SIGNING_KEY).expect("write the signing key");
+    let (backend, relayed) = stub_backend(Arc::new(Mutex::new(200))).await;
+    let context = Arc::new(
+        ContextHandles::new(None, ConfigEpoch::unpublished())
+            .install(
+                ContextExtensions::new(),
+                GatewayMount::Native,
+                no_node_name(),
+            )
+            .await,
+    );
+    let registry = context
+        .extension::<NativeRuntime>()
+        .and_then(|runtime| runtime.cancel().cloned())
+        .expect("the native runtime holds a cancel registry");
+    let state = FrontDoorState {
+        context: Arc::clone(&context),
+        ..FrontDoorState::new(
+            backend,
+            BackendState::Down,
+            Arc::new(
+                AuthState::new("boot-secret".into(), None, PathBuf::new()).expect("auth state"),
+            ),
+        )
+    }
+    .with_credential_home(home.path().to_owned())
+    .with_agent_authority(Arc::new(EveryAgentLive));
+    let table = RouteTable::new(
+        &GatewayMount::Native.families(FAMILIES),
+        &BTreeMap::new(),
+        &state,
+    );
+    let door = FrontDoor::new(state, table);
+    let bearer = session_bearer(SESSION_A);
+    let refusals = [
+        vec![
+            ("authorization", bearer.as_str()),
+            ("x-gobby-project-id", DOOR_PROJECT),
+        ],
+        vec![
+            ("authorization", bearer.as_str()),
+            ("x-gobby-project-id", DOOR_PROJECT),
+            ("x-gobby-session-id", SESSION_B),
+        ],
+    ];
+    let mut refused = Vec::new();
+    for pairs in &refusals {
+        refused.push(post_cancel(&door, &relayed, pairs, "door-call").await);
+    }
+    let held_after_refusals = (registry.held(&session_a()), registry.buckets());
+    let admitted = post_cancel(
+        &door,
+        &relayed,
+        &[
+            ("authorization", bearer.as_str()),
+            ("x-gobby-project-id", DOOR_PROJECT),
+            ("x-gobby-session-id", SESSION_A),
+        ],
+        "door-call",
+    )
+    .await;
+    let fixture = Fixture::over(Arc::clone(&registry));
+    let in_own = fixture.call(&session_a(), "door-call", "native_tool").await;
+    let own_downstream = fixture.downstream();
+    let in_other = fixture.call(&session_b(), "door-call", "native_tool").await;
+    let identity_mismatch = (
+        401,
+        Some("application/json".to_owned()),
+        json!({"error": REQUEST_REJECTED, "code": "identity_mismatch"}).to_string(),
+        0,
+    );
+    assert_eq!(
+        (
+            refused,
+            held_after_refusals,
+            admitted,
+            (in_own, own_downstream),
+            (in_other, fixture.downstream()),
+        ),
+        (
+            vec![identity_mismatch.clone(), identity_mismatch],
+            (0, 0),
+            (
+                200,
+                Some("application/json".to_owned()),
+                r#"{"cancelled":true}"#.to_owned(),
+                0
+            ),
+            (Some(cancelled("native_tool")), 0),
+            (Some(success("native_tool")), 1),
+        )
+    );
 }

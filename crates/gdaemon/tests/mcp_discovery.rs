@@ -35,7 +35,7 @@ use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::mcp::discovery;
 use gobby_daemon::mcp::dispatch::{
-    CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
+    CallContext, CanonicalCall, PolicyError, PolicyOutcome, PostDispatch, PreDispatch,
 };
 use gobby_daemon::mcp::intercept::NativeTools;
 use gobby_daemon::mcp::leases::{HubLeases, LeaseError, LeaseStore, Leases};
@@ -253,6 +253,22 @@ impl PreDispatch for CountingPolicy {
     }
 }
 
+/// A post-dispatch hook that counts its calls.
+struct CountingHook {
+    calls: Shared<usize>,
+}
+
+impl PostDispatch for CountingHook {
+    fn after<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _call: &'a CanonicalCall,
+        _result: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move { *self.calls.lock().expect("hook calls") += 1 })
+    }
+}
+
 /// A lease store that records every append, or refuses every one while told to fail.
 #[derive(Default)]
 struct RecordingStore {
@@ -432,6 +448,7 @@ struct Discovery {
     status: Arc<watch::Sender<BackendStatus>>,
     passes: Shared<usize>,
     dispatched: Shared<usize>,
+    hooked: Shared<usize>,
     leases: Arc<Leases>,
 }
 
@@ -487,8 +504,12 @@ impl Discovery {
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries with a bound policy build");
         let leases = Arc::new(Leases::new(store));
+        let hooked: Shared<usize> = Arc::default();
         let tools = NativeTools::new(registry(&dispatched), table, sessions)
-            .with_leases(Arc::clone(&leases));
+            .with_leases(Arc::clone(&leases))
+            .with_post_dispatch(Arc::new(CountingHook {
+                calls: Arc::clone(&hooked),
+            }));
         let mut extensions = ContextExtensions::new();
         extensions.insert(Arc::clone(&python) as Arc<dyn InternalCall>);
         extensions.insert(Arc::clone(&gap) as Arc<dyn EffectBarrier>);
@@ -509,6 +530,7 @@ impl Discovery {
             status: Arc::new(status),
             passes,
             dispatched,
+            hooked,
             leases,
         }
     }
@@ -1373,71 +1395,86 @@ fn only_native_dispatches_with_a_project_write_an_aggregate_and_event() {
     );
 }
 
-/// The registry's own schema check also runs before the dispatch that records metrics, so a
-/// project-bound Native call that passes Python's type-only check
-/// (argument_validation.py:168-199) but breaks a bound only the input schema states writes
-/// no tool_metrics count and no tool_call event. The answer is the registry's refusal.
+/// A project-bound Native call that passes Python's type-only check
+/// (tool_proxy.py:130, argument_validation.py:168-199) but breaks a bound only the input
+/// schema states is dispatched in Python, whose tool refuses it inside the dispatch, so the
+/// finally block of the internal dispatch records it as a failure
+/// (tool_execution.py:545-559, 692-723): one failure count and one tool_call event with
+/// success false. The answer stays the registry's refusal, and the handler never runs.
 #[test]
-fn a_native_call_its_input_schema_refuses_writes_no_metrics() {
+fn a_call_past_pythons_check_that_its_input_schema_refuses_writes_a_failure_count_and_event() {
     let run = lease_database();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("a tokio runtime");
-    let observed = runtime.block_on(async {
-        let pool = Pool::build(
-            run.url(),
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-mcp-metrics-test".into(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )
-        .expect("a run database pool");
-        let gateway = Discovery::with_context(
-            Arc::new(RecordingStore::default()),
-            Some(Arc::new(pool)),
-            Arc::new(MetricsSessions),
-        )
-        .await;
+    let observed = metrics_runtime().block_on(async {
+        let gateway = metrics_gateway(&run, Arc::new(RecordingStore::default())).await;
         assert!(gateway.ensure_entry(api_key_owner("key-1")));
         let door = gateway.door("key-1");
-        let refused = discovery_call(
-            2,
-            "call_tool",
-            json!({
-                "server_name": TYPED,
-                "tool_name": "bounded",
-                "session_id": CALLER_REF,
-                "arguments": {"start": 1, "end": 300},
-            }),
-        );
+        let refused = native_call(2, TYPED, "bounded", json!({"start": 1, "end": 300}));
         let answer = send(&door, &refused).await;
         (answer.status, answer.body, gateway.effects().dispatched)
     });
     assert_eq!(
-        observed,
-        (200, pinned_sse(2, SCHEMA_REFUSAL_DATA), 0),
-        "the registry's schema check refuses the call before the handler runs"
+        (observed, metric_rows(&run)),
+        (
+            (200, pinned_sse(2, SCHEMA_REFUSAL_DATA), 0),
+            (
+                json!([[CALLER_PROJECT, TYPED, "bounded", 1, 0, 1]]),
+                json!([[
+                    "tool_call",
+                    CALLER_PROJECT,
+                    CALLER_SESSION,
+                    TYPED,
+                    "bounded",
+                    false
+                ]]),
+            ),
+        ),
+        "the schema's refusal answers as pinned and writes one failure count and one failed event"
     );
+}
 
-    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
-    let row = client
-        .query_one(
-            "SELECT
-                (SELECT COALESCE(jsonb_agg(to_jsonb(m)), '[]')::text FROM tool_metrics m),
-                (SELECT COALESCE(jsonb_agg(to_jsonb(e)), '[]')::text FROM metrics_events e)",
-            &[],
-        )
-        .expect("read the metrics written by the gateway");
-    let aggregates: Value = serde_json::from_str(row.get(0)).expect("aggregate rows as JSON");
-    let events: Value = serde_json::from_str(row.get(1)).expect("event rows as JSON");
-    assert_eq!(
-        (aggregates, events),
-        (json!([]), json!([])),
-        "a call refused by its input schema writes no aggregate and no event"
-    );
+/// Python runs its after-tool step only inside the dispatch (tool_execution.py:570-626), so
+/// a call its own argument check refuses before the dispatch (tool_execution.py:520-543)
+/// runs the post-dispatch hook zero times. A call past that check is dispatched, whatever
+/// the tool then answers, and runs it once: a schema bound only the input schema states,
+/// and a call the tool serves.
+#[tokio::test]
+async fn a_refusal_before_the_dispatch_runs_no_post_dispatch_hook() {
+    let gateway = Discovery::new(Arc::new(RecordingStore::default())).await;
+    let door = gateway.door("key-1");
+    let rows = [
+        (
+            "a missing required property",
+            TYPED,
+            "ranged",
+            json!({"start": 1}),
+            0,
+        ),
+        (
+            "a property outside the schema",
+            MIXED,
+            "native_only",
+            json!({"flag": true}),
+            0,
+        ),
+        (
+            "a bound only the input schema states",
+            TYPED,
+            "bounded",
+            json!({"start": 1, "end": 300}),
+            1,
+        ),
+        ("a served call", NATIVE, "first_tool", json!({}), 1),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (label, server, tool, arguments, hooked)) in (2..).zip(rows) {
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let answer = send(&door, &native_call(id, server, tool, arguments)).await;
+        let calls = std::mem::take(&mut *gateway.hooked.lock().expect("hook calls"));
+        observed.push((label, answer.status, calls));
+        wanted.push((label, 200, hooked));
+    }
+    assert_eq!(observed, wanted);
 }
 
 /// A handler's own INVALID_ARGUMENTS is raised inside the dispatch, so Python's finally block
@@ -1527,8 +1564,9 @@ fn a_native_call_its_handler_refuses_writes_a_failure_count_and_event() {
     );
 }
 
-/// The gateway's answer to [`a_native_call_its_input_schema_refuses_writes_no_metrics`]: the
-/// registry's schema message, flattened with the tool's input schema.
+/// The gateway's answer to
+/// [`a_call_past_pythons_check_that_its_input_schema_refuses_writes_a_failure_count_and_event`]:
+/// the registry's schema message, flattened with the tool's input schema.
 const SCHEMA_REFUSAL_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"Error: fixture-typed/bounded: /end: 300 is greater than the maximum of 255\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{\n  \"type\": \"object\",\n  \"properties\": {\n    \"start\": {\n      \"type\": \"integer\",\n      \"format\": \"uint8\",\n      \"minimum\": 0,\n      \"maximum\": 255\n    },\n    \"end\": {\n      \"type\": \"integer\",\n      \"format\": \"uint8\",\n      \"minimum\": 0,\n      \"maximum\": 255\n    }\n  },\n  \"required\": [\n    \"start\",\n    \"end\"\n  ]\n}","type":"text"}],"isError":true}}"#;
 
 /// A multi-threaded tokio runtime for a hub-backed test.
