@@ -1,0 +1,18 @@
+{
+  "name": "scroll_offset_unowned",
+  "ledger_key": "WS message terminal_set_scroll_offset",
+  "frames": [
+    {
+      "type": "terminal_set_scroll_offset",
+      "terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "attachment_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "offset": 3
+    }
+  ],
+  "replies": [
+    [
+      "{\"attachment_id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"code\":\"stale_attachment\",\"type\":\"terminal_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

@@ -1,0 +1,20 @@
+{
+  "name": "take_control_held",
+  "ledger_key": "WS message terminal_take_control",
+  "frames": [
+    {
+      "type": "terminal_take_control",
+      "terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "attachment_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    }
+  ],
+  "replies": [
+    [
+      "{\"attachment_id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"granted\":false,\"lease_generation\":1,\"reason\":\"held\",\"type\":\"terminal_control_result\"}\n"
+    ]
+  ],
+  "peer_replies": [
+    []
+  ],
+  "op_calls": []
+}

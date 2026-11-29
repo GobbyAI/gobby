@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_split_unknown",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:split_pane",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "split_pane",
+    "arguments": {
+      "pane": "0b5f0000-0000-4000-8000-00000000e404",
+      "axis": "vertical"
+    }
+  },
+  "mask": []
+}

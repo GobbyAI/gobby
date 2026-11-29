@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_usage_ledger_session",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-metrics:get_usage_ledger",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_usage_ledger",
+    "arguments": {
+      "session_id": "0b5f0000-0000-4000-8000-000000000a51"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-metrics-caller"
+      }
+    },
+    {
+      "sql": "obs_mcp_metrics_usage_ledger_session.sql"
+    }
+  ],
+  "mask": []
+}

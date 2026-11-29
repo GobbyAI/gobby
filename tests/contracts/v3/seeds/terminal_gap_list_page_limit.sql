@@ -1,0 +1,5 @@
+-- Synthetic rows of one case, with fixed ids.
+INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, locator, locator_key, host_epoch, title, rows, cols, project_id, attempt_started_at, created_at, updated_at)
+VALUES ('4c23ff92-2939-5ee9-88b1-929cb6bd477c', 'native', 'gobby', 'exited', 'synthetic-spawn-4c23ff92-2939-5ee9-88b1-929cb6bd477c', '21000000-0000-4000-8000-000000000002', NULL, NULL, NULL, NULL, 24, 80, '4bf26d5a-9248-56ae-ac16-24eed7b4cb42', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, locator, locator_key, host_epoch, title, rows, cols, project_id, attempt_started_at, created_at, updated_at)
+VALUES ('770a6e23-75fe-55fb-b61a-becb658374c5', 'native', 'gobby', 'exited', 'synthetic-spawn-770a6e23-75fe-55fb-b61a-becb658374c5', '21000000-0000-4000-8000-000000000002', NULL, NULL, NULL, NULL, 24, 80, '4bf26d5a-9248-56ae-ac16-24eed7b4cb42', '2026-01-01T00:01:00Z', '2026-01-01T00:01:00Z', '2026-01-01T00:01:00Z');

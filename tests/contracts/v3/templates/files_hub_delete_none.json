@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_delete_none",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP DELETE /api/chat/attachments/{attachment_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/chat/attachments/0b5f0000-0000-4000-8000-00000000a404",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}
