@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_config_grant_stale_epoch",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "invalid:grant_stale_epoch",
+  "tags": [
+    "head:f3c29c99794d7c0e76a5bd0d55076276b465a74c"
+  ],
+  "ledger_key": "HTTP GET /api/runtime/config",
+  "request": {
+    "method": "GET",
+    "path": "/api/runtime/config",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "code": "stale_epoch",
+      "error": "stale_epoch",
+      "message": "grant fencing epoch is stale"
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

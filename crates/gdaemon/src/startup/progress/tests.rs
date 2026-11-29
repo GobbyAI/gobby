@@ -322,8 +322,9 @@ fn a_credential_shaped_name_is_not_in_the_public_set() {
 }
 
 #[test]
-fn public_step_names_are_the_hub_step_then_the_five_init_phases() {
-    // The hub step, then the five INIT_PHASES ids of lifecycle/worker_handshake.rs in order.
+fn public_step_names_are_the_hub_step_the_five_init_phases_then_the_two_recovery_records() {
+    // The hub step, the five INIT_PHASES ids of lifecycle/worker_handshake.rs in order, then
+    // the two recovery record names the worker's tracker reports.
     assert_eq!(
         PUBLIC_STEP_NAMES,
         [
@@ -333,6 +334,8 @@ fn public_step_names_are_the_hub_step_then_the_five_init_phases() {
             "startup_content",
             "config_runtime",
             "runtime_services",
+            "Agent lifecycle monitor",
+            "Pipeline recovery",
         ],
         "a name enters the public set only by a reviewed edit of this list"
     );
@@ -384,6 +387,56 @@ fn begin_spawn_clears_spawn_records_and_keeps_process_records() {
     );
     assert_eq!(body["done"], json!(false), "a spawn sets done false");
     assert_eq!(progress.install_dir(), None, "a spawn clears install_dir");
+}
+
+#[test]
+fn recovery_step_names_render_on_the_row() {
+    let progress = fixed_clock(0.0);
+    progress.record_recovery_step("Agent lifecycle monitor", StepOutcome::Completed);
+    progress.record_recovery_step("Pipeline recovery", StepOutcome::Completed);
+    assert_eq!(
+        body_json(&progress)["steps_completed"],
+        json!(["Agent lifecycle monitor", "Pipeline recovery"]),
+        "both recovery names render by name, not as {UNNAMED_STEP}"
+    );
+}
+
+#[test]
+fn recovery_records_reset_at_each_spawn() {
+    let progress = fixed_clock(0.0);
+    progress.record_hub_step();
+    progress.record_step("family-a", "config_runtime", "completed");
+    progress.record_recovery_step("Agent lifecycle monitor", StepOutcome::Completed);
+
+    progress.begin_spawn();
+    progress.record_recovery_step("Agent lifecycle monitor", StepOutcome::Completed);
+
+    assert_eq!(
+        body_json(&progress)["steps_completed"],
+        json!([HUB_STEP, "config_runtime", "Agent lifecycle monitor"]),
+        "the process records survive the spawn, and the respawned worker's recovery record \
+         appears once"
+    );
+}
+
+#[test]
+fn a_failed_recovery_record_shows_the_fixed_text() {
+    let progress = fixed_clock(0.0);
+    progress.record_recovery_step("Pipeline recovery", StepOutcome::Failed);
+    let body = body_json(&progress);
+    assert_eq!(
+        body["errors"],
+        json!([error_entry(
+            "Pipeline recovery",
+            "failed; see the daemon log"
+        )]),
+        "a failed recovery record carries its name and only the fixed text"
+    );
+    assert_eq!(
+        body["steps_completed"],
+        json!([]),
+        "a failed record completes nothing"
+    );
 }
 
 #[test]

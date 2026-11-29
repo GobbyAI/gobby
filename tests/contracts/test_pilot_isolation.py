@@ -37,6 +37,7 @@ from tests.contracts import (
     pilot_replay,
     pilot_scan,
     recorder_v3,
+    recorder_v3_credentials,
     recorder_v3_isolation,
 )
 from tests.contracts.normalizers_v3 import Window
@@ -746,6 +747,38 @@ def test_grant_for_case_may_issue_the_agent_run_handshake_class() -> None:
     assert _issuer_outcome(principal_grant, ("agent",)) == "admitted", (
         "an unlisted grant_for case may not issue the class its principal's own handshake issues"
     )
+
+
+# Every invalid form as a case declares it.
+INVALID_CREDENTIALS = tuple(f"invalid:{form}" for form in recorder_v3_credentials.INVALID_FORMS)
+
+
+def test_only_an_invalid_grant_form_may_issue_the_grant_mint_class() -> None:
+    grant_case = {"name": "synthetic_grant_status", "credential": "grant"}
+    assert _issuer_outcome(grant_case, ("ix",)) == "admitted", "a grant case is refused its mint"
+    admitted = {
+        credential
+        for credential in INVALID_CREDENTIALS
+        if _issuer_outcome({"name": "synthetic_invalid_status", "credential": credential}, ("ix",))
+        == "admitted"
+    }
+    assert admitted == pilot_policy.INVALID_GRANT_FORMS, (
+        f"the invalid forms allowed the grant mint's class are {sorted(admitted)}, "
+        "not exactly the invalid grant forms"
+    )
+    for credential in sorted(pilot_policy.INVALID_GRANT_FORMS):
+        case = {"name": "synthetic_invalid_grant_status", "credential": credential}
+        assert _issuer_outcome(case, ("agent",)) == "refused", (
+            f"a {credential} case issued agent-run handshake roles"
+        )
+        seeded = {
+            "name": "synthetic_seeded_invalid_status",
+            "credential": "operator",
+            "seed": [{"http": {"method": "GET", "path": "/", "credential": credential}}],
+        }
+        assert _issuer_outcome(seeded, ("ix",)) == "admitted", (
+            f"a {credential} seed step does not allow the class its grant mint issues"
+        )
 
 
 def _record_role(run: Any, name: str) -> None:
