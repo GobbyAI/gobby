@@ -292,6 +292,49 @@ class TestGraphDelegation:
             "entities_deleted": 0,
         }
 
+    async def test_clear_indices_requeues_the_graph_it_clears(self) -> None:
+        """The index wipe requeues the cleared owner rows, so the background queue restores them.
+
+        Its report still carries the graph clear's own counts under ``graph_cleared``.
+        """
+        manager = _make_manager(
+            falkordb_host="127.0.0.1",
+            llm_service=_mock_llm_service(),
+            vector_store=AsyncMock(),
+            embed_fn=AsyncMock(return_value=[0.1]),
+        )
+        manager._kg_service.clear_graph = AsyncMock(
+            return_value={"memories_deleted": 2, "entities_deleted": 4}
+        )
+        manager.storage.mark_pending_graphs = MagicMock(return_value=2)
+
+        report = await manager.clear_indices(project_id="proj-1")
+
+        manager._kg_service.clear_graph.assert_awaited_once_with(project_id="proj-1")
+        manager.storage.mark_pending_graphs.assert_called_once_with(MemoryScope.owner("proj-1"))
+        assert report["graph_cleared"] == {"memories_deleted": 2, "entities_deleted": 4}
+
+    async def test_clear_indices_cancelled_after_the_graph_clear_still_requeued(self) -> None:
+        """A wipe cancelled at its vector step, before any rebuild is scheduled, leaves rows pending."""
+        vector_store = AsyncMock()
+        vector_store.delete = AsyncMock(side_effect=asyncio.CancelledError)
+        manager = _make_manager(
+            falkordb_host="127.0.0.1",
+            llm_service=_mock_llm_service(),
+            vector_store=vector_store,
+            embed_fn=AsyncMock(return_value=[0.1]),
+        )
+        manager._kg_service.clear_graph = AsyncMock(
+            return_value={"memories_deleted": 1, "entities_deleted": 0}
+        )
+        manager.storage.mark_pending_graphs = MagicMock(return_value=1)
+
+        with pytest.raises(asyncio.CancelledError):
+            await manager.clear_indices(project_id="proj-1")
+
+        manager._kg_service.clear_graph.assert_awaited_once_with(project_id="proj-1")
+        manager.storage.mark_pending_graphs.assert_called_once_with(MemoryScope.owner("proj-1"))
+
     async def test_rebuild_knowledge_graph_marks_successful_memories_processed(self) -> None:
         """Explicit rebuild should reconcile graph_processed for successful rows."""
         manager = _make_manager(
