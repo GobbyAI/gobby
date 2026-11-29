@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "projects_patch_metadata_malformed",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/projects/{project_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/projects/c5abe2d0-434f-542b-a2c4-0654df2e25ec",
+    "query": {},
+    "headers": {},
+    "body": {
+      "approval_rules": []
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        ".gobby/project.json": "{\"id\": \"truncated"
+      }
+    }
+  ],
+  "mask": []
+}

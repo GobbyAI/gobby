@@ -1,0 +1,18 @@
+{
+  "name": "list_next_page",
+  "ledger_key": "WS message terminal_list",
+  "frames": [
+    {
+      "type": "terminal_list",
+      "limit": 1,
+      "cursor": "2026-01-01T00:00:00+00:00|aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"items\":[{\"agent_run_id\":null,\"backend\":\"native\",\"command\":null,\"cwd\":null,\"dims\":{\"cols\":80,\"rows\":24},\"lease_holder\":null,\"ownership\":\"gobby\",\"session_id\":null,\"state\":\"live\",\"terminal_id\":\"0b5f0000-0000-4000-8000-0000000000b2\",\"title\":\"sess\",\"updated_at\":\"2026-01-01T00:00:00+00:00\"}],\"next_cursor\":null,\"request_id\":\"r1\",\"snapshot\":null,\"type\":\"terminal_list\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

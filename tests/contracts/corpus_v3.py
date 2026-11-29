@@ -33,6 +33,7 @@ from tests.contracts.http_corpus import (
     is_known_credential,
 )
 from tests.contracts.normalizers_v3 import FIELD_NORMALIZERS, NormalizationError, pattern_of
+from tests.contracts.platform_http import case_key_refusal
 from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
@@ -130,6 +131,7 @@ V3_KEY_ORDER = (
     "side_effects",
     WAIT_KEY,
     "cors_headers",
+    "platform_http",
     "normalizers",
     ANSWERS_KEY,
     "mask",
@@ -478,6 +480,9 @@ def _check_pilot_keys(case: Mapping[str, Any], file_name: str, groups: Mapping[s
             raise CorpusError(f"{file_name}: group {case['group']!r} is not declared")
     if "tags" in case:
         _check_tags(case["tags"], file_name)
+    platform = case_key_refusal(case)
+    if platform is not None:
+        raise CorpusError(f"{file_name}: {platform}")
 
 
 def _check_tags(tags: Any, file_name: str) -> None:
@@ -964,7 +969,10 @@ def _check_startup_mcp_servers(servers: Any, family: str, label: str) -> None:
 
 
 def _check_startup_git_histories(histories: Any, family: str, label: str) -> None:
-    """Startup git histories: named commit lists with the SHAs each history must produce."""
+    """Startup git histories: named commit lists with the SHAs each history must produce.
+
+    A history with no commits and no SHAs is an unborn repository: initialized, with no commit.
+    """
     if not isinstance(histories, dict):
         raise CorpusError(f"{label}: startup {family!r} git_histories must be an object")
     for name, history in histories.items():
@@ -972,6 +980,8 @@ def _check_startup_git_histories(histories: Any, family: str, label: str) -> Non
         if not isinstance(history, dict) or set(history) != GIT_HISTORY_KEYS:
             raise CorpusError(f"{where} needs exactly {sorted(GIT_HISTORY_KEYS)}")
         commits, shas = history["commits"], history["expected_shas"]
+        if commits == [] and shas == []:
+            continue
         if not isinstance(commits, list) or not commits:
             raise CorpusError(f"{where} needs a non-empty commits list")
         if not all(_git_commit_shaped(commit) for commit in commits):

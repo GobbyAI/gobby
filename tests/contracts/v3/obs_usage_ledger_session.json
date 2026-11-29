@@ -1,0 +1,143 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_ledger_session",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/admin/usage/ledger",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage/ledger",
+    "query": {
+      "session_id": "0b5e0000-0000-4000-8000-000000000501"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_usage_ledger_session.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "scope": {
+        "session_id": "0b5e0000-0000-4000-8000-000000000501"
+      },
+      "rows": [
+        {
+          "event_at": "2026-11-20T09:01:00+00:00",
+          "session_id": "0b5e0000-0000-4000-8000-000000000501",
+          "message_id": "obs_usage_ledger_session-m1",
+          "source": "claude",
+          "model": "synthetic-model-alpha",
+          "api_calls": 1,
+          "input_tokens": 100,
+          "output_tokens": 10,
+          "cache_creation_tokens": 0,
+          "cache_read_tokens": 5,
+          "agent_id": null
+        },
+        {
+          "event_at": "2026-11-20T09:02:00+00:00",
+          "session_id": "0b5e0000-0000-4000-8000-000000000501",
+          "message_id": "obs_usage_ledger_session-m2",
+          "source": "claude",
+          "model": "synthetic-model-alpha",
+          "api_calls": 1,
+          "input_tokens": 40,
+          "output_tokens": 4,
+          "cache_creation_tokens": 1,
+          "cache_read_tokens": 0,
+          "agent_id": null
+        },
+        {
+          "event_at": "2026-11-20T09:03:00+00:00",
+          "session_id": "0b5e0000-0000-4000-8000-000000000501",
+          "message_id": "obs_usage_ledger_session-m3",
+          "source": "claude",
+          "model": "synthetic-model-alpha",
+          "api_calls": 1,
+          "input_tokens": 10,
+          "output_tokens": 1,
+          "cache_creation_tokens": 0,
+          "cache_read_tokens": 0,
+          "agent_id": null
+        }
+      ],
+      "next_cursor": null,
+      "totals": {
+        "rows": 3,
+        "api_calls": 3,
+        "input_tokens": 150,
+        "output_tokens": 15,
+        "cache_creation_tokens": 1,
+        "cache_read_tokens": 5,
+        "api_calls_complete": true,
+        "by_source": {
+          "claude": {
+            "rows": 3,
+            "api_calls": 3,
+            "api_calls_complete": true,
+            "input_tokens": 150,
+            "output_tokens": 15,
+            "cache_creation_tokens": 1,
+            "cache_read_tokens": 5
+          }
+        }
+      },
+      "spend": {
+        "reported": {
+          "runs": 1,
+          "incomplete_runs": 0,
+          "by_unit": {
+            "usd": "0.25"
+          },
+          "api_duration_ms": 1200,
+          "wall_duration_ms": 3000
+        },
+        "unattributed": []
+      },
+      "durations": {
+        "active_span_ms": 120000,
+        "claimed_ms": 0
+      },
+      "attribution_since": null,
+      "coverage": [
+        {
+          "source": "claude",
+          "tokens": {
+            "mode": "exact"
+          },
+          "api_calls": {
+            "mode": "exact"
+          },
+          "spend": {
+            "mode": "reported"
+          },
+          "spend_observed": {
+            "mode": "reported",
+            "runs": 1,
+            "incomplete_runs": 0,
+            "amounts": {
+              "usd": "0.25"
+            }
+          },
+          "unkeyed_rows": 0
+        }
+      ]
+    }
+  },
+  "mask": []
+}

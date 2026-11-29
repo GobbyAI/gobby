@@ -388,6 +388,19 @@ class RestartRecoveryPendingError(RuntimeError):
     """The daemon still reported restart recovery pending when the readiness deadline passed."""
 
 
+# The gterm host's health snapshot rides the same body (_health.py _gterm_host_status). The
+# daemon awaits the host's start inside subsystem init, before its startup notice, so the probe
+# that reads restart recovery finished also reads a decided host start. A start that missed the
+# host's ready deadline is retried only on terminal_host.health_interval_seconds, which a
+# recording daemon sets to a day, so its host stays down for the whole run and every terminal
+# case would answer host_unavailable.
+GTERM_HOST_KEY = "gterm_host"
+
+
+class GtermHostNotReadyError(RuntimeError):
+    """The run's gterm host is enabled and was not running once the daemon's start settled."""
+
+
 def await_restart_recovery(
     http_port: int,
     *,
@@ -398,15 +411,20 @@ def await_restart_recovery(
 
     Only ``restart_recovery_pending: false`` in a 200 answer counts as finished; an absent key,
     a non-200 answer or an unreachable daemon keeps the wait going until ``timeout``, which
-    raises ``RestartRecoveryPendingError`` naming the last pending state observed.
+    raises ``RestartRecoveryPendingError`` naming the last pending state observed. The finished
+    answer's gterm host must be running, disabled or unreported; an enabled host that is not
+    running raises ``GtermHostNotReadyError``.
     """
     url = f"http://127.0.0.1:{http_port}{RESTART_RECOVERY_ROUTE}"
     deadline = time.monotonic() + timeout
     state = "unreachable"
     with httpx.Client(verify=False, trust_env=False) as client:
         while True:
-            state = _restart_recovery_state(client, url, deadline)
+            state, body = _restart_recovery_state(client, url, deadline)
             if state == "false":
+                refusal = gterm_host_refusal(body)
+                if refusal is not None:
+                    raise GtermHostNotReadyError(f"{refusal} on {url}")
                 return
             if process is not None and process.poll() is not None:
                 raise RuntimeError(
@@ -419,27 +437,45 @@ def await_restart_recovery(
             time.sleep(RESTART_RECOVERY_POLL_SECONDS)
 
 
-def _restart_recovery_state(client: httpx.Client, url: str, deadline: float) -> str:
-    """One health probe's recovery state: ``false``, ``true``, ``absent`` or why it had none."""
+def gterm_host_refusal(body: Mapping[str, Any]) -> str | None:
+    """Why a health body's gterm host is not ready, or None when it is running or not enabled.
+
+    A body that reports no host, or a host the run disabled, passes: no retry of the start can
+    bring up a host the daemon does not run.
+    """
+    host = body.get(GTERM_HOST_KEY)
+    if not isinstance(host, Mapping) or host.get("enabled") is False or host.get("running") is True:
+        return None
+    return (
+        f"{GTERM_HOST_KEY} not running: failure_reason {host.get('failure_reason')!r}, "
+        f"last_error {host.get('last_error')!r}"
+    )
+
+
+def _restart_recovery_state(
+    client: httpx.Client, url: str, deadline: float
+) -> tuple[str, Mapping[str, Any]]:
+    """One health probe's recovery state (``false``, ``true``, ``absent`` or why it had none)
+    and its JSON object body, empty when it had none."""
     probe_timeout = max(0.05, min(5.0, deadline - time.monotonic()))
     try:
         response = client.get(url, timeout=probe_timeout)
     except httpx.HTTPError as error:
-        return f"unreachable ({type(error).__name__})"
+        return f"unreachable ({type(error).__name__})", {}
     if response.status_code != 200:
-        return f"unknown (HTTP {response.status_code})"
+        return f"unknown (HTTP {response.status_code})", {}
     try:
         body = response.json()
     except ValueError:
-        return "unknown (a non-JSON answer)"
+        return "unknown (a non-JSON answer)", {}
     if not isinstance(body, dict) or RESTART_RECOVERY_KEY not in body:
-        return "absent"
+        return "absent", {}
     value = body[RESTART_RECOVERY_KEY]
     if value is False:
-        return "false"
+        return "false", body
     if value is True:
-        return "true"
-    return f"unknown ({value!r})"
+        return "true", body
+    return f"unknown ({value!r})", body
 
 
 @contextmanager

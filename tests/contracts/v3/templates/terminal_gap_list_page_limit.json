@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_list_page_limit",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/terminals",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals",
+    "query": {
+      "project_id": "4bf26d5a-9248-56ae-ac16-24eed7b4cb42",
+      "states": "exited",
+      "limit": "1"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "terminal_gap_list_page_limit.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/body/snapshot/daemon_epoch": "uuid_ordinal"
+  },
+  "mask": []
+}

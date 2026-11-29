@@ -228,6 +228,19 @@ fn r3_seed_kinds() {
     );
 }
 
+#[test]
+fn files_seed_step_is_a_seed_kind() {
+    let seeds = json!([
+        {"project": {}},
+        {"files": {"root": "checkout", "entries": [{"path": "a.txt", "text": "a\n"}]}}
+    ]);
+    let seeded = case("pilot_probe_files_seeded", "operator", &[]);
+    let mut object = seeded.as_object().expect("case").clone();
+    object.insert("seed".into(), seeds);
+    let parsed = parse_case(&reorder_seed(object));
+    assert!(parsed.is_ok(), "a files seed step is refused: {parsed:?}");
+}
+
 /// A case seeded by one `http` step.
 fn http_seeded(step: Value) -> Value {
     let seeded = case("pilot_probe_http_seeded", "operator", &[]);
@@ -1122,4 +1135,294 @@ fn a_catalog_case_may_name_the_git_delta_channel() {
             "{what} loads: {refusal:?}"
         );
     }
+}
+
+/// The multipart parts of a platform probe request: one file part and one form field.
+fn multipart_parts() -> Value {
+    json!([
+        {"name": "file", "filename": "note.txt", "content_type": "text/plain",
+         "content_base64": "aGVsbG8gcHJvYmU="},
+        {"name": "purpose", "value": "chat"}
+    ])
+}
+
+/// A POST probe request with the given extra request keys (`multipart`, `content`, `body`).
+fn probe_request(extra: &[(&str, Value)]) -> Value {
+    let mut request = json!({
+        "method": "POST", "path": "/api/chat/attachments", "query": {}, "headers": {}, "body": null
+    });
+    for (key, value) in extra {
+        request[*key] = value.clone();
+    }
+    request
+}
+
+/// An http case on the probe route with `request`, and `platform_http` right before `mask`.
+fn platform_case(platform_http: Option<Value>, request: Value) -> Value {
+    let mut object = case("pilot_probe_platform", "none", &[])
+        .as_object()
+        .expect("case object")
+        .clone();
+    object.insert(
+        "ledger_key".into(),
+        json!("HTTP POST /api/chat/attachments"),
+    );
+    object.insert("request".into(), request);
+    let mask = object.remove("mask").expect("mask");
+    if let Some(value) = platform_http {
+        object.insert("platform_http".into(), value);
+    }
+    object.insert("mask".into(), mask);
+    Value::Object(object)
+}
+
+/// A REST-transport MCP case whose invocation is `invocation`.
+fn rest_case(invocation: Value, response: Value) -> Value {
+    json!({
+        "schema_version": 3,
+        "name": "pilot_probe_rest",
+        "kind": "mcp",
+        "family": "pilot_probe",
+        "backend": "up",
+        "credential": "operator",
+        "ledger_key": "MCP gobby-probe:probe",
+        "invocation": invocation,
+        "response": response,
+        "mask": []
+    })
+}
+
+#[test]
+fn the_loader_accepts_the_platform_case_keys() {
+    // Python corpus_v3: platform_http true on an http case, a multipart or raw request body with
+    // a null body, and expected_status on a REST invocation.
+    let raw = json!({"content_type": "application/octet-stream", "base64": "AAEC"});
+    let accepted = [
+        platform_case(
+            Some(json!(true)),
+            probe_request(&[("multipart", multipart_parts())]),
+        ),
+        platform_case(None, probe_request(&[("content", raw)])),
+        rest_case(
+            json!({"transport": "rest", "server": "gobby-probe", "tool": "probe",
+                   "arguments": {}, "expected_status": 404}),
+            json!({"detail": "probe"}),
+        ),
+    ];
+    for value in &accepted {
+        let parsed = parse_case(value);
+        assert!(
+            parsed.is_ok(),
+            "the loader refuses a platform case key: {parsed:?}"
+        );
+        let checked = check_pilot_keys(value);
+        assert!(
+            checked.is_ok(),
+            "the pilot check refuses a platform case key: {checked:?}"
+        );
+    }
+}
+
+#[test]
+fn the_loader_refuses_a_malformed_platform_case_key() {
+    let raw = json!({"content_type": "application/octet-stream", "base64": "AAEC"});
+    let malformed = [
+        (
+            "multipart with a body",
+            platform_case(
+                None,
+                probe_request(&[("multipart", multipart_parts()), ("body", json!({}))]),
+            ),
+        ),
+        (
+            "multipart and content",
+            platform_case(
+                None,
+                probe_request(&[("multipart", multipart_parts()), ("content", raw)]),
+            ),
+        ),
+        (
+            "a part without a name",
+            platform_case(
+                None,
+                probe_request(&[("multipart", json!([{"value": "x"}]))]),
+            ),
+        ),
+        (
+            "a part with a value and content_base64",
+            platform_case(
+                None,
+                probe_request(&[(
+                    "multipart",
+                    json!([{"name": "f", "value": "x", "content_base64": ""}]),
+                )]),
+            ),
+        ),
+        (
+            "content without base64",
+            platform_case(
+                None,
+                probe_request(&[("content", json!({"content_type": "text/plain"}))]),
+            ),
+        ),
+        (
+            "expected_status off the REST transport",
+            rest_case(
+                json!({"transport": "http", "server": "gobby-probe", "tool": "probe",
+                       "arguments": {}, "expected_status": 404}),
+                json!({"jsonrpc": "2.0", "id": 2, "result": {}}),
+            ),
+        ),
+        (
+            "an expected_status that is not an integer",
+            rest_case(
+                json!({"transport": "rest", "server": "gobby-probe", "tool": "probe",
+                       "arguments": {}, "expected_status": "404"}),
+                json!({"detail": "probe"}),
+            ),
+        ),
+        (
+            "platform_http false",
+            platform_case(Some(json!(false)), probe_request(&[])),
+        ),
+    ];
+    for (form, value) in &malformed {
+        let parsed = parse_case(value).and_then(|_| check_pilot_keys(value));
+        assert!(parsed.is_err(), "the loader accepts {form}");
+    }
+}
+
+#[test]
+fn the_loader_refuses_request_base64_that_does_not_decode_strictly() {
+    // Python base64.b64decode(text, validate=True) refuses a character outside the alphabet, a
+    // missing pad and an embedded newline, for a multipart file part (http_corpus.check_multipart)
+    // and for content (platform_http) alike.
+    for text in ["not base64!!", "AAE", "AA\nEC"] {
+        let content = json!({"content_type": "application/octet-stream", "base64": text});
+        let part = json!([{"name": "file", "filename": "probe.bin",
+                           "content_type": "application/octet-stream", "content_base64": text}]);
+        for (form, request, refusal) in [
+            (
+                "content",
+                probe_request(&[("content", content)]),
+                "content's base64 is not valid base64",
+            ),
+            (
+                "multipart",
+                probe_request(&[("multipart", part)]),
+                "multipart content_base64 is not base64",
+            ),
+        ] {
+            let value = platform_case(Some(json!(true)), request);
+            let refused = parse_case(&value).and_then(|_| check_pilot_keys(&value));
+            let detail = refused.map_or_else(|error| error.to_string(), |_| String::new());
+            assert!(
+                detail.contains(refusal),
+                "the loader accepts {form} base64 {text:?}: {detail:?}"
+            );
+        }
+    }
+}
+
+/// A field part and a file part in the request part shapes every corpus case shares.
+fn shared_shape_parts() -> Value {
+    json!([
+        {"name": "purpose", "value": "chat"},
+        {"name": "file", "filename": "note.txt", "content_type": "text/plain",
+         "content_base64": "aGVsbG8gcHJvYmU="}
+    ])
+}
+
+/// The loader's refusal of a platform probe case whose request lists `parts`, or None.
+fn parts_refusal(parts: Value) -> Option<String> {
+    let value = platform_case(Some(json!(true)), probe_request(&[("multipart", parts)]));
+    parse_case(&value)
+        .and_then(|_| check_pilot_keys(&value))
+        .err()
+        .map(|error| error.to_string())
+}
+
+#[test]
+fn a_platform_case_takes_the_shared_field_and_file_part_shapes() {
+    // Python corpus_v3: each part is exactly a field {name, value} or a file {name, filename,
+    // content_type, content_base64}, every key but a field's value non-empty, and the bytes base64.
+    let accepted = parts_refusal(shared_shape_parts());
+    assert!(
+        accepted.is_none(),
+        "the loader refuses the shared part shapes: {accepted:?}"
+    );
+    let file = shared_shape_parts()[1].clone();
+    let mut without_type = file.clone();
+    without_type
+        .as_object_mut()
+        .expect("file part")
+        .remove("content_type");
+    let mut blank_filename = file.clone();
+    blank_filename["filename"] = json!("");
+    let mut not_base64 = file;
+    not_base64["content_base64"] = json!("not base64!");
+    let mut unknown_key = shared_shape_parts()[0].clone();
+    unknown_key["extra"] = json!("x");
+    let loaded: Vec<&str> = [
+        (
+            "a field with an empty name",
+            json!({"name": "", "value": "chat"}),
+        ),
+        (
+            "a field with a filename",
+            json!({"name": "purpose", "filename": "note.txt", "value": "chat"}),
+        ),
+        ("a file without its content type", without_type),
+        ("a file with an empty filename", blank_filename),
+        ("a file whose bytes are not base64", not_base64),
+        ("a part with an unknown key", unknown_key),
+    ]
+    .into_iter()
+    .filter(|(_, part)| {
+        !parts_refusal(json!([part]))
+            .as_deref()
+            .is_some_and(|text| text.contains("multipart"))
+    })
+    .map(|(what, _)| what)
+    .collect();
+    assert!(
+        loaded.is_empty(),
+        "the loader takes parts off the shared shapes: {loaded:?}"
+    );
+}
+
+#[test]
+fn a_platform_case_refuses_the_text_and_base64_part_forms() {
+    let loaded: Vec<&str> = [
+        (
+            "a field as text",
+            json!({"name": "purpose", "text": "chat"}),
+        ),
+        (
+            "a file as text",
+            json!({"name": "file", "filename": "note.txt", "content_type": "text/plain",
+                   "text": "hello probe"}),
+        ),
+        (
+            "a file as base64",
+            json!({"name": "file", "filename": "note.txt", "content_type": "text/plain",
+                   "base64": "aGVsbG8gcHJvYmU="}),
+        ),
+        (
+            "a file as text without a content type",
+            json!({"name": "file", "filename": "note.txt", "text": "hello probe"}),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, part)| {
+        !parts_refusal(json!([part]))
+            .as_deref()
+            .is_some_and(|text| text.contains("multipart"))
+    })
+    .map(|(what, _)| what)
+    .collect();
+    assert!(
+        loaded.is_empty(),
+        "the loader accepts the text and base64 part forms: {loaded:?}"
+    );
 }

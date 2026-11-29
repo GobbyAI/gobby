@@ -8,7 +8,7 @@ its `--out` directory. The manifest and the templates are committed by hand.
 
 ## Pilot families
 
-The ten pilot families are the manifest families that no landed case file belongs to. The
+The pilot families are the manifest families that no landed case file belongs to. The
 landed families (`config`, `mcp`, `ws`, `cli`, `communications` and `voice`) keep the sections
 below. The manifest key `shared_families` names the pilot families whose cases share one
 daemon per group, described under Daemon groups.
@@ -23,6 +23,19 @@ daemon per group, described under Daemon groups.
 - `a1_config`: the runtime config routes. Shared. Startup keys: `sql`.
 - `a1_publisher`: the config publisher at daemon start. Not shared, so each case runs in a daemon of its own. The family has no startup key; each case's group carries that case's `sql` file.
 - `a1_runtime`: the runtime grant routes, with managed challenge, issuance and rotation, signed requests and renewal. Shared. Startup keys: `definitions`.
+- `auth`: the sign-in routes (password login, sign-in links, logout and session status) and the API key routes (bootstrap, mint, list and revoke), with session cookies and browser sessions. Shared. No startup keys.
+- `obs`: the observability routes of the HTTP API: admin status, config, stats, usage and usage ledger, metrics, token timeseries, traces and unmodeled observations. Shared. No startup keys.
+- `obs_mcp`: the feedback review routes and tools, and the metrics tools (rule, tool, skill, session and usage metrics, retention and cleanup). Shared. Startup keys: `definitions`.
+- `projects`: the project routes (list, get, register, init, put, patch, delete, purge and checkouts) and the project tools of the hub and the stdio surface. Shared. Startup keys: `git_histories`.
+- `files_hub`: the files routes (tree, read, image, write, git status and diff, projects and user markdown) and the chat attachment routes (upload, content, delete and limits). Shared. Startup keys: `git_histories`.
+- `terminal_gap`: the terminal routes (list and get) and the session tools that capture output, send keys, send a wake, and terminate a terminal. Shared. Startup keys: `definitions`.
+- `workspace_gap`: the `gobby-workspaces` tools over workspaces, tabs, panes and nodes. Shared. No startup keys.
+- `catalog_skills`: the skill routes and tools, with the skill hub and package installs behind CLI stubs and the vector store and embeddings behind loopback fakes. Shared. Startup keys: `config`, `definitions`, `loopback_fakes`.
+- `catalog_plans`: the plan routes and tools, with plan expansion against a held loopback model. Shared. Startup keys: `definitions`, `git_histories`.
+- `catalog_ai`: the LLM, embedding, vision, voice status, model inventory, decision and usage routes, against loopback provider fakes and CLI stubs. Shared. Startup keys: `config`, `definitions`, `loopback_fakes`.
+- `catalog_tpl`: the template routes for installed rules, prompts and other bundled definitions. Shared. Startup keys: `definitions`.
+- `catalog_cron`: the cron job routes and tools. Shared. Startup keys: `definitions`.
+- `catalog_src`: the source control routes and tools: status, branches, merges, merge resolution and conflict prediction. Shared. Startup keys: `definitions`, `git_histories`.
 
 `--pins` writes each family's pin module under `tests/contracts/v3_pins/`. `a1_config`,
 `a1_publisher` and `a1_runtime` share the `a1` module, and `closure_nodefault` shares the
@@ -51,6 +64,18 @@ The manifest declares these groups:
 - `policy_installed`, under `closure`, adds a synthetic rule from an installed source that sets `project_policy` at session start.
 - `policy_untrusted`, under `closure`, adds the same rule from a custom source.
 - `store_failure`, under `gateway`, has an empty entry. Its two cases are the inline store-failure cases, and it adds nothing to the family startup.
+- `feedback`, under `obs_mcp`, has an empty entry, so it adds nothing to the family startup.
+- `metrics_off`, under `obs`, sets the startup config key `telemetry.metrics_enabled` to `false`.
+- `prometheus_off`, under `obs`, sets the startup config key `telemetry.exporter.prometheus_enabled` to `false`.
+- `traces`, under `obs`, has an empty entry, so it adds nothing to the family startup.
+- `small_limit`, under `files_hub`, sets the startup config keys `chat.attachment_max_file_bytes` to `16` and `chat.attachment_max_total_bytes_per_message` to `320`.
+- `consumer_replay`, under `catalog_skills`, has an empty entry, so it adds nothing to the family startup.
+- `node_stubs` and `hub_stubs`, under `catalog_skills`, set `stubs`: CLI stubs placed on the daemon's path, each with its canned replies by argv (`node` and `npm`, and the skill hub CLI).
+- `held_expansion`, under `catalog_plans`, points the expansion endpoint at a loopback fake that holds its replies.
+- `reads` and `prompts`, under `catalog_tpl`, have empty entries, so they add nothing to the family startup.
+- The `catalog_src` groups `catalog_src_mcp_merge_apply_dirty_tree_refused`, `catalog_src_mcp_merge_apply_fast_forward_reused_resolution`, `catalog_src_mcp_merge_apply_restore_detached_head`, `catalog_src_mcp_predict_conflicts_clean_pair` and `catalog_src_mcp_predict_conflicts_conflicting_pair` each set `startup_git`: a named history built in the checkout before the daemon starts, with the staged files or detached head the entry names.
+- The `catalog_src` groups `merge_offline`, `merge_start_offline`, `merge_ai_unavailable`, `merge_ai_resolved`, `merge_ai_empty` and `merge_ai_mismatch` set the merge resolution candidates and point the resolver endpoint at a loopback fake with that group's replies.
+- The `catalog_ai` groups set config keys and `loopback_fakes`, the loopback provider fakes and their replies. A `@loopback:<name>@` value is the base URL of the fake of that name. A group with `qdrant` starts a disposable vector store of its own. The groups are `llm_baseline`, `llm_binary_images`, `llm_voice_disabled`, `llm_stt_disabled`, `llm_vision_limit`, `llm_vision_cli`, `llm_status_whisper`, `llm_status_audio`, `llm_qdrant`, `llm_switch_lms_loaded`, `llm_switch_lms_empty`, `llm_switch_dimension`, `llm_switch_multiple`, `llm_switch_single`, `llm_wire`, `llm_held_timeout`, the decision groups `llm_dec_model_card`, `llm_dec_noul`, `llm_dec_score`, `llm_dec_shared`, `llm_dec_equal`, `llm_dec_split`, `llm_dec_partial`, `llm_dec_cooldown`, `llm_dec_limits`, `llm_dec_long_context`, `llm_dec_transport_failure`, `llm_dec_response_version_identity`, `llm_dec_openrouter_choice`, `llm_dec_retry_429`, `llm_dec_retry_503`, `llm_dec_nonretry_413`, `llm_dec_nonretry_400`, `llm_dec_invalid_answers`, `llm_dec_truncation`, `llm_dec_endpoint_timeout` and `llm_dec_caller_timeout`, the embedding groups `embed_one`, `embed_pair`, `embed_400`, `embed_401`, `embed_429`, `embed_ungranted`, `embed_cloud_nokey`, `lms_reload`, `lms_recover` and `lms_cooldown`, and the model and usage groups `cli_all`, `agy_probe_error`, `agy_old`, `models_matrix`, `models_snapshot`, `models_pending`, `models_context`, `models_lms`, `models_ollama`, `models_vllm`, `models_responses`, `endpoints`, `usage_agy` and `usage_agy_fail`.
 - The `a1_publisher` groups are `a1_publisher_empty_store_ok`, `a1_publisher_removed_key_dropped`, `a1_publisher_restart_key_ok`, `a1_publisher_stored_revision_ok`, `a1_publisher_stored_template_ok` and `a1_publisher_stored_value_ok`. Each is the group of the case of the same name, and adds that case's `sql` file.
 
 ## Recording a family
@@ -69,6 +94,19 @@ uv run python -m tests.contracts.recorder_v3 --family callers
 uv run python -m tests.contracts.recorder_v3 --family a1_config
 uv run python -m tests.contracts.recorder_v3 --family a1_publisher
 uv run python -m tests.contracts.recorder_v3 --family a1_runtime
+uv run python -m tests.contracts.recorder_v3 --family auth
+uv run python -m tests.contracts.recorder_v3 --family obs
+uv run python -m tests.contracts.recorder_v3 --family obs_mcp
+uv run python -m tests.contracts.recorder_v3 --family projects
+uv run python -m tests.contracts.recorder_v3 --family files_hub
+uv run python -m tests.contracts.recorder_v3 --family terminal_gap
+uv run python -m tests.contracts.recorder_v3 --family workspace_gap
+uv run python -m tests.contracts.recorder_v3 --family catalog_skills
+uv run python -m tests.contracts.recorder_v3 --family catalog_plans
+uv run python -m tests.contracts.recorder_v3 --family catalog_ai
+uv run python -m tests.contracts.recorder_v3 --family catalog_tpl
+uv run python -m tests.contracts.recorder_v3 --family catalog_cron
+uv run python -m tests.contracts.recorder_v3 --family catalog_src
 ```
 
 Before the corpus is written, a family is recorded twice into scratch directories outside the
@@ -192,9 +230,13 @@ A case's `seed` list holds one object per step, applied in order (`apply_seed` i
 - `principal`: a principal under a label, of kind `session`, `agent_run`, `tool` or `maintenance`. Its `project` key names the alias of the project it belongs to.
 - `git`: a named history from the startup's `git_histories`, built in the case checkout, with the linked worktrees and dirty files that the step names (`tests/contracts/recorder_v3_git.py`).
 - `team`: an admitted claim-flow team on a fresh task, with one principal per seat under its label (`tests/contracts/recorder_v3_team.py`).
+- `files`: a step with `root` and `entries`. The root is `files_home` (the files directory of the run home) or `checkout` (the seeded checkout). Each entry has a `path`, a `mode` and one payload of `text`, `base64` or `symlink`. Every entry is checked before the first is written, so a refused step writes nothing (`apply_files_seed` in `tests/contracts/recorder_v3_files_seed.py`).
+- `file`: one file in the case checkout, with a `path`, an aware ISO 8601 `mtime` and exactly one of `text` or `content_base64` (`apply_file_seed` in the seeds module).
+- `symlink`: one symlink in the case checkout, with a `path`, a `target` that resolves inside the checkout and an `mtime`.
+- `wait_held`: waits until the named loopback fake holds `count` requests, or fails after `timeout_seconds` (`wait_held` in the seeds module).
 
-The `project`, `principal`, `git` and `team` seeds are applied when the case is prepared. The
-`http` and `sql` steps run in order. All seeds run after the daemon is ready and before the
+The `project`, `principal`, `git`, `team`, `file` and `symlink` seeds are applied when the case is
+prepared. The `http`, `sql` and `wait_held` steps run in order, and the `files` steps are written last, in order. All seeds run after the daemon is ready and before the
 before-snapshots. Every seed id is derived from the case name. A case's project id is the same in every run, but
 its agent-run ids carry a per-run token, so they differ between runs (`recorder_v3_seeds.py`, and
 `run_token` in `recorder_v3_case.py`). Templates name principals by label, and the send path resolves the
@@ -245,6 +287,7 @@ A rule must match at least one value in its unit, or the unit fails.
 - `alias`: a string that is not a UUID becomes `@alias:<n>@`, numbered by first appearance.
 - `run_home`: each isolated replay home prefix in a string becomes `@run@`.
 - `pattern`: declared as `"name": "pattern"` with a regex and a sample. Every match of the regex inside a string becomes `@pattern@`. It is a case-level rule on `/response` pointers of http or mcp cases.
+- `skill_reference_pointer`: each skill reference path token in a string (`<skill-name>:references/<path>.md`) becomes `@skill_reference@`, and the rest of the string is kept. A string without a token is unchanged.
 - `bytes`: the identity. It marks terminal, envelope and grant fields.
 - `none`: the identity.
 - `unordered`: a collection rule on a list pointer, declared as `"name": "unordered"` with the `key` field. The list is sorted by the JSON text of each item's key before the field rules run.

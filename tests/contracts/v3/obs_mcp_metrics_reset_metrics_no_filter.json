@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_reset_metrics_no_filter",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:reset_metrics",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "reset_metrics",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-metrics-caller"
+      }
+    },
+    {
+      "sql": "obs_mcp_metrics_reset_metrics_no_filter.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "reset_metrics requires at least one filter"
+  },
+  "db_delta": [
+    {
+      "table": "tool_metrics",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "server_name",
+        "tool_name",
+        "call_count"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "server_name": "gobby-metrics",
+            "tool_name": "reset_metrics",
+            "call_count": 1
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

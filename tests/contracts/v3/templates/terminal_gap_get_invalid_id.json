@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_get_invalid_id",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/terminals/{terminal_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals/not-a-terminal",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

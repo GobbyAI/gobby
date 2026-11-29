@@ -15,6 +15,7 @@ use std::path::Path;
 use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
+use super::corpus_pilot::check_multipart;
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
 use super::corpus_pilot::{check_git_delta, check_multipart, check_provider_loopback};
 use super::corpus_pilot::{
@@ -96,6 +97,8 @@ pub struct Case {
     pub side_effects: Vec<Value>,
     /// Whether the case keeps its `access-control-` response headers (its `cors_headers` key).
     pub cors_headers: bool,
+    /// Whether the case records the platform response form (its `platform_http` key).
+    pub platform_http: bool,
     /// Field-path normalizers of the case, keyed by RFC 6901 pointer.
     pub normalizers: Map<String, Value>,
     pub mask: Value,
@@ -266,6 +269,8 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         db_delta: entries(value, &name, "db_delta")?,
         side_effects: entries(value, &name, "side_effects")?,
         cors_headers: schema_version == 3 && value.get("cors_headers") == Some(&Value::Bool(true)),
+        platform_http: schema_version == 3
+            && value.get("platform_http") == Some(&Value::Bool(true)),
         normalizers,
         mask,
         waiver,

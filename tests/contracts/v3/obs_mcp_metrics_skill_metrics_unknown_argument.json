@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_skill_metrics_unknown_argument",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_skill_metrics",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_skill_metrics",
+    "arguments": {
+      "synthetic_unknown": 1
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'synthetic_unknown'. Valid parameters: ['hours', 'session_id']\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'synthetic_unknown'. Valid parameters: ['hours', 'session_id']"
+    ],
+    "server_name": "gobby-metrics",
+    "tool_name": "get_skill_metrics",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "hours": {
+          "type": "integer",
+          "default": 24
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}

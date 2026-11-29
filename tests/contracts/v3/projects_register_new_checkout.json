@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "projects_register_new_checkout",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP POST /api/projects/{project_id}/checkouts",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/2cf55bbe-3f67-5ba7-8263-d472ac1264e8/checkouts",
+    "query": {},
+    "headers": {},
+    "body": {
+      "root_path": "@checkout@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "projects_register_new_checkout.sql"
+    }
+  ],
+  "response": {
+    "status": 201,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "checkout": {
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "root_path": "@checkout@"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "project_checkouts",
+      "key": [
+        "project_id",
+        "machine_id"
+      ],
+      "columns": [
+        "project_id",
+        "machine_id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "project_id": "2cf55bbe-3f67-5ba7-8263-d472ac1264e8",
+            "machine_id": "21000000-0000-4000-8000-000000000002"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "projects_list_default",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP GET /api/projects",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": [
+      {
+        "id": "00000000-0000-0000-0000-000000000e2e",
+        "name": "E2E Test Project",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "display_name": "E2E Test Project",
+        "session_count": 0,
+        "open_task_count": 0,
+        "last_activity_at": null,
+        "checkout": {
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "root_path": "@run@"
+        },
+        "approval_rules": [],
+        "validation_detection": null
+      },
+      {
+        "id": "00000000-0000-0000-0000-000000060887",
+        "name": "_personal",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "display_name": "Personal",
+        "session_count": 1,
+        "open_task_count": 0,
+        "last_activity_at": "@mask@",
+        "checkout": null,
+        "approval_rules": [],
+        "validation_detection": null
+      },
+      {
+        "id": "2501612c-9955-551e-a0d2-206881a468d1",
+        "name": "projects_list_default",
+        "created_at": "@ts:1@",
+        "updated_at": "@ts:1@",
+        "display_name": "projects_list_default",
+        "session_count": 0,
+        "open_task_count": 0,
+        "last_activity_at": null,
+        "checkout": {
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "root_path": "@checkout@"
+        },
+        "approval_rules": [],
+        "validation_detection": null
+      }
+    ]
+  },
+  "normalizers": {
+    "/response/body/2/created_at": "ts_rank",
+    "/response/body/2/updated_at": "ts_rank"
+  },
+  "mask": [
+    "/response/body/0/created_at",
+    "/response/body/0/updated_at",
+    "/response/body/1/created_at",
+    "/response/body/1/updated_at",
+    "/response/body/1/last_activity_at"
+  ]
+}

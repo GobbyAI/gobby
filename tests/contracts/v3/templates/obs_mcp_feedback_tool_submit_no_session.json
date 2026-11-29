@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_tool_submit_no_session",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-feedback:submit_review",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-feedback",
+    "tool": "submit_review",
+    "arguments": {
+      "run_id": "0b5f0000-0000-4000-8000-000000000fa1",
+      "findings": {
+        "clusters": []
+      },
+      "summary_md": "Synthetic summary."
+    }
+  },
+  "mask": []
+}

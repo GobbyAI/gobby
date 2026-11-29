@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_usage_report_seeded",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_usage_report",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_usage_report",
+    "arguments": {
+      "days": 30
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_metrics_usage_report_seeded.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "usage": {
+        "total_input_tokens": 140,
+        "total_output_tokens": 14,
+        "total_cache_creation_tokens": 2,
+        "total_cache_read_tokens": 5,
+        "session_count": 1,
+        "usage_by_model": {
+          "unknown": {
+            "input_tokens": 140,
+            "output_tokens": 14,
+            "cache_read_tokens": 5,
+            "cache_creation_tokens": 2,
+            "session_count": 1
+          }
+        },
+        "usage_by_source": {
+          "claude": {
+            "input_tokens": 140,
+            "output_tokens": 14,
+            "cache_read_tokens": 5,
+            "cache_creation_tokens": 2,
+            "session_count": 1
+          }
+        },
+        "period_days": 30
+      }
+    }
+  },
+  "mask": []
+}

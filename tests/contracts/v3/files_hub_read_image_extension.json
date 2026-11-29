@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_image_extension",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "0ed2649f-5e29-53dc-9440-806a17d28568",
+      "path": "diagram.svg"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "size": 70,
+      "truncated": false,
+      "binary": true,
+      "image": true,
+      "mime_type": "image/svg+xml",
+      "extension": ".svg",
+      "name": "diagram.svg",
+      "content": null
+    }
+  },
+  "mask": []
+}

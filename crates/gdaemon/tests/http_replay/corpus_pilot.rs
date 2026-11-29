@@ -3,12 +3,14 @@
 
 use std::collections::BTreeSet;
 
+use base64::Engine as _;
 use serde_json::Value;
 
 use super::corpus::CorpusError;
+use super::platform_http::PYTHON_BASE64;
 
 /// Schema 3 keys in the order the loader requires (Python `V3_KEY_ORDER`).
-pub const V3_KEY_ORDER: [&str; 24] = [
+pub const V3_KEY_ORDER: [&str; 25] = [
     "schema_version",
     "name",
     "kind",
@@ -28,6 +30,7 @@ pub const V3_KEY_ORDER: [&str; 24] = [
     "side_effects",
     super::post_answer_wait::WAIT_KEY,
     "cors_headers",
+    "platform_http",
     "normalizers",
     "b64json_answers",
     "mask",
@@ -98,7 +101,7 @@ pub const INVALID_FORMS: [&str; 19] = [
 ];
 
 /// The per-case seed step kinds (Python `SEED_KINDS`).
-pub const SEED_KINDS: [&str; 9] = [
+pub const SEED_KINDS: [&str; 10] = [
     "http",
     "sql",
     "project",
@@ -108,6 +111,7 @@ pub const SEED_KINDS: [&str; 9] = [
     "file",
     "symlink",
     "wait_held",
+    "files",
 ];
 
 const TARGETS: [&str; 2] = ["front_door", "backend"];
@@ -283,6 +287,7 @@ pub fn check_pilot_keys(case: &Value) -> Result<(), CorpusError> {
     if let Some(tags) = case.get("tags") {
         check_tags(case, tags)?;
     }
+    check_platform_keys(case)?;
     Ok(())
 }
 
@@ -491,4 +496,89 @@ pub fn multipart_body(parts: &[Value]) -> (String, Vec<u8>) {
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+/// The non-JSON request body forms a platform case may declare (Python `platform_http.BODY_FORMS`).
+const BODY_FORMS: [&str; 2] = ["multipart", "content"];
+
+/// The platform keys (Python `platform_http.case_key_refusal`): `platform_http` is true on an
+/// http case, a `multipart` or `content` request body comes with a null `body`, and
+/// `expected_status` is an HTTP status on a REST tool invocation.
+fn check_platform_keys(case: &Value) -> Result<(), CorpusError> {
+    let kind = case.get("kind").and_then(Value::as_str);
+    if let Some(flag) = case.get("platform_http")
+        && (flag != &Value::Bool(true) || kind != Some("http"))
+    {
+        return Err(refuse(
+            case,
+            "platform_http, when present, is true on an http case",
+        ));
+    }
+    if let Some(request) = case.get("request") {
+        check_platform_request(request).map_err(|detail| refuse(case, detail))?;
+    }
+    if let Some(status) = case
+        .get("invocation")
+        .and_then(|invocation| invocation.get("expected_status"))
+    {
+        let rest = case
+            .get("invocation")
+            .and_then(|invocation| invocation.get("transport"))
+            .and_then(Value::as_str)
+            == Some("rest");
+        if kind != Some("mcp") || !rest {
+            return Err(refuse(
+                case,
+                "expected_status is only for a REST tool invocation",
+            ));
+        }
+        if !status
+            .as_u64()
+            .is_some_and(|code| (100..=599).contains(&code))
+        {
+            return Err(refuse(case, "expected_status is an HTTP status integer"));
+        }
+    }
+    Ok(())
+}
+
+fn check_platform_request(request: &Value) -> Result<(), &'static str> {
+    let forms: Vec<&str> = BODY_FORMS
+        .into_iter()
+        .filter(|form| request.get(form).is_some())
+        .collect();
+    let Some(form) = forms.first() else {
+        return Ok(());
+    };
+    if forms.len() > 1 {
+        return Err("a request declares multipart or content, not both");
+    }
+    if request.get("body").is_some_and(|body| !body.is_null()) {
+        return Err("a request with multipart or content has a null body");
+    }
+    if *form == MULTIPART_KEY {
+        // The parts are checked by `check_multipart`, which the loader runs on every request.
+        return Ok(());
+    }
+    let content = request
+        .get("content")
+        .and_then(Value::as_object)
+        .ok_or("content is an object of a content_type and a base64 string")?;
+    let shaped = content.len() == 2
+        && ["content_type", "base64"]
+            .iter()
+            .all(|key| content.get(*key).is_some_and(Value::is_string));
+    if !shaped {
+        return Err("content is an object of a content_type and a base64 string");
+    }
+    if !is_base64(&content["base64"]) {
+        return Err("content's base64 is not valid base64");
+    }
+    Ok(())
+}
+
+/// Whether a declared base64 string decodes as the Python send path decodes it.
+fn is_base64(text: &Value) -> bool {
+    text.as_str()
+        .is_some_and(|text| PYTHON_BASE64.decode(text).is_ok())
 }

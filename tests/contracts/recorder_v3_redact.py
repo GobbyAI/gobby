@@ -46,6 +46,12 @@ KEK_NAME = ".secret_kek"
 GRANT_FILE_NAME = "grant.json"
 ANY_ROUTE = "*"
 PASSWORD_COMPONENT = "password"
+# A DSN is read in URI form when, after leading ASCII whitespace, it starts with any RFC 3986
+# scheme and `://`, in any case and whether libpq would accept it or not, so a recorded case that
+# writes an invalid DSN still has its password captured and every echo redacted. A keyword
+# conninfo string starts with `key=`, so `://` inside a keyword value never reads as a URI.
+DSN_LEADING_SPACE = " \t\n\r\x0b\x0c"
+_DSN_URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
 _KIND_SEPARATORS = re.compile(r"[^a-z0-9]+")
 
 
@@ -358,13 +364,23 @@ def _url_component(value: Any, part: str) -> Any:
     return dsn_password(value)
 
 
+def _dsn_uri_rest(value: str) -> str | None:
+    """What follows the ``scheme://`` a DSN starts with after leading space, or None."""
+    stripped = value.lstrip(DSN_LEADING_SPACE)
+    scheme = _DSN_URI_SCHEME.match(stripped)
+    return stripped[scheme.end() :] if scheme else None
+
+
 def dsn_password(value: Any) -> str | None:
     """The decoded password of a DSN in URL or libpq keyword form, or None when it has none."""
     if not isinstance(value, str):
         return None
-    if "://" in value:
-        password = urlsplit(value).password
-        return unquote(password) if password else None
+    rest = _dsn_uri_rest(value)
+    if rest is not None:
+        authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+        userinfo, at, _host = authority.rpartition("@")
+        _user, colon, password = userinfo.partition(":")
+        return unquote(password) if at and colon and password else None
     try:
         parsed = conninfo_to_dict(value)
     except psycopg.ProgrammingError:

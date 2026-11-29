@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_list_unknown_node",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:list_workspaces",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "list_workspaces",
+    "arguments": {
+      "node": "synthetic-node"
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Node 'synthetic-node' not found",
+    "code": "not_found"
+  },
+  "mask": []
+}
