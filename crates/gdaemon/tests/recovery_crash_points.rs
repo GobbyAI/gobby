@@ -72,56 +72,11 @@ struct OwnedLater {
     slot: &'static str,
     owner: &'static str,
 }
-/// The cases a storage seed cannot bring to their named end state on the Python leg, so the
-/// chunk that owns the terminal host authors them. The reasons, in code:
-/// - The harness installs gterm for both backends
-///   (`crates/gtest-support/src/full_daemon/mod.rs:378-379`), and the terminal host takes a fresh
-///   epoch at each start (`crates/gterminal/src/host/mod.rs:189-192`), so startup reconcile
-///   orphans a seeded `live` terminal row of another epoch and interrupts its run
-///   (`src/gobby/terminals/host_reconcile.py:368-377`).
-/// - A seeded `pending` terminal row is fenced rather than refreshed
-///   (`src/gobby/runner_lifecycle_reconcile.py:229-238`).
-/// - A completion wake finds no live pane, so it is not delivered and the subscriber row stays
-///   (`src/gobby/runner_lifecycle_agents.py:118-137`).
-/// - The wake replay only dispatches a live wake and never writes `delivered_at`
-///   (`src/gobby/events/wake_recovery.py:128-141`).
-/// - A seeded terminal reads an unknown composer from Python's composer ledger, so the session
-///   step does not idle it, and a redelivered handoff settles only on a live pane.
-const OWNED_LATER: [OwnedLater; 5] = [
-    OwnedLater {
-        case: "sessions-stale-with-terminal-idled",
-        checkpoint: 2,
-        slot: "restart_session_reconciliation",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "handoff-dead-dispatch-redelivered",
-        checkpoint: 2,
-        slot: "dead_handoff_resume",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "wake-undelivered-replayed",
-        checkpoint: 2,
-        slot: "wake_replay_open",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "agent-run-with-terminal-refreshed",
-        checkpoint: 3,
-        slot: "agent_run_reconciliation",
-        owner: "R5",
-    },
-    OwnedLater {
-        case: "completion-subscriber-notified",
-        checkpoint: 3,
-        slot: "completion_subscriber_recovery",
-        owner: "R5",
-    },
-];
-/// The checkpoint-3 cases: the 24 planned cases the corpus records, the two no-live-transport
-/// cases (the raise case and its recorded control) and the two planned cases a later chunk
-/// owns, 28 in all.
+/// The cases a later chunk owns. None remain: the terminal-backed cases run against a real pane
+/// that the bootstrap opens on the started terminal host, so the corpus records them.
+const OWNED_LATER: [OwnedLater; 0] = [];
+/// The checkpoint-3 cases: the 26 planned cases the corpus records and the two no-live-transport
+/// cases (the raise case and its recorded control), 28 in all.
 const CHECKPOINT_3_CASES: usize = 28;
 /// The stale pending run every barrier raise case seeds for the sweep: the monitor's 60-minute
 /// pending timeout has passed for a run created two hours before seeding.
@@ -245,6 +200,19 @@ fn needs_nothing(case: &Value) -> bool {
     case["needs"].as_array().is_some_and(Vec::is_empty)
 }
 
+/// The needs the Rust leg's worker provides: it runs the real Python worker, so its runner starts
+/// the terminal host and the hook manager as the full runner does.
+const RUST_LEG_PROVIDES: [&str; 2] = ["terminal_host", "hook_manager"];
+
+/// Whether the Rust leg can replay the case: every need it names is one the Rust leg provides.
+fn rust_leg_serves(case: &Value) -> bool {
+    case["needs"].as_array().is_some_and(|needs| {
+        needs.iter().all(|need| {
+            need.as_str()
+                .is_some_and(|need| RUST_LEG_PROVIDES.contains(&need))
+        })
+    })
+}
 fn point_kind(case: &Value) -> &str {
     case["point"]["kind"].as_str().unwrap_or("none")
 }
@@ -274,11 +242,15 @@ fn characterizes_no_live_transport(case: &Value) -> bool {
 }
 
 /// The end state a recorded case expects on the Rust leg: its Python recording with each table
-/// its `rust_leg` names replaced, where the worker's result differs from the full runner's.
+/// its `rust_leg` names replaced, and its pane log when `rust_leg` names one, where the worker's
+/// result differs from the full runner's.
 fn rust_leg_expected(case: &Value) -> Value {
     let mut expected = case["expected"].clone();
     for (table, rows) in case["rust_leg"]["tables"].as_object().into_iter().flatten() {
         expected["tables"][table] = rows.clone();
+    }
+    if let Some(panes) = case["rust_leg"].get("panes") {
+        expected["panes"] = panes.clone();
     }
     expected
 }
@@ -864,14 +836,15 @@ fn python_leg_matches_the_recorded_end_state() {
     );
 }
 
-/// Every two-leg case with empty `needs` ends on the Rust leg as the Python leg recorded it.
+/// Every two-leg case whose needs the Rust leg provides ends on the Rust leg as the Python leg
+/// recorded it.
 #[test]
 fn rust_leg_matches_the_recorded_end_state() {
     let Some(_url) = test_hub() else { return };
     let failures: Vec<String> = selected_cases()
         .iter()
         .filter(|case| has_leg(case, Leg::Python) && has_leg(case, Leg::Rust))
-        .filter(|case| needs_nothing(case))
+        .filter(|case| rust_leg_serves(case))
         .flat_map(|case| replay_recorded(case, Leg::Rust))
         .collect();
     assert!(
@@ -1057,8 +1030,8 @@ const STOP_POINTS: [&str; 3] = [
     "terminal_delivery_finalizers",
 ];
 
-/// Every stop point has a stop-kill case, and each such case runs on both legs with empty needs,
-/// so the Rust leg replays the end state the full runner recorded.
+/// Every stop point has a stop-kill case, and each such case runs on both legs with needs the Rust
+/// leg provides, so the Rust leg replays the end state the full runner recorded.
 #[test]
 fn every_stop_point_has_a_stop_kill_case_on_both_legs() {
     let cases = cases();
@@ -1080,8 +1053,8 @@ fn every_stop_point_has_a_stop_kill_case_on_both_legs() {
             point_step(case)
         );
         assert!(
-            has_leg(case, Leg::Python) && has_leg(case, Leg::Rust) && needs_nothing(case),
-            "{label} runs on both legs with empty needs"
+            has_leg(case, Leg::Python) && has_leg(case, Leg::Rust) && rust_leg_serves(case),
+            "{label} runs on both legs with needs the Rust leg provides"
         );
     }
 }

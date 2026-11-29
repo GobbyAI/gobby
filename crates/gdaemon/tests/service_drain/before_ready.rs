@@ -8,9 +8,9 @@ use serde_json::json;
 
 use super::{Drain, Leg, assert_clean, case, start, test_hub};
 
-/// The states `gdaemon.admission` may report while a worker has not bound its listener.
+/// Whether `gdaemon.admission` reports the unbound state. A missing state is not unbound.
 fn unbound(state: Option<&str>) -> bool {
-    matches!(state, None | Some("unbound"))
+    state == Some("unbound")
 }
 
 /// Parks the first worker at `point`, stops gdaemon, checks what the worker did, then relaunches
@@ -46,10 +46,40 @@ fn run(drain: &mut Drain, point: &str, events: &[&str], failures: &mut Vec<Strin
             "admission is unbound while the worker is parked at {point}: {parked_state:?}"
         ));
     }
-    if let Err(failure) = drain.stop_daemon() {
-        failures.push(failure);
+    if let Err(error) = drain.daemon.request_stop() {
+        failures.push(format!("request_stop: {error}"));
         return;
     }
+    // Admission is read through the drain, while the worker runs and after it has exited, until
+    // gdaemon exits: every answered read is unbound. Before READY the SIGTERM's default action
+    // ends the worker at once and gdaemon exits right after, so how many reads are answered in
+    // that window varies; the parked read above is the one taken with the worker certainly alive.
+    let samples = match drain.sample_until_exit(worker) {
+        Ok(samples) => samples,
+        Err(failure) => {
+            failures.push(failure);
+            return;
+        }
+    };
+    let left: Vec<_> = samples
+        .iter()
+        .filter(|sample| !unbound(sample.state.as_deref()))
+        .collect();
+    if !left.is_empty() {
+        failures.push(format!(
+            "admission stays unbound through the drain: {left:?}"
+        ));
+    }
+    // gdaemon's drain logs how the worker exited: killed by the SIGTERM's default action before
+    // READY, or a clean exit from the pre-bind shutdown. SIGKILL never reaches the leader.
+    let status = if events.is_empty() {
+        [("signal", "Some(15)"), ("code", "None")]
+    } else {
+        [("code", "Some(0)"), ("signal", "None")]
+    };
+    failures.extend(
+        drain.drained_failures(worker, &[status[0], status[1], ("leader_killed", "false")]),
+    );
     let recorded = drain.events_of(worker);
     if recorded != events {
         failures.push(format!(
