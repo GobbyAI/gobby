@@ -116,13 +116,14 @@ async fn stopped_generations_retire_is_ignored_after_respawn() {
     assert_eq!(serving, Some(2), "generation 2's client stays current");
 }
 
-/// What a generation that turned ready inside a held reservation showed.
+/// Observations of a start aborted inside a reservation, then replaced after release.
 struct Window {
     attached: bool,
     held_reply: Result<Value, OpError>,
     frames_after_begin: usize,
     successor: Option<u64>,
     backoff: bool,
+    predecessor_drained: bool,
     released_reply: Result<Value, OpError>,
     released_periodic: bool,
 }
@@ -175,6 +176,8 @@ async fn ready_in_the_window(home: &Path) -> Window {
                 _ = life.wait(SPAWN_WAIT, || ops.current().is_some()) => false,
             };
             let successor = ops.current().map(|client| client.generation());
+            let predecessor_drained = sigterm_ms(home, 1).is_some()
+                && lines.phase_at("stop phase worker_reaped").is_some();
             let released_reply = call(&ops).await;
             let released_periodic = match successor {
                 Some(generation) => {
@@ -188,6 +191,7 @@ async fn ready_in_the_window(home: &Path) -> Window {
                 frames_after_begin,
                 successor,
                 backoff,
+                predecessor_drained,
                 released_reply,
                 released_periodic,
             }
@@ -221,6 +225,7 @@ async fn generation_spawned_in_the_window_is_replaced_and_serves_after_release()
         Some(2),
         "release starts a fresh generation"
     );
+    assert!(window.predecessor_drained, "the predecessor was drained");
     assert_eq!(
         window.released_reply,
         Ok(json!(0)),

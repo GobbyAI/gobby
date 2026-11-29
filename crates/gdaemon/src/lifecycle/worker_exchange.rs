@@ -351,6 +351,7 @@ fn classify(error: WorkerCallError, periodic: bool) -> (ExchangeError, bool) {
             (ExchangeError::Unknown, true)
         }
         WorkerCallError::OpFailed(body) => (ExchangeError::OpFailed(body), periodic),
+        WorkerCallError::Fenced(_) => (ExchangeError::Closed, false),
         WorkerCallError::Refused(body) => (ExchangeError::Refused(body), false),
         WorkerCallError::RequestTooLarge { .. } => (
             ExchangeError::Unsendable("request_too_large".to_owned()),

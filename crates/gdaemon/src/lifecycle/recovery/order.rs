@@ -219,10 +219,10 @@ fn op_step(op: &'static str) -> &'static str {
 
 /// A crash-class call error at `step`.
 fn crash(step: &'static str, error: WorkerCallError) -> WorkerStartError {
-    WorkerStartError::Recovery {
+    WorkerStartError::from_exchange(step, error, |error| WorkerStartError::Recovery {
         step,
         cause: RecoveryFailure::Call(error),
-    }
+    })
 }
 
 /// A reply that did not decode, at `op`.
@@ -320,6 +320,9 @@ impl RecoveryDriver {
         phases_done_ms: i64,
         row: &dyn RecoveryRow,
     ) -> Result<OrderReport, WorkerStartError> {
+        if let Some(fence) = channel.start_fence() {
+            return Err(WorkerStartError::from_fence("recovery_order", fence));
+        }
         row.pending();
         self.progress.begin_spawn(round.n);
         let reached = self.progress.current();
@@ -340,6 +343,9 @@ impl RecoveryDriver {
         };
         for entry in self.order {
             let slot = entry.slot;
+            if let Some(fence) = channel.start_fence() {
+                return Err(WorkerStartError::from_fence(slot.name(), fence));
+            }
             if slot.pre_spawn() {
                 continue;
             }
@@ -369,7 +375,7 @@ impl RecoveryDriver {
                         .await?;
                 }
                 _ if self.already_done(slot) => {
-                    self.succeed_slot(order.n, slot, channel, session).await;
+                    self.succeed_slot(order.n, slot, channel, session).await?;
                 }
                 _ => {
                     let params = order.carried_params(slot);
@@ -379,7 +385,7 @@ impl RecoveryDriver {
                     match ran {
                         Ran::Native(StepOutput::Done) => {
                             self.remember(slot);
-                            self.succeed_slot(order.n, slot, channel, session).await;
+                            self.succeed_slot(order.n, slot, channel, session).await?;
                         }
                         Ran::Python(value) => {
                             if reports_records(slot) {
@@ -388,7 +394,7 @@ impl RecoveryDriver {
                                     .map_err(|violation| undecodable(op, violation))?;
                                 record_on_row(row, &records);
                             }
-                            self.succeed_slot(order.n, slot, channel, session).await;
+                            self.succeed_slot(order.n, slot, channel, session).await?;
                         }
                         Ran::Native(_) => self.fail(&mut order, slot, WRONG_OUTPUT),
                         Ran::Failed(reason) => self.fail(&mut order, slot, &reason),
@@ -396,6 +402,9 @@ impl RecoveryDriver {
                     }
                 }
             }
+        }
+        if let Some(fence) = channel.start_fence() {
+            return Err(WorkerStartError::from_fence("recovery_order", fence));
         }
         self.progress.complete(order.n);
         if !order.barrier_complete() {
@@ -430,7 +439,10 @@ impl RecoveryDriver {
         slot: RecoverySlot,
         channel: &mut C,
         session: &mut WorkerSession,
-    ) {
+    ) -> Result<(), WorkerStartError> {
+        if let Some(fence) = channel.start_fence() {
+            return Err(WorkerStartError::from_fence(slot.name(), fence));
+        }
         self.progress.succeed(generation, slot);
         let opened = self
             .admission
@@ -446,8 +458,12 @@ impl RecoveryDriver {
             )
             .await
         {
+            if let WorkerCallError::Fenced(fence) = error {
+                return Err(WorkerStartError::from_fence(slot.name(), fence));
+            }
             tracing::error!(target: "gobby.lifecycle", generation, error = %describe(&error), "worker communications inbound activation failed");
         }
+        Ok(())
     }
 
     /// Logs a failed slot of spawn `n` and records it as passed and failed.
@@ -636,7 +652,11 @@ impl RecoveryDriver {
     ) -> Result<Ran, WorkerStartError> {
         let slot = entry.slot;
         if let Some(registration) = self.native.iter().find(|native| native.slot == slot) {
-            return match registration.step.run(&self.ctx, input).await {
+            let outcome = registration.step.run(&self.ctx, input).await;
+            if let Some(fence) = channel.start_fence() {
+                return Err(WorkerStartError::from_fence(slot.name(), fence));
+            }
+            return match outcome {
                 Ok(output) => Ok(Ran::Native(output)),
                 Err(HookError::Ordinary { message }) => {
                     self.ctx.degraded().mark(registration.family);
@@ -666,7 +686,7 @@ impl RecoveryDriver {
             Ok(value) => Ok(Ran::Python(value)),
             Err(error) => match classify(&error) {
                 CallClass::SlotFailed => Ok(Ran::Failed(describe(&error))),
-                CallClass::Crash => Err(crash(op_step(op), error)),
+                CallClass::Crash | CallClass::Fenced => Err(crash(op_step(op), error)),
             },
         }
     }

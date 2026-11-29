@@ -6,7 +6,7 @@
 use super::{BackendStatus, BackendSupervisor, SupervisorExit, shutdown_signal};
 use crate::lease::standby::RECOVERY_TIMEOUT;
 use crate::lifecycle::shutdown_intent::ExitReadHold;
-use crate::lifecycle::stop::control::StopRequests;
+use crate::lifecycle::stop::control::{CommittedStop, StopRequests};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use anyhow::{Context, Result};
 use std::{future::Future, pin::Pin, pin::pin, time::Duration};
@@ -107,6 +107,12 @@ impl BackendSupervisor {
 }
 
 type Beat<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+pub(super) enum BetweenWorkers<T> {
+    Done(T),
+    Respawn,
+    Exit(SupervisorExit),
+}
 
 /// The heartbeat of one supervised lifetime. At most one heartbeat is in flight, and it is
 /// owned here, not by the select arm that polls it: an arm that loses its select drops only
@@ -223,33 +229,91 @@ impl<'a> Pulse<'a> {
     /// Sleeps out a crash backoff while heartbeating. Returns the exit when a committed stop, a
     /// shutdown or a lost lease ends the wait first, and None when the delay has passed or a
     /// committed restart cut it short.
+    pub(super) async fn prove_before_spawn(
+        &mut self,
+        shutdown: &mut watch::Receiver<bool>,
+        requests: &mut StopRequests,
+    ) -> BetweenWorkers<()> {
+        let supervisor = self.supervisor;
+        let stop = tokio::select! { biased;
+            Some(stop) = requests.recv(), if supervisor.mode == RunnerMode::Rust => stop,
+            _ = shutdown_signal(shutdown) => {
+                return self.signal_without_worker(requests).await;
+            }
+            beaten = self.now() => return match beaten {
+                Ok(()) => BetweenWorkers::Done(()),
+                Err(error) => lease_lost(error),
+            },
+        };
+        self.run_stop_without_worker(stop, requests).await
+    }
+
+    pub(super) async fn between_workers<T>(
+        &mut self,
+        shutdown: &mut watch::Receiver<bool>,
+        requests: &mut StopRequests,
+        work: impl Future<Output = T>,
+    ) -> BetweenWorkers<T> {
+        let supervisor = self.supervisor;
+        let stop = {
+            let mut work = pin!(work);
+            loop {
+                tokio::select! { biased;
+                    Some(stop) = requests.recv(), if supervisor.mode == RunnerMode::Rust => break Some(stop),
+                    _ = shutdown_signal(shutdown) => break None,
+                    beaten = self.next() => {
+                        if let Err(error) = beaten {
+                            return lease_lost(error);
+                        }
+                    }
+                    output = &mut work => return BetweenWorkers::Done(output),
+                }
+            }
+        };
+        match stop {
+            Some(stop) => self.run_stop_without_worker(stop, requests).await,
+            None => self.signal_without_worker(requests).await,
+        }
+    }
+
+    async fn signal_without_worker<T>(&mut self, requests: &mut StopRequests) -> BetweenWorkers<T> {
+        let supervisor = self.supervisor;
+        if supervisor.mode == RunnerMode::Python {
+            return BetweenWorkers::Exit(SupervisorExit::Stopped);
+        }
+        let stop = self.through(None, supervisor.signal_stop(requests)).await;
+        self.run_stop_without_worker(stop, requests).await
+    }
+
+    async fn run_stop_without_worker<T>(
+        &mut self,
+        stop: CommittedStop,
+        requests: &mut StopRequests,
+    ) -> BetweenWorkers<T> {
+        match self.supervisor.stop_without_worker(stop, self).await {
+            Some(exit) => BetweenWorkers::Exit(exit),
+            None => {
+                requests.finish_generation();
+                BetweenWorkers::Respawn
+            }
+        }
+    }
+
     pub(super) async fn back_off(
         &mut self,
         delay: Duration,
         shutdown: &mut watch::Receiver<bool>,
         requests: &mut StopRequests,
     ) -> Option<SupervisorExit> {
-        let deadline = Instant::now() + delay;
-        let supervisor = self.supervisor;
-        loop {
-            tokio::select! { biased;
-                Some(stop) = requests.recv(), if supervisor.mode == RunnerMode::Rust => {
-                    let exit = supervisor.stop_without_worker(stop, self).await;
-                    if exit.is_none() {
-                        // A restart: admission reopens for the generation spawned next.
-                        requests.finish_generation();
-                    }
-                    return exit;
-                }
-                _ = shutdown_signal(shutdown) => return Some(SupervisorExit::Stopped),
-                _ = sleep_until(deadline) => return None,
-                beaten = self.next() => {
-                    if let Err(error) = beaten {
-                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
-                        return Some(SupervisorExit::LeaseLost);
-                    }
-                }
-            }
+        let sleep = sleep_until(Instant::now() + delay);
+        match self.between_workers(shutdown, requests, sleep).await {
+            BetweenWorkers::Exit(exit) => Some(exit),
+            BetweenWorkers::Done(()) | BetweenWorkers::Respawn => None,
         }
     }
+}
+
+fn lease_lost<T>(error: anyhow::Error) -> BetweenWorkers<T> {
+    tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+    BetweenWorkers::Exit(SupervisorExit::LeaseLost)
 }

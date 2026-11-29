@@ -1,43 +1,64 @@
 //! Supervision of the worker handshake: how a child's handshake ends while the child is supervised,
 //! and what a failed handshake does to the supervisor.
 
+use anyhow::Result;
 use tokio::sync::watch;
 
-use super::stop::InFlight;
-use super::{BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse, shutdown_signal};
+use super::stop::{InFlight, StopEnd};
+use super::{
+    BackendChild, BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse, shutdown_signal,
+};
 use crate::family_start::{Disposition, disposition};
 use crate::lifecycle::{
     services::{LIFESPAN_START_ORDER, run_worker_start},
-    worker_channel::WorkerAttachment,
+    shutdown_intent::IntentMarker,
+    stop::control::{CommittedStop, StopRequests},
+    worker_channel::{FencedChannel, WorkerAttachment},
+    worker_exchange::StopFlag,
     worker_handshake::{
-        CONTENT_STEPS, HandshakeOutcome, WorkerCallError, WorkerHandshake, handshake_outcome,
+        CONTENT_STEPS, HandshakeOutcome, WorkerCallError, WorkerChannel, WorkerHandshake,
+        handshake_outcome,
     },
     worker_phases::{RecoveryFailure, WorkerStartError, initialize_phases, public_refusal_reason},
 };
 use crate::startup::progress::shared;
 
 /// How a child's handshake ended.
-pub(super) enum HandshakeStep<'a> {
+enum HandshakeStep<'a> {
     /// The worker answered, and its session is bound.
-    Ready,
+    Ready(WorkerAttachment),
     /// The start failed. Its classification decides what the supervisor does next.
     Failed(WorkerStartError),
-    /// A shutdown was requested before the handshake ended.
-    Shutdown,
-    /// The lease was lost before the handshake ended.
-    LeaseLost,
+    /// The reservation stopped startup after its last admitted frame completed.
+    Aborted(WorkerAttachment),
     /// The start exchange moves to the stop driver.
-    #[allow(
-        dead_code,
-        reason = "the stop select constructs this during implementation"
-    )]
-    Interrupted { in_flight: InFlight<'a> },
-    /// The worker's readiness deadline ended its attempt.
-    #[allow(
-        dead_code,
-        reason = "the readiness select constructs this during implementation"
-    )]
-    NeverReady { in_flight: InFlight<'a> },
+    Interrupted {
+        reason: StartInterrupt,
+        in_flight: InFlight<'a>,
+    },
+}
+
+enum StartInterrupt {
+    Stop(CommittedStop),
+    Signal,
+    LeaseLost,
+}
+
+pub(super) enum StartNext {
+    Serving,
+    Respawn,
+    Aborted,
+    Crash,
+    Exit(SupervisorExit),
+}
+
+impl From<StopEnd> for StartNext {
+    fn from(end: StopEnd) -> Self {
+        match end {
+            StopEnd::Exit(exit) => Self::Exit(exit),
+            StopEnd::Respawn => Self::Respawn,
+        }
+    }
 }
 
 impl BackendSupervisor {
@@ -48,52 +69,183 @@ impl BackendSupervisor {
     /// supervisor keeps heartbeating and watches for shutdown, so a stalled worker cannot hold
     /// either. The startup-progress state's spawn records are reset first, because each worker
     /// process starts its phases afresh.
-    pub(super) async fn await_handshake(
-        &self,
-        attachment: &mut WorkerAttachment,
+    async fn await_handshake<'a>(
+        &'a self,
+        mut attachment: WorkerAttachment,
+        flag: StopFlag,
         shutdown: &mut watch::Receiver<bool>,
         pulse: &mut Pulse<'_>,
-    ) -> HandshakeStep<'_> {
-        let progress = shared();
-        progress.begin_spawn();
-        let start = async {
-            let WorkerAttachment {
-                link,
-                session,
-                credential,
-            } = attachment;
-            let handshake = self
-                .handshake_worker(link, session, credential)
-                .await
-                .map_err(WorkerStartError::Handshake)?;
-            if let WorkerHandshake::Ready(_) = handshake {
-                initialize_phases(link, session, CONTENT_STEPS, progress).await?;
-                run_worker_start(
-                    link,
-                    session,
-                    self.service_list(),
-                    LIFESPAN_START_ORDER,
-                    self.recovery_driver(),
-                    &**progress,
-                )
-                .await?;
-            }
-            Ok::<(), WorkerStartError>(())
-        };
-        tokio::pin!(start);
-        loop {
+        requests: &mut StopRequests,
+    ) -> HandshakeStep<'a> {
+        let interrupted = StopFlag::new();
+        let startup_interrupted = interrupted.clone();
+        let mut start = Box::pin(async move {
+            let outcome = self
+                .start_attachment(&mut attachment, flag, startup_interrupted)
+                .await;
+            (attachment, outcome)
+        });
+        let reason = loop {
             tokio::select! { biased;
-                outcome = &mut start => {
-                    return match outcome {
-                        Ok(()) => HandshakeStep::Ready,
-                        Err(error) => HandshakeStep::Failed(error),
-                    };
-                }
-                _ = shutdown_signal(shutdown) => return HandshakeStep::Shutdown,
+                Some(stop) = requests.recv() => break StartInterrupt::Stop(stop),
+                _ = shutdown_signal(shutdown) => break StartInterrupt::Signal,
                 beaten = pulse.next() => {
                     if let Err(error) = beaten {
                         tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
-                        return HandshakeStep::LeaseLost;
+                        break StartInterrupt::LeaseLost;
+                    }
+                }
+                (attachment, outcome) = &mut start => return match outcome {
+                    Ok(()) => HandshakeStep::Ready(attachment),
+                    Err(WorkerStartError::Recovery {
+                        cause: RecoveryFailure::Aborted | RecoveryFailure::Interrupted,
+                        ..
+                    }) => {
+                        HandshakeStep::Aborted(attachment)
+                    }
+                    Err(error) => HandshakeStep::Failed(error),
+                },
+            }
+        };
+        interrupted.set();
+        HandshakeStep::Interrupted {
+            reason,
+            in_flight: Box::pin(async move {
+                // A completed reply does not close the channel while the worker shuts down.
+                // The drain drops this future, and the attachment, once it reaps the child.
+                let (_attachment, _) = start.await;
+                std::future::pending().await
+            }),
+        }
+    }
+
+    async fn start_attachment(
+        &self,
+        attachment: &mut WorkerAttachment,
+        flag: StopFlag,
+        interrupted: StopFlag,
+    ) -> Result<(), WorkerStartError> {
+        let progress = shared();
+        progress.begin_spawn();
+        let WorkerAttachment {
+            link,
+            session,
+            credential,
+        } = attachment;
+        let mut channel = FencedChannel::new(link, flag).with_interruption(interrupted);
+        let handshake = self
+            .handshake_worker(&mut channel, session, credential)
+            .await
+            .map_err(|error| {
+                WorkerStartError::from_exchange("handshake", error, WorkerStartError::Handshake)
+            })?;
+        if let WorkerHandshake::Ready(_) = handshake {
+            initialize_phases(&mut channel, session, CONTENT_STEPS, progress).await?;
+            run_worker_start(
+                &mut channel,
+                session,
+                self.service_list(),
+                LIFESPAN_START_ORDER,
+                self.recovery_driver(),
+                &**progress,
+            )
+            .await?;
+        }
+        if let Some(fence) = channel.start_fence() {
+            return Err(WorkerStartError::from_fence("worker_start", fence));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn supervise_handshake(
+        &self,
+        backend: &mut BackendChild,
+        attachment: WorkerAttachment,
+        shutdown: &mut watch::Receiver<bool>,
+        pulse: &mut Pulse<'_>,
+        requests: &mut StopRequests,
+        markers: &mut IntentMarker,
+    ) -> Result<StartNext> {
+        let flag = StopFlag::new();
+        self.stop.attach(flag.clone());
+        let step = self
+            .await_handshake(attachment, flag.clone(), shutdown, pulse, requests)
+            .await;
+        let (stop, in_flight) = match step {
+            HandshakeStep::Ready(attachment) => {
+                self.attach_generation(attachment, flag);
+                return Ok(StartNext::Serving);
+            }
+            HandshakeStep::Interrupted { reason, in_flight } => {
+                let stop = match reason {
+                    StartInterrupt::Stop(stop) => stop,
+                    StartInterrupt::Signal => pulse.through(None, self.signal_stop(requests)).await,
+                    StartInterrupt::LeaseLost => {
+                        return Ok(StartNext::Exit(
+                            self.drain_after_lease_loss(backend, Some(in_flight), pulse)
+                                .await?,
+                        ));
+                    }
+                };
+                (stop, Some(in_flight))
+            }
+            HandshakeStep::Aborted(attachment) => {
+                // Keep the attachment open while the reservation owner decides its outcome.
+                backend.worker = Some(attachment);
+                tracing::info!(target: "gobby.daemon", "worker start aborted by the generation fence");
+                let reserved = self.reserved_start_stop(shutdown, pulse, requests).await;
+                match reserved {
+                    Ok(Some(stop)) => (stop, None),
+                    Ok(None) => {
+                        self.reset_admission();
+                        self.drain_uncommitted_worker(backend, None, pulse).await?;
+                        self.worker_reaped();
+                        return Ok(StartNext::Aborted);
+                    }
+                    Err(()) => {
+                        return Ok(StartNext::Exit(
+                            self.drain_after_lease_loss(backend, None, pulse).await?,
+                        ));
+                    }
+                }
+            }
+            HandshakeStep::Failed(error) => {
+                backend.kill_group()?;
+                let status = pulse.through(None, backend.child.wait()).await?;
+                pulse.through(None, backend.finish_stderr()).await;
+                if let Some(exit) = self.handle_handshake_failure(&error) {
+                    return Ok(StartNext::Exit(exit));
+                }
+                if status.code() == Some(78) {
+                    return Ok(StartNext::Exit(self.refuse_on_exit_78(backend)));
+                }
+                self.state.send_replace(BackendStatus::Stopped);
+                return Ok(StartNext::Crash);
+            }
+        };
+        self.stop_worker(stop, requests, backend, markers, pulse, in_flight)
+            .await
+            .map(StartNext::from)
+    }
+
+    async fn reserved_start_stop(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+        pulse: &mut Pulse<'_>,
+        requests: &mut StopRequests,
+    ) -> Result<Option<CommittedStop>, ()> {
+        let mut started = self.stop.started();
+        loop {
+            tokio::select! { biased;
+                Some(stop) = requests.recv() => return Ok(Some(stop)),
+                _ = shutdown_signal(shutdown) => {
+                    return Ok(Some(pulse.through(None, self.signal_stop(requests)).await));
+                }
+                () = async { drop(started.wait_for(|started| !*started).await) } => return Ok(None),
+                beaten = pulse.next() => {
+                    if let Err(error) = beaten {
+                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                        return Err(());
                     }
                 }
             }
@@ -133,7 +285,7 @@ impl BackendSupervisor {
             WorkerStartError::Recovery {
                 cause: RecoveryFailure::Interrupted | RecoveryFailure::Aborted,
                 ..
-            } => return Some(SupervisorExit::Stopped),
+            } => return None, // The select routes these to the drain before crash handling.
             // A recovery call's crash: the next spawn reruns the order from the top.
             WorkerStartError::Recovery {
                 cause: RecoveryFailure::Call(_),
@@ -171,5 +323,6 @@ fn sticky_class(error: &WorkerCallError) -> &'static str {
         WorkerCallError::Protocol(_) => "protocol",
         WorkerCallError::Refused(_) => "refused",
         WorkerCallError::OpFailed(_) => "op_failed",
+        WorkerCallError::Fenced(_) => "fenced",
     }
 }

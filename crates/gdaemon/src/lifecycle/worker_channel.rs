@@ -11,7 +11,7 @@ use std::fmt;
 use std::io;
 
 use super::worker_exchange::StopFlag;
-use super::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
+use super::worker_handshake::{ChannelError, StartFence, WorkerChannel, WorkerSession};
 
 #[cfg(unix)]
 use std::io::Write as _;
@@ -27,33 +27,40 @@ use rand::RngCore;
 #[cfg(unix)]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-/// Pre-Ready exchanges use the same fence as the attached generation.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the start path installs this fence during implementation"
-    )
-)]
+/// Pre-Ready exchanges use the same reservation fence as the attached generation.
 pub(crate) struct FencedChannel<'a, C> {
     inner: &'a mut C,
-    _stop: StopFlag,
+    stop: StopFlag,
+    /// An irreversible retirement that is independent of reservation rollback.
+    interrupted: StopFlag,
 }
 
 impl<'a, C> FencedChannel<'a, C> {
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the start path installs this fence during implementation"
-        )
-    )]
     pub(crate) fn new(inner: &'a mut C, stop: StopFlag) -> Self {
-        Self { inner, _stop: stop }
+        Self {
+            inner,
+            stop,
+            interrupted: StopFlag::new(),
+        }
+    }
+
+    pub(crate) fn with_interruption(mut self, interrupted: StopFlag) -> Self {
+        self.interrupted = interrupted;
+        self
     }
 }
 
 impl<C: WorkerChannel> WorkerChannel for FencedChannel<'_, C> {
+    fn start_fence(&self) -> Option<StartFence> {
+        if self.interrupted.is_set() {
+            Some(StartFence::Interrupted)
+        } else if self.stop.is_set() {
+            Some(StartFence::ReservedStop)
+        } else {
+            None
+        }
+    }
+
     fn exchange(
         &mut self,
         request: &[u8],

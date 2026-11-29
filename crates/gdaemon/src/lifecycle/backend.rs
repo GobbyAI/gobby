@@ -42,8 +42,8 @@ mod stop;
 
 pub(crate) use child::BackendChild;
 use child::lock_reporting;
-use handshake::HandshakeStep;
-use monitor::Pulse;
+use handshake::StartNext;
+use monitor::{BetweenWorkers, Pulse};
 // The unit tests reach this through `use super::*`; the moved child code imports its own.
 #[cfg(test)]
 use std::io;
@@ -359,6 +359,7 @@ impl BackendSupervisor {
         // A lifetime the gate ended before anything was admitted: its exit, which skips the
         // supervision and the lease-scoped end and goes straight to the release below.
         let mut gated: Option<Result<SupervisorExit>> = None;
+        let mut gate_stop = None;
         if let Some(lease) = &self.lease {
             let mut guard = self.lock_lease(lease, self.config.lease_lock_limit).await?;
             if let Err(error) = guard.heartbeat().await {
@@ -374,9 +375,22 @@ impl BackendSupervisor {
             }
             let loss = guard.loss();
             if let Some(gate) = self.gate.clone() {
+                let mut requests = self
+                    .stop_requests
+                    .try_lock()
+                    .context("another supervise loop holds the stop requests")?;
                 // A stop drops the gate, which ends its transaction and the lease session together.
                 let ran = tokio::select! { biased;
-                    _ = shutdown_signal(&mut shutdown) => None,
+                    Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
+                        gate_stop = Some(stop);
+                        None
+                    }
+                    _ = shutdown_signal(&mut shutdown) => {
+                        if self.mode == RunnerMode::Rust {
+                            gate_stop = Some(self.signal_stop(&mut requests).await);
+                        }
+                        None
+                    }
                     ran = gate.run(&mut guard) => Some(ran),
                 };
                 match ran {
@@ -414,7 +428,16 @@ impl BackendSupervisor {
             self.start_lease_work()?;
         }
         let result = if let Some(result) = gated {
-            result
+            if let Some(stop) = gate_stop {
+                let mut pulse = Pulse::new(self);
+                let exit = self.stop_without_worker(stop, &mut pulse).await;
+                if let Err(error) = pulse.settle().await {
+                    tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");
+                }
+                Ok(exit.unwrap_or(SupervisorExit::Stopped))
+            } else {
+                result
+            }
         } else {
             let mut pulse = Pulse::new(self);
             let result = self.supervise(&mut shutdown, &mut pulse).await;
@@ -503,30 +526,30 @@ impl BackendSupervisor {
             .context("another supervise loop holds the stop requests")?;
         let mut crashes = 0u32;
         'spawn: loop {
-            tokio::select! { biased;
-                _ = shutdown_signal(shutdown) => return Ok(SupervisorExit::Stopped),
-                beaten = pulse.now() => {
-                    if let Err(error) = beaten {
-                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
-                        return Ok(SupervisorExit::LeaseLost);
-                    }
+            match pulse.prove_before_spawn(shutdown, &mut requests).await {
+                BetweenWorkers::Done(()) => {}
+                BetweenWorkers::Respawn => {
+                    crashes = 0;
+                    continue;
                 }
+                BetweenWorkers::Exit(exit) => return Ok(exit),
             }
             markers.before_spawn().await?;
-            if shutdown_requested(shutdown) {
-                return Ok(SupervisorExit::Stopped);
-            }
             // The round is captured before the spawn, and the row goes pending with it. The
             // pre-spawn steps and each family's `before_spawn` then run with no worker alive.
             if let Some(driver) = self.recovery_driver() {
                 driver.begin_round(&**shared());
-                let ran = pulse.through(None, driver.run_pre_spawn()).await;
-                // `through` can return with a heartbeat in flight or keep a heartbeat error to
-                // itself, so the lease is proven again before anything is spawned on it.
-                if let Err(error) = pulse.now().await {
-                    tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
-                    return Ok(SupervisorExit::LeaseLost);
-                }
+                let ran = match pulse
+                    .between_workers(shutdown, &mut requests, driver.run_pre_spawn())
+                    .await
+                {
+                    BetweenWorkers::Done(ran) => ran,
+                    BetweenWorkers::Respawn => {
+                        crashes = 0;
+                        continue;
+                    }
+                    BetweenWorkers::Exit(exit) => return Ok(exit),
+                };
                 if let Err(failure) = ran {
                     match disposition(&failure) {
                         Disposition::Exit => {
@@ -556,9 +579,15 @@ impl BackendSupervisor {
                         }
                     }
                 }
-                if shutdown_requested(shutdown) {
-                    return Ok(SupervisorExit::Stopped);
+            }
+            // Settle any heartbeat still in flight and check for a queued stop before spawning.
+            match pulse.prove_before_spawn(shutdown, &mut requests).await {
+                BetweenWorkers::Done(()) => {}
+                BetweenWorkers::Respawn => {
+                    crashes = 0;
+                    continue;
                 }
+                BetweenWorkers::Exit(exit) => return Ok(exit),
             }
             let mut backend = BackendChild::spawn(&self.config, self.spawn_generations()).await?;
             #[cfg(test)]
@@ -573,40 +602,26 @@ impl BackendSupervisor {
             let pid = backend.child.id().context("spawned backend has no PID")?;
             self.state.send_replace(BackendStatus::Starting { pid });
             // A Rust-mode child answers its handshake before the wait loop supervises it.
-            if let Some(attachment) = backend.worker.as_mut() {
-                match self.await_handshake(attachment, shutdown, pulse).await {
-                    HandshakeStep::Ready => self.attach_generation(backend.worker.take()),
-                    HandshakeStep::Interrupted { in_flight }
-                    | HandshakeStep::NeverReady { in_flight } => {
-                        drop(in_flight);
-                        return Ok(SupervisorExit::Stopped);
+            if let Some(attachment) = backend.worker.take() {
+                match self
+                    .supervise_handshake(
+                        &mut backend,
+                        attachment,
+                        shutdown,
+                        pulse,
+                        &mut requests,
+                        &mut markers,
+                    )
+                    .await?
+                {
+                    StartNext::Serving => {}
+                    StartNext::Exit(exit) => return Ok(exit),
+                    StartNext::Aborted => continue,
+                    StartNext::Respawn => {
+                        crashes = 0;
+                        continue;
                     }
-                    HandshakeStep::Shutdown => {
-                        return self
-                            .drain_for_shutdown(&mut backend, &mut markers, pulse)
-                            .await;
-                    }
-                    HandshakeStep::LeaseLost => {
-                        self.reset_admission();
-                        self.drain_child(&mut backend).await?;
-                        self.worker_reaped();
-                        self.state.send_replace(BackendStatus::Stopped);
-                        return Ok(SupervisorExit::LeaseLost);
-                    }
-                    HandshakeStep::Failed(error) => {
-                        // The child is ended and reaped here, so its status is known.
-                        backend.kill_group()?;
-                        let status = pulse.through(None, backend.child.wait()).await?;
-                        pulse.through(None, backend.finish_stderr()).await;
-                        if let Some(exit) = self.handle_handshake_failure(&error) {
-                            return Ok(exit);
-                        }
-                        if status.code() == Some(78) {
-                            return Ok(self.refuse_on_exit_78(&backend));
-                        }
-                        // Any other end is a lost reply: a crash. No intent is consulted before a
-                        // handshake, so the next spawn follows the crash backoff directly.
-                        self.state.send_replace(BackendStatus::Stopped);
+                    StartNext::Crash => {
                         let delay = crash_delay(crashes);
                         crashes = crashes.saturating_add(1);
                         self.state.send_replace(BackendStatus::Backoff { delay });
@@ -630,7 +645,7 @@ impl BackendSupervisor {
                     // A committed stop runs its driver to the end inside this arm (Rust mode).
                     Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
                         let ended = self
-                            .stop_worker(stop, &mut requests, &mut backend, &mut markers, pulse);
+                            .stop_worker(stop, &mut requests, &mut backend, &mut markers, pulse, None);
                         match ended.await? {
                             StopEnd::Exit(exit) => return Ok(exit),
                             StopEnd::Respawn => {
@@ -646,7 +661,7 @@ impl BackendSupervisor {
                         // A Rust-mode signal runs the same driver, as a stop with no marker.
                         let stop = pulse.through(None, self.signal_stop(&mut requests)).await;
                         let ended = self
-                            .stop_worker(stop, &mut requests, &mut backend, &mut markers, pulse);
+                            .stop_worker(stop, &mut requests, &mut backend, &mut markers, pulse, None);
                         match ended.await? {
                             StopEnd::Exit(exit) => return Ok(exit),
                             StopEnd::Respawn => {
@@ -659,6 +674,9 @@ impl BackendSupervisor {
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                            if self.mode == RunnerMode::Rust {
+                                return self.drain_after_lease_loss(&mut backend, None, pulse).await;
+                            }
                             self.reset_admission();
                             // The link is retired before the worker is drained.
                             self.end_generation();

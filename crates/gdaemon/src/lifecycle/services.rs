@@ -257,10 +257,10 @@ fn decode_reply(entry: StartEntry, value: Value) -> Result<(bool, Value), Protoc
 
 /// A crash-class call error at the start list.
 fn call_failed(error: WorkerCallError) -> WorkerStartError {
-    WorkerStartError::Recovery {
+    WorkerStartError::from_exchange(STEP, error, |error| WorkerStartError::Recovery {
         step: STEP,
         cause: RecoveryFailure::Call(error),
-    }
+    })
 }
 
 /// The start ended before the listener was bound, at `entry`.
