@@ -3,6 +3,7 @@
 
 use gobby_core::json::python_float_repr;
 use serde_json::Value;
+use std::sync::OnceLock;
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 /// Python's `repr()` of `value` as `json.loads` builds it.
@@ -85,9 +86,10 @@ fn printable(c: char) -> bool {
 /// and for any other Unicode decimal digit (general category Nd) the ASCII digit of its
 /// value. Unicode assigns decimal digits only in runs of ten ascending from zero, so a
 /// digit's value is its distance from the start of its run of digits, modulo ten. The
-/// tables are the `unicode-properties` crate's, as `printable` reads them.
+/// tables are the `unicode-properties` crate's, as `printable` reads them: a digit those
+/// tables assign and the running Python's older tables do not reads as a digit here and
+/// is refused by Python's `float()`.
 pub(super) fn decimal_digit(c: char) -> Option<char> {
-    let decimal = |c: char| c.general_category() == GeneralCategory::DecimalNumber;
     if c.is_ascii_digit() {
         return Some(c);
     }
@@ -95,15 +97,31 @@ pub(super) fn decimal_digit(c: char) -> Option<char> {
         return None;
     }
     let code = u32::from(c);
-    let mut start = code;
-    while start
-        .checked_sub(1)
-        .and_then(char::from_u32)
-        .is_some_and(decimal)
-    {
-        start -= 1;
-    }
+    let starts = decimal_run_starts();
+    let start = starts[starts.partition_point(|start| *start <= code) - 1];
     char::from_digit((code - start) % 10, 10)
+}
+
+fn decimal(c: char) -> bool {
+    c.general_category() == GeneralCategory::DecimalNumber
+}
+
+/// The first code point of every contiguous run of decimal digits, ascending, read once
+/// from the tables so each digit's lookup is one binary search.
+fn decimal_run_starts() -> &'static [u32] {
+    static STARTS: OnceLock<Vec<u32>> = OnceLock::new();
+    STARTS.get_or_init(|| {
+        let mut starts = Vec::new();
+        let mut previous_decimal = false;
+        for c in '\0'..=char::MAX {
+            let current = decimal(c);
+            if current && !previous_decimal {
+                starts.push(u32::from(c));
+            }
+            previous_decimal = current;
+        }
+        starts
+    })
 }
 
 /// Whether the JSON `text` writes, outside its string literals, an integer literal Python's
@@ -239,6 +257,9 @@ mod tests {
             ('\u{1d7ce}', Some('0')),
             ('\u{1d7d8}', Some('0')),
             ('\u{1d7ff}', Some('9')),
+            ('\u{1e950}', Some('0')),
+            ('\u{1fbf0}', Some('0')),
+            ('\u{1fbf9}', Some('9')),
             ('a', None),
             ('\u{b2}', None),
             ('\u{bd}', None),
@@ -248,6 +269,28 @@ mod tests {
         let observed: Vec<(char, Option<char>)> =
             rows.iter().map(|(c, _)| (*c, decimal_digit(*c))).collect();
         assert_eq!(observed, rows);
+    }
+
+    #[test]
+    fn every_run_of_decimal_digits_is_whole_tens_counting_up_from_zero() {
+        let starts = decimal_run_starts();
+        let mut odd_runs = Vec::new();
+        for start in starts {
+            let length = (*start..)
+                .take_while(|code| char::from_u32(*code).is_some_and(decimal))
+                .count();
+            let digits: String = (*start..)
+                .take(length)
+                .filter_map(char::from_u32)
+                .filter_map(decimal_digit)
+                .collect();
+            let wanted: String = "0123456789".chars().cycle().take(length).collect();
+            if length % 10 != 0 || digits != wanted {
+                odd_runs.push((*start, length, digits));
+            }
+        }
+        assert!(starts.len() > 60, "{} runs", starts.len());
+        assert_eq!(odd_runs, Vec::new());
     }
 
     #[test]
