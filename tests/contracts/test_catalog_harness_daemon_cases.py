@@ -380,7 +380,9 @@ def _templates() -> list[dict[str, Any]]:
             "prompt": "Synthetic held prompt.",
             "provider": f"endpoint:{HELD_ENDPOINT}",
             "model": "probe-llm",
-            "total_timeout_seconds": 2,
+            # The budget covers the client's first-call setup as well as the held call: under
+            # host load that setup alone has outlasted 2 s, so the call never reached the fake.
+            "total_timeout_seconds": 10,
         },
         group=HOLD_GROUP,
         # The route takes a runtime grant; the bearer alone is refused with missing_grant.
