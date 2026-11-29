@@ -5794,6 +5794,7 @@ Contract of the SEAM-FAMILY chunk (#25950), as built on its branch. The frozen t
   - R60 (e4a905f79a, 9e11282483): front_door/admission/matrix.rs and crates/gdaemon/tests/admission_agent.rs, for the native-only cancel row.
   - 5b4a8b4888: the unparsable-bearer capture script is committed, and it records POST /mcp.
   - R59 (8f1acba7db): tests/contracts/v3/callers_tasks_bearer_garbage.json, callers_tools_call_bearer_garbage.json and callers_tasks_bearer_empty.json, re-recorded by the pilot recorder.
+  - After the merge of 0.9.0 with the landed pilot (86b1e47d91), the re-included `corpus_pilot.rs` imports `super::platform_http::PYTHON_BASE64`; callers_replay.rs defines that one constant in a local `platform_http` module rather than re-including the file, whose imports reach the rest of the http_replay tree, and allows dead code in its copy of the loader (2dec946).
   - The merge of the final pilot head (c026921555) resolved serve.rs: the family-context extensions are the internal caller's, with #25952's recovery registry and progress inserted into them.
 <!-- gport:end found:SEAM-CALLERS -->
 
