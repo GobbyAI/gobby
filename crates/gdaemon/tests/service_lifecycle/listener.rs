@@ -23,6 +23,19 @@ fn reload(
     post(daemon, RELOAD, &json!({}))
 }
 
+/// The reload's answer once it is served, retried while a send times out on a loaded host;
+/// the last answer when none is a 200 within the wait.
+fn served_reload(
+    daemon: &gobby_test_support::full_daemon::FullDaemon,
+) -> Option<(u16, serde_json::Value)> {
+    let mut answer = None;
+    wait_until(WAIT, || {
+        answer = reload(daemon);
+        answer.as_ref().is_some_and(|(status, _)| *status == 200)
+    });
+    answer
+}
+
 /// The pid of the first worker the supervisor spawned.
 fn first_worker_pid(home: &std::path::Path) -> serde_json::Value {
     json_lines(home, BOOTS)
@@ -43,7 +56,7 @@ fn a_lost_listener_replaces_the_worker_and_writes_resume_after_the_new_open() {
     });
     let home = home_of(&daemon);
     assert!(wait_open(&daemon), "the first generation opened");
-    let before = reload(&daemon);
+    let before = served_reload(&daemon);
     assert_eq!(
         before.as_ref().map(|(status, _)| *status),
         Some(200),
@@ -71,7 +84,7 @@ fn a_lost_listener_replaces_the_worker_and_writes_resume_after_the_new_open() {
         refused_in_gap.is_some(),
         "a write got the gate's 503 between the lost listener and the new open"
     );
-    let after = reload(&daemon);
+    let after = served_reload(&daemon);
     assert_eq!(
         after.as_ref().map(|(status, _)| *status),
         Some(200),

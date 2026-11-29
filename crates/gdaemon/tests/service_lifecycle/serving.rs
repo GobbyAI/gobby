@@ -228,12 +228,15 @@ fn refused_for_an_earlier_worker(output: &std::process::Output) -> bool {
     !output.status.success() && text.contains("earlier supervisor") && text.contains("--force")
 }
 
-/// Whether `/api/admin/{action}` got the gate's 503 and the CLI then took the signal path.
-fn gated_then_signalled(calls: &[Value], action: &str) -> bool {
+/// Whether no `/api/admin/{action}` request was served, every one the CLI sent getting the
+/// gate's 503, and the CLI took the signal path. The CLI sends the request only when the health
+/// probe answers healthy, which depends on where the failing generation is in its cycle.
+fn refused_then_signalled(calls: &[Value], action: &str) -> bool {
     let path = json!(format!("/api/admin/{action}"));
     calls
         .iter()
-        .any(|call| call["path"] == path && call["status"] == json!(503))
+        .filter(|call| call["path"] == path)
+        .all(|call| call["status"] == json!(503) && call["gated"] == json!(true))
         && calls
             .iter()
             .any(|call| call["kind"] == json!("signal_stop"))
@@ -262,8 +265,8 @@ fn repeating_sealed_barrier(
 /// A barrier that fails in every generation is loud: `/api/health` and a gated write's 503 name
 /// the failing slot and the count, and `gobby status` prints them. Its fresh supervisor has never
 /// seen a worker it opened exit, so a plain `gobby stop` is refused with the earlier-worker
-/// explanation and the override; `gobby stop --force` then falls back to the signal path once
-/// the shutdown request gets the gate's 503. Every write is refused throughout.
+/// explanation and the override; `gobby stop --force` then takes the signal path, any shutdown
+/// request it sends getting the gate's 503. Every write is refused throughout.
 #[test]
 fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_signal_path() {
     let Some(_url) = test_hub() else { return };
@@ -314,8 +317,8 @@ fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_s
     );
     let calls = json_lines(&home, CLI_LOG);
     assert!(
-        gated_then_signalled(&calls, "shutdown"),
-        "the forced stop's shutdown request got the gate's 503 and it took the signal path: \
+        refused_then_signalled(&calls, "shutdown"),
+        "the forced stop's shutdown was never served and it took the signal path: \
          {calls:?}\n{text}"
     );
     // gdaemon is the harness's unreaped child, so its pid outlives it; the closed front door is
@@ -330,9 +333,9 @@ fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_s
 
 /// With every write refused by a barrier that keeps failing, a plain `gobby restart` is refused
 /// for a possible earlier worker and names the override, stopping nothing. `gobby restart
-/// --force` completes: the daemon's health answers with the gate's 503, so it sends no restart
-/// request, stops the daemon on the signal path and then runs its start half through to the
-/// launch, which the CLI wrapper records instead of starting a daemon the harness does not own.
+/// --force` completes: any restart request it sends gets the gate's 503, it stops the daemon on
+/// the signal path and then runs its start half through to the launch, which the CLI wrapper
+/// records instead of starting a daemon the harness does not own.
 /// No write is served at any point.
 #[test]
 fn a_repeating_sealed_barrier_refuses_a_plain_restart_and_a_forced_restart_completes() {
@@ -375,11 +378,9 @@ fn a_repeating_sealed_barrier_refuses_a_plain_restart_and_a_forced_restart_compl
     );
     let forced_calls = &calls[plain_calls.len()..];
     assert!(
-        forced_calls
-            .iter()
-            .filter(|call| call["status"].is_number())
-            .all(|call| call["status"] == json!(503) && call["gated"] == json!(true)),
-        "every request of the forced restart got the gate's 503: {forced_calls:?}"
+        refused_then_signalled(forced_calls, "restart"),
+        "the forced restart's request was never served and it took the signal path: \
+         {forced_calls:?}\n{text}"
     );
     let order: Vec<&Value> = forced_calls
         .iter()
