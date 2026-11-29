@@ -1286,6 +1286,26 @@ def test_registry_seeding_registers_a_falkordb_password_override_and_not_the_def
     assert override in _values(registry), "the FalkorDB password override is not registered"
 
 
+def test_registry_seeding_confines_a_short_falkordb_password_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.contracts.recorder_v3_stores import FALKOR_PASSWORD_VARIABLES
+
+    home = tmp_path / ".gobby-home"
+    home.mkdir()
+    for variable in FALKOR_PASSWORD_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+    short = "localpass1"
+    monkeypatch.setenv(FALKOR_PASSWORD_VARIABLES[0], short)
+    registry = SecretRegistry()
+    recorder_v3_redact.seed_from_run_home(registry, run_home=home, database_url=_run_url())
+    confined = [entry.value for entry in registry.confined()]
+    hits = registry.remaining_hits(f"graph auth {short} answered")
+    assert (confined, hits) == ([short], ["falkordb_password"]), (
+        "a short FalkorDB password override is not confined so a recording holding it is refused"
+    )
+
+
 def test_realdata_rules_admit_no_text_as_typed_and_name_their_provenance(tmp_path: Path) -> None:
     table = secret_dispositions.load_dispositions()
     selected = [entry for entry in table.entries if entry.realdata in SELECTING_RULES]
