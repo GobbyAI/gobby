@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_verify_in_worktree_unknown_worktree",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:verify_in_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "verify_in_worktree",
+    "arguments": {
+      "worktree_id": "009ca0d1-221b-4f36-9a41-f431ef90a101",
+      "command": "git status --porcelain"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_mcp_verify_in_worktree_unknown_worktree.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Worktree '009ca0d1-221b-4f36-9a41-f431ef90a101' not found",
+    "failure_category": "environment"
+  },
+  "mask": []
+}

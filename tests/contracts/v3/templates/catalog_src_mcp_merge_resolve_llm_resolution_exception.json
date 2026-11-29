@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_resolve_llm_resolution_exception",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "group": "merge_ai_unavailable",
+  "ledger_key": "MCP gobby-merge:merge_resolve",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_resolve",
+    "arguments": {
+      "conflict_id": "d1000220-4000-4f00-8a01-000000000003"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_resolve_llm_resolution_exception.sql"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      }
+    },
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "synthetic-resolver"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

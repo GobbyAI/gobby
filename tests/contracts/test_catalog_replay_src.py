@@ -16,10 +16,12 @@ from collections.abc import Iterator
 import pytest
 
 from tests.contracts import pilot_family, pilot_policy, pilot_replay
+from tests.contracts.catalog import corpus
 
 FAMILY = "catalog_src"
 FAMILIES = (FAMILY,)
 CASES = {str(case["name"]): case for case in pilot_family.family_cases(*FAMILIES)}
+IN_PROCESS_CASES = {str(case["id"]): case for case in corpus.load_family(FAMILY)}
 POLICY = pilot_policy.load_policy()
 # The one parameter while no case is recorded, so the replay test fails rather than skipping.
 NO_CASE = "no_recorded_case"
@@ -73,6 +75,215 @@ EXPECTED_HTTP: tuple[tuple[str, str, int, bool], ...] = (
 )
 EXPECTED_HTTP_NAMES = tuple(name for name, _, _, _ in EXPECTED_HTTP)
 GIT_DELTA_NAMES = tuple(name for name, _, _, delta in EXPECTED_HTTP if delta)
+
+
+MERGE_SERVER = "gobby-merge"
+MERGE_OUTCOMES = {
+    "merge_start": (
+        "missing_worktree",
+        "missing_source",
+        "unknown_worktree",
+        "pathless_worktree",
+        "same_source_and_target",
+        "source_branch_mismatch",
+        "clean_resolution",
+        "conflicting_resolution",
+        "reuse_resolved",
+        "reuse_pending",
+        "refresh_empty_pending",
+        "different_active_pending",
+        "target_checked_out_as_source",
+        "no_ff_bypasses_reuse",
+        "local_target_ref",
+        "explicit_origin_target_ref",
+        "refresh_stale_resolved",
+    ),
+    "merge_status": (
+        "missing_resolution",
+        "unknown_resolution",
+        "invalid_resolution_id",
+        "conflict_summary",
+        "conflict_content",
+        "rehydrate_stale_content",
+        "hydrate_missing_conflict_rows",
+    ),
+    "merge_resolve": (
+        "missing_conflict",
+        "unknown_conflict",
+        "invalid_conflict_id",
+        "ai_resolves_current_hunks",
+        "llm_resolution_exception",
+        "llm_empty_response",
+        "llm_hunk_count_mismatch",
+        "manual_markers_refused",
+        "manual_content_accepted",
+        "missing_method",
+    ),
+    "merge_apply": (
+        "missing_resolution",
+        "unknown_resolution",
+        "pending_conflicts",
+        "commits_resolved_merge",
+        "markers_refused",
+        "dirty_tree_refused",
+        "dirty_after_commit_warning",
+        "allows_sync_file",
+        "fast_forward_reused_resolution",
+        "restore_detached_head",
+        "lock_released_after_error",
+        "git_commit_failed",
+        "legacy_inverted_resolution",
+    ),
+    "merge_abort": (
+        "missing_resolution",
+        "unknown_resolution",
+        "already_resolved",
+        "restores_checkout",
+    ),
+    "verify_in_worktree": (
+        "empty_command",
+        "parse_error",
+        "git_status",
+        "git_subcommand_refused",
+        "external_diff_refused",
+        "no_index_refused",
+        "unknown_command",
+        "unscoped_test",
+        "filters_environment",
+        "binary_missing",
+        "final_dirty_tree",
+        "env_wrapper_without_assignment",
+        "unknown_worktree",
+        "pathless_worktree",
+        "ambiguous_worktree",
+    ),
+    "probe_branch_protection": (
+        "missing_path",
+        "no_origin",
+        "bare_origin",
+    ),
+    "analyze_merge_landscape": (
+        "worktree_divergence",
+        "path_missing_on_disk",
+    ),
+    "predict_conflicts": (
+        "clean_pair",
+        "conflicting_pair",
+        "empty_worktree_ids",
+        "unknown_worktree",
+        "ambiguous_worktree",
+        "no_branch",
+        "merge_tree_failed",
+    ),
+    "cherry_pick_into_worktree": (
+        "applies_commit",
+        "conflict_leaves_cherry_pick_head",
+        "empty_commits",
+        "unknown_worktree",
+        "pathless_worktree",
+        "ambiguous_worktree",
+        "unknown_commit",
+    ),
+    "merge_subset": (
+        "commits_only_requested_paths",
+        "missing_source",
+        "empty_paths",
+        "unknown_worktree",
+        "pathless_worktree",
+        "ambiguous_worktree",
+        "checkout_failure",
+        "commit_failure",
+    ),
+    "inspect_merge_state": (
+        "orphaned_merge",
+        "unknown_worktree",
+        "pathless_worktree",
+        "ambiguous_worktree",
+        "git_dir_unavailable",
+    ),
+}
+
+
+def merge_case_name(tool: str, outcome: str) -> str:
+    name = f"{FAMILY}_mcp_{tool}_{outcome}"
+    return name + "_case" if len(name) == 43 else name
+
+
+EXPECTED_MERGE = tuple(
+    (merge_case_name(tool, outcome), tool)
+    for tool, outcomes in MERGE_OUTCOMES.items()
+    for outcome in outcomes
+)
+
+
+EXPECTED_MERGE_GAPS = (
+    ("merge_start", "parallel_start"),
+    ("merge_start", "storage_error"),
+    ("merge_resolve", "llm_service_unavailable"),
+    ("merge_resolve", "llm_empty_at_resolver"),
+    ("merge_resolve", "parallel_resolve"),
+    ("merge_resolve", "resolver_error"),
+    ("merge_apply", "managers_missing"),
+    ("merge_apply", "head_lookup_after_commit_failed"),
+    ("merge_apply", "malformed_conflict_never_reports_git_auto"),
+    ("merge_abort", "managers_missing"),
+    ("merge_abort", "git_abort_failed"),
+    ("analyze_merge_landscape", "worktree_manager_missing"),
+    ("analyze_merge_landscape", "git_manager_missing"),
+    ("predict_conflicts", "worktree_manager_missing"),
+    ("predict_conflicts", "git_manager_missing"),
+    ("cherry_pick_into_worktree", "worktree_manager_missing"),
+    ("cherry_pick_into_worktree", "git_manager_missing"),
+    ("merge_subset", "worktree_manager_missing"),
+    ("merge_subset", "git_manager_missing"),
+    ("merge_subset", "git_add_failed"),
+    ("inspect_merge_state", "worktree_manager_missing"),
+    ("inspect_merge_state", "git_manager_missing"),
+    ("verify_in_worktree", "worktree_manager_missing"),
+    ("verify_in_worktree", "git_manager_missing"),
+    ("verify_in_worktree", "status_failed_after_verification"),
+    ("verify_in_worktree", "command_timeout"),
+)
+
+
+@pytest.mark.parametrize(("tool", "outcome"), EXPECTED_MERGE_GAPS)
+def test_merge_gap_has_in_process_evidence(tool: str, outcome: str) -> None:
+    name = merge_case_name(tool, outcome)
+    rows = pilot_policy.load_family_policies()[FAMILY]["cannot_record"]
+    matches = [row for row in rows if row["item"] == name]
+    assert len(matches) == 1, f"{name} needs one cannot_record row"
+    row = matches[0]
+    assert row["reason"]
+    evidence = row["evidence"]
+    assert evidence.startswith("catalog_src_inproc_")
+    assert evidence in IN_PROCESS_CASES, f"{name} needs a runnable in-process twin"
+    assert row["owner"] == "Rust SRC chunk"
+    if outcome == "llm_service_unavailable":
+        # resolver.py also returns this failure from _resolve_full_file. Service
+        # initialization in runner_init/services.py can leave llm_service unset.
+        twin = IN_PROCESS_CASES[evidence]
+        kwargs = twin.get("kwargs", {})
+        assert "llm_service" in kwargs and kwargs.get("llm_service") is None
+        expected = twin.get("expect", {}).get("result", {})
+        assert expected.get("failure_reason") == "llm_service_unavailable; llm_service_unavailable"
+
+
+@pytest.mark.parametrize(("name", "tool"), EXPECTED_MERGE)
+def test_merge_case_is_recorded(name: str, tool: str) -> None:
+    assert name in CASES, f"{name} is not a recorded {FAMILY} case"
+    case = CASES[name]
+    assert case.get("kind") == "mcp"
+    assert case.get("ledger_key") == f"MCP {MERGE_SERVER}:{tool}"
+    pinned = pilot_family.pin(FAMILY, "CATALOG_SRC")
+    assert pinned is not None and f"{name}.json" in pinned
+    tools = pilot_policy.load_family_policies()[FAMILY]["tools"][MERGE_SERVER]
+    assert {"server": MERGE_SERVER, "tool": tool} in tools
+
+
+def test_recorded_merge_cases_are_exactly_the_named_cases() -> None:
+    assert {name for name, case in CASES.items() if case["kind"] == "mcp"} == {
+        name for name, _ in EXPECTED_MERGE
+    }
 
 
 @pytest.fixture(scope="module")

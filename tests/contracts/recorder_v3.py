@@ -668,7 +668,9 @@ def _run_case(
             items: list[Any] = home_captures(delta, effect["match"])
             check_home_captures(items, effect["match"], project_id=prepared.seeded.project_id)
         elif effect["channel"] == "git_delta":
-            items = daemon_cases.git_delta_items(daemon, effect, git_before[index], checkout)
+            items = daemon_cases.git_delta_items(
+                daemon, effect, git_before[index], checkout, response=collected.response
+            )
         else:
             items = drained[index]
         observed_effects.append(

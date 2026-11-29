@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_subset_empty_paths",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:merge_subset",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_subset",
+    "arguments": {
+      "worktree_id": "009ca0d1-221b-4f36-9a41-f431ef90a101",
+      "source_branch": "trunk",
+      "paths": []
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,99 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_cherry_pick_into_worktree_conflict_leaves_cherry_pick_head",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:cherry_pick_into_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "cherry_pick_into_worktree",
+    "arguments": {
+      "worktree_id": "d1000261-4000-4f00-8a01-000000000001",
+      "commits": [
+        "85c0deca4ad57c91598b678c5bfbd7e34ee8762a"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict"
+    },
+    {
+      "sql": "catalog_src_mcp_cherry_pick_into_worktree_conflict_leaves_cherry_pick_head.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "error: could not apply 85c0deca4ad5... synthetic-incoming\nhint: After resolving the conflicts, mark them with\nhint: \"git add/rm <pathspec>\", then run\nhint: \"git cherry-pick --continue\".\nhint: You can instead skip this commit with \"git cherry-pick --skip\".\nhint: To abort and get back to the state before \"git cherry-pick\",\nhint: run \"git cherry-pick --abort\".\nhint: Disable this message with \"git config set advice.mergeConflict false\"",
+    "conflicts": [
+      "README.md"
+    ]
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {
+            "files": {
+              "before": {
+                "README.md": "f8e90579c6cd00b6e94902d02f198c86769f9c590c8055f24c0e2cfcd7b6ce4c",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": null,
+                "synthetic/post-commit.txt": null
+              },
+              "after": {
+                "README.md": "eaf32c48f1a2df278ba0b5f07ffa74a85076a212aee4edc8eedfcdd927d4ea56",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": null,
+                "synthetic/post-commit.txt": null
+              }
+            },
+            "markers": {
+              "before": [],
+              "after": [
+                "CHERRY_PICK_HEAD"
+              ]
+            },
+            "status": {
+              "before": [],
+              "after": [
+                "UU README.md"
+              ]
+            },
+            "unmerged": {
+              "before": [],
+              "after": [
+                "100644 d2790bdb946d1095347ac0aa3c82f4c3de744b1f 1\tREADME.md",
+                "100644 128f1b44eae7f3378b938018a2029c03d658b319 2\tREADME.md",
+                "100644 8ab0cf68270345fdb73f6d09cf101bb604818117 3\tREADME.md"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

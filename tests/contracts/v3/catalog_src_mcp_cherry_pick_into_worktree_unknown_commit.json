@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_cherry_pick_into_worktree_unknown_commit",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:cherry_pick_into_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "cherry_pick_into_worktree",
+    "arguments": {
+      "worktree_id": "d1000264-4000-4f00-8a01-000000000001",
+      "commits": [
+        "synthetic-absent-commit"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    },
+    {
+      "sql": "catalog_src_mcp_cherry_pick_into_worktree_unknown_commit.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "fatal: bad revision 'synthetic-absent-commit'",
+    "conflicts": []
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

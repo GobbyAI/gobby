@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_inspect_merge_state_git_dir_unavailable",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872",
+    "scope:python_observed"
+  ],
+  "ledger_key": "MCP gobby-merge:inspect_merge_state",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "inspect_merge_state",
+    "arguments": {
+      "worktree_id": "d1000273-4000-4f00-8a01-000000000001"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_mcp_inspect_merge_state_git_dir_unavailable.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "[Errno 2] No such file or directory: '@pattern@'",
+    "error_code": "EXECUTION_ERROR",
+    "server_name": "gobby-merge",
+    "tool_name": "inspect_merge_state",
+    "fallback_suggestions": []
+  },
+  "normalizers": {
+    "/response/error": {
+      "name": "pattern",
+      "pattern": "/(?:[^/'\\s]+/)+\\.gobby-home/projects/catalog_src_mcp_inspect_merge_state_git_dir_unavailable/synthetic-absent",
+      "sample": "/tmp/synthetic-run/.gobby-home/projects/catalog_src_mcp_inspect_merge_state_git_dir_unavailable/synthetic-absent"
+    }
+  },
+  "mask": []
+}

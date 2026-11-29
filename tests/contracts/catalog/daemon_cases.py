@@ -6,7 +6,8 @@ and puts each fake's base URL in place of its ``@loopback:<name>@`` config place
 ``qdrant`` key starts a disposable docker Qdrant behind a holdable proxy and points the daemon's
 Qdrant URL at the proxy. The rest of the entry goes on to the startup applier. ``with_fakes``
 hands what was started to the cases on the daemon itself, and the case sequence then calls the
-rest:
+rest. With ``startup_git``, ``with_fakes`` replaces the daemon's temporary startup checkout
+with pinned history for one case. That case names the repository ``.`` in ``git_delta``:
 
 - ``case_scope`` around each whole case, seeds included, in every case loop that goes on after a
   failed case: however the case ends, every fake's held replies are released when it ends, also
@@ -20,15 +21,20 @@ rest:
   per listed repository, ``checkout`` meaning the case's seeded checkout and any other name a
   path under the run root. The effect's optional ``match.paths`` are hashed in each state, so a
   changed tracked file shows in ``delta.files`` even when its refs and status lines do not change.
+  With ``match.new_commits: ordinal``, new commit and annotated tag IDs use ordinal names.
+  ``match.ordinal_response_paths`` applies the new commit names at declared response leaves.
 """
 
 from __future__ import annotations
 
+import re
+import tempfile
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Any
 
 from tests.contracts.catalog.fakes.provider_http import (
@@ -41,22 +47,63 @@ from tests.contracts.catalog.fakes.qdrant import (
     QdrantContainer,
     docker_precondition,
 )
-from tests.contracts.catalog.fakes.stubs import StubExecutable, StubReply, StubTrigger
+from tests.contracts.catalog.fakes.stubs import (
+    STUB_LOG_NAME,
+    StubExecutable,
+    StubReply,
+    StubTrigger,
+)
 from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     LOOPBACK_PLACEHOLDER,
     QDRANT_KEY,
     QDRANT_URL_KEY,
+    STARTUP_GIT_KEY,
     harness_startup_problem,
     loopback_placeholders,
 )
+from tests.contracts.normalizers_v3 import NormalizationError, _parent_and_token
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3_captures import git_state, git_state_delta
-from tests.contracts.recorder_v3_isolation import install_stub_executables
+from tests.contracts.recorder_v3_git import (
+    GitHistoryError,
+    _git,
+    apply_git_steps,
+    build_history,
+    check_shas,
+)
+from tests.contracts.recorder_v3_isolation import (
+    DAEMON_WRITE_LOG_NAME,
+    RemovalRefusedError,
+    install_stub_executables,
+    real_home,
+)
 from tests.contracts.recorder_v3_startup import StartupError
 from tests.contracts.recorder_v3_support import RecorderError
 
 CHECKOUT_REPO = "checkout"
+_LAUNCHER_DIRS = (
+    ".gobby",
+    ".gobby-home",
+    "git-histories",
+    "loopback-triggers",
+    "native-bin",
+    "path-bin",
+)
+_LAUNCHER_FILES = (DAEMON_WRITE_LOG_NAME, STUB_LOG_NAME)
+_LAUNCHER_PATHS = (*_LAUNCHER_FILES, *_LAUNCHER_DIRS)
+_LAUNCHER_EXCLUDES = (
+    *(f"/{name}" for name in _LAUNCHER_FILES),
+    *(f"/{name}/" for name in _LAUNCHER_DIRS),
+)
+
+
+@dataclass
+class StartupGit:
+    run_root: Path
+    seed: Mapping[str, Any]
+    history: Mapping[str, Any]
+    case_started: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,6 +116,7 @@ class StartedHarness:
     qdrant_container: QdrantContainer | None = None
     qdrant_proxy: HoldableProxy | None = None
     stub_names: tuple[str, ...] = ()
+    startup_git: StartupGit | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +127,7 @@ class CatalogRecorderDaemon(RecorderDaemon):
     loopback_fakes: Mapping[str, LoopbackProvider] = field(default_factory=dict)
     qdrant_container: QdrantContainer | None = None
     qdrant_proxy: HoldableProxy | None = None
+    startup_git: StartupGit | None = None
 
 
 def _stub_triggers(
@@ -186,6 +235,13 @@ def harness_startup(
     problem = harness_startup_problem(startup)
     if problem is not None:
         raise StartupError(problem)
+    startup_git = None
+    if STARTUP_GIT_KEY in startup:
+        seed = startup[STARTUP_GIT_KEY]
+        history = (startup.get("git_histories") or {}).get(seed["history"])
+        if history is None:
+            raise StartupError(f"no startup git history named {seed['history']!r}")
+        startup_git = StartupGit(_disposable_startup_root(run_root), seed, history)
     stub_entries = startup.get("stubs") or []
     fake_entries = startup.get("loopback_fakes") or {}
     triggers = _stub_triggers(fake_entries, stub_entries, run_root)
@@ -202,19 +258,132 @@ def harness_startup(
             rest["config"] = _substituted(config, fakes)
         if proxy is not None:
             rest["config"] = {**rest.get("config", {}), QDRANT_URL_KEY: proxy.base_url}
-        yield rest, StartedHarness(fakes, container, proxy, stub_names)
+        yield rest, StartedHarness(fakes, container, proxy, stub_names, startup_git)
+
+
+def _disposable_startup_root(run_root: Path) -> Path:
+    root = run_root.resolve()
+    temp_bases = (Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve())
+    checkout = Path(__file__).resolve().parents[3]
+    account_home = real_home().resolve()
+    real_gobby = (account_home / ".gobby").resolve()
+    if (
+        not any(root != base and root.is_relative_to(base) for base in temp_bases)
+        or root.is_relative_to(account_home)
+        or root.is_relative_to(real_gobby)
+        or root.is_relative_to(checkout)
+        or checkout.is_relative_to(root)
+        or any((parent / ".git").exists() for parent in root.parents)
+    ):
+        raise RecorderError("the startup checkout must be inside a disposable temporary directory")
+    return root
+
+
+def _startup_checkout_root(daemon: RecorderDaemon, run_root: Path) -> Path:
+    root = _disposable_startup_root(run_root)
+    if (
+        root != daemon.project_dir.resolve()
+        or root != daemon.home.parent.resolve()
+        or not daemon.home.resolve().is_relative_to(root)
+    ):
+        raise RecorderError("the startup checkout must be the daemon's run root")
+    git_dir = root / ".git"
+    if (
+        git_dir.is_symlink()
+        or git_dir.resolve() != git_dir
+        or (git_dir.exists() and not git_dir.is_dir())
+    ):
+        raise RecorderError("the startup checkout must have its own .git directory")
+    return root
+
+
+def _startup_file(root: Path, relative: str) -> Path:
+    path = Path(relative)
+    file = root / path
+    target = file.resolve()
+    reserved = (".git", *_LAUNCHER_PATHS)
+    if (
+        not path.parts
+        or path.is_absolute()
+        or ".." in path.parts
+        or path.parts[0] in reserved
+        or target == root
+        or not target.is_relative_to(root)
+        or target.relative_to(root).parts[0] in reserved
+    ):
+        raise RecorderError(f"invalid startup checkout file {relative!r}")
+    return file
+
+
+def _refuse_startup_residue(root: Path) -> None:
+    if (root / ".git").is_dir():
+        listed = _git(
+            root,
+            "ls-files",
+            "--others",
+            "-t",
+            "-z",
+            *(f"--exclude={pattern}" for pattern in _LAUNCHER_EXCLUDES),
+            home=root,
+        )
+        # The -t status prefix protects spaces in the first path from _git's strip.
+        residue = listed.split("\0", 1)[0][2:]
+    else:
+        residue = next(
+            (path.name for path in sorted(root.iterdir()) if path.name not in _LAUNCHER_PATHS), ""
+        )
+    if residue:
+        raise RecorderError(f"the startup checkout has untracked residue {residue!r}")
+
+
+def _seed_startup_checkout(daemon: RecorderDaemon, startup: StartupGit) -> None:
+    seed = startup.seed
+    history = startup.history
+    paths = set(seed.get("staged", {}))
+    for commit in history.get("commits") or []:
+        paths.update(commit.get("files") or {})
+    try:
+        root = _startup_checkout_root(daemon, startup.run_root)
+        for relative in sorted(paths):
+            _startup_file(root, relative)
+        _refuse_startup_residue(root)
+        if (root / ".git").is_dir():
+            # Prefix each NUL-delimited record so _git's strip preserves leading spaces.
+            listed = _git(root, "ls-files", "-z", "--format=:%(path)", home=root)
+            tracked = [
+                _startup_file(root, entry[1:])
+                for entry in listed.split("\0")
+                if entry and entry[1:].split("/", 1)[0] not in _LAUNCHER_PATHS
+            ]
+            for path in tracked:
+                path.unlink(missing_ok=True)
+        built = build_history(root, history, run_root=root)
+        check_shas(seed["history"], built, history)
+        (root / ".git/info/exclude").write_text(
+            "".join(f"{pattern}\n" for pattern in _LAUNCHER_EXCLUDES), encoding="utf-8"
+        )
+        if seed.get("detach"):
+            _git(root, "checkout", "--detach", home=root)
+        apply_git_steps({"staged": seed.get("staged", {})}, checkout=root, run_root=root)
+    except (GitHistoryError, OSError, RemovalRefusedError, TimeoutExpired) as error:
+        raise RecorderError(f"could not seed the startup checkout: {error}") from error
 
 
 def with_fakes(daemon: RecorderDaemon, started: StartedHarness) -> RecorderDaemon:
     """The daemon as the cases see it: holding what its startup started, when it started any."""
-    if not started.fakes and started.qdrant_container is None:
+    if started.startup_git is not None:
+        if started.startup_git.case_started:
+            raise RecorderError("the seeded startup checkout's case already started")
+        _seed_startup_checkout(daemon, started.startup_git)
+    if not (started.fakes or started.qdrant_container or started.startup_git):
         return daemon
-    values = {item.name: getattr(daemon, item.name) for item in fields(daemon)}
+    values = {item.name: getattr(daemon, item.name) for item in fields(RecorderDaemon)}
     return CatalogRecorderDaemon(
         **values,
         loopback_fakes=dict(started.fakes),
         qdrant_container=started.qdrant_container,
         qdrant_proxy=started.qdrant_proxy,
+        startup_git=started.startup_git,
     )
 
 
@@ -258,6 +427,10 @@ def case_boundary(
     Held and stub-triggered fakes need a ``provider_loopback`` capture to clean up at case end.
     A stub that ran during a seed keeps its listener up through the case's captured request.
     """
+    if isinstance(daemon, CatalogRecorderDaemon) and daemon.startup_git is not None:
+        if daemon.startup_git.case_started:
+            raise RecorderError("a seeded startup checkout may serve only one case")
+        daemon.startup_git.case_started = True
     fakes = _fakes_of(daemon)
     captured = {
         str(name)
@@ -305,12 +478,196 @@ def loopback_capture(daemon: Any, effect: Mapping[str, Any]) -> Iterator[Provide
             fakes[name].reset_stub_trigger()
 
 
+_GIT_SHA = re.compile(r"(?<![0-9a-zA-Z])[0-9a-f]{7,40}(?![0-9a-zA-Z])")
+
+
+def _commit_tips(state: Mapping[str, Any]) -> list[str]:
+    head = state["head"]["sha"]
+    refs = state["refs"].values()
+    return list(dict.fromkeys([head, *refs])) if head else list(dict.fromkeys(refs))
+
+
+def _new_git_commits(
+    repo: Path, before: Mapping[str, Any], after: Mapping[str, Any], run_root: Path
+) -> dict[str, tuple[str, list[str], str]]:
+    tips = _commit_tips(after)
+    previous_tips = _commit_tips(before)
+    if not tips or tips == previous_tips:
+        return {}
+    output = _git(
+        repo,
+        "log",
+        "-z",
+        "--format=%H%x00%T%x00%P%x00%B",
+        *tips,
+        "--not",
+        *previous_tips,
+        "--",
+        home=run_root,
+    )
+    if not output:
+        return {}
+    fields = output.removesuffix("\0").split("\0")
+    return {
+        sha: (tree, parents.split(), message.removesuffix("\n"))
+        for sha, tree, parents, message in zip(
+            fields[::4], fields[1::4], fields[2::4], fields[3::4], strict=True
+        )
+    }
+
+
+def _new_git_tags(
+    repo: Path, before: Mapping[str, Any], after: Mapping[str, Any], run_root: Path
+) -> dict[str, str]:
+    previous = set(before["refs"].values())
+    if set(after["refs"].values()) <= previous:
+        return {}
+    rows = _git(
+        repo,
+        "for-each-ref",
+        "--format=%(objecttype) %(objectname) %(*objectname)",
+        home=run_root,
+    )
+    tags = {}
+    for row in rows.splitlines():
+        kind, _, values = row.partition(" ")
+        if kind != "tag":
+            continue
+        sha, target = values.split(" ", 1)
+        if sha not in previous:
+            tags[sha] = _git(repo, "rev-parse", "--verify", f"{target}^{{commit}}", home=run_root)
+    return tags
+
+
+def _ordinal_git_delta(
+    delta: dict[str, Any],
+    commits: Mapping[str, tuple[str, list[str], str]],
+    tags: Mapping[str, str],
+    names: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    objects = commits.keys() | tags.keys()
+    seen: set[str] = set()
+    pending: list[str] = []
+
+    def token(sha: str) -> str:
+        if sha not in objects:
+            return sha
+        if sha not in seen:
+            seen.add(sha)
+            pending.append(sha)
+        kind = "commit" if sha in commits else "tag"
+        named = names[kind]
+        return named.setdefault(sha, f"<new-{kind}-{len(named) + 1}>")
+
+    def replace(match: re.Match[str]) -> str:
+        prefix = match.group()
+        if len(prefix) == 40:
+            return token(prefix)
+        matches = [sha for sha in objects if sha.startswith(prefix)]
+        return token(matches[0]) if len(matches) == 1 else prefix
+
+    def walk_mapping(values: dict[str, Any]) -> dict[str, Any]:
+        items = {_GIT_SHA.sub(replace, key): walk(item) for key, item in values.items()}
+        if len(items) != len(values):
+            raise RecorderError("Git delta keys collide after naming new objects")
+        return items
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return _GIT_SHA.sub(replace, value)
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        if isinstance(value, dict):
+            return walk_mapping(value)
+        return value
+
+    result = walk_mapping(delta)
+    recorded_commits = {}
+    recorded_tags = {}
+    for sha in pending:
+        if sha in tags:
+            recorded_tags[token(sha)] = {"target": token(tags[sha])}
+            continue
+        tree, parents, message = commits[sha]
+        recorded_commits[token(sha)] = {
+            "tree": tree,
+            "parents": [token(parent) for parent in parents],
+            "message": walk(message),
+        }
+    if recorded_commits:
+        result["commits"] = recorded_commits
+    if recorded_tags:
+        result["tags"] = recorded_tags
+    return result
+
+
+def _ordinal_response(
+    response: dict[str, Any] | None, paths: Sequence[str], commits: Mapping[str, str]
+) -> None:
+    def replace(match: re.Match[str]) -> str:
+        prefix = match.group()
+        tokens = [token for sha, token in commits.items() if sha.startswith(prefix)]
+        if len(tokens) > 1:
+            raise RecorderError(f"git_delta ambiguous response commit prefix {prefix}")
+        return tokens[0] if tokens else prefix
+
+    # Use the recorder's {"response": ...} pointer root. Mutate this body in place:
+    # the recorder returns the same object as Observation.response.
+    document = {"response": response}
+    for path in paths:
+        try:
+            location = _parent_and_token(document, path)
+        except NormalizationError as error:
+            raise RecorderError(f"git_delta invalid ordinal response path {path!r}") from error
+        if response is None or location is None:
+            raise RecorderError(f"git_delta ordinal response path {path!r} is missing")
+        parent, key = location
+        value = parent[key]
+        if not isinstance(value, str):
+            raise RecorderError(f"git_delta ordinal response path {path!r} must identify a string")
+        parent[key] = _GIT_SHA.sub(replace, value)
+
+
 def git_delta_items(
-    daemon: Any, effect: Mapping[str, Any], before: Mapping[str, Any], checkout: Path | None
+    daemon: Any,
+    effect: Mapping[str, Any],
+    before: Mapping[str, Any],
+    checkout: Path | None,
+    *,
+    response: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """One ``{repo, delta}`` item per listed repository, in the order the effect lists them."""
+    """Compare Git state and optionally apply its commit ordinals at declared response paths."""
+    match = effect["match"]
+    mode = match.get("new_commits")
+    if "new_commits" in match and mode != "ordinal":
+        raise RecorderError("git_delta new_commits must be 'ordinal'")
+    paths = match.get("ordinal_response_paths", [])
+    if "ordinal_response_paths" in match and (
+        mode != "ordinal"
+        or not isinstance(paths, list)
+        or not all(isinstance(p, str) for p in paths)
+    ):
+        raise RecorderError(
+            "git_delta ordinal_response_paths requires ordinal mode and a list of pointers"
+        )
     after = _states(daemon, effect, checkout)
-    return [
-        {"repo": repo, "delta": git_state_delta(before[repo], after[repo])}
-        for repo in effect["match"]["repos"]
-    ]
+    names: dict[str, dict[str, str]] = {"commit": {}, "tag": {}}
+    run_root = Path(daemon.home.parent)
+    items = []
+    for repo in match["repos"]:
+        delta = git_state_delta(before[repo], after[repo])
+        if mode == "ordinal":
+            path = _repo(daemon, repo, checkout)
+            try:
+                tags = _new_git_tags(path, before[repo], after[repo], run_root)
+                commits = _new_git_commits(path, before[repo], after[repo], run_root)
+            except GitHistoryError as error:
+                raise RecorderError(
+                    f"Git delta could not name new objects in {repo}: {error}"
+                ) from error
+            if commits or tags:
+                delta = _ordinal_git_delta(delta, commits, tags, names)
+        items.append({"repo": repo, "delta": delta})
+    if paths:
+        _ordinal_response(response, paths, names["commit"])
+    return items

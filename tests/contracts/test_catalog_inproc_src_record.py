@@ -9,12 +9,13 @@ also records the family forward and in reverse into ``<scratch>/forward`` and
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from tests.contracts.catalog import recorder
-from tests.contracts.catalog.catalog_src import targets
+from tests.contracts.catalog.catalog_src import merge_targets, targets
 from tests.contracts.recorder_v3_redact import SecretRegistry
 
 FAMILY = "catalog_src"
@@ -29,9 +30,12 @@ pytestmark = [
 
 
 def test_record_catalog_src() -> None:
-    every_target = targets.status_targets()
+    every_target: dict[str, Callable[..., object]] = {
+        **targets.status_targets(),
+        "merge_fault": merge_targets.observe_merge_fault,
+    }
     written = recorder.record_family(FAMILY, registry=SecretRegistry(), targets=every_target)
-    assert {path.name for path in written} == {"status.json"}, written
+    assert {path.name for path in written} == {"status.json", "merge.json"}, written
     scratch = os.environ.get(SCRATCH_ENV)
     if scratch:
         check = recorder.forward_reverse_check(

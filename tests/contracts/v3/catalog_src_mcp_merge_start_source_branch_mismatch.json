@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_start_source_branch_mismatch",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_start",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_start",
+    "arguments": {
+      "worktree_id": "d1000203-4000-4f00-8a01-000000000001",
+      "source_branch": "synthetic-other",
+      "target_branch": "synthetic-side"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_start_source_branch_mismatch.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "source_branch 'synthetic-other' does not match worktree branch 'trunk'. Use source_branch='trunk' and target_branch='synthetic-side'."
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

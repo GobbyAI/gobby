@@ -1,0 +1,227 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_apply_dirty_after_commit_warning",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "group": "merge_offline",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_apply",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_apply",
+    "arguments": {
+      "resolution_id": "ab1c5312-5dc4-5952-8bb2-146f6b9d30b5"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict",
+      "hooks": {
+        "post-commit": "#!/bin/sh\nmkdir -p synthetic\nprintf '%s\\n' 'Synthetic post-commit file.' > synthetic/post-commit.txt\n"
+      }
+    },
+    {
+      "sql": "catalog_src_mcp_merge_apply_dirty_after_commit_warning.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-merge/tools/merge_start",
+        "credential": "operator",
+        "body": {
+          "worktree_id": "d1000230-4000-4f00-8a01-000000000001",
+          "source_branch": "trunk",
+          "target_branch": "synthetic-incoming"
+        },
+        "expect": "tool_failure"
+      }
+    },
+    {
+      "sql": "catalog_src_mcp_merge_apply_dirty_after_commit_warning_after.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "resolution": {
+        "id": "ab1c5312-5dc4-5952-8bb2-146f6b9d30b5",
+        "worktree_id": "d1000230-4000-4f00-8a01-000000000001",
+        "source_branch": "trunk",
+        "target_branch": "synthetic-incoming",
+        "status": "resolved",
+        "tier_used": "manual",
+        "created_at": "@pattern@",
+        "updated_at": "@pattern@"
+      },
+      "message": "Merge completed successfully",
+      "files_merged": [
+        "README.md"
+      ],
+      "merge_sha": "<new-commit-1>",
+      "commit_sha": "<new-commit-1>",
+      "direct_merge": false,
+      "warning": "merge completed but worktree is dirty",
+      "dirty_files": [
+        "?? synthetic/"
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "worktree_id",
+        "source_branch",
+        "target_branch",
+        "status",
+        "tier_used"
+      ],
+      "where": {
+        "worktree_id": "d1000230-4000-4f00-8a01-000000000001"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "ab1c5312-5dc4-5952-8bb2-146f6b9d30b5"
+            },
+            "column": "status",
+            "before": "pending",
+            "after": "resolved"
+          },
+          {
+            "key": {
+              "id": "ab1c5312-5dc4-5952-8bb2-146f6b9d30b5"
+            },
+            "column": "tier_used",
+            "before": null,
+            "after": "manual"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ],
+        "new_commits": "ordinal",
+        "ordinal_response_paths": [
+          "/response/result/merge_sha",
+          "/response/result/commit_sha"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {
+            "files": {
+              "before": {
+                "README.md": "1683cded5574a17c59c85f981eb54a99d72d2910c95cbab2c7cfc62f32a879e2",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": null,
+                "synthetic/post-commit.txt": null
+              },
+              "after": {
+                "README.md": "c0afe402e82e0e920ba99582559d9f3355d5d4f345c67aacf557b1ba44d28c82",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": null,
+                "synthetic/post-commit.txt": "719354f1240ceed7b3ac679d70db7f755ffde2fd96afc159b74768ae57bb6015"
+              }
+            },
+            "head": {
+              "before": {
+                "ref": "refs/heads/trunk",
+                "sha": "611d1a0c2fd8ebb522b7e5f591f7136507420c87"
+              },
+              "after": {
+                "ref": "refs/heads/trunk",
+                "sha": "<new-commit-1>"
+              }
+            },
+            "markers": {
+              "before": [
+                "MERGE_HEAD",
+                "ORIG_HEAD"
+              ],
+              "after": [
+                "ORIG_HEAD"
+              ]
+            },
+            "refs": {
+              "changed": {
+                "refs/heads/trunk": {
+                  "before": "611d1a0c2fd8ebb522b7e5f591f7136507420c87",
+                  "after": "<new-commit-1>"
+                }
+              }
+            },
+            "status": {
+              "before": [
+                "UU README.md"
+              ],
+              "after": [
+                "?? synthetic/post-commit.txt"
+              ]
+            },
+            "unmerged": {
+              "before": [
+                "100644 d2790bdb946d1095347ac0aa3c82f4c3de744b1f 1\tREADME.md",
+                "100644 128f1b44eae7f3378b938018a2029c03d658b319 2\tREADME.md",
+                "100644 8ab0cf68270345fdb73f6d09cf101bb604818117 3\tREADME.md"
+              ],
+              "after": []
+            },
+            "commits": {
+              "<new-commit-1>": {
+                "tree": "ecfbfa5fb04da2d576463b414274690ea82d3679",
+                "parents": [
+                  "611d1a0c2fd8ebb522b7e5f591f7136507420c87",
+                  "85c0deca4ad57c91598b678c5bfbd7e34ee8762a"
+                ],
+                "message": "Merge branch 'synthetic-incoming' into trunk\n\n# Conflicts:\n#\tREADME.md"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/result/resolution/created_at": {
+      "name": "pattern",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "2026-01-01T00:00:00+00:00"
+    },
+    "/response/result/resolution/updated_at": {
+      "name": "pattern",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "2026-01-01T00:00:00+00:00"
+    }
+  },
+  "mask": []
+}

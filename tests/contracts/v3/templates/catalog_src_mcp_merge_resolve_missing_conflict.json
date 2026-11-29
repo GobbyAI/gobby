@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_resolve_missing_conflict",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:merge_resolve",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_resolve",
+    "arguments": {
+      "conflict_id": ""
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_verify_in_worktree_final_dirty_tree",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:verify_in_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "verify_in_worktree",
+    "arguments": {
+      "worktree_id": "d1000247-4000-4f00-8a01-000000000001",
+      "command": "git status --porcelain",
+      "final": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base",
+      "dirty": {
+        "README.md": "Synthetic dirty file.\n"
+      }
+    },
+    {
+      "sql": "catalog_src_mcp_verify_in_worktree_final_dirty_tree.sql"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

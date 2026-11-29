@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_abort_restores_checkout",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "group": "merge_offline",
+  "ledger_key": "MCP gobby-merge:merge_abort",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_abort",
+    "arguments": {
+      "resolution_id": "9392b824-bda6-50c5-a250-0dd7faa64643"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_abort_restores_checkout.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-merge/tools/merge_start",
+        "credential": "operator",
+        "body": {
+          "worktree_id": "d1000238-4000-4f00-8a01-000000000001",
+          "source_branch": "trunk",
+          "target_branch": "synthetic-incoming"
+        },
+        "expect": "tool_failure"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "worktree_id",
+        "source_branch",
+        "target_branch",
+        "status",
+        "tier_used"
+      ],
+      "where": {
+        "worktree_id": "d1000238-4000-4f00-8a01-000000000001"
+      },
+      "order": "set"
+    },
+    {
+      "table": "merge_conflicts",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "resolution_id",
+        "file_path",
+        "status",
+        "ours_content",
+        "theirs_content",
+        "resolved_content"
+      ],
+      "where": {
+        "resolution_id": "9392b824-bda6-50c5-a250-0dd7faa64643"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

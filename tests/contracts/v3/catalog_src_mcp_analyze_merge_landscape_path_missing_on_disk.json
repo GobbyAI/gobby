@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_analyze_merge_landscape_path_missing_on_disk",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:analyze_merge_landscape",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "analyze_merge_landscape",
+    "arguments": {
+      "project_id": "63292f01-64c7-53d9-8ff5-3187442acc42"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_mcp_analyze_merge_landscape_path_missing_on_disk.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "worktrees": [
+        {
+          "worktree_id": "d1000255-4000-4f00-8a01-000000000001",
+          "branch": "trunk",
+          "base": "synthetic-side",
+          "task_ref": null,
+          "status": "active",
+          "merge_state": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "error": "worktree_path missing on disk"
+        }
+      ]
+    }
+  },
+  "mask": []
+}
