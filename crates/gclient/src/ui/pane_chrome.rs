@@ -10,7 +10,7 @@ use crate::app::Pane;
 use crate::theme::Palette;
 use crate::ui::chrome::{Chrome, RowState, WorkspaceView};
 use crate::ui::pane_layout::PaneInfo;
-use crate::ui::sidebar::agents::{agent_pane_title, agent_reference};
+use crate::ui::sidebar::agents::{agent_name_parts, agent_reference};
 use crate::ui::sidebar_rows::TICKER_MIN_WINDOW;
 use crate::ui::status::state_dot;
 use crate::ui::text::display_width;
@@ -123,36 +123,27 @@ pub fn pane_corners<W: WorkspaceView>(
 
 /// The pane header's name, including its session reference when available.
 pub fn pane_identity<W: WorkspaceView>(ws: &W, chrome: &Chrome, pane: &Pane) -> String {
-    let Some(agent) = nameable_agent(ws, pane) else {
+    let Some(agent) = pane_agent(ws, pane) else {
         return pane.display_name().to_owned();
     };
-    let title = agent_pane_title(agent, Some(pane));
+    let title = agent.pane_title(Some(pane));
     let reference = agent_reference(ws, chrome, agent);
-    if reference.is_empty() {
-        title
-    } else {
-        format!("{reference}: {title}")
-    }
+    agent_name_parts(&reference, &title).concat()
 }
 
 /// The current title without the session reference, for the rename input.
 pub(crate) fn pane_rename_title<W: WorkspaceView>(ws: &W, pane: &Pane) -> String {
-    nameable_agent(ws, pane).map_or_else(
+    pane_agent(ws, pane).map_or_else(
         || pane.display_name().to_owned(),
-        |agent| agent_pane_title(agent, Some(pane)),
+        |agent| agent.pane_title(Some(pane)),
     )
 }
 
-fn nameable_agent<'a, W: WorkspaceView>(ws: &'a W, pane: &Pane) -> Option<&'a AgentEntry> {
+fn pane_agent<'a, W: WorkspaceView>(ws: &'a W, pane: &Pane) -> Option<&'a AgentEntry> {
     ws.sidebar()
         .agents
         .iter()
         .find(|agent| agent.terminal_id == pane.terminal_id)
-        .filter(|agent| {
-            agent.session_ref.is_some()
-                || agent.agent_definition_name.is_some()
-                || !agent.provider.trim().is_empty()
-        })
 }
 
 /// Whether the pane's terminal exited, by its own state or its agent row's.

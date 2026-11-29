@@ -15,6 +15,7 @@ use crate::app::sidebar_model::ProjectEntry;
 use crate::theme::Palette;
 use crate::ui::chrome::{terminal_address, Chrome, RowState, WorkspaceView};
 use crate::ui::settings::TitleScrolling;
+use crate::ui::sidebar::agents::agent_name_parts;
 use crate::ui::status::state_dot;
 use crate::ui::text::{display_width, truncate_end};
 use ratatui::style::{Modifier, Style};
@@ -458,15 +459,17 @@ pub(crate) fn row_line_with_scrolling<'a>(
             if budget > 1 {
                 spans.push(Span::raw(" "));
                 let budget = budget - 2;
-                let definition = (row.definition.as_str(), title_style);
+                let [reference, separator, title] =
+                    agent_name_parts(&row.reference, &row.definition);
+                let definition = (title, title_style);
                 let pinned = pinned_width(row);
                 if pinned < budget {
                     // `{ref}: ` stays put and a definition the row cannot hold,
                     // such as a long lane seat's definition, scrolls after it
                     // on the shared clock like the task line.
                     if pinned > 0 {
-                        spans.push(Span::styled(row.reference.as_str(), identifier_style));
-                        spans.push(Span::styled(": ", secondary_style));
+                        spans.push(Span::styled(reference, identifier_style));
+                        spans.push(Span::styled(separator, secondary_style));
                     }
                     spans.extend(ticker_spans(
                         &[definition],
@@ -477,8 +480,8 @@ pub(crate) fn row_line_with_scrolling<'a>(
                     ));
                 } else {
                     let segments = [
-                        (row.reference.as_str(), identifier_style),
-                        (": ", secondary_style),
+                        (reference, identifier_style),
+                        (separator, secondary_style),
                         definition,
                     ];
                     let name: String = segments.iter().map(|(text, _)| *text).collect();
@@ -603,11 +606,8 @@ fn sandbox_width(row: &SidebarRow) -> usize {
 
 /// Cells an agent's pinned `{ref}: ` takes on line one; zero without a ref.
 fn pinned_width(row: &SidebarRow) -> usize {
-    if row.reference.is_empty() {
-        0
-    } else {
-        display_width(&row.reference) + 2
-    }
+    let [reference, separator, _] = agent_name_parts(&row.reference, &row.definition);
+    display_width(reference) + display_width(separator)
 }
 
 /// An agent's task line, `Task 22944: ` then `Title`: the number is the task

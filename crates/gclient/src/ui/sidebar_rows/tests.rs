@@ -977,7 +977,8 @@ fn a_seat_line_one_shares_its_pane_title_beside_its_ref() {
         "definition": "Pending definition",
         "terminal": {"terminal_id": "term-pending", "backend": "native"}
     }));
-    ws.daemon_mut().set_roster(json!({"epoch": "e1", "seq": 1, "entries": entries}));
+    ws.daemon_mut()
+        .set_roster(json!({"epoch": "e1", "seq": 1, "entries": entries}));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().unwrap();
     let [named, ..] = ids.map(|id| {
@@ -1005,7 +1006,10 @@ fn a_seat_line_one_shares_its_pane_title_beside_its_ref() {
 
     assert_eq!(line_one("sess-named"), "   #77: Architect");
     let pending_row = rows.iter().find(|row| row.id == "run:pending").unwrap();
-    assert_eq!(line_text(&row_line(pending_row, 34, &chrome, 0)), "   Pending title");
+    assert_eq!(
+        line_text(&row_line(pending_row, 34, &chrome, 0)),
+        "   Pending title"
+    );
     assert_eq!(
         crate::ui::pane_chrome::pane_identity(&ws, &chrome, ws.pane(pending)),
         "Pending title"

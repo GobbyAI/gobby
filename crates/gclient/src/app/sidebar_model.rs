@@ -197,6 +197,19 @@ impl AgentEntry {
             .unwrap_or_else(|| "default".to_string())
     }
 
+    pub(crate) fn pane_title(&self, pane: Option<&Pane>) -> String {
+        if self.session_ref.is_some()
+            || self.agent_definition_name.is_some()
+            || !self.provider.trim().is_empty()
+        {
+            return pane
+                .and_then(|pane| pane.label.as_deref())
+                .filter(|label| !label.is_empty())
+                .map_or_else(|| self.definition_label(), str::to_owned);
+        }
+        pane.map_or_else(|| self.name.clone(), |pane| pane.display_name().to_owned())
+    }
+
     /// `claude-fable-5.1-xhigh`: the display name (else the raw model) lowercased,
     /// each whitespace run one `-`, with the effort appended. When the display
     /// name drops the family (`Fable 5.1`), a hyphenated raw id's first token
@@ -342,7 +355,6 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
                 .or_else(|| run.and_then(|(_, run)| run.provider.clone()))
                 .or_else(|| session.and_then(|(_, session)| session.source.clone()))
                 .filter(|provider| !provider.is_empty());
-            // A manual pane label overrides the definition's display name.
             let agent_definition_name = entry
                 .definition
                 .clone()
@@ -361,11 +373,7 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
                 terminal_id
             };
             let name = pane
-                .and_then(|pane| pane.label.as_deref())
-                .filter(|label| !label.is_empty())
-                .map(str::to_owned)
-                .or_else(|| agent_definition_name.clone())
-                .or_else(|| pane.map(|pane| pane.display_name().to_string()))
+                .map(|pane| pane.display_name().to_owned())
                 .unwrap_or_else(|| short_terminal_id(anchor).to_string());
             let machine_id = [
                 entry.machine_id.as_deref(),
@@ -378,7 +386,7 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
             .unwrap_or(inputs.local_machine)
             .to_string();
             let managed = entry.run_id.is_some() || entry.entry_id.starts_with("run:");
-            Some(AgentEntry {
+            let mut agent = AgentEntry {
                 entry_id: entry.entry_id.clone(),
                 project_id: project_id.to_string(),
                 machine_id,
@@ -431,7 +439,9 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
                     run.and_then(|(_, run)| run.sandbox.as_ref()?.enforced),
                     managed,
                 ),
-            })
+            };
+            agent.name = agent.pane_title(pane);
+            Some(agent)
         })
         .collect()
 }

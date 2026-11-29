@@ -9,7 +9,7 @@ from weakref import WeakKeyDictionary
 
 from gobby.storage.hub.protocol import HubDatabase
 
-_SESSION_PREFIX = re.compile(r"^(?:[\w.-]+)?#[0-9]+:[ \t]+")
+_SESSION_PREFIX = re.compile(r"^(?:[\w.-]+)?#[0-9]+:")
 _observers: WeakKeyDictionary[HubDatabase, Callable[[str], None]] = WeakKeyDictionary()
 _observers_lock = Lock()
 
@@ -17,7 +17,7 @@ _observers_lock = Lock()
 def bare_pane_label(label: str | None) -> str | None:
     if label is None:
         return None
-    return _SESSION_PREFIX.sub("", label, count=1) or None
+    return _SESSION_PREFIX.sub("", label.strip(), count=1).strip() or None
 
 
 def set_pane_label_observer(db: HubDatabase, observer: Callable[[str], None]) -> None:
