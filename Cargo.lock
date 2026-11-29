@@ -2579,6 +2579,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "unicode-properties",
  "uuid",
 ]
 

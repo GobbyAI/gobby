@@ -4,8 +4,9 @@
 //! The wrapper is read as Python's MCP server hands it to `call_tool`: the SDK's pre-parse
 //! of JSON strings, the parameter types, then the wrapper's canonicalization. Wherever only
 //! Python's own readers can settle the arguments (a string that is not a JSON object, which
-//! Python decodes further or passes raw to the target, or a value the parameter types
-//! refuse), the read gives nothing and the call relays.
+//! Python decodes further or passes raw to the target, a value the parameter types
+//! refuse, or a JSON-object string writing an integer serde_json holds only as a float),
+//! the read gives nothing and the call relays.
 //!
 //! The wait tools, the long-running tools and the wrapper's timeouts come from the wrapper
 //! contract gmcp shares with Python.
@@ -16,7 +17,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::py_text::repr;
+use super::py_text::{repr, writes_an_integer_held_as_float};
 
 /// The wrapper contract gmcp and Python share.
 const WRAPPER_CONTRACT: &str = include_str!(concat!(
@@ -68,13 +69,20 @@ enum Param {
 
 /// Reads parameter `name` as the SDK hands it to `call_tool`: a string that parses as JSON
 /// null is absent, and one that parses as an object is that object. `None` when the SDK
-/// would refuse the value: an object or list for a text parameter, or another kind.
+/// would refuse the value: an object or list for a text parameter, or another kind; and
+/// when the object's text writes an integer Python's parser keeps exact and serde_json
+/// does not, so only Python can read it.
 fn param(arguments: &Map<String, Value>, name: &str) -> Option<Param> {
     let object_allowed = name == "arguments";
     match arguments.get(name) {
         None | Some(Value::Null) => Some(Param::Absent),
         Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
             Ok(Value::Null) => Some(Param::Absent),
+            Ok(Value::Object(_))
+                if object_allowed && writes_an_integer_held_as_float(text.as_bytes()) =>
+            {
+                None
+            }
             Ok(Value::Object(map)) if object_allowed => Some(Param::Object(map)),
             Ok(Value::Object(_) | Value::Array(_)) => None,
             Err(_) if !object_allowed && text.trim_start().starts_with(['[', '{']) => None,
@@ -181,7 +189,9 @@ fn nested_arguments(
             None | Some(Value::Null) => Some(Ok(Map::new())),
             Some(Value::Object(inner)) => Some(Ok(inner)),
             Some(Value::String(text)) => match serde_json::from_str::<Value>(&text) {
-                Ok(Value::Object(inner)) => Some(Ok(inner)),
+                Ok(Value::Object(inner)) if !writes_an_integer_held_as_float(text.as_bytes()) => {
+                    Some(Ok(inner))
+                }
                 _ => None,
             },
             Some(_) => None,
@@ -209,9 +219,10 @@ pub struct ClientGuard {
 }
 
 impl ClientGuard {
-    /// The guard of a call to `tool` with `arguments`. A wait tool reads `timeout`, or else
-    /// `timeout_seconds`, and caps it at the wait limit; a long-running tool waits the
-    /// extended limit; any other tool is not guarded.
+    /// The guard of a call to `tool` with `arguments`. A wait tool reads `timeout` when the
+    /// key is present, or else `timeout_seconds`, and caps it at the wait limit; its refusal
+    /// reads a null `timeout` as absent. A long-running tool waits the extended limit; any
+    /// other tool is not guarded.
     pub fn prepare(tool: &str, mut arguments: Map<String, Value>) -> Self {
         let contract = contract();
         let mut guard = Self {
@@ -238,12 +249,17 @@ impl ClientGuard {
                 guard.timeout = Some(limit);
                 guard.capped = Some((requested, limit));
             }
-            if guard
-                .timeout
-                .is_some_and(|timeout| !(timeout.is_finite() && timeout > 0.0))
+            // The wrapper's refusal reads the capped arguments apart from the guard: a null
+            // `timeout` falls back to `timeout_seconds`, and a value with no float is the
+            // limit, which is never refused (stdio_proxy.py:537-550).
+            let checked = match arguments.get("timeout") {
+                Some(timeout) if !timeout.is_null() => Some(timeout),
+                _ => arguments.get("timeout_seconds"),
+            };
+            if let Some(checked) = checked
+                && python_float(checked).is_some_and(|value| !(value.is_finite() && value > 0.0))
             {
-                let shown = arguments.get(key).cloned().unwrap_or(Value::Null);
-                guard.refusal = Some(format!("Invalid wait timeout: {}", repr(&shown)));
+                guard.refusal = Some(format!("Invalid wait timeout: {}", repr(checked)));
             }
         } else if contract
             .extended_timeout_tool_names

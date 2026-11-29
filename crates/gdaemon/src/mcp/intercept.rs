@@ -10,6 +10,9 @@
 //!   request;
 //! - that request is `tools/call` of the `call_tool`, `list_tools` or `get_tool_schema`
 //!   meta-tool;
+//! - neither its body nor a JSON-object string the wrapper parses writes an integer
+//!   literal Python reads exactly and serde_json holds as a float (`-0`, or one beyond
+//!   64 bits);
 //! - the inner server:tool (for `list_tools`, the server) is compiled Native, and the
 //!   caller session the call names resolves;
 //! - the liveness probe of the session passes.
@@ -53,6 +56,7 @@ use super::error_code;
 use super::guards::{self, Era, HostPolicy, Verdict};
 use super::leases::Leases;
 use super::metrics::Recorder;
+use super::py_text;
 use super::routing::{BackendTable, Dispatch};
 use super::runtime::NativeRuntime;
 use super::session::{
@@ -212,7 +216,9 @@ impl Call<'_> {
             return None;
         }
         let message: Value = serde_json::from_slice(body).ok()?;
-        if message.get("method").and_then(Value::as_str) != Some("tools/call") {
+        if message.get("method").and_then(Value::as_str) != Some("tools/call")
+            || py_text::writes_an_integer_held_as_float(body)
+        {
             return None;
         }
         let id = message.get("id")?.clone();

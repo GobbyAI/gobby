@@ -13,8 +13,9 @@
 //! own: the MCP SDK's 413 for a body above 4 MiB, only for an API key or a class A cookie,
 //! whose refusals the front door adjudicates. Every other admitted caller relays even when
 //! oversize. The cancel route is answered natively: a caller with no bound session gets
-//! Python's 409 for an unresolved wrapper caller session, with or without a native runtime,
-//! and that row is pinned here. With a bound session and a native runtime it answers 200
+//! Python's 409 for an unresolved wrapper caller session, with or without a native runtime.
+//! This file pins that 409 without a native runtime; the row with one is in the
+//! interception tests, `mcp_intercept.rs`. With a bound session and a native runtime it answers 200
 //! `{"cancelled": <bool>}`, 422 for a body naming no call id, 400 for a body broken in
 //! transit and the SDK's 413 above 4 MiB. The 200 is pinned in `mcp_cancel.rs` and the
 //! surface's unit tests, the 422 in those unit tests; no test pins the 400 or the 413 yet.
