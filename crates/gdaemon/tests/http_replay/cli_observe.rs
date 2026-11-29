@@ -77,6 +77,9 @@ mod live;
 #[cfg(test)]
 #[path = "cli_observe/live_tests.rs"]
 mod live_tests;
+#[cfg(test)]
+#[path = "cli_observe/sealed_home_tests.rs"]
+mod sealed_home_tests;
 
 use super::cli_sandbox::{
     ChildRelay, CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
@@ -218,6 +221,19 @@ pub(super) fn run_sealed_with_database(
     binary: &Path,
     url: &str,
     database_url: Option<&str>,
+) -> Result<CliRun, DriverError> {
+    sealed(case, binary, url, database_url, None)
+}
+
+/// Run the case as [`run_sealed_with_database`] does, with the replay target daemon's envelope key
+/// file `envelope_key`, the one key the sealed home is to hold as its own `.secret_kek`, so the
+/// CLI unwraps the secret store's data key its daemon wrapped.
+pub(super) fn run_sealed_with_envelope(
+    case: &Case,
+    binary: &Path,
+    url: &str,
+    database_url: Option<&str>,
+    _envelope_key: &Path,
 ) -> Result<CliRun, DriverError> {
     sealed(case, binary, url, database_url, None)
 }

@@ -393,6 +393,7 @@ def open_cli_sandbox(
     credential: str,
     websocket_port: int | None = None,
     gdaemon: Path | None = None,
+    envelope_key: Path | None = None,
 ) -> CliSandbox:
     """Seal a CLI home under ``root`` bound to ``daemon_url``, ``run`` and ``credential``.
 
@@ -405,6 +406,8 @@ def open_cli_sandbox(
     ``SANDBOX_MACHINE_ID``; the home's other files are kept. The
     websocket and UI ports are the family daemon's or free ones, never an operator default.
     ``gdaemon`` is the binary the home's managed bin directory is to hold as its gdaemon.
+    ``envelope_key`` is the isolated daemon's envelope key file, the one key the home is to
+    hold as its own.
     """
     port = _daemon_port(daemon_url)
     _check_run_database(run)

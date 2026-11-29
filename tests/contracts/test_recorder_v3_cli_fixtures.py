@@ -257,6 +257,21 @@ def test_a_project_cwd_whose_family_project_directory_is_missing_is_refused(
 
 
 @pytest.mark.unit
+def test_a_missing_family_project_directory_refusal_names_the_missing_path(
+    tmp_path: Path,
+) -> None:
+    # The family project is open; only its directory is gone, so the refusal names that path.
+    sandbox = _sandbox(tmp_path)
+    missing = tmp_path / "daemon-project"
+    case = _case("cli_probe_project_cwd", cwd="project")
+    with pytest.raises(CliSandboxError) as refused:
+        recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=missing)
+    message = str(refused.value)
+    assert str(missing) in message, f"the refusal does not name the missing directory: {message}"
+    assert "no family project is open" not in message, message
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("fixture", "marks"),
     [
