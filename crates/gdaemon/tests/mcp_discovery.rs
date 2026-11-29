@@ -64,6 +64,8 @@ const MIXED: &str = "fixture-mixed";
 const RELAYED: &str = "fixture-relayed";
 /// A server no registry holds.
 const UNKNOWN: &str = "fixture-unknown";
+/// A synthetic server whose one tool takes a typed input with required properties.
+const TYPED: &str = "fixture-typed";
 
 // The fixture's tools.
 
@@ -95,6 +97,24 @@ impl ToolFamily for Family {
                         },
                     );
                 }
+                if *name == "ranged" {
+                    // A typed input with two required integers and no other field. A
+                    // range whose start passes its end raises an argument error.
+                    return ToolDefinition::new(
+                        name,
+                        description,
+                        move |_ctx: ToolContext, range: std::ops::Range<i64>| {
+                            *dispatched.lock().expect("dispatches") += 1;
+                            async move {
+                                assert!(
+                                    range.start <= range.end,
+                                    "fixture range argument out of order"
+                                );
+                                Ok(json!({"success": true}))
+                            }
+                        },
+                    );
+                }
                 let definition = ToolDefinition::new(
                     name,
                     description,
@@ -105,6 +125,16 @@ impl ToolFamily for Family {
                                 return Err(gobby_core::mcp::ToolError::InvalidArguments(
                                     "invalid fixture arguments".into(),
                                 ));
+                            }
+                            // The handler's own refusal, with the text the call sends.
+                            if let Some(message) = arguments["refuse"].as_str() {
+                                return Err(gobby_core::mcp::ToolError::InvalidArguments(
+                                    message.to_owned(),
+                                ));
+                            }
+                            // Raises with the text the call sends.
+                            if let Some(message) = arguments["raise"].as_str() {
+                                panic!("{message}");
                             }
                             if arguments["returned_failure"] == true {
                                 return Ok(json!({"success": false, "error": "fixture result"}));
@@ -129,7 +159,8 @@ impl ToolFamily for Family {
 }
 
 /// The fixture registry: [`NATIVE`] with a tool that carries its own brief and one that
-/// does not, [`MIXED`] in an order that differs from Python's list of it, and [`RELAYED`].
+/// does not, [`MIXED`] in an order that differs from Python's list of it, [`RELAYED`], and
+/// [`TYPED`].
 fn registry(dispatched: &Shared<usize>) -> ToolRegistry {
     let family = |server, description, tools| -> Box<dyn ToolFamily> {
         Box::new(Family {
@@ -167,6 +198,11 @@ fn registry(dispatched: &Shared<usize>) -> ToolRegistry {
             RELAYED,
             "Fixture relayed server",
             vec![("relayed_tool", "Relayed tool.", None)],
+        ),
+        family(
+            TYPED,
+            "Fixture typed server",
+            vec![("ranged", "Ranged. Detail.", None)],
         ),
     ])
     .expect("the fixture families compose")
@@ -1479,6 +1515,295 @@ fn a_native_call_its_handler_refuses_writes_a_failure_count_and_event() {
 /// The gateway's answer to [`a_native_call_its_input_schema_refuses_writes_no_metrics`]: the
 /// registry's schema message, flattened with the tool's input schema.
 const SCHEMA_REFUSAL_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"Error: fixture-mixed/native_only: /flag: \"not a boolean\" is not of type \"boolean\"\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{\n  \"type\": \"object\",\n  \"additionalProperties\": {\n    \"type\": \"boolean\"\n  }\n}","type":"text"}],"isError":true}}"#;
+
+/// A multi-threaded tokio runtime for a hub-backed test.
+fn metrics_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a tokio runtime")
+}
+
+/// A gateway whose native calls record metrics on `run` and whose schema leases `store`
+/// records, with the metrics caller sessions.
+async fn metrics_gateway(run: &RunDatabase, store: Arc<RecordingStore>) -> Discovery {
+    let pool = Pool::build(
+        run.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-mcp-metrics-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("a run database pool");
+    Discovery::with_context(store, Some(Arc::new(pool)), Arc::new(MetricsSessions)).await
+}
+
+/// Every tool_metrics row and every metrics_events row on `run`, as JSON arrays of
+/// (project, server, tool, calls, successes, failures) and
+/// (event type, project, session, server, tool, success).
+fn metric_rows(run: &RunDatabase) -> (Value, Value) {
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    let row = client
+        .query_one(
+            "SELECT (
+                SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                    project_id, server_name, tool_name, call_count, success_count, failure_count
+                )), '[]')::text FROM tool_metrics
+             ), (
+                SELECT COALESCE(jsonb_agg(jsonb_build_array(
+                    event_type, project_id, session_id, server_name, name, success
+                )), '[]')::text FROM metrics_events
+             )",
+            &[],
+        )
+        .expect("read the metrics written by the gateway");
+    (
+        serde_json::from_str(row.get(0)).expect("aggregate rows as JSON"),
+        serde_json::from_str(row.get(1)).expect("event rows as JSON"),
+    )
+}
+
+/// A `call_tool` of `server:tool` with `arguments` as the project-bound fixture caller.
+fn native_call(id: u64, server: &str, tool: &str, arguments: Value) -> Probe {
+    discovery_call(
+        id,
+        "call_tool",
+        json!({
+            "server_name": server,
+            "tool_name": tool,
+            "session_id": CALLER_REF,
+            "arguments": arguments,
+        }),
+    )
+}
+
+/// The SDK event answering request `id` with a failed `call_tool` result whose one text
+/// block is `text`.
+fn failure_sse(id: u64, text: &str) -> String {
+    let text = serde_json::to_string(text).expect("a JSON string");
+    format!(
+        "event: message\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"text\":{text},\"type\":\"text\"}}],\"isError\":true}}}}\r\n\r\n"
+    )
+}
+
+/// Python's `json.dumps(schema, indent=2)` of the `ranged` tool's input schema.
+const RANGED_SCHEMA_TEXT: &str = "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"start\": {\n      \"type\": \"integer\",\n      \"format\": \"int64\"\n    },\n    \"end\": {\n      \"type\": \"integer\",\n      \"format\": \"int64\"\n    }\n  },\n  \"required\": [\n    \"start\",\n    \"end\"\n  ]\n}";
+
+/// Python's `json.dumps(schema, indent=2)` of the `native_only` tool's input schema.
+const FLAGS_SCHEMA_TEXT: &str =
+    "{\n  \"type\": \"object\",\n  \"additionalProperties\": {\n    \"type\": \"boolean\"\n  }\n}";
+
+/// The text Python's `/mcp` wrapper flattens its pre-validation refusal to
+/// (server.py:356-380): the error `Invalid arguments: <errors>`, with the errors as Python's
+/// list repr (schema_guidance.py:78-84), then the default hint and the input schema.
+fn prevalidation_text(errors: &str, schema: &str) -> String {
+    format!(
+        "Error: Invalid arguments: {errors}\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{schema}"
+    )
+}
+
+/// A handler's own INVALID_ARGUMENTS is raised inside the dispatch, so Python's finally
+/// block records it whatever its message says (tool_execution.py:691-723), even a message
+/// that starts with the tool's own `<server>/<tool>: `.
+#[test]
+fn a_handler_refusal_spelled_with_its_server_and_tool_still_writes_a_failure_count_and_event() {
+    let run = lease_database();
+    let observed = metrics_runtime().block_on(async {
+        let gateway = metrics_gateway(&run, Arc::new(RecordingStore::default())).await;
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let door = gateway.door("key-1");
+        let refused = native_call(
+            2,
+            NATIVE,
+            "first_tool",
+            json!({"refuse": "fixture-native/first_tool: fixture refuses"}),
+        );
+        let answer = send(&door, &refused).await;
+        (
+            answer.status,
+            answer
+                .body
+                .contains("fixture-native/first_tool: fixture refuses"),
+            answer.body.contains(r#""isError":true"#),
+            gateway.effects().dispatched,
+        )
+    });
+    assert_eq!(
+        observed,
+        (200, true, true, 1),
+        "the handler runs and refuses the call"
+    );
+    assert_eq!(
+        metric_rows(&run),
+        (
+            json!([[CALLER_PROJECT, NATIVE, "first_tool", 1, 0, 1]]),
+            json!([[
+                "tool_call",
+                CALLER_PROJECT,
+                CALLER_SESSION,
+                NATIVE,
+                "first_tool",
+                false
+            ]]),
+        ),
+        "a handler's own refusal writes one failure count and one failed event"
+    );
+}
+
+/// Python checks a call's arguments with its own checker before the dispatch
+/// (tool_execution.py:499-543, argument_validation.py:168-199): every argument outside the
+/// schema's `properties` is unknown, a typed property must match its type, and each
+/// required property must be present. A refused call answers Python's schema guidance
+/// (schema_guidance.py:68-96), dispatches nothing and records no metrics, and call_tool's
+/// latch records its schema lease (tool_execution.py:222-234). Every expected text is
+/// Python's own answer for the same schema and arguments (read-only probe of the worktree's
+/// Python).
+#[test]
+fn a_call_pythons_argument_check_refuses_answers_pythons_guidance_and_dispatches_nothing() {
+    let dispatched = Shared::default();
+    let registry = registry(&dispatched);
+    let schema_text = |tool| {
+        registry
+            .tool(TYPED, tool)
+            .or_else(|| registry.tool(MIXED, tool))
+            .map(|registered| {
+                serde_json::to_string_pretty(registered.input_schema()).expect("a schema")
+            })
+    };
+    assert_eq!(
+        (schema_text("ranged"), schema_text("native_only")),
+        (
+            Some(RANGED_SCHEMA_TEXT.to_owned()),
+            Some(FLAGS_SCHEMA_TEXT.to_owned())
+        ),
+        "the fixture schemas are the ones Python was asked about"
+    );
+    let rows = [
+        (
+            "a missing required property",
+            TYPED,
+            "ranged",
+            json!({"start": 1}),
+            r#"["Missing required parameter 'end'"]"#,
+            RANGED_SCHEMA_TEXT,
+        ),
+        (
+            "a property of the wrong type",
+            TYPED,
+            "ranged",
+            json!({"start": "one", "end": 2}),
+            r#"["Invalid type for parameter 'start': expected integer, got string"]"#,
+            RANGED_SCHEMA_TEXT,
+        ),
+        (
+            "a property outside the schema",
+            TYPED,
+            "ranged",
+            json!({"start": 1, "end": 2, "step": 3}),
+            r#"["Unknown parameter 'step'. Valid parameters: ['start', 'end']"]"#,
+            RANGED_SCHEMA_TEXT,
+        ),
+        (
+            "a value of the wrong type with no properties declared",
+            MIXED,
+            "native_only",
+            json!({"flag": "not a boolean"}),
+            r#"["Unknown parameter 'flag'. Valid parameters: []"]"#,
+            FLAGS_SCHEMA_TEXT,
+        ),
+        (
+            "a well-typed value with no properties declared",
+            MIXED,
+            "native_only",
+            json!({"flag": true}),
+            r#"["Unknown parameter 'flag'. Valid parameters: []"]"#,
+            FLAGS_SCHEMA_TEXT,
+        ),
+    ];
+    let run = lease_database();
+    let store = Arc::new(RecordingStore::default());
+    let (observed, wanted) = metrics_runtime().block_on(async {
+        let gateway = metrics_gateway(&run, Arc::clone(&store)).await;
+        let door = gateway.door("key-1");
+        let mut observed = Vec::new();
+        let mut wanted = Vec::new();
+        for (id, (label, server, tool, arguments, errors, schema)) in (2..).zip(rows) {
+            assert!(gateway.ensure_entry(api_key_owner("key-1")));
+            let answer = send(&door, &native_call(id, server, tool, arguments)).await;
+            observed.push((
+                label,
+                answer.status,
+                answer.body,
+                gateway.effects().dispatched,
+                take(&store.appends),
+            ));
+            wanted.push((
+                label,
+                200,
+                failure_sse(id, &prevalidation_text(errors, schema)),
+                0,
+                vec![(CALLER_SESSION.to_owned(), format!("{server}:{tool}"))],
+            ));
+        }
+        (observed, wanted)
+    });
+    assert_eq!(
+        (observed, metric_rows(&run)),
+        (wanted, (json!([]), json!([]))),
+        "each refused call answers Python's guidance, dispatches nothing and writes no metrics"
+    );
+}
+
+/// A tool that raises a message Python's classifier reads as an argument error gets the
+/// except path's schema guidance (tool_execution.py:743-783): the message as its error, the
+/// default hint, and the tool's input schema as get_tool_schema gives it
+/// (tool_discovery.py:154-159), which the wrapper prints only when it is not empty
+/// (server.py:371-375). The schema is an object even when empty, so call_tool's latch records
+/// the lease (tool_execution.py:222-234, schema_guidance.py:44-65).
+#[tokio::test]
+async fn a_raised_argument_error_answers_pythons_guidance_and_latches_the_schema_lease() {
+    let store = Arc::new(RecordingStore::default());
+    let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
+    let door = gateway.door("key-1");
+    let rows = [
+        (
+            NATIVE,
+            "first_tool",
+            json!({"raise": "fixture rejects the missing value"}),
+            "Error: fixture rejects the missing value\n\nReview the schema for the accepted arguments."
+                .to_owned(),
+        ),
+        (
+            TYPED,
+            "ranged",
+            json!({"start": 3, "end": 1}),
+            format!(
+                "Error: fixture range argument out of order\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{RANGED_SCHEMA_TEXT}"
+            ),
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (server, tool, arguments, text)) in (2..).zip(rows) {
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let answer = send(&door, &native_call(id, server, tool, arguments)).await;
+        observed.push((
+            answer.status,
+            answer.body,
+            gateway.effects().dispatched,
+            take(&store.appends),
+        ));
+        wanted.push((
+            200,
+            failure_sse(id, &text),
+            1,
+            vec![(CALLER_SESSION.to_owned(), format!("{server}:{tool}"))],
+        ));
+    }
+    assert_eq!(observed, wanted);
+}
 
 /// What a hub row expects: a native schema answer, the native list, or a relay.
 #[derive(Clone, Copy, Debug)]

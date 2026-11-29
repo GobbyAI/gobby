@@ -689,12 +689,11 @@ fn text_python_reads_beyond_this_resolver_relays() {
 }
 
 /// 32 characters that Python's `uuid.UUID` reads only through `int(hex, 16)`'s looser
-/// syntax relay with no hub lookup and no warning, whether they arrive in the session
-/// header, in the project header or as the call's project. A project named by that text,
-/// with a session 3, would otherwise resolve by name. Each row's comment gives Python's
-/// answer.
+/// syntax relay with no warning line, whether they arrive in the session header, in the
+/// project header or as the call's project. A project named by that text, with a session 3,
+/// would otherwise resolve by name. Each row's comment gives Python's answer.
 #[test]
-fn a_doubtful_uuid_in_a_header_or_the_call_project_relays_without_a_hub_lookup() {
+fn a_doubtful_uuid_in_a_header_or_the_call_project_relays_with_no_warning_line() {
     let rows = [
         // Python: `uuid.UUID` reads the sign (uuid_validation.py:8-15), so the session
         // lookup passes the text to the hub, whose uuid input refuses it
