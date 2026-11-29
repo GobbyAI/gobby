@@ -354,6 +354,41 @@ async def test_run_gobby_passes_config_path_and_verbose(
     assert leases[0].database_url == "postgresql://localhost/gobby"
 
 
+async def test_a_marked_start_provisions_break_glass_before_serving(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A home served only by workers still gets its loopback recovery credential."""
+    monkeypatch.setattr("gobby.utils.local_token._daemon_bootstrap", None)
+    monkeypatch.setattr(RuntimeLeaseView, "bind", lambda _self: None)
+    config_path = tmp_path / "bootstrap.yaml"
+    config_path.write_text(
+        f"database_url: postgresql://localhost/gobby\nfiles_home: {tmp_path / 'files'}\n",
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+    credential = tmp_path / "break_glass"
+    present_at_serve: list[bool] = []
+
+    async def recording_serve(
+        boot: WorkerBoot,
+        *,
+        config_path: Path | None = None,
+        verbose: bool = False,
+        lease: RuntimeLeaseView | None = None,
+    ) -> None:
+        present_at_serve.append(credential.is_file())
+
+    monkeypatch.setattr("gobby.worker.channel.serve_worker", recording_serve)
+
+    await run_gobby(
+        config_path=config_path,
+        worker=WorkerBoot(channel_fd=UNUSED_DESCRIPTOR, credential=CREDENTIAL),
+    )
+
+    assert present_at_serve == [True]
+    assert credential.stat().st_mode & 0o077 == 0
+
+
 def _recording_integers(values: list[int]) -> Callable[[str], int]:
     """A json parse_int hook that records every integer literal it reads."""
 

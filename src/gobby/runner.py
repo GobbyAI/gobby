@@ -456,6 +456,13 @@ async def run_gobby(
         from gobby.worker.channel import serve_worker
         from gobby.worker.services import listener_lost
 
+        # The worker binds no daemon bootstrap, so name the credential's home as Python mode's
+        # bound bootstrap would: the directory of the resolved bootstrap file.
+        credential_home = resolve_bootstrap_path(str(config_path) if config_path else None).parent
+        try:
+            await asyncio.to_thread(ensure_break_glass_credential, credential_home)
+        except Exception:
+            logger.warning("Could not create break-glass credential", exc_info=True)
         try:
             await asyncio.to_thread(worker_lease.bind)
             await serve_worker(worker, config_path=config_path, verbose=verbose, lease=worker_lease)

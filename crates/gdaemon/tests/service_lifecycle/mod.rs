@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::full_daemon::python_seed;
 
+mod auth;
 mod census;
 mod listener;
 mod serving;

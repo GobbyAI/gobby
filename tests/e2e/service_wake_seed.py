@@ -20,7 +20,15 @@
   communications subsystem's ``enabled`` override and prints ``{"channel"}``;
 - ``inbound-state <home> <name>``: prints ``{"stored"}``, the inbound rows the channel holds;
 - ``config <home> <key>=<json> [...]``: stores those configuration overrides in the run
-  database and prints ``{"revision"}``.
+  database and prints ``{"revision"}``;
+- ``credentials <home>``: seeds the hook authentication cases' credentials as the backend
+  authentication tests build them, against the daemon's own signing key and its break-glass
+  file, which it writes when missing: a registered session for the hook bodies, a live agent
+  run of it, an agent bearer bound to both and one bound to a run that does not exist, and a
+  database session cookie for the machine's owner; prints ``{"user_id", "machine_id", "run_id",
+  "inactive_run_id", "external_id", "session_id", "project_id", "bearer", "inactive_bearer",
+  "session_cookie", "break_glass"}``;
+- ``run-state <home> <run_id>``: prints ``{"status"}``, the agent run's status or null.
 
 It refuses unless the test guard is set and ``GOBBY_E2E_ISOLATED_HOME`` names the same home.
 """
@@ -30,6 +38,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -173,7 +182,64 @@ def config(home: Path, *assignments: str) -> dict[str, Any]:
     return {"revision": result.revision}
 
 
-COMMANDS = {
+def credentials(home: Path) -> dict[str, Any]:
+    import uuid
+
+    from gobby.storage.agents import LocalAgentRunManager
+    from gobby.storage.auth import AuthStore
+    from gobby.utils.break_glass import break_glass_path, ensure_break_glass_credential
+    from gobby.utils.local_token import issue_agent_api_token, read_managed_signing_key
+
+    db = _database(home)
+    machine = _machine_id(home)
+    signing_key = read_managed_signing_key(home / "bootstrap.yaml")
+    if signing_key is None:
+        raise RuntimeError("the daemon's signing key is missing")
+    owner = db.fetchone("SELECT owner_user_id FROM machines WHERE id = %s", (machine,))
+    if owner is None or owner["owner_user_id"] is None:
+        raise RuntimeError("the harness machine has no owner")
+    user_id = str(owner["owner_user_id"])
+    # The session every case's hook body names, registered so its hooks reach the route.
+    external_id = str(uuid.uuid4())
+    hook_session = session(home, external_id)["session_id"]
+    run = LocalAgentRunManager(db).create(
+        parent_session_id=hook_session, provider="claude", prompt="synthetic hook auth"
+    )
+
+    def bearer(run_id: str) -> str:
+        return issue_agent_api_token(
+            signing_key,
+            agent_run_id=run_id,
+            session_id=hook_session,
+            project_id=PROJECT_ID,
+            machine_id=machine,
+        )
+
+    session_cookie, _ = AuthStore(db).create_session(user_id)
+    # The backend tests write the credential file themselves; the worker start creates none.
+    ensure_break_glass_credential(home)
+    inactive_run_id = str(uuid.uuid4())
+    return {
+        "user_id": user_id,
+        "machine_id": machine,
+        "run_id": run.id,
+        "inactive_run_id": inactive_run_id,
+        "external_id": external_id,
+        "session_id": hook_session,
+        "project_id": PROJECT_ID,
+        "bearer": bearer(run.id),
+        "inactive_bearer": bearer(inactive_run_id),
+        "session_cookie": session_cookie,
+        "break_glass": break_glass_path(home).read_text(encoding="utf-8").strip(),
+    }
+
+
+def run_state(home: Path, run_id: str) -> dict[str, Any]:
+    row = _database(home).fetchone("SELECT status FROM agent_runs WHERE id = %s", (run_id,))
+    return {"status": None if row is None else row["status"]}
+
+
+COMMANDS: dict[str, Callable[..., dict[str, Any]]] = {
     "session": session,
     "pane-session": pane_session,
     "live-wake": live_wake,
@@ -183,6 +249,8 @@ COMMANDS = {
     "channel": channel,
     "inbound-state": inbound_state,
     "config": config,
+    "credentials": credentials,
+    "run-state": run_state,
 }
 
 

@@ -33,7 +33,7 @@ const CLASSIFICATION: &str = "hook_barrier_classification";
 const DRAIN: &str = "hook_inbox_drain";
 const SEND_MESSAGE: &str = "/api/mcp/gobby-agents/tools/send_message";
 
-fn now_ms() -> u128 {
+pub(super) fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after the epoch")
@@ -41,7 +41,7 @@ fn now_ms() -> u128 {
 }
 
 /// A ghook-shaped envelope id stamped `ms`.
-fn envelope_id(ms: u128) -> String {
+pub(super) fn envelope_id(ms: u128) -> String {
     format!("n-{ms}-{}", uuid::Uuid::new_v4())
 }
 
@@ -66,7 +66,7 @@ fn provider_session_id() -> String {
 }
 
 /// A PreToolUse hook envelope from the session with `external_id`.
-fn pre_tool_use(daemon: &FullDaemon, external_id: &str) -> Value {
+pub(super) fn pre_tool_use(daemon: &FullDaemon, external_id: &str) -> Value {
     let home = home_of(daemon);
     let project = daemon.home().join("project");
     json!({
