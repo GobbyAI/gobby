@@ -17,7 +17,8 @@
 //! The checks up to the caller session are reads; the probe is the first upstream effect.
 //! Discovery is then answered as [`super::discovery`] describes. A
 //! served call then runs Python's `/mcp` `call_tool` in order: the wrapper's refusal, the
-//! fence check, one policy pass under its deadline, the fence commit (a session that died
+//! fence check, one policy pass under its deadline, the cancel admission (which, with no
+//! namespace on `/mcp`, admits every call), the fence commit (a session that died
 //! since the probe gets the SDK's 404 once), the dispatch under the client guard, the
 //! post-dispatch hook, and the answer in Python's shapes.
 //!
@@ -33,6 +34,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, Request, Response};
 use futures_util::FutureExt;
+use gobby_core::admission::Admission;
 use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -40,9 +42,11 @@ use serde_json::{Map, Value, json};
 
 use super::argument_check;
 use super::call_tool::{self, ClientGuard};
+use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
 use super::discovery;
 use super::dispatch::{
     CallContext, CanonicalCall, NoPostDispatch, PolicyError, PolicyOutcome, PostDispatch,
+    PreDispatch,
 };
 use super::error_code;
 use super::guards::{self, Era, HostPolicy, Verdict};
@@ -146,7 +150,9 @@ pub enum Interception {
 /// or hands it back whole for the relay. Only a request that passes the header checks has
 /// its body read, and a relayed body is sent on as it arrived.
 pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Interception {
-    let (Some(tools), Some(table)) = (runtime.tools(), runtime.sessions()) else {
+    let (Some(tools), Some(table), Some(cancel)) =
+        (runtime.tools(), runtime.sessions(), runtime.cancel())
+    else {
         return Interception::Relay(request);
     };
     let session = request
@@ -171,6 +177,7 @@ pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Inter
         Read::Broken(body) => return Interception::Relay(Request::from_parts(parts, body)),
     };
     let call = Call {
+        cancel,
         policy: runtime.host_policy(),
         metrics_pool: runtime.metrics_pool.as_ref(),
         tools,
@@ -186,6 +193,7 @@ pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Inter
 
 /// One `/mcp` request whose header checks passed.
 pub(super) struct Call<'a> {
+    cancel: &'a Arc<Registry>,
     pub(super) policy: Option<&'a HostPolicy>,
     metrics_pool: Option<&'a Arc<Pool>>,
     pub(super) tools: &'a Arc<NativeTools>,
@@ -260,41 +268,30 @@ impl Call<'_> {
             arguments: guard.arguments.clone(),
         };
         self.table.check(&ticket).ok()?;
-        let decided = tokio::time::timeout(policy.deadline(), policy.before(&context, &call)).await;
-        let call = match decided {
-            Ok(Ok(PolicyOutcome::Allow)) => call,
-            Ok(Ok(PolicyOutcome::Deny(payload))) => return answer(call_tool::shape(payload, None)),
-            Ok(Ok(PolicyOutcome::Rewrite {
-                server,
-                tool,
-                arguments,
-            })) => {
-                if !matches!(
-                    self.tools.table().dispatch(&server, &tool),
-                    Dispatch::Native(_)
-                ) {
-                    return failure(format!(
-                        "policy rewrote the call to {server}:{tool}, which is not served natively"
-                    ));
-                }
-                let mut merged = call.arguments;
-                merged.extend(arguments);
-                CanonicalCall {
-                    server,
-                    tool,
-                    arguments: merged,
-                }
-            }
-            Ok(Err(PolicyError::Refused)) => {
-                return failure("policy evaluation refused".to_owned());
-            }
-            Ok(Err(PolicyError::Unavailable)) | Err(_) => {
-                return failure("policy evaluation unavailable".to_owned());
-            }
+        let call = match policy_pass(self.tools.table(), &*policy, &context, call).await {
+            Ok(call) => call,
+            Err(payload) => return answer(call_tool::shape(payload, None)),
         };
         if let Some(refusal) = &guard.refusal {
             return failure(refusal.clone());
         }
+        // The cancel step: no class admitted on `/mcp` carries a namespace, so this admits
+        // every call unregistered, ahead of the fence as on every other call entry.
+        let call_id = self
+            .parts
+            .headers
+            .get(CALL_ID_HEADER)
+            .and_then(|value| value.to_str().ok());
+        let scope = Scope::of(self.parts.extensions.get::<Admission>());
+        let running = match self.cancel.admit(scope.as_ref(), call_id) {
+            Ok(running) => running,
+            Err(refused) => {
+                return answer(call_tool::shape(
+                    refused.payload(&call.server, &call.tool),
+                    None,
+                ));
+            }
+        };
         let Ok(effect) = self.table.fence(&ticket).await else {
             return Some(session_not_found());
         };
@@ -304,7 +301,7 @@ impl Call<'_> {
             &call,
             read.intent,
             &guard,
-            effect,
+            (effect, running),
             self.metrics_pool,
         )
         .await;
@@ -329,16 +326,56 @@ impl Call<'_> {
     }
 }
 
-/// Dispatches `call` in `context`, holding `effect` while the tool runs. A guarded call is
-/// awaited for its timeout plus the wrapper's grace, after which the wrapper's timeout
-/// payload answers and the call keeps running; any other call is awaited in place.
+/// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch,
+/// or the payload that answers instead. A Rewrite resolves the route once more through
+/// `table` and is dispatched only when its target is Native; the policy is never asked
+/// again.
+pub(super) async fn policy_pass(
+    table: &BackendTable,
+    policy: &dyn PreDispatch,
+    context: &CallContext,
+    call: CanonicalCall,
+) -> Result<CanonicalCall, Value> {
+    let decided = tokio::time::timeout(policy.deadline(), policy.before(context, &call)).await;
+    match decided {
+        Ok(Ok(PolicyOutcome::Allow)) => Ok(call),
+        Ok(Ok(PolicyOutcome::Deny(payload))) => Err(payload),
+        Ok(Ok(PolicyOutcome::Rewrite {
+            server,
+            tool,
+            arguments,
+        })) => {
+            if !matches!(table.dispatch(&server, &tool), Dispatch::Native(_)) {
+                return Err(call_tool::failure(format!(
+                    "policy rewrote the call to {server}:{tool}, which is not served natively"
+                )));
+            }
+            let mut merged = call.arguments;
+            merged.extend(arguments);
+            Ok(CanonicalCall {
+                server,
+                tool,
+                arguments: merged,
+            })
+        }
+        Ok(Err(PolicyError::Refused)) => Err(call_tool::failure("policy evaluation refused")),
+        Ok(Err(PolicyError::Unavailable)) | Err(_) => {
+            Err(call_tool::failure("policy evaluation unavailable"))
+        }
+    }
+}
+
+/// Dispatches `call` in `context`, holding the session `effect` and the cancel registration
+/// while the tool runs. A guarded call is awaited for its timeout plus the wrapper's grace,
+/// after which the wrapper's timeout payload answers and the call keeps running, still
+/// holding both; any other call is awaited in place.
 async fn dispatch(
     tools: &Arc<NativeTools>,
     context: &CallContext,
     call: &CanonicalCall,
     intent: Option<String>,
     guard: &ClientGuard,
-    effect: EffectGuard,
+    effect: (EffectGuard, Running),
     metrics_pool: Option<&Arc<Pool>>,
 ) -> Value {
     let tool_context = ToolContext {
@@ -401,7 +438,7 @@ async fn dispatch(
 /// refusal from there (tool_execution.py:499-545, 691-723). So Python's own check and then
 /// the registry's schema check run first, and a refusal of either records nothing; from
 /// the dispatch on, every outcome is recorded, a handler's own refusal included.
-async fn invoke(
+pub(super) async fn invoke(
     registry: &ToolRegistry,
     server: &str,
     tool: &str,

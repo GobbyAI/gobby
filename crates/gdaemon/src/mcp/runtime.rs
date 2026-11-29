@@ -5,10 +5,11 @@
 //! reads the configuration epoch once, reads this node's Tailscale name once (on a blocking
 //! thread, and only while `/mcp` is exposed), and builds the [`HostPolicy`] for the bind
 //! host from what it read. It also builds the [`SessionTable`] over the context's backend
-//! status watch and internal caller, with its cleanup task. The listener installs the
-//! returned [`NativeRuntime`] as a family context extension, where the gateway surface
-//! finds it. A configuration change after start does not move the running policy, and the
-//! cleanup task stops when the runtime is dropped.
+//! status watch and internal caller, with its cleanup task, and the cancel registry with
+//! its sweep. The listener installs the returned [`NativeRuntime`] as a family context
+//! extension, where the gateway surface finds it. A configuration change after start does
+//! not move the running policy, and the cleanup task and the sweep stop when the runtime is
+//! dropped.
 //!
 //! The context supplies the seams the runtime is built over: the backend status watch, the
 //! internal caller (an `Arc<dyn InternalCall>` extension), the native tools the gateway
@@ -48,6 +49,7 @@ pub struct NativeRuntime {
     pub(super) metrics_pool: Option<Arc<gobby_core::postgres_pool::Pool>>,
     cancel: Option<Arc<Registry>>,
     cleanup: Option<JoinHandle<()>>,
+    sweeper: Option<JoinHandle<()>>,
 }
 
 impl NativeRuntime {
@@ -77,10 +79,14 @@ impl NativeRuntime {
 }
 
 impl Drop for NativeRuntime {
-    /// Stops the session table's cleanup task, so no task outlives the runtime.
+    /// Stops the session table's cleanup task and the cancel registry's sweep, so no task
+    /// outlives the runtime.
     fn drop(&mut self) {
-        if let Some(cleanup) = self.cleanup.take() {
-            cleanup.abort();
+        for task in [self.cleanup.take(), self.sweeper.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
         }
     }
 }
@@ -112,6 +118,7 @@ async fn start_with_epoch(
             metrics_pool: None,
             cancel: None,
             cleanup: None,
+            sweeper: None,
         };
     }
     let epoch = read_epoch();
@@ -129,13 +136,16 @@ async fn start_with_epoch(
     let cleanup = sessions
         .as_ref()
         .map(|table| tokio::spawn(Arc::clone(table).cleanup()));
+    let cancel = Arc::new(Registry::new());
+    let sweeper = tokio::spawn(Arc::clone(&cancel).sweeper());
     NativeRuntime {
         host_policy,
         sessions,
         tools: ctx.extension::<NativeTools>(),
         metrics_pool: ctx.serve_pool(),
-        cancel: Some(Arc::new(Registry::new())),
+        cancel: Some(cancel),
         cleanup,
+        sweeper: Some(sweeper),
     }
 }
 
@@ -159,6 +169,7 @@ async fn read_node_name(values: &Map<String, Value>, node_name: NodeNameRead) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::cancel::{RETENTION, SWEEP_EVERY, Scope};
 
     #[tokio::test]
     async fn native_listener_start_reads_the_config_epoch_once() {
@@ -177,5 +188,23 @@ mod tests {
         .await;
 
         assert_eq!(reads, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_listener_start_sweeps_the_cancel_registry() {
+        let ctx = FamilyContext::unconfigured();
+        let runtime = start(&ctx, "127.0.0.1", GatewayMount::Native, Arc::new(|| None)).await;
+        let registry = runtime.cancel().cloned();
+        let held = registry.as_ref().map(|registry| {
+            registry.cancel(&Scope::new("session-a"), "call-1");
+            registry.buckets()
+        });
+        tokio::time::advance(RETENTION + SWEEP_EVERY).await;
+        // Lets the sweep run the ticks that came due.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let reaped = registry.as_ref().map(|registry| registry.buckets());
+        assert_eq!((held, reaped), (Some(1), Some(0)));
     }
 }

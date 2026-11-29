@@ -15,22 +15,29 @@
 //!   `{cancelled: false}`.
 //!
 //! Tombstones and Completed markers live [`RETENTION`] and share a bound of [`PER_SCOPE`]
-//! per namespace, the oldest evicted first.
+//! per namespace, the oldest evicted first. Expired entries are dropped whenever their
+//! namespace is touched, and [`Registry::sweeper`] drops them, with every emptied
+//! namespace, every [`SWEEP_EVERY`].
 //!
 //! [`CallEntry`] is the call entry a scoped route binds: it resolves the caller context,
 //! runs the policy pass of a Native call, admits the call, and only then invokes the Native
 //! handler or sends the call upstream.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use axum::http::request::Parts;
-use gobby_core::admission::Admission;
+use gobby_core::admission::{Admission, Caller};
+use gobby_core::mcp::ToolContext;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::time::{Instant, MissedTickBehavior};
 
 use super::dispatch::{CallContext, CanonicalCall};
-use super::intercept::NativeTools;
+use super::intercept::{self, NativeTools};
+use super::routing::Dispatch;
 
 /// The request header naming a call's client-chosen id.
 pub const CALL_ID_HEADER: &str = "x-gobby-call-id";
@@ -56,8 +63,13 @@ impl Scope {
 
     /// The namespace of an admitted caller: an agent bearer's bound session. Every other
     /// class, and a request with no admission, has none.
-    pub fn of(_admission: Option<&Admission>) -> Option<Self> {
-        None
+    pub fn of(admission: Option<&Admission>) -> Option<Self> {
+        match admission {
+            Some(Admission::Admitted(Caller::Agent(claims))) if !claims.session_id.is_empty() => {
+                Some(Self::new(claims.session_id.clone()))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -71,26 +83,106 @@ pub enum Refused {
 }
 
 impl Refused {
-    /// The ordinary failure payload a refused call to `server:tool` answers.
-    pub fn payload(self, _server: &str, _tool: &str) -> Value {
-        Value::Null
+    /// The ordinary failure payload a refused call to `server:tool` answers, in the shape of
+    /// Python's except path (tool_execution.py:756-807).
+    pub fn payload(self, server: &str, tool: &str) -> Value {
+        let (code, error) = match self {
+            Self::Cancelled => ("CANCELLED", "Tool call was cancelled before it ran"),
+            Self::DuplicateCallId => ("DUPLICATE_CALL_ID", "Tool call id is already in use"),
+        };
+        json!({
+            "success": false,
+            "error": error,
+            "error_code": code,
+            "server_name": server,
+            "tool_name": tool,
+            "fallback_suggestions": [],
+        })
     }
 }
 
 /// The registration of one admitted call. Dropping it, on any exit, retires the call id to
 /// a Completed marker.
 pub struct Running {
-    _registration: (),
+    registration: Option<(Arc<Registry>, Scope, String)>,
 }
 
 impl Drop for Running {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        if let Some((registry, scope, call_id)) = self.registration.take() {
+            registry.retire(&scope, call_id);
+        }
+    }
+}
+
+/// What a namespace remembers of an id that is not running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    Tombstone,
+    Completed,
+}
+
+/// One namespace: its Running ids, and its tombstones and Completed markers in the order
+/// they were made, which is also the order they expire in.
+#[derive(Default)]
+struct Bucket {
+    running: HashSet<String>,
+    marks: HashMap<String, (Mark, Instant)>,
+    order: VecDeque<String>,
+}
+
+impl Bucket {
+    /// Drops every mark that has lived [`RETENTION`] by `now`.
+    fn expire(&mut self, now: Instant) {
+        while let Some(oldest) = self.order.front() {
+            let expired = self
+                .marks
+                .get(oldest)
+                .is_none_or(|(_, made)| now.duration_since(*made) >= RETENTION);
+            if !expired {
+                break;
+            }
+            if let Some(oldest) = self.order.pop_front() {
+                self.marks.remove(&oldest);
+            }
+        }
+    }
+
+    /// The live mark of `call_id` at `now`, read without changing anything.
+    fn live(&self, call_id: &str, now: Instant) -> Option<Mark> {
+        self.marks
+            .get(call_id)
+            .filter(|(_, made)| now.duration_since(*made) < RETENTION)
+            .map(|(mark, _)| *mark)
+    }
+
+    /// Marks `call_id`, which holds no mark, at `now`, evicting the oldest marks past the
+    /// bound.
+    fn mark(&mut self, call_id: String, mark: Mark, now: Instant) {
+        if self.marks.contains_key(&call_id) {
+            return;
+        }
+        self.marks.insert(call_id.clone(), (mark, now));
+        self.order.push_back(call_id);
+        while self.marks.len() > PER_SCOPE {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.marks.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.running.is_empty() && self.marks.is_empty()
+    }
 }
 
 /// Every namespace's tombstones, Running ids and Completed markers.
 #[derive(Default)]
 pub struct Registry {
-    _namespaces: (),
+    namespaces: Mutex<BTreeMap<Scope, Bucket>>,
 }
 
 impl Registry {
@@ -99,36 +191,138 @@ impl Registry {
         Self::default()
     }
 
+    fn namespaces(&self) -> MutexGuard<'_, BTreeMap<Scope, Bucket>> {
+        self.namespaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `step` on the bucket of `scope`, created when absent, after expiring it at
+    /// `now`, and removes the bucket when it is left empty: one step under the mutex.
+    fn with_bucket<T>(&self, scope: &Scope, step: impl FnOnce(&mut Bucket, Instant) -> T) -> T {
+        let now = Instant::now();
+        let mut namespaces = self.namespaces();
+        let bucket = namespaces.entry(scope.clone()).or_default();
+        bucket.expire(now);
+        let answer = step(bucket, now);
+        if bucket.is_empty() {
+            namespaces.remove(scope);
+        }
+        answer
+    }
+
     /// Admits call `call_id` in `scope`, in one step. A call with no scope or no id is
     /// admitted unregistered.
     pub fn admit(
         self: &Arc<Self>,
-        _scope: Option<&Scope>,
-        _call_id: Option<&str>,
+        scope: Option<&Scope>,
+        call_id: Option<&str>,
     ) -> Result<Running, Refused> {
-        Ok(Running { _registration: () })
+        let (Some(scope), Some(call_id)) = (scope, call_id) else {
+            return Ok(Running { registration: None });
+        };
+        self.with_bucket(scope, |bucket, _| {
+            if bucket.running.contains(call_id) {
+                return Err(Refused::DuplicateCallId);
+            }
+            match bucket.marks.get(call_id).map(|(mark, _)| *mark) {
+                Some(Mark::Tombstone) => Err(Refused::Cancelled),
+                Some(Mark::Completed) => Err(Refused::DuplicateCallId),
+                None => {
+                    bucket.running.insert(call_id.to_owned());
+                    Ok(())
+                }
+            }
+        })?;
+        Ok(Running {
+            registration: Some((Arc::clone(self), scope.clone(), call_id.to_owned())),
+        })
+    }
+
+    /// Retires the Running id `call_id` of `scope` to a Completed marker.
+    fn retire(&self, scope: &Scope, call_id: String) {
+        self.with_bucket(scope, |bucket, now| {
+            if bucket.running.remove(&call_id) {
+                bucket.mark(call_id, Mark::Completed, now);
+            }
+        });
     }
 
     /// Cancels `call_id` in `scope`, and answers whether the call will never run there. An
     /// id the namespace does not know is tombstoned in that namespace only, and answers
     /// true. A Running id is never interrupted and a Completed id leaves no tombstone; both
     /// answer false and are left as they are.
-    pub fn cancel(&self, _scope: &Scope, _call_id: &str) -> bool {
-        false
+    pub fn cancel(&self, scope: &Scope, call_id: &str) -> bool {
+        self.with_bucket(scope, |bucket, now| {
+            if bucket.running.contains(call_id) {
+                return false;
+            }
+            match bucket.marks.get(call_id).map(|(mark, _)| *mark) {
+                Some(Mark::Tombstone) => true,
+                Some(Mark::Completed) => false,
+                None => {
+                    bucket.mark(call_id.to_owned(), Mark::Tombstone, now);
+                    true
+                }
+            }
+        })
+    }
+
+    /// Whether `scope` holds a live tombstone for `call_id`: a read-only lookup under the
+    /// mutex that changes nothing. A call with no scope has none. [`Registry::admit`] stays
+    /// the authoritative check.
+    pub fn is_tombstoned(&self, scope: Option<&Scope>, call_id: &str) -> bool {
+        let Some(scope) = scope else {
+            return false;
+        };
+        let now = Instant::now();
+        self.namespaces().get(scope).is_some_and(|bucket| {
+            !bucket.running.contains(call_id) && bucket.live(call_id, now) == Some(Mark::Tombstone)
+        })
     }
 
     /// How many live tombstones and Completed markers `scope` holds.
-    pub fn held(&self, _scope: &Scope) -> usize {
-        0
+    pub fn held(&self, scope: &Scope) -> usize {
+        let now = Instant::now();
+        self.namespaces().get(scope).map_or(0, |bucket| {
+            bucket
+                .marks
+                .keys()
+                .filter(|call_id| bucket.live(call_id, now).is_some())
+                .count()
+        })
     }
 
-    /// How many namespaces hold any entry.
+    /// How many namespaces hold any entry, expired or not, until a touch or a sweep drops
+    /// them.
     pub fn buckets(&self) -> usize {
-        0
+        self.namespaces().len()
     }
 
-    /// Sweeps expired entries and empty namespaces every [`SWEEP_EVERY`], until dropped.
-    pub async fn sweeper(self: Arc<Self>) {}
+    /// Drops every expired entry, and every namespace left empty.
+    fn sweep(&self) {
+        let now = Instant::now();
+        self.namespaces().retain(|_, bucket| {
+            bucket.expire(now);
+            !bucket.is_empty()
+        });
+    }
+
+    /// Sweeps expired entries and empty namespaces every [`SWEEP_EVERY`], until dropped or
+    /// until the registry is gone.
+    pub async fn sweeper(self: Arc<Self>) {
+        let registry = Arc::downgrade(&self);
+        drop(self);
+        let mut ticks = tokio::time::interval(SWEEP_EVERY);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let Some(registry) = Weak::upgrade(&registry) else {
+                return;
+            };
+            registry.sweep();
+        }
+    }
 }
 
 /// The upstream leg of a call entry: sends a call whose backend is not Native.
@@ -160,28 +354,145 @@ pub struct EntryCall<'a> {
 
 /// The call entry every backend is reached through.
 pub struct CallEntry {
-    _tools: Arc<NativeTools>,
-    _cancel: Arc<Registry>,
-    _upstream: Arc<dyn Upstream>,
+    tools: Arc<NativeTools>,
+    cancel: Arc<Registry>,
+    upstream: Arc<dyn Upstream>,
+    metrics_pool: Option<Arc<Pool>>,
 }
 
 impl CallEntry {
     /// A call entry dispatching Native calls to `tools` and every other call to `upstream`,
-    /// with each call admitted in `cancel`.
+    /// with each call admitted in `cancel`, and no metrics recorded.
     pub fn new(
         tools: Arc<NativeTools>,
         cancel: Arc<Registry>,
         upstream: Arc<dyn Upstream>,
     ) -> Self {
         Self {
-            _tools: tools,
-            _cancel: cancel,
-            _upstream: upstream,
+            tools,
+            cancel,
+            upstream,
+            metrics_pool: None,
         }
     }
 
+    /// This call entry with each Native dispatch's metrics recorded in `pool`.
+    pub fn with_metrics_pool(mut self, pool: Arc<Pool>) -> Self {
+        self.metrics_pool = Some(pool);
+        self
+    }
+
     /// The result of `call`, or `None` when its caller session does not resolve.
-    pub async fn call(&self, _call: EntryCall<'_>) -> Option<Value> {
-        None
+    ///
+    /// The caller context is resolved first, and a Native call then takes its one policy
+    /// pass. Only after both is the call admitted in its namespace, immediately before the
+    /// Native handler is invoked or the call is sent upstream, so a cancel that lands before
+    /// that step keeps the call from reaching any backend.
+    pub async fn call(&self, call: EntryCall<'_>) -> Option<Value> {
+        let context = self
+            .tools
+            .sessions()
+            .resolve(call.inbound, call.session_ref, call.project)
+            .await?;
+        let canonical = call.call;
+        let policy = match self
+            .tools
+            .table()
+            .dispatch(&canonical.server, &canonical.tool)
+        {
+            Dispatch::Native(policy) => Some(policy),
+            Dispatch::Proxy => None,
+        };
+        let canonical = match &policy {
+            Some(policy) => {
+                match intercept::policy_pass(self.tools.table(), &**policy, &context, canonical)
+                    .await
+                {
+                    Ok(canonical) => canonical,
+                    Err(payload) => return Some(payload),
+                }
+            }
+            None => canonical,
+        };
+        let _running = match self.cancel.admit(call.scope, call.call_id) {
+            Ok(running) => running,
+            Err(refused) => return Some(refused.payload(&canonical.server, &canonical.tool)),
+        };
+        if policy.is_none() {
+            return Some(self.upstream.send(call.inbound, &context, &canonical).await);
+        }
+        let tool_context = ToolContext {
+            session_id: Some(context.session_id.clone()),
+            project_id: context.project_id.clone(),
+            ..ToolContext::default()
+        };
+        let result = intercept::invoke(
+            self.tools.registry(),
+            &canonical.server,
+            &canonical.tool,
+            tool_context,
+            Value::Object(canonical.arguments.clone()),
+            self.metrics_pool.as_deref(),
+        )
+        .await;
+        self.tools
+            .post_dispatch()
+            .after(&context, &canonical, &result)
+            .await;
+        Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn is_tombstoned_reads_only_a_live_tombstone_in_its_own_namespace() {
+        let registry = Arc::new(Registry::new());
+        let (a, b) = (Scope::new("session-a"), Scope::new("session-b"));
+        registry.cancel(&a, "stone");
+        let running = registry.admit(Some(&a), Some("running"));
+        registry.admit(Some(&a), Some("done")).map(drop).ok();
+        let shape =
+            |registry: &Registry| (registry.held(&a), registry.held(&b), registry.buckets());
+        let before = shape(&registry);
+        let reads = [
+            registry.is_tombstoned(Some(&a), "stone"),
+            registry.is_tombstoned(None, "stone"),
+            registry.is_tombstoned(Some(&b), "stone"),
+            registry.is_tombstoned(Some(&a), "running"),
+            registry.is_tombstoned(Some(&a), "done"),
+            registry.is_tombstoned(Some(&a), "unknown"),
+            registry.is_tombstoned(Some(&b), "unknown"),
+        ];
+        let after = shape(&registry);
+        let still_refused = registry.admit(Some(&a), Some("stone")).map(drop);
+        tokio::time::advance(RETENTION - Duration::from_secs(1)).await;
+        let before_expiry = registry.is_tombstoned(Some(&a), "stone");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let at_expiry = registry.is_tombstoned(Some(&a), "stone");
+        let unpruned = registry.buckets();
+        drop(running);
+        assert_eq!(
+            (
+                reads,
+                before,
+                after,
+                still_refused,
+                before_expiry,
+                at_expiry,
+                unpruned
+            ),
+            (
+                [true, false, false, false, false, false, false],
+                (2, 0, 1),
+                (2, 0, 1),
+                Err(Refused::Cancelled),
+                true,
+                false,
+                1,
+            )
+        );
     }
 }

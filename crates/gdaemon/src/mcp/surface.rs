@@ -11,11 +11,11 @@
 //! upgrade on to the fallback's splice, so an upgrade answers as it does without the mount.
 //! On a request that is not an upgrade the front door answers a refused or unauthenticated
 //! admission before the surface runs, so the surface sees only admitted requests. It gives
-//! two answers of its own: the MCP SDK's 413 for a `/mcp` body above 4 MiB, for an API key
-//! or a class A cookie, whose refusals the front door adjudicates, and the answer to a
-//! `call_tool` that meets every interception condition of the family context's
-//! [`NativeRuntime`] (see [`super::intercept`]). Every other request is relayed whole
-//! through the proxy, as the fallback relays it.
+//! three answers of its own: the cancel route's (see [`cancel`]), the MCP SDK's 413 for a
+//! `/mcp` body above 4 MiB, for an API key or a class A cookie, whose refusals the front
+//! door adjudicates, and the answer to a `call_tool` that meets every interception
+//! condition of the family context's [`NativeRuntime`] (see [`super::intercept`]). Every
+//! other request is relayed whole through the proxy, as the fallback relays it.
 //!
 //! When the family context holds a [`NativeRuntime`] with a [`SessionTable`], every `/mcp`
 //! relay also keeps that table: an
@@ -32,8 +32,8 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, HttpBody as _};
-use axum::http::header::CONTENT_LENGTH;
-use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use bytes::Bytes;
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::bootstrap::RouteBackend;
@@ -42,8 +42,9 @@ use gobby_core::route_family::{
 };
 use http_body_util::{BodyExt, Limited, StreamBody};
 use hyper::body::Frame;
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use super::cancel::{Registry, Scope};
 use super::intercept::{Interception, intercept};
 use super::runtime::NativeRuntime;
 use super::session::{
@@ -56,6 +57,10 @@ const MCP_PATH: &str = "/mcp";
 
 /// The cancel route, which only the native mount claims.
 const CANCEL_PATH: &str = "/api/mcp/tools/cancel";
+
+/// The header a wrapper call carries its terminal context in (Python's
+/// `TERMINAL_CONTEXT_HEADER`, session_context.py:30).
+const TERMINAL_CONTEXT_HEADER: &str = "x-gobby-terminal-context";
 
 /// The MCP SDK's request body cap.
 pub const BODY_CAP: usize = 4 * 1024 * 1024;
@@ -156,12 +161,16 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
     }
 }
 
-/// Answers one claimed request that is not an upgrade: the cancel route and every caller
-/// the front door does not adjudicate are relayed, and an API key or class A cookie gets
-/// the size check before its relay. A `/mcp` request that meets every interception
-/// condition is served natively (see [`intercept`]). With a session table in the family
-/// context, a `/mcp` relay also keeps that table (see [`relay`]).
+/// Answers one claimed request that is not an upgrade. The cancel route is answered
+/// natively (see [`cancel`]). On `/mcp`, every caller the front door does not adjudicate
+/// is relayed, and an API key or class A cookie gets the size check before its relay. A
+/// `/mcp` request that meets every interception condition is served natively (see
+/// [`intercept`]). With a session table in the family context, a `/mcp` relay also keeps
+/// that table (see [`relay`]).
 async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
+    if request_path::of(&request) == CANCEL_PATH {
+        return cancel(state, request).await;
+    }
     if request_path::of(&request) != MCP_PATH {
         return proxy::forward(state, request).await;
     }
@@ -185,6 +194,76 @@ async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body>
         Some(table) => relay(state, table, request).await,
         None => proxy::forward(state, request).await,
     }
+}
+
+/// Answers `POST /api/mcp/tools/cancel {call_id}`, a native route with no Python
+/// counterpart. A caller with no bound session has no cancel namespace and gets Python's
+/// answer to a wrapper call whose caller session does not resolve. A caller with one has
+/// `call_id` cancelled in that namespace (see [`Registry::cancel`]). With no native runtime
+/// in the family context, nothing is served natively, and the request is relayed.
+async fn cancel(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
+    let Some(scope) = Scope::of(request.extensions().get::<Admission>()) else {
+        return session_required(request.headers());
+    };
+    let runtime = state.context.extension::<NativeRuntime>();
+    let Some(registry) = runtime.as_deref().and_then(NativeRuntime::cancel) else {
+        return proxy::forward(state, request).await;
+    };
+    match read_capped(request.into_body()).await {
+        Read::Whole { bytes, .. } => cancelled(registry, &scope, &bytes),
+        Read::TooLarge => too_large(),
+        Read::Broken(_) => json_answer(
+            StatusCode::BAD_REQUEST,
+            r#"{"detail":"There was an error parsing the body"}"#.to_owned(),
+        ),
+    }
+}
+
+/// The answer to a cancel in `scope` with `body`: `{"cancelled": <bool>}`, or a 422 when
+/// the body names no call id.
+fn cancelled(registry: &Registry, scope: &Scope, body: &[u8]) -> Response<Body> {
+    let call_id = serde_json::from_slice::<Value>(body).ok().and_then(|body| {
+        body.get("call_id")
+            .and_then(Value::as_str)
+            .filter(|call_id| !call_id.is_empty())
+            .map(str::to_owned)
+    });
+    match call_id {
+        Some(call_id) => json_answer(
+            StatusCode::OK,
+            json!({"cancelled": registry.cancel(scope, &call_id)}).to_string(),
+        ),
+        None => json_answer(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"detail":"call_id is required"}"#.to_owned(),
+        ),
+    }
+}
+
+/// Python's 409 for a wrapper call whose caller session does not resolve, as FastAPI
+/// renders the HTTPException raised at request_context.py:49-58. `terminal_context_seen`
+/// is whether the request carries the terminal context header (request_context.py:77-78,
+/// :159).
+fn session_required(headers: &HeaderMap) -> Response<Body> {
+    let seen = headers.contains_key(TERMINAL_CONTEXT_HEADER);
+    json_answer(
+        StatusCode::CONFLICT,
+        format!(
+            "{{\"detail\":{{\"success\":false,\"error_code\":\"SESSION_REQUIRED\",\
+             \"error\":\"Wrapper caller session could not be resolved\",\
+             \"terminal_context_seen\":{seen}}}}}"
+        ),
+    )
+}
+
+/// A JSON answer with `status` and `body`.
+fn json_answer(status: StatusCode, body: String) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
 }
 
 /// Relays one `/mcp` request whole while keeping the session table:
@@ -473,5 +552,100 @@ mod tests {
         let expected: Vec<_> = cases.iter().map(|(value, want)| (*value, *want)).collect();
         assert_eq!(observed, expected);
         assert_eq!(declared_length(&HeaderMap::new()), None);
+    }
+
+    /// The status, content type and body of `response`.
+    async fn parts(response: Response<Body>) -> (u16, Option<String>, String) {
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("an answer body")
+            .to_bytes();
+        (
+            status,
+            content_type,
+            String::from_utf8_lossy(&body).into_owned(),
+        )
+    }
+
+    /// A scoped cancel answers for its own namespace: an unknown id is tombstoned there
+    /// and answers true, a Running id and a Completed id answer false and stay admitted
+    /// as they were, and a body naming no call id is refused with nothing changed.
+    #[tokio::test]
+    async fn a_scoped_cancel_answers_for_its_own_namespace() {
+        let registry = Arc::new(Registry::new());
+        let (own, other) = (Scope::new("session-a"), Scope::new("session-b"));
+        let running = registry.admit(Some(&own), Some("running"));
+        registry.admit(Some(&own), Some("done")).map(drop).ok();
+        let json = Some("application/json".to_owned());
+        let answer = |body: &str| (200, json.clone(), body.to_owned());
+        let refused = (
+            422,
+            json.clone(),
+            r#"{"detail":"call_id is required"}"#.to_owned(),
+        );
+        let bodies: [&[u8]; 7] = [
+            br#"{"call_id":"unknown"}"#,
+            br#"{"call_id":"running"}"#,
+            br#"{"call_id":"done"}"#,
+            br#"{"call_id":""}"#,
+            br#"{"call_id":7}"#,
+            br#"{}"#,
+            b"not json",
+        ];
+        let mut observed = Vec::new();
+        for body in bodies {
+            observed.push(parts(cancelled(&registry, &own, body)).await);
+        }
+        let held = (registry.held(&own), registry.held(&other));
+        let tombstones = (
+            registry.is_tombstoned(Some(&own), "unknown"),
+            registry.is_tombstoned(Some(&other), "unknown"),
+        );
+        drop(running);
+        assert_eq!(
+            (observed, held, tombstones),
+            (
+                vec![
+                    answer(r#"{"cancelled":true}"#),
+                    answer(r#"{"cancelled":false}"#),
+                    answer(r#"{"cancelled":false}"#),
+                    refused.clone(),
+                    refused.clone(),
+                    refused.clone(),
+                    refused,
+                ],
+                (2, 0),
+                (true, false),
+            )
+        );
+    }
+
+    /// The 409 a caller with no bound session gets, which names whether the request
+    /// carried the terminal context header.
+    #[tokio::test]
+    async fn an_unbound_cancel_answers_pythons_409_session_required() {
+        let mut with_context = HeaderMap::new();
+        with_context.insert(TERMINAL_CONTEXT_HEADER, HeaderValue::from_static("{}"));
+        let unseen = r#"{"detail":{"success":false,"error_code":"SESSION_REQUIRED","error":"Wrapper caller session could not be resolved","terminal_context_seen":false}}"#;
+        let seen = r#"{"detail":{"success":false,"error_code":"SESSION_REQUIRED","error":"Wrapper caller session could not be resolved","terminal_context_seen":true}}"#;
+        let json = Some("application/json".to_owned());
+        assert_eq!(
+            (
+                parts(session_required(&HeaderMap::new())).await,
+                parts(session_required(&with_context)).await,
+            ),
+            (
+                (409, json.clone(), unseen.to_owned()),
+                (409, json, seen.to_owned())
+            )
+        );
     }
 }

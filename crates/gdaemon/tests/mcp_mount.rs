@@ -98,6 +98,11 @@ fn class_b_cookie() -> String {
 
 const CANCEL: &str = "/api/mcp/tools/cancel";
 
+/// Python's answer to a wrapper call whose caller session does not resolve: FastAPI's
+/// rendering of the 409 HTTPException raised at request_context.py:49-58, with no terminal
+/// context header seen.
+const SESSION_REQUIRED: &str = "{\"detail\":{\"success\":false,\"error_code\":\"SESSION_REQUIRED\",\"error\":\"Wrapper caller session could not be resolved\",\"terminal_context_seen\":false}}";
+
 /// A gateway row: `path` exactly, after the refusal gate and authentication, from any peer.
 const fn gateway_row(method: Option<Method>, path: &'static str, kind: Kind) -> RouteClaim {
     RouteClaim {
@@ -1076,7 +1081,11 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
             "cancel with an api key",
             keep,
             Probe::new(Method::POST, CANCEL, &api, cancel_body.clone()),
-            None,
+            Some(front_door_answer(
+                409,
+                Some("application/json"),
+                SESSION_REQUIRED,
+            )),
         ),
         (
             "cancel with an agent bearer",
@@ -1134,7 +1143,8 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
         // pinned by its own test, and on the cancel route nothing pins it yet. The native
         // preflight is the front door's own answer, pinned against Python's recording by
         // its own test.
-        // Every other row relays as the fallback does, or is refused natively.
+        // Every other row relays as the fallback does, or is answered natively: a cancel
+        // from a caller with no bound session gets Python's unbound-wrapper 409.
         if matches!(
             *label,
             "agent bearer" | "cancel with an agent bearer" | "preflight with origin"
