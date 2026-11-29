@@ -62,7 +62,7 @@ CASES: dict[str, tuple[str, int]] = {
     "auth_status_cookie": (STATUS, 200),
     "auth_status_cookie_revoked": (STATUS, 200),
     "auth_status_browser": (STATUS, 200),
-    "auth_status_invalid_bearer_garbage": (STATUS, 401),
+    "auth_status_invalid_bearer_garbage": (STATUS, 200),
     "auth_sign_in_link_exchange": (SIGN_IN, 303),
     "auth_sign_in_consumed_link": (SIGN_IN, 401),
     "auth_sign_in_short_token": (SIGN_IN, 401),

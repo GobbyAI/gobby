@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "invalid:bearer_garbage",
   "tags": [
-    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+    "head:161ac1e440ace08d6b8cfe645d6d786a81c7dccf"
   ],
   "ledger_key": "HTTP GET /api/auth/status",
   "request": {
@@ -17,14 +17,13 @@
     "body": null
   },
   "response": {
-    "status": 401,
+    "status": 200,
     "headers": {
       "content-type": "application/json",
-      "content-length": "57"
+      "content-length": "23"
     },
     "body": {
-      "error": "Authentication required",
-      "code": "missing_auth"
+      "authenticated": false
     }
   },
   "platform_http": true,
