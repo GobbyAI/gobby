@@ -335,18 +335,22 @@ fn stats() -> RedisValue {
 
 #[test]
 fn live_graph_read_is_env_gated() {
-    let Some((config, graph_name)) = live_falkor_fixture() else {
-        eprintln!("skipping live FalkorDB read test: no managed grant fixture");
+    let Some((config, graph_name)) =
+        live_falkor_fixture().expect("the live fixture resolves the isolated store")
+    else {
+        eprintln!("skipping live FalkorDB read test: GOBBY_TEST_FALKOR_PASSWORD is unset");
         return;
     };
 
-    let Ok(mut client) = GraphClient::from_config(&config, &graph_name) else {
-        eprintln!("skipping live FalkorDB read test: could not connect");
-        return;
-    };
+    // With the password set, an unreachable isolated store is a failure, not a skip.
+    let mut client = GraphClient::from_config(&config, &graph_name)
+        .expect("connect to the isolated FalkorDB store");
     let rows = client
         .query("RETURN 1 AS value", None)
         .expect("read through GraphClient");
+    client
+        .delete_graph()
+        .expect("delete the live test's own graph");
 
     assert_eq!(
         rows.first()
@@ -377,35 +381,25 @@ fn live_fixture_refuses_live_port() {
     );
 }
 
-fn live_falkor_fixture() -> Option<(FalkorConfig, String)> {
-    live_falkor_fixture_from(&|name| std::env::var(name).ok()).unwrap_or(None)
+fn live_falkor_fixture() -> anyhow::Result<Option<(FalkorConfig, String)>> {
+    live_falkor_fixture_from(&|name| std::env::var(name).ok())
 }
 
-/// The live test's store and graph, resolved from `lookup` (an environment reader).
+/// The live test's store and a graph unique to this run, resolved from `lookup` (an environment
+/// reader) through the isolated-store helper: `Ok(None)` skips, a live address is an error.
 fn live_falkor_fixture_from(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Option<(FalkorConfig, String)>> {
-    let Some(path) = lookup("GOBBY_MANAGED_EXECUTION_BOOTSTRAP") else {
-        return Ok(None);
-    };
-    let Ok(grant) = crate::grant::load_grant_file(std::path::Path::new(&path)) else {
-        return Ok(None);
-    };
-    let crate::grant::FalkorCapability::Direct {
-        host,
-        port,
-        password,
-    } = grant.capabilities.falkordb
-    else {
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor_from(lookup)? else {
         return Ok(None);
     };
     Ok(Some((
         FalkorConfig {
-            host,
-            port: u16::try_from(port).unwrap_or(16379),
-            password: (!password.is_empty()).then_some(password),
+            host: store.host,
+            port: store.port,
+            password: Some(store.password),
         },
-        "gobby_core_live_test".to_string(),
+        gobby_test_support::falkor_store::unique_graph_name("gobby_core_live_test"),
     )))
 }
 

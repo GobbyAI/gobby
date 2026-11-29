@@ -6,27 +6,21 @@ use std::fs;
 #[path = "tests/serial_db.rs"]
 mod serial_db;
 
-/// The graph store the projection tests reach, resolved from `lookup` (an environment reader).
-/// `Ok(None)` means the live projection tests skip. `serial_db::Fixture::enable_isolated_projections`
-/// takes its graph store from here, so this is the fixture's own rule, not a copy.
+/// The graph store the projection tests reach, resolved from `lookup` (an environment reader)
+/// through the isolated-store helper, with a graph unique to this fixture. `Ok(None)` means the
+/// live projection tests skip. `serial_db::Fixture::enable_isolated_projections` takes its graph
+/// store from here, so this is the fixture's own rule, not a copy.
 fn isolated_graph_config(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Option<crate::config::FalkorConfig>> {
-    let raw = lookup("GCODE_RETIRE_TEST_FALKOR_URL").context("GCODE_RETIRE_TEST_FALKOR_URL")?;
-    let graph_url = reqwest::Url::parse(&raw)?;
-    ensure!(
-        graph_url.host_str() == Some("127.0.0.1"),
-        "test projections require explicit loopback endpoints"
-    );
-    ensure!(
-        ![None, Some(6379), Some(6380), Some(6333)].contains(&graph_url.port()),
-        "production projection ports refused"
-    );
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor_from(lookup)? else {
+        return Ok(None);
+    };
     Ok(Some(crate::config::FalkorConfig {
-        host: "127.0.0.1".to_string(),
-        port: graph_url.port().context("graph test port")?,
-        password: graph_url.password().map(str::to_string),
-        graph_name: "gcode_retirement_test".to_string(),
+        host: store.host,
+        port: store.port,
+        password: Some(store.password),
+        graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_retirement_test"),
     }))
 }
 
@@ -35,7 +29,6 @@ fn isolated_graph_config_refuses_live_port() {
     let lookup = |name: &str| match name {
         "GOBBY_TEST_FALKOR_PORT" => Some("16379".to_string()),
         "GOBBY_TEST_FALKOR_PASSWORD" => Some("fixture-only".to_string()),
-        "GCODE_RETIRE_TEST_FALKOR_URL" => Some("redis://:fixture-only@127.0.0.1:16379".to_string()),
         _ => None,
     };
     let result = isolated_graph_config(&lookup);

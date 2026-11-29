@@ -40,16 +40,46 @@ pub fn isolated_falkor() -> anyhow::Result<Option<IsolatedFalkor>> {
     isolated_falkor_from(&|name| std::env::var(name).ok())
 }
 
-/// The isolated store from `lookup`, an environment reader. `Ok(None)` when the password is
-/// unset; `Err` for a non-loopback host or a refused port.
+/// The isolated store from `lookup`, an environment reader. `Err` for a non-loopback host or a
+/// refused port, checked before the password so a live address never passes as a skip; `Ok(None)`
+/// when the password is unset or empty.
 pub fn isolated_falkor_from(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Option<IsolatedFalkor>> {
-    let _ = lookup;
-    anyhow::bail!("isolated_falkor_from is not implemented yet")
+    let host = lookup("GOBBY_TEST_FALKOR_HOST").unwrap_or_else(|| ISOLATED_FALKOR_HOST.to_string());
+    anyhow::ensure!(
+        host == ISOLATED_FALKOR_HOST,
+        "graph tests reach only the loopback isolated store; host {host} refused"
+    );
+    let port = match lookup("GOBBY_TEST_FALKOR_PORT") {
+        None => ISOLATED_FALKOR_PORT,
+        Some(raw) => raw
+            .parse::<u16>()
+            .map_err(|_| anyhow::anyhow!("GOBBY_TEST_FALKOR_PORT {raw} is not a port"))?,
+    };
+    anyhow::ensure!(
+        !REFUSED_FALKOR_PORTS.contains(&port),
+        "graph tests never reach the live stack; port {port} refused"
+    );
+    let Some(password) = lookup("GOBBY_TEST_FALKOR_PASSWORD").filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(IsolatedFalkor {
+        host,
+        port,
+        password,
+    }))
 }
 
-/// A graph name unique to this call, so concurrent tests never share a graph.
+/// A graph name unique to this call, so concurrent tests never share a graph. The counter keeps
+/// two calls distinct when the clock returns the same nanoseconds twice.
 pub fn unique_graph_name(prefix: &str) -> String {
-    prefix.to_string()
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}_{nanos}_{call}")
 }

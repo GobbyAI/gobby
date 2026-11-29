@@ -3,6 +3,30 @@ use crate::config::{CodeVectorSettings, FalkorConfig, ProjectIndexScope, QdrantC
 use gobby_core::falkor::GraphClient;
 use serde_json::json;
 
+/// The isolated graph store and the loopback vector store a projection test reaches.
+type IsolatedProjections = (FalkorConfig, reqwest::Url);
+
+/// The projection endpoints, or `Ok(None)` when either is unconfigured and the test skips. The
+/// graph store comes from the isolated-store helper, which refuses the live store's address.
+fn isolated_projections() -> anyhow::Result<Option<IsolatedProjections>> {
+    let Some(graph) = isolated_graph_config(&|name| std::env::var(name).ok())? else {
+        return Ok(None);
+    };
+    let Ok(raw_vector_url) = std::env::var("GCODE_RETIRE_TEST_QDRANT_URL") else {
+        return Ok(None);
+    };
+    let vector_url = reqwest::Url::parse(&raw_vector_url)?;
+    ensure!(
+        vector_url.host_str() == Some("127.0.0.1"),
+        "test projections require explicit loopback endpoints"
+    );
+    ensure!(
+        ![None, Some(6379), Some(6380), Some(6333)].contains(&vector_url.port()),
+        "production projection ports refused"
+    );
+    Ok(Some((graph, vector_url)))
+}
+
 struct Fixture {
     extra_code_projects: Vec<uuid::Uuid>,
     interrupt_trigger: Option<String>,
@@ -131,18 +155,10 @@ impl Fixture {
             .get(0))
     }
 
-    fn enable_isolated_projections(&mut self) -> anyhow::Result<()> {
-        let graph = isolated_graph_config(&|name| std::env::var(name).ok())?
-            .context("isolated graph store for the projection tests")?;
-        let vector_url = reqwest::Url::parse(&std::env::var("GCODE_RETIRE_TEST_QDRANT_URL")?)?;
-        ensure!(
-            vector_url.host_str() == Some("127.0.0.1"),
-            "test projections require explicit loopback endpoints"
-        );
-        ensure!(
-            ![None, Some(6379), Some(6380), Some(6333)].contains(&vector_url.port()),
-            "production projection ports refused"
-        );
+    fn enable_isolated_projections(
+        &mut self,
+        (graph, vector_url): IsolatedProjections,
+    ) -> anyhow::Result<()> {
         self.ctx.falkordb = Some(graph);
         self.ctx.qdrant = Some(QdrantConfig {
             url: Some(vector_url.to_string().trim_end_matches('/').to_string()),
@@ -221,14 +237,9 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.interrupt_sql_deletion(false)
             .expect("remove exact fixture interruption trigger");
+        // An isolated projection fixture owns a uniquely named graph, so it drops the whole graph.
         if let Ok(mut graph) = self.graph() {
-            let _ = graph.query(
-                &format!(
-                    "MATCH (n {{project:'{}'}}) DETACH DELETE n",
-                    self.manifest.project_id
-                ),
-                None,
-            );
+            let _ = graph.delete_graph();
         }
         if let Ok(url) = self.vector_collection_url() {
             let _ = reqwest::blocking::Client::new().delete(url).send();
@@ -549,11 +560,14 @@ fn exact_retirement_admits_registered_synthetic_worktree_without_fake_checkout()
 }
 
 #[test]
-#[ignore = "requires explicit isolated PostgreSQL, Qdrant and FalkorDB endpoints"]
 #[serial_test::serial(serial_db)]
 fn exact_retirement_roundtrip_retries_interrupted_sql_deletion() -> anyhow::Result<()> {
+    let Some(projections) = isolated_projections()? else {
+        eprintln!("skipping: isolated FalkorDB and Qdrant projection endpoints are unset");
+        return Ok(());
+    };
     let mut fixture = Fixture::new()?;
-    fixture.enable_isolated_projections()?;
+    fixture.enable_isolated_projections(projections)?;
     fixture.seed_projections()?;
     // Content without remaining SQL facts can retain an exact import edge;
     // its shared module endpoint must survive the bounded cleanup.
@@ -759,15 +773,18 @@ fn exact_retirement_roundtrip_retries_interrupted_sql_deletion() -> anyhow::Resu
 }
 
 #[test]
-#[ignore = "requires explicit isolated PostgreSQL, Qdrant and FalkorDB endpoints"]
 #[serial_test::serial(serial_db)]
 fn exact_retirement_tombstone_requires_empty_facts_and_removed_selector() -> anyhow::Result<()> {
     use crate::index::api::{self, IndexWriteMode};
     use crate::models::IndexedFile;
     use crate::visibility::{TOMBSTONE_HASH, TOMBSTONE_LANGUAGE};
 
+    let Some(projections) = isolated_projections()? else {
+        eprintln!("skipping: isolated FalkorDB and Qdrant projection endpoints are unset");
+        return Ok(());
+    };
     let mut fixture = Fixture::new()?;
-    fixture.enable_isolated_projections()?;
+    fixture.enable_isolated_projections(projections)?;
     fixture.seed_projections()?;
     let path = "wiki/deleted.md";
     let tombstone = IndexedFile {
@@ -874,11 +891,14 @@ fn exact_retirement_tombstone_requires_empty_facts_and_removed_selector() -> any
 }
 
 #[test]
-#[ignore = "requires explicit isolated PostgreSQL, Qdrant and FalkorDB endpoints"]
 #[serial_test::serial(serial_db)]
 fn exact_retirement_batches_preserve_unknown_edge_admission() -> anyhow::Result<()> {
+    let Some(projections) = isolated_projections()? else {
+        eprintln!("skipping: isolated FalkorDB and Qdrant projection endpoints are unset");
+        return Ok(());
+    };
     let mut fixture = Fixture::new()?;
-    fixture.enable_isolated_projections()?;
+    fixture.enable_isolated_projections(projections)?;
     fixture.seed_projections()?;
     assert!(
         code_graph::with_code_graph(&fixture.ctx, |graph| {

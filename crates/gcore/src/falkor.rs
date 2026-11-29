@@ -101,6 +101,15 @@ impl GraphClient {
         parse_compact_response(response)
     }
 
+    /// Drop this client's whole graph with `GRAPH.DELETE`. Live tests use it to remove the
+    /// uniquely named graph they created.
+    pub fn delete_graph(&mut self) -> anyhow::Result<()> {
+        redis::cmd("GRAPH.DELETE")
+            .arg(&self.graph_name)
+            .query::<RedisValue>(&mut self.connection)?;
+        Ok(())
+    }
+
     /// Ensure an exact node index exists for a label/property pair.
     pub fn ensure_exact_node_index(&mut self, label: &str, property: &str) -> anyhow::Result<()> {
         let cypher = format!(
