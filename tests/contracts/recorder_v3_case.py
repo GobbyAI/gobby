@@ -140,19 +140,6 @@ def prepare_case(
     sent: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
         copy.deepcopy(dict(case)), seeded=seeded, case_name=name
     )
-    labels = recorder_v3_seeds.run_payload_labels(case)
-    if labels:
-        # Each payload is minted from the run home's key and registered before anything is sent.
-        payloads = {
-            label: recorder_v3_credentials.run_token_payload(
-                context, _payload_principal(seeded, label, name)
-            )
-            for label in labels
-        }
-        seeded = dataclasses.replace(seeded, run_payloads=payloads)
-    sent: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
-        copy.deepcopy(dict(case)), seeded=seeded, case_name=name
-    )
     return Prepared(sent=sent, context=context, seeded=seeded)
 
 
