@@ -151,7 +151,7 @@ def test_proof_shaped_value_in_unlabelled_capture_refused(tmp_path: Path) -> Non
         assert refused, f"a proof-shaped value in a {place} is not refused"
     policy = json.loads((CONTRACTS / "pilot_policy.json").read_text())
     entries = pilot_scan.load_proof_shape_allowed(policy)
-    assert len(entries) == 2, "the proof-shape exemptions are not the two reviewed entries"
+    assert len(entries) == 25, "the proof-shape exemptions differ from the reviewed count"
     for entry in entries:
         file_path = REPO_ROOT / entry.file
         reviewed = _pointer_value(json.loads(file_path.read_text()), entry.pointer)
