@@ -1904,7 +1904,7 @@ fn an_unknown_parameter_named_with_an_unassigned_code_point_prints_escaped_as_py
     let rows = [
         (
             json!({"start": 1, "end": 2, "\u{378}": 3}),
-            r#"["Unknown parameter '͸'. Valid parameters: ['start', 'end']"]"#,
+            "[\"Unknown parameter '\\u0378'. Valid parameters: ['start', 'end']\"]",
         ),
         (
             json!({"start": 1, "end": 2, "\u{e0080}": 3}),
