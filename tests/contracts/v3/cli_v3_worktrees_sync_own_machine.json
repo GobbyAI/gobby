@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_sync_own_machine",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:bdd85134ba4daec5b547cae933f7e3508f6220b6"
+  ],
+  "ledger_key": "CLI gobby worktrees sync",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "sync",
+      "a3110000-0000-4000-8000-000000000003",
+      "--source",
+      "synthetic-merge"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "synthetic_merge"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_daemon_owner.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_unassigned.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_own_sync_checkout.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Synced worktree @uuid:1@\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "branch_name"
+      ],
+      "columns": [
+        "branch_name",
+        "last_activity_at"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "branch_name": "synthetic-worktree"
+            },
+            "column": "last_activity_at",
+            "before": "2025-01-01T00:00:00+00:00",
+            "after": "@mask@"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after"
+  ]
+}

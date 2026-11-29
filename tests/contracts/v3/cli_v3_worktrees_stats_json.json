@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+    "head:bdd85134ba4daec5b547cae933f7e3508f6220b6"
   ],
   "ledger_key": "CLI gobby worktrees stats",
   "invocation": {
@@ -28,7 +28,7 @@
   ],
   "response": {
     "exit": 0,
-    "stdout": "{\n  \"project_id\": \"@uuid:1@\",\n  \"counts\": {},\n  \"total\": 0\n}\n",
+    "stdout": "{\n  \"project_id\": \"@uuid:1@\",\n  \"counts\": {\n    \"active\": 1\n  },\n  \"total\": 1\n}\n",
     "stderr": ""
   },
   "mask": []

@@ -149,4 +149,10 @@ CLI_V3: tuple[str, ...] = (
     "cli_v3_worktrees_cleanup_stale.json",
     "cli_v3_worktrees_delete_orphan.json",
     "cli_v3_worktrees_sync_seeded.json",
+    "cli_v3_worktrees_claim_own_machine.json",
+    "cli_v3_worktrees_delete_own_machine.json",
+    "cli_v3_worktrees_release_own_machine.json",
+    "cli_v3_worktrees_sync_own_machine.json",
+    "cli_v3_sessions_restore_archived.json",
+    "cli_v3_build_sweep_apply_aged.json",
 )

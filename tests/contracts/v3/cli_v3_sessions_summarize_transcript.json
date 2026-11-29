@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:ddc91f279d7d85a8c533396fbd8872e6d3ad4227"
+    "head:bdd85134ba4daec5b547cae933f7e3508f6220b6"
   ],
   "ledger_key": "CLI gobby sessions summarize",
   "invocation": {
@@ -67,7 +67,7 @@
             },
             "column": "summary_markdown",
             "before": null,
-            "after": "### Commits This Session\n- `2869a4c` Initial commit\n\n### Uncommitted Changes\n```\n?? .gobby-home/\n?? .gobby/\n?? git-histories/\n?? native-bin/\n?? path-bin/\n```\n\n## Notes\nSynthetic archival note."
+            "after": "### Commits This Session\n- `28584b5` Initial commit\n\n### Uncommitted Changes\n```\n?? .gobby-home/\n?? .gobby/\n?? git-histories/\n?? native-bin/\n?? path-bin/\n```\n\n## Notes\nSynthetic archival note."
           }
         ]
       }
