@@ -47,7 +47,12 @@ from tests.contracts.catalog.fakes.qdrant import (
     QdrantContainer,
     docker_precondition,
 )
-from tests.contracts.catalog.fakes.stubs import StubExecutable, StubReply, StubTrigger
+from tests.contracts.catalog.fakes.stubs import (
+    STUB_LOG_NAME,
+    StubExecutable,
+    StubReply,
+    StubTrigger,
+)
 from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     LOOPBACK_PLACEHOLDER,
@@ -85,7 +90,12 @@ _LAUNCHER_DIRS = (
     "native-bin",
     "path-bin",
 )
-_LAUNCHER_PATHS = (DAEMON_WRITE_LOG_NAME, *_LAUNCHER_DIRS)
+_LAUNCHER_FILES = (DAEMON_WRITE_LOG_NAME, STUB_LOG_NAME)
+_LAUNCHER_PATHS = (*_LAUNCHER_FILES, *_LAUNCHER_DIRS)
+_LAUNCHER_EXCLUDES = (
+    *(f"/{name}" for name in _LAUNCHER_FILES),
+    *(f"/{name}/" for name in _LAUNCHER_DIRS),
+)
 
 
 @dataclass
@@ -305,6 +315,27 @@ def _startup_file(root: Path, relative: str) -> Path:
     return file
 
 
+def _refuse_startup_residue(root: Path) -> None:
+    if (root / ".git").is_dir():
+        listed = _git(
+            root,
+            "ls-files",
+            "--others",
+            "-t",
+            "-z",
+            *(f"--exclude={pattern}" for pattern in _LAUNCHER_EXCLUDES),
+            home=root,
+        )
+        # The -t status prefix protects spaces in the first path from _git's strip.
+        residue = listed.split("\0", 1)[0][2:]
+    else:
+        residue = next(
+            (path.name for path in sorted(root.iterdir()) if path.name not in _LAUNCHER_PATHS), ""
+        )
+    if residue:
+        raise RecorderError(f"the startup checkout has untracked residue {residue!r}")
+
+
 def _seed_startup_checkout(daemon: RecorderDaemon, startup: StartupGit) -> None:
     seed = startup.seed
     history = startup.history
@@ -315,6 +346,7 @@ def _seed_startup_checkout(daemon: RecorderDaemon, startup: StartupGit) -> None:
         root = _startup_checkout_root(daemon, startup.run_root)
         for relative in sorted(paths):
             _startup_file(root, relative)
+        _refuse_startup_residue(root)
         if (root / ".git").is_dir():
             # Prefix each NUL-delimited record so _git's strip preserves leading spaces.
             listed = _git(root, "ls-files", "-z", "--format=:%(path)", home=root)
@@ -328,9 +360,7 @@ def _seed_startup_checkout(daemon: RecorderDaemon, startup: StartupGit) -> None:
         built = build_history(root, history, run_root=root)
         check_shas(seed["history"], built, history)
         (root / ".git/info/exclude").write_text(
-            f"/{DAEMON_WRITE_LOG_NAME}\n"
-            + "".join(f"/{directory}/\n" for directory in _LAUNCHER_DIRS),
-            encoding="utf-8",
+            "".join(f"{pattern}\n" for pattern in _LAUNCHER_EXCLUDES), encoding="utf-8"
         )
         if seed.get("detach"):
             _git(root, "checkout", "--detach", home=root)
@@ -342,6 +372,8 @@ def _seed_startup_checkout(daemon: RecorderDaemon, startup: StartupGit) -> None:
 def with_fakes(daemon: RecorderDaemon, started: StartedHarness) -> RecorderDaemon:
     """The daemon as the cases see it: holding what its startup started, when it started any."""
     if started.startup_git is not None:
+        if started.startup_git.case_started:
+            raise RecorderError("the seeded startup checkout's case already started")
         _seed_startup_checkout(daemon, started.startup_git)
     if not (started.fakes or started.qdrant_container or started.startup_git):
         return daemon
