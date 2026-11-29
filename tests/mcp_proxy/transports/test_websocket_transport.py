@@ -190,7 +190,9 @@ class TestWebSocketConnectTransportFailure:
         with (
             ws_patch,
             client_patch,
-            pytest.raises(MCPError, match=r"OSError \(ECONNREFUSED\)$"),
+            pytest.raises(
+                MCPError, match=r"connection failed: ConnectionRefusedError \(ECONNREFUSED\)$"
+            ),
         ):
             await conn.connect()
 

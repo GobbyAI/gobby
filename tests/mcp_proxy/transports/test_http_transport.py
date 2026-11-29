@@ -365,7 +365,7 @@ class TestHTTPRunConnection:
 
     @pytest.mark.asyncio
     async def test_missing_url_sets_connection_error(self) -> None:
-        """When config.url is None, _run_connection records a ValueError-based MCPError."""
+        """When config.url is None, _run_connection records Gobby's own configuration error."""
         cfg = _make_config(url=None)
         # url validation in MCPServerConfig won't catch None at construction because
         # we need to bypass validate() — set url to None after construction
@@ -376,8 +376,7 @@ class TestHTTPRunConnection:
 
         await c._run_connection()
 
-        assert c._connection_error is not None
-        assert "HTTP connection failed" in str(c._connection_error)
+        assert str(c._connection_error) == "URL is required for HTTP server 'test-http'"
         assert c._session is None
         assert c.state == ConnectionState.DISCONNECTED
 

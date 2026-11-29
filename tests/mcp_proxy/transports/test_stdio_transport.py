@@ -506,7 +506,7 @@ class TestStdioConnectTransportFailure:
         with (
             stdio_patch,
             client_patch,
-            pytest.raises(MCPError, match=r"connection failed: OSError \(ENOENT\)$"),
+            pytest.raises(MCPError, match=r"connection failed: FileNotFoundError \(ENOENT\)$"),
         ):
             await conn.connect()
 

@@ -32,7 +32,7 @@ def test_a_single_failure_group_is_described_by_its_leaf() -> None:
         "outer", [ExceptionGroup("inner", [OSError(errno.ECONNREFUSED, SENTINEL)])]
     )
 
-    assert describe_connect_failure(group) == "OSError (ECONNREFUSED)"
+    assert describe_connect_failure(group) == "ConnectionRefusedError (ECONNREFUSED)"
 
 
 def test_the_http_status_is_read_from_the_cause_chain() -> None:

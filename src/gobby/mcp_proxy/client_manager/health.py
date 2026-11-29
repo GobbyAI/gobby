@@ -8,6 +8,7 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableSet, Set
 from typing import Any, Protocol
 
+from gobby.mcp_proxy.connection_cleanup import describe_connect_failure
 from gobby.mcp_proxy.lazy import LazyServerConnector
 from gobby.mcp_proxy.models import HealthState, MCPServerConfig
 
@@ -83,8 +84,8 @@ def _reconnect_done_callback(
 
 def _health_failure_reason(connection: _HealthConnection, result: Any) -> str:
     if isinstance(result, BaseException):
-        message = " ".join(str(result).split())
-        detail = f"{type(result).__name__}: {message}" if message else type(result).__name__
+        # A third-party failure's text can carry the URL's credentials.
+        detail = describe_connect_failure(result)
     else:
         connection_error = getattr(connection, "last_health_error", None)
         detail = connection_error if isinstance(connection_error, str) else ""

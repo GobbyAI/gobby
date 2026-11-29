@@ -829,6 +829,7 @@ async def _execute_tool(
                         tool_name=tool_name,
                         error_message=error_message,
                         project_id=project_id,
+                        server_id=dispatch_id,
                     )
                     response["fallback_suggestions"] = suggestions
                 else:
