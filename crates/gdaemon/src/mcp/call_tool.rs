@@ -16,6 +16,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::py_text::repr;
+
 /// The wrapper contract gmcp and Python share.
 const WRAPPER_CONTRACT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -241,7 +243,7 @@ impl ClientGuard {
                 .is_some_and(|timeout| !(timeout.is_finite() && timeout > 0.0))
             {
                 let shown = arguments.get(key).cloned().unwrap_or(Value::Null);
-                guard.refusal = Some(format!("Invalid wait timeout: {}", python_repr(&shown)));
+                guard.refusal = Some(format!("Invalid wait timeout: {}", repr(&shown)));
             }
         } else if contract
             .extended_timeout_tool_names
@@ -298,65 +300,12 @@ fn python_float(value: &Value) -> Option<f64> {
     }
 }
 
-/// Python's `repr()` of a JSON value: strings in quotes, `True`, `False` and `None`, and
-/// lists and objects in Python's literal spelling.
-fn python_repr(value: &Value) -> String {
-    match value {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(number) => python_number(number),
-        Value::String(text) => string_repr(text),
-        Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(python_repr).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let items: Vec<String> = map
-                .iter()
-                .map(|(key, value)| format!("{}: {}", string_repr(key), python_repr(value)))
-                .collect();
-            format!("{{{}}}", items.join(", "))
-        }
-    }
-}
-
 /// Python's `str()` of a JSON value: a string is itself, anything else its `repr()`.
 fn python_str(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
-        other => python_repr(other),
+        other => repr(other),
     }
-}
-
-/// Python's `repr()` of a string: single quotes unless the text holds one and no double
-/// quote, with backslashes, the quote and control characters escaped.
-fn string_repr(text: &str) -> String {
-    let quote = if text.contains('\'') && !text.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut shown = String::with_capacity(text.len() + 2);
-    shown.push(quote);
-    for character in text.chars() {
-        match character {
-            '\\' => shown.push_str("\\\\"),
-            '\n' => shown.push_str("\\n"),
-            '\r' => shown.push_str("\\r"),
-            '\t' => shown.push_str("\\t"),
-            c if c == quote => {
-                shown.push('\\');
-                shown.push(c);
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                shown.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => shown.push(c),
-        }
-    }
-    shown.push(quote);
-    shown
 }
 
 /// Python's truthiness of a JSON value.
@@ -507,7 +456,7 @@ mod tests {
     #[test]
     fn python_spellings_of_values_match_pythons() {
         let observed = (
-            python_repr(&json!(["it's", "a\"b", "x\ny", null, true, {"k": 1.5}])),
+            repr(&json!(["it's", "a\"b", "x\ny", null, true, {"k": 1.5}])),
             python_dumps(&json!({"name": "caf\u{e9} \u{1f600}\u{7f}"})),
             python_float(&json!(" 1_000 ")),
             python_float(&json!("1__0")),
