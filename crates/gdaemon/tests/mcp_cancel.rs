@@ -20,7 +20,9 @@
 //!
 //! At the front door, an agent bearer cancels in the namespace of the session its token is
 //! bound to, presenting that session's identity headers; without them, or with another
-//! session's, the front door refuses it before the route.
+//! session's, the front door refuses it before the route. For that bound caller a body
+//! that breaks in transit answers 400 with FastAPI's body-parsing detail, and a body above
+//! 4 MiB answers the MCP SDK's 413; neither leaves a tombstone or reaches the backend.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -53,11 +55,12 @@ use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::leases::{LeaseError, LeaseStore, Leases};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
-use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp::surface::{BODY_CAP, GatewayMount};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, StreamBody};
+use hyper::body::Frame;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 
@@ -1099,59 +1102,20 @@ fn session_bearer(session_id: &str) -> String {
 /// the backend for it.
 type DoorAnswer = (u16, Option<String>, String, usize);
 
-async fn post_cancel(
-    door: &FrontDoor,
-    relayed: &crate::mcp_intercept::Shared<Vec<crate::mcp_intercept::Relayed>>,
-    pairs: &[(&str, &str)],
-    call_id: &str,
-) -> DoorAnswer {
-    let body = json!({"call_id": call_id}).to_string();
-    let mut headers = HeaderMap::new();
-    headers.insert("host", HeaderValue::from_static("127.0.0.1:60887"));
-    headers.insert("content-type", HeaderValue::from_static("application/json"));
-    headers.insert("content-length", HeaderValue::from(body.len()));
-    for (name, value) in pairs {
-        headers.append(
-            HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
-            HeaderValue::from_str(value).expect("a header value"),
-        );
-    }
-    let mut request = Request::builder()
-        .method(Method::POST)
-        .uri("/api/mcp/tools/cancel")
-        .body(Body::from(body))
-        .expect("a request");
-    *request.headers_mut() = headers;
-    let peer: SocketAddr = "127.0.0.1:4000".parse().expect("a fixture peer");
-    let response = door.handle(request, peer, false).await;
-    let status = response.status().as_u16();
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .expect("the answer body")
-        .to_bytes();
-    (
-        status,
-        content_type,
-        String::from_utf8_lossy(&bytes).into_owned(),
-        take(relayed).len(),
-    )
+/// The requests that reached the stub backend.
+type Relays = crate::mcp_intercept::Shared<Vec<crate::mcp_intercept::Relayed>>;
+
+/// A front door on the native mount whose family context holds a native runtime, with that
+/// runtime's cancel registry and the stub backend's relays. The temporary gobby home holds
+/// the agent bearers' signing key while the door is in use.
+struct CancelDoor {
+    _home: tempfile::TempDir,
+    door: FrontDoor,
+    registry: Arc<Registry>,
+    relayed: Relays,
 }
 
-/// On the native mount an agent bearer that presents its bound session's identity headers
-/// is admitted to the cancel route, and its cancel lands in that session's namespace only:
-/// a later call with that id in that session answers `CANCELLED` and reaches no backend,
-/// and the same id in another session runs. With no session header, or with another
-/// session's, the front door refuses the bearer before the route with Python's identity
-/// refusal (auth_service.py:185-233, :654-674), and no tombstone is left.
-#[tokio::test]
-async fn an_agent_bearer_cancels_only_in_its_bound_sessions_namespace_at_the_door() {
+async fn cancel_door() -> CancelDoor {
     let home = tempfile::tempdir().expect("a temporary gobby home");
     write_capability_signing_key(home.path(), &DOOR_SIGNING_KEY).expect("write the signing key");
     let (backend, relayed) = stub_backend(Arc::new(Mutex::new(200))).await;
@@ -1185,7 +1149,97 @@ async fn an_agent_bearer_cancels_only_in_its_bound_sessions_namespace_at_the_doo
         &BTreeMap::new(),
         &state,
     );
-    let door = FrontDoor::new(state, table);
+    CancelDoor {
+        _home: home,
+        door: FrontDoor::new(state, table),
+        registry,
+        relayed,
+    }
+}
+
+/// The identity headers of an agent bearer bound to [`SESSION_A`].
+fn bound_session_a(bearer: &str) -> [(&str, &str); 3] {
+    [
+        ("authorization", bearer),
+        ("x-gobby-project-id", DOOR_PROJECT),
+        ("x-gobby-session-id", SESSION_A),
+    ]
+}
+
+async fn post_cancel(
+    door: &FrontDoor,
+    relayed: &Relays,
+    pairs: &[(&str, &str)],
+    call_id: &str,
+) -> DoorAnswer {
+    let body = json!({"call_id": call_id}).to_string();
+    let length = body.len();
+    post_cancel_body(door, relayed, pairs, Body::from(body), Some(length)).await
+}
+
+/// Posts `body` to the cancel route with `pairs` as extra headers, declaring `length` as its
+/// `content-length` when one is given.
+async fn post_cancel_body(
+    door: &FrontDoor,
+    relayed: &Relays,
+    pairs: &[(&str, &str)],
+    body: Body,
+    length: Option<usize>,
+) -> DoorAnswer {
+    let mut headers = HeaderMap::new();
+    headers.insert("host", HeaderValue::from_static("127.0.0.1:60887"));
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
+    if let Some(length) = length {
+        headers.insert("content-length", HeaderValue::from(length));
+    }
+    for (name, value) in pairs {
+        headers.append(
+            HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+            HeaderValue::from_str(value).expect("a header value"),
+        );
+    }
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/mcp/tools/cancel")
+        .body(body)
+        .expect("a request");
+    *request.headers_mut() = headers;
+    let peer: SocketAddr = "127.0.0.1:4000".parse().expect("a fixture peer");
+    let response = door.handle(request, peer, false).await;
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("the answer body")
+        .to_bytes();
+    (
+        status,
+        content_type,
+        String::from_utf8_lossy(&bytes).into_owned(),
+        take(relayed).len(),
+    )
+}
+
+/// On the native mount an agent bearer that presents its bound session's identity headers
+/// is admitted to the cancel route, and its cancel lands in that session's namespace only:
+/// a later call with that id in that session answers `CANCELLED` and reaches no backend,
+/// and the same id in another session runs. With no session header, or with another
+/// session's, the front door refuses the bearer before the route with Python's identity
+/// refusal (auth_service.py:185-233, :654-674), and no tombstone is left.
+#[tokio::test]
+async fn an_agent_bearer_cancels_only_in_its_bound_sessions_namespace_at_the_door() {
+    let CancelDoor {
+        _home,
+        door,
+        registry,
+        relayed,
+    } = cancel_door().await;
     let bearer = session_bearer(SESSION_A);
     let refusals = [
         vec![
@@ -1203,17 +1257,7 @@ async fn an_agent_bearer_cancels_only_in_its_bound_sessions_namespace_at_the_doo
         refused.push(post_cancel(&door, &relayed, pairs, "door-call").await);
     }
     let held_after_refusals = (registry.held(&session_a()), registry.buckets());
-    let admitted = post_cancel(
-        &door,
-        &relayed,
-        &[
-            ("authorization", bearer.as_str()),
-            ("x-gobby-project-id", DOOR_PROJECT),
-            ("x-gobby-session-id", SESSION_A),
-        ],
-        "door-call",
-    )
-    .await;
+    let admitted = post_cancel(&door, &relayed, &bound_session_a(&bearer), "door-call").await;
     let fixture = Fixture::over(Arc::clone(&registry));
     let in_own = fixture.call(&session_a(), "door-call", "native_tool").await;
     let own_downstream = fixture.downstream();
@@ -1243,6 +1287,132 @@ async fn an_agent_bearer_cancels_only_in_its_bound_sessions_namespace_at_the_doo
             ),
             (Some(cancelled("native_tool")), 0),
             (Some(success("native_tool")), 1),
+        )
+    );
+}
+
+/// A cancel body that starts to arrive and then breaks before it ends, sent chunked.
+fn broken_cancel_body(call_id: &str) -> Body {
+    let frames = [
+        Ok(Frame::data(bytes::Bytes::from(format!(
+            "{{\"call_id\":\"{call_id}\""
+        )))),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "the client went away",
+        )),
+    ];
+    Body::new(StreamBody::new(futures_util::stream::iter(frames)))
+}
+
+/// A cancel body naming `call_id` and padded to one byte above [`BODY_CAP`].
+fn oversize_cancel_body(call_id: &str) -> Vec<u8> {
+    let head = format!("{{\"call_id\":\"{call_id}\",\"pad\":\"");
+    let tail = "\"}";
+    let pad = BODY_CAP + 1 - head.len() - tail.len();
+    let mut body = head.into_bytes();
+    body.resize(body.len() + pad, b'a');
+    body.extend_from_slice(tail.as_bytes());
+    body
+}
+
+/// For a bound caller on the native mount, a cancel body that breaks in transit answers
+/// 400 with the detail FastAPI gives when a request body cannot be read
+/// (fastapi/routing.py:445-449), as a JSON answer. Nothing is cancelled: no tombstone is
+/// left, a later call with that id runs, and no request reaches the backend.
+#[tokio::test]
+async fn a_cancel_body_broken_in_transit_answers_400_and_cancels_nothing() {
+    let CancelDoor {
+        _home,
+        door,
+        registry,
+        relayed,
+    } = cancel_door().await;
+    let bearer = session_bearer(SESSION_A);
+    let answer = post_cancel_body(
+        &door,
+        &relayed,
+        &bound_session_a(&bearer),
+        broken_cancel_body("broken-call"),
+        None,
+    )
+    .await;
+    let held = (registry.held(&session_a()), registry.buckets());
+    let fixture = Fixture::over(Arc::clone(&registry));
+    let later = fixture
+        .call(&session_a(), "broken-call", "native_tool")
+        .await;
+    assert_eq!(
+        (answer, held, later, fixture.downstream()),
+        (
+            (
+                400,
+                Some("application/json".to_owned()),
+                r#"{"detail":"There was an error parsing the body"}"#.to_owned(),
+                0,
+            ),
+            (0, 0),
+            Some(success("native_tool")),
+            1,
+        )
+    );
+}
+
+/// For a bound caller on the native mount, a cancel body one byte above the MCP SDK's
+/// 4 MiB cap answers the SDK's 413 (mcp/server/transport_security.py:146-148, :162-164):
+/// the plain bytes `Request body too large` with no content type, whether the length is
+/// declared or the body arrives chunked. Nothing is cancelled: no tombstone is left, a later
+/// call with that id runs, and no request reaches the backend.
+#[tokio::test]
+async fn a_cancel_body_above_the_cap_answers_the_sdks_413_and_cancels_nothing() {
+    let CancelDoor {
+        _home,
+        door,
+        registry,
+        relayed,
+    } = cancel_door().await;
+    let bearer = session_bearer(SESSION_A);
+    let pairs = bound_session_a(&bearer);
+    let declared = oversize_cancel_body("declared-call");
+    let declared_length = declared.len();
+    let chunked = oversize_cancel_body("chunked-call");
+    let chunks: Vec<Result<Frame<bytes::Bytes>, std::io::Error>> = chunked
+        .chunks(64 * 1024)
+        .map(|chunk| Ok(Frame::data(bytes::Bytes::copy_from_slice(chunk))))
+        .collect();
+    let answers = [
+        post_cancel_body(
+            &door,
+            &relayed,
+            &pairs,
+            Body::from(declared),
+            Some(declared_length),
+        )
+        .await,
+        post_cancel_body(
+            &door,
+            &relayed,
+            &pairs,
+            Body::new(StreamBody::new(futures_util::stream::iter(chunks))),
+            None,
+        )
+        .await,
+    ];
+    let held = (registry.held(&session_a()), registry.buckets());
+    let fixture = Fixture::over(Arc::clone(&registry));
+    let mut later = Vec::new();
+    for call_id in ["declared-call", "chunked-call"] {
+        later.push(fixture.call(&session_a(), call_id, "native_tool").await);
+    }
+    let too_large = (413, None, "Request body too large".to_owned(), 0);
+    assert_eq!(
+        (declared_length, answers, held, later, fixture.downstream()),
+        (
+            BODY_CAP + 1,
+            [too_large.clone(), too_large],
+            (0, 0),
+            vec![Some(success("native_tool")), Some(success("native_tool"))],
+            2,
         )
     );
 }

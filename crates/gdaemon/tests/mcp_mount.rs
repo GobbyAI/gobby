@@ -17,8 +17,8 @@
 //! This file pins that 409 without a native runtime; the row with one is in the
 //! interception tests, `mcp_intercept.rs`. With a bound session and a native runtime it answers 200
 //! `{"cancelled": <bool>}`, 422 for a body naming no call id, 400 for a body broken in
-//! transit and the SDK's 413 above 4 MiB. The 200 is pinned in `mcp_cancel.rs` and the
-//! surface's unit tests, the 422 in those unit tests; no test pins the 400 or the 413 yet.
+//! transit and the SDK's 413 above 4 MiB. The 200, the 400 and the 413 are pinned in
+//! `mcp_cancel.rs`, the 200 also in the surface's unit tests, and the 422 in those unit tests.
 //! Only a bound caller with no native runtime is relayed.
 
 use std::collections::BTreeMap;
