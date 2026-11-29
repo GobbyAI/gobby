@@ -101,8 +101,9 @@ def test_a_surviving_daemon_tree_is_reported_and_the_hosts_still_stopped(
     def stop_hosts(directory: Path, *_args: object, **_kwargs: object) -> None:
         hosts_stopped.append(directory)
 
-    monkeypatch.setattr(pilot_lifeline, "_same_process", lambda _pid, _created: True)
-    monkeypatch.setattr(pilot_teardown, "stop_daemon_tree", surviving_tree)
+    daemon = FakeProcess(CREATED)
+    monkeypatch.setattr(pilot_lifeline, "_same_process", lambda _pid, _created: daemon)
+    monkeypatch.setattr(pilot_teardown, "stop_process_tree", surviving_tree)
     monkeypatch.setattr(pilot_teardown, "stop_run_hosts", stop_hosts)
     pilot_lifeline.stop_orphaned_run(os.getpid(), 0.0, run_root, socket_dir)
     assert "synthetic daemon process survived the kill" in capsys.readouterr().err, (
