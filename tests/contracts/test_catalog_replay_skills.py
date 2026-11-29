@@ -5,12 +5,11 @@ routes carries the full admission matrix. The fault cases
 (companion-delete and source-fetch failures, unexpected faults, slow work) need an in-process
 fault seam and are named in test_catalog_inproc_skills.py.
 
-Recorded later:
-- the batch cursor (``b.``), project sync, project caller scope and soft-deleted slot
-  scenarios;
-- the GitHub and ZIP imports, the hub-backed success and failure cases (configured
-  hub search, hub install, unreachable hub), the scanner cases of POST /api/skills/scan and
-  install_skill (rule hit, scanner missing, scan refusal) and the retention purge.
+Batch delivery, caller-project selection, and soft-deleted destination slots replay here.
+The caller-project override cases also have in-process evidence for the registry check.
+
+Hub stub search and scanner requests replay here. GitHub and ZIP import details, hub
+transports, scanner fault injection, and retention purge are named in the in-process suite.
 """
 
 from __future__ import annotations
@@ -140,6 +139,41 @@ MCP_BEHAVIOUR = {
     "search_skills": ("keyword", "embedding_fallback", "invalid_mode"),
     "update_skill": ("local_refresh", "unknown"),
 }
+
+CONSUMER_SCENARIOS = (
+    ("get_skill", "batch_request_order"),
+    ("get_skill", "batch_whole_body_first_page"),
+    ("get_skill", "batch_whole_body_continuation"),
+    ("get_skill", "batch_oversized_first_page"),
+    ("get_skill", "batch_oversized_final_page"),
+    ("get_skill", "batch_levels_by_name"),
+    ("get_skill", "batch_invalid_level"),
+    ("get_skill", "batch_unavailable_identities"),
+    ("get_skill", "batch_single_arguments_refused"),
+    ("get_skill", "batch_cursor_stale"),
+    ("get_skill_file", "batch_cursor_refused"),
+    ("get_skill", "caller_project_row"),
+    ("install_skill", "soft_deleted_project_slot_reinstall"),
+    ("move_skill_to_project", "soft_deleted_destination_slot"),
+    ("move_skill_to_installed", "soft_deleted_destination_slot"),
+)
+CALLER_OVERRIDES = ("caller_project_override_refused", "caller_project_override_matching")
+
+SCANNER_SCENARIOS = (
+    "scanner_clean",
+    "scanner_exfil_near",
+    "scanner_exfil_hit",
+    "scanner_execution_near",
+    "scanner_execution_hit",
+    "scanner_privilege_near",
+    "scanner_privilege_hit",
+    "scanner_injection_near",
+    "scanner_injection_hit",
+    "scanner_postgres_guard",
+    "scanner_post_hit",
+)
+HUB_STUB_SCENARIOS = ("hub_stub_search_ok", "hub_stub_search_error")
+
 # The paged delivery cursor cases: tool, case, and the argument the request must send.
 CURSOR = {
     ("get_skill", "cursor_first_page"): None,
@@ -203,7 +237,14 @@ def _named() -> dict[str, str]:
     named |= {f"{FAMILY}_mcp_schema_{tool}": SCHEMA_ROW for tool in MCP_TOOLS}
     for tool, cases in MCP_BEHAVIOUR.items():
         named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for case in cases}
+    named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for tool, case in CONSUMER_SCENARIOS}
+    named |= {
+        f"{FAMILY}_mcp_install_skill_{case}": "MCP HTTP gobby:call_tool"
+        for case in CALLER_OVERRIDES
+    }
     named |= {f"{FAMILY}_mcp_{tool}_{case}": MCP_ROWS[tool] for tool, case in CURSOR}
+    named |= {f"{FAMILY}_{case}": HTTP_ROWS["scan"] for case in SCANNER_SCENARIOS}
+    named |= {f"{FAMILY}_{case}": MCP_ROWS["search_hub"] for case in HUB_STUB_SCENARIOS}
     return {_case_id(name): row for name, row in named.items()}
 
 
@@ -242,6 +283,24 @@ def test_named_case_is_recorded_under_its_row_and_pinned(name: str) -> None:
     every = pilot_family.pin(None, "ALL") or ()
     assert f"{name}.json" in pinned, f"{name} is not in the {PIN_MODULE} pin module"
     assert f"{name}.json" in every, f"{name} is not in the pinned case list"
+
+
+@pytest.mark.parametrize("tool", sorted({tool for tool, _ in CONSUMER_SCENARIOS}))
+def test_consumer_tool_has_a_family_policy_row(tool: str) -> None:
+    skills_policy = pilot_policy.load_family_policies(policy=POLICY)[FAMILY]
+    assert {"server": "gobby-skills", "tool": tool} in skills_policy["tools"]["gobby-skills"]
+
+
+@pytest.mark.parametrize("scenario", CALLER_OVERRIDES)
+def test_caller_override_declares_both_wrapper_selectors(scenario: str) -> None:
+    wire = _case_id(f"{FAMILY}_mcp_install_skill_{scenario}")
+    arguments = _arguments(CASES[wire])
+    assert arguments["server_name"] == "gobby-skills"
+    assert arguments["tool_name"] == "install_skill"
+    assert arguments["arguments"]["project_scoped"] is True
+    assert arguments["session_id"] == "@session_id:caller@"
+    matches = arguments["project_id"] == pilot_family.case_project_id(wire)
+    assert matches is scenario.endswith("matching")
 
 
 @pytest.mark.parametrize("name", list(CURSOR_ARGUMENTS))

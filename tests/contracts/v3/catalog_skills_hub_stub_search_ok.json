@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_hub_stub_search_ok",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "hub_stubs",
+  "tags": [
+    "head:4cb1eab5e1d225858117bc59be2f54737cf4fe3e"
+  ],
+  "ledger_key": "MCP gobby-skills:search_hub",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "search_hub",
+    "arguments": {
+      "query": "synthetic",
+      "hub_name": "clawdhub",
+      "limit": 5
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "count": 1,
+      "results": [
+        {
+          "slug": "synthetic-hub-guide",
+          "display_name": "synthetic-hub-guide",
+          "description": "Synthetic documentation",
+          "hub_name": "clawdhub",
+          "version": "1.2.3",
+          "score": null
+        }
+      ],
+      "hub_errors": {}
+    }
+  },
+  "mask": []
+}

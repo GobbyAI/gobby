@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_hub_stub_search_ok",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:search_hub",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "search_hub",
+    "arguments": {
+      "query": "synthetic",
+      "hub_name": "clawdhub",
+      "limit": 5
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "group": "hub_stubs",
+  "mask": []
+}

@@ -1,0 +1,562 @@
+{
+  "schema_version": 1,
+  "family": "catalog_skills",
+  "cases": [
+    {
+      "id": "catalog_skills_inproc_observer_credit_completed_on_partial_page",
+      "row": "MCP gobby-skills:get_skill",
+      "kind": "call_log",
+      "target": "observe_batch",
+      "kwargs": {
+        "names": [
+          "synthetic-observer-first",
+          "synthetic-observer-first:references/guide.md",
+          "synthetic-observer-last"
+        ],
+        "output": {
+          "success": true,
+          "result": {
+            "success": true,
+            "view": "brief",
+            "instructions": [
+              {
+                "identity": "synthetic-observer-first",
+                "content": "Synthetic instruction.\n\n<!-- end: synthetic-observer-first -->\n"
+              },
+              {
+                "identity": "synthetic-observer-first:references/guide.md",
+                "content": "Synthetic instruction.\n\n<!-- end: synthetic-observer-first:references/guide.md -->\n"
+              },
+              {
+                "identity": "synthetic-observer-last",
+                "content": "Synthetic instruction."
+              }
+            ],
+            "page": {
+              "completed": [
+                "synthetic-observer-first",
+                "synthetic-observer-first:references/guide.md"
+              ],
+              "complete": false,
+              "next_cursor": "b.synthetic"
+            }
+          }
+        },
+        "variables": {
+          "loaded_skills": [
+            "synthetic-previous"
+          ]
+        }
+      },
+      "expect": {
+        "result": {
+          "loaded_skills": [
+            "synthetic-previous",
+            "synthetic-observer-first"
+          ],
+          "mcp_calls": {
+            "gobby-skills": [
+              "get_skill"
+            ]
+          },
+          "mcp_results": {
+            "gobby-skills": {
+              "get_skill": {
+                "success": true,
+                "view": "brief"
+              }
+            }
+          },
+          "loaded_skill_references": [
+            "synthetic-observer-first:references/guide.md"
+          ]
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_observer_no_credit_without_end_marker",
+      "row": "MCP gobby-skills:get_skill",
+      "kind": "call_log",
+      "target": "observe_batch",
+      "kwargs": {
+        "names": [
+          "synthetic-observer-first",
+          "synthetic-observer-first:references/guide.md",
+          "synthetic-observer-last"
+        ],
+        "output": {
+          "success": true,
+          "result": {
+            "success": true,
+            "view": "brief",
+            "instructions": [
+              {
+                "identity": "synthetic-observer-last",
+                "content": "Synthetic instruction."
+              }
+            ],
+            "page": {
+              "completed": [
+                "synthetic-observer-last"
+              ],
+              "complete": false,
+              "next_cursor": "b.synthetic"
+            }
+          }
+        },
+        "variables": {}
+      },
+      "expect": {
+        "result": {
+          "mcp_calls": {
+            "gobby-skills": [
+              "get_skill"
+            ]
+          },
+          "mcp_results": {
+            "gobby-skills": {
+              "get_skill": {
+                "success": true,
+                "view": "brief"
+              }
+            }
+          }
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_observer_failed_batch_case",
+      "row": "MCP gobby-skills:get_skill",
+      "kind": "call_log",
+      "target": "observe_batch",
+      "kwargs": {
+        "names": [
+          "synthetic-observer-first",
+          "synthetic-observer-first:references/guide.md",
+          "synthetic-observer-last"
+        ],
+        "output": {
+          "success": false,
+          "error": "Synthetic batch fault."
+        },
+        "variables": {}
+      },
+      "expect": {
+        "result": {},
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_observer_note_unavailable",
+      "row": "MCP gobby-skills:get_skill",
+      "kind": "call_log",
+      "target": "observe_batch",
+      "kwargs": {
+        "names": [
+          "synthetic-observer-first",
+          "synthetic-observer-first:references/guide.md",
+          "synthetic-observer-last"
+        ],
+        "output": {
+          "success": true,
+          "result": {
+            "success": true,
+            "view": "brief",
+            "instructions": [
+              {
+                "identity": "synthetic-observer-first",
+                "content": "Synthetic instruction.\n\n<!-- end: synthetic-observer-first -->\n"
+              }
+            ],
+            "page": {
+              "completed": [
+                "synthetic-observer-first"
+              ],
+              "complete": true,
+              "next_cursor": null
+            },
+            "unavailable": [
+              {
+                "identity": "synthetic-observer-first:references/guide.md",
+                "error_code": "not_found",
+                "message": "File not found"
+              }
+            ]
+          }
+        },
+        "variables": {}
+      },
+      "expect": {
+        "result": {
+          "mcp_calls": {
+            "gobby-skills": [
+              "get_skill"
+            ]
+          },
+          "mcp_results": {
+            "gobby-skills": {
+              "get_skill": {
+                "success": true,
+                "view": "brief"
+              }
+            }
+          },
+          "loaded_skills": [
+            "synthetic-observer-first"
+          ],
+          "unavailable_instructions": [
+            "synthetic-observer-first:references/guide.md"
+          ]
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_project_sync_create",
+      "row": "consumer tests/skills/test_sync_project_skills.py",
+      "kind": "call_log",
+      "target": "sync_checkout",
+      "kwargs": {
+        "scenario": "create",
+        "body": "Folder body.",
+        "companion": "Folder companion.\n"
+      },
+      "expect": {
+        "result": {
+          "initial": null,
+          "sync": {
+            "synced": 1,
+            "updated": 0,
+            "orphaned": 0,
+            "skipped": 0,
+            "errors": [],
+            "warnings": []
+          },
+          "state": {
+            "live": [
+              "synthetic-checkout-guide"
+            ],
+            "selected": "Folder body.",
+            "selected_is_operator": false,
+            "selected_is_project": true,
+            "selected_metadata": {
+              "project_sync": {
+                "owner": "gobby"
+              }
+            },
+            "companion": "Folder companion.\n"
+          },
+          "rerun": null
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_project_sync_refresh_row_and_files",
+      "row": "consumer tests/skills/test_sync_project_skills.py",
+      "kind": "call_log",
+      "target": "sync_checkout",
+      "kwargs": {
+        "scenario": "refresh_row_and_files",
+        "body": "Folder body.",
+        "companion": "Folder companion.\n"
+      },
+      "expect": {
+        "result": {
+          "initial": {
+            "synced": 1,
+            "updated": 0,
+            "orphaned": 0,
+            "skipped": 0,
+            "errors": [],
+            "warnings": []
+          },
+          "sync": {
+            "synced": 0,
+            "updated": 1,
+            "orphaned": 0,
+            "skipped": 0,
+            "errors": [],
+            "warnings": []
+          },
+          "state": {
+            "live": [
+              "synthetic-checkout-guide"
+            ],
+            "selected": "Refreshed body.",
+            "selected_is_operator": false,
+            "selected_is_project": true,
+            "selected_metadata": {
+              "project_sync": {
+                "owner": "gobby"
+              }
+            },
+            "companion": "Refreshed companion.\n"
+          },
+          "rerun": null
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_project_sync_retire_sync_owned",
+      "row": "consumer tests/skills/test_sync_project_skills.py",
+      "kind": "call_log",
+      "target": "sync_checkout",
+      "kwargs": {
+        "scenario": "retire_sync_owned",
+        "body": "Folder body.",
+        "companion": "Folder companion.\n"
+      },
+      "expect": {
+        "result": {
+          "initial": {
+            "synced": 1,
+            "updated": 0,
+            "orphaned": 0,
+            "skipped": 0,
+            "errors": [],
+            "warnings": []
+          },
+          "sync": {
+            "synced": 0,
+            "updated": 0,
+            "orphaned": 1,
+            "skipped": 0,
+            "errors": [],
+            "warnings": []
+          },
+          "state": {
+            "live": [
+              "synthetic-local-keep",
+              "synthetic-remote-keep"
+            ],
+            "selected": null,
+            "selected_is_operator": false,
+            "selected_is_project": false,
+            "selected_metadata": null,
+            "companion": null
+          },
+          "rerun": null
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_project_sync_preserve_bundled_precedence",
+      "row": "consumer tests/skills/test_sync_project_skills.py",
+      "kind": "call_log",
+      "target": "sync_checkout",
+      "kwargs": {
+        "scenario": "preserve_bundled_precedence",
+        "body": "Folder body.",
+        "companion": "Folder companion.\n"
+      },
+      "expect": {
+        "result": {
+          "initial": null,
+          "sync": {
+            "synced": 0,
+            "updated": 0,
+            "orphaned": 0,
+            "skipped": 1,
+            "errors": [],
+            "warnings": [
+              "Project skill 'synthetic-checkout-guide' shadows a bundled skill; skipped"
+            ]
+          },
+          "state": {
+            "live": [],
+            "selected": "Bundled body.",
+            "selected_is_operator": false,
+            "selected_is_project": false,
+            "selected_metadata": {
+              "gobby": {}
+            },
+            "companion": null
+          },
+          "rerun": null
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_project_sync_preserve_live_operator",
+      "row": "consumer tests/skills/test_sync_project_skills.py",
+      "kind": "call_log",
+      "target": "sync_checkout",
+      "kwargs": {
+        "scenario": "preserve_live_operator",
+        "body": "Folder body.",
+        "companion": "Folder companion.\n"
+      },
+      "expect": {
+        "result": {
+          "initial": null,
+          "sync": {
+            "synced": 0,
+            "updated": 0,
+            "orphaned": 0,
+            "skipped": 1,
+            "errors": [],
+            "warnings": [
+              "Project skill 'synthetic-checkout-guide' is held by a row the sync does not own; skipped"
+            ]
+          },
+          "state": {
+            "live": [
+              "synthetic-checkout-guide"
+            ],
+            "selected": "Operator body.",
+            "selected_is_operator": true,
+            "selected_is_project": true,
+            "selected_metadata": null,
+            "companion": null
+          },
+          "rerun": null
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_project_sync_preserve_deleted_operator",
+      "row": "consumer tests/skills/test_sync_project_skills.py",
+      "kind": "call_log",
+      "target": "sync_checkout",
+      "kwargs": {
+        "scenario": "preserve_deleted_operator",
+        "body": "Folder body.",
+        "companion": "Folder companion.\n"
+      },
+      "expect": {
+        "result": {
+          "initial": null,
+          "sync": {
+            "synced": 1,
+            "updated": 0,
+            "orphaned": 0,
+            "skipped": 0,
+            "errors": [],
+            "warnings": []
+          },
+          "state": {
+            "live": [
+              "synthetic-checkout-guide"
+            ],
+            "selected": "Folder body.",
+            "selected_is_operator": false,
+            "selected_is_project": true,
+            "selected_metadata": {
+              "project_sync": {
+                "owner": "gobby"
+              }
+            },
+            "companion": "Folder companion.\n"
+          },
+          "rerun": null
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_project_sync_retire_past_first_thousand",
+      "row": "consumer tests/skills/test_sync_project_skills.py",
+      "kind": "call_log",
+      "target": "sync_checkout",
+      "kwargs": {
+        "scenario": "retire_past_first_thousand",
+        "body": "Folder body.",
+        "companion": "Folder companion.\n"
+      },
+      "expect": {
+        "result": {
+          "initial": null,
+          "sync": {
+            "synced": 1,
+            "updated": 0,
+            "orphaned": 1005,
+            "skipped": 0,
+            "errors": [],
+            "warnings": []
+          },
+          "state": {
+            "live": [
+              "synthetic-checkout-guide",
+              "synthetic-local-keep",
+              "synthetic-remote-keep"
+            ],
+            "selected": "Folder body.",
+            "selected_is_operator": false,
+            "selected_is_project": true,
+            "selected_metadata": {
+              "project_sync": {
+                "owner": "gobby"
+              }
+            },
+            "companion": "Folder companion.\n"
+          },
+          "rerun": {
+            "synced": 0,
+            "updated": 0,
+            "orphaned": 0,
+            "skipped": 1,
+            "errors": [],
+            "warnings": []
+          }
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_caller_project_override_refused",
+      "row": "MCP gobby-skills:install_skill",
+      "kind": "call_log",
+      "target": "install_with_override",
+      "kwargs": {
+        "matching": false
+      },
+      "expect": {
+        "result": {
+          "answer": {
+            "success": false,
+            "error": "Explicit project_id 44444444-4444-4444-8444-444444444442 differs from the calling session's project 44444444-4444-4444-8444-444444444441; skill tools act only on the caller's project."
+          },
+          "rows": {
+            "caller": [],
+            "other": [],
+            "registry": []
+          }
+        },
+        "calls": []
+      }
+    },
+    {
+      "id": "catalog_skills_inproc_caller_project_override_matching",
+      "row": "MCP gobby-skills:install_skill",
+      "kind": "call_log",
+      "target": "install_with_override",
+      "kwargs": {
+        "matching": true
+      },
+      "expect": {
+        "result": {
+          "answer": {
+            "success": true,
+            "skill_name": "synthetic-checkout-guide",
+            "source_type": "local"
+          },
+          "rows": {
+            "caller": [
+              "Override body."
+            ],
+            "other": [],
+            "registry": []
+          }
+        },
+        "calls": []
+      }
+    }
+  ]
+}

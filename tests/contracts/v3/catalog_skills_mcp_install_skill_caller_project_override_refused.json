@@ -1,0 +1,85 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_install_skill_caller_project_override_refused",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "group": "consumer_replay",
+  "tags": [
+    "head:7947dbd45511b60db7dfb192adeb64f8e05f1e3f"
+  ],
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "install_skill",
+      "arguments": {
+        "source": "@checkout@/skills/synthetic-override-refused",
+        "project_scoped": true
+      },
+      "session_id": "@session_id:caller@",
+      "project_id": "974b6800-b99e-54f1-a218-93d854869dd6"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "sql": "catalog_skills_mcp_install_skill_caller_project_override_refused.sql"
+    },
+    {
+      "file": {
+        "path": "skills/synthetic-override-refused/SKILL.md",
+        "text": "---\nname: synthetic-override-refused\ndescription: Synthetic caller override.\n---\n\nSynthetic override body.\n",
+        "mtime": "2026-01-01T00:00:00Z"
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "Error: Explicit project_id 974b6800-b99e-54f1-a218-93d854869dd6 differs from the calling session's project 69703247-adc2-5071-8271-2e1e69a3ee56; skill tools act only on the caller's project.",
+          "type": "text"
+        }
+      ],
+      "isError": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "content",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

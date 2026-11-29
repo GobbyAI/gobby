@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_file_batch_cursor_refused",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "group": "consumer_replay",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-skills:get_skill_file",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill_file",
+    "arguments": {
+      "cursor": {
+        "@b64json": {
+          "version": 1,
+          "names": [
+            "synthetic-batch-alpha",
+            "synthetic-batch-beta"
+          ],
+          "levels": {},
+          "index": 1,
+          "offset": 0,
+          "content_hash": "efa9da533a8e5dc6ce6b10c79f884b54cf2e4a0d711b7353d7175146d66f8c10"
+        },
+        "prefix": "b."
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_skills",
+      "key": [
+        "session_id",
+        "skill_name"
+      ],
+      "columns": [
+        "session_id",
+        "skill_name"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

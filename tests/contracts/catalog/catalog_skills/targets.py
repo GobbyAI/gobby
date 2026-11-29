@@ -26,6 +26,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -36,6 +37,15 @@ from gobby.mcp_proxy.tools.skills import create_skills_registry
 from gobby.servers.routes.skills import create_skills_router
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.skills import LocalSkillManager
+from tests.contracts.catalog.catalog_skills.consumer_targets import project_targets
+from tests.contracts.catalog.catalog_skills.hub_sources import hub_http, hub_stub
+from tests.contracts.catalog.catalog_skills.local_sources import github_source, zip_source
+from tests.contracts.catalog.catalog_skills.scanner_retention import (
+    retention_purge,
+    scan_companion,
+    scan_fault,
+    scan_fixture,
+)
 
 ID_NAMESPACE = uuid.UUID("9d4c2b1a-6e5f-4a3b-8c7d-0e1f2a3b4c5d")
 SEEDED_AT = "2026-01-01T00:00:00+00:00"
@@ -268,4 +278,17 @@ def mcp_targets(db: HubDatabase) -> dict[str, Callable[..., Any]]:
 
 def all_targets(db: HubDatabase) -> dict[str, Callable[..., Any]]:
     """Every target the family's cases name."""
-    return {**route_targets(db), **mcp_targets(db)}
+    routes = route_targets(db)
+    return {
+        **routes,
+        **mcp_targets(db),
+        **project_targets(db),
+        "github_source": partial(github_source, db),
+        "zip_source": partial(zip_source, db),
+        "hub_http": partial(hub_http, db),
+        "hub_stub": partial(hub_stub, db),
+        "scan_fixture": scan_fixture,
+        "scan_fault": partial(scan_fault, routes["http_route"]),
+        "scan_companion": partial(scan_companion, db),
+        "retention_purge": partial(retention_purge, db),
+    }

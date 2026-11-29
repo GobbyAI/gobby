@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_get_skill_file_batch_cursor_refused",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "consumer_replay",
+  "tags": [
+    "head:408e2b10df936a36dab12bd6ef7c551703bf55b8"
+  ],
+  "ledger_key": "MCP gobby-skills:get_skill_file",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-skills",
+    "tool": "get_skill_file",
+    "arguments": {
+      "cursor": {
+        "@b64json": {
+          "version": 1,
+          "names": [
+            "synthetic-batch-alpha",
+            "synthetic-batch-beta"
+          ],
+          "levels": {},
+          "index": 1,
+          "offset": 0,
+          "content_hash": "efa9da533a8e5dc6ce6b10c79f884b54cf2e4a0d711b7353d7175146d66f8c10"
+        },
+        "prefix": "b."
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error_code": "invalid_cursor",
+    "message": "Cursor is malformed",
+    "restart": "Call get_skill_file again without cursor to restart."
+  },
+  "db_delta": [
+    {
+      "table": "session_skills",
+      "key": [
+        "session_id",
+        "skill_name"
+      ],
+      "columns": [
+        "session_id",
+        "skill_name"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

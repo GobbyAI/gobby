@@ -1,0 +1,90 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_mcp_install_skill_caller_project_override_matching",
+  "kind": "mcp",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "operator",
+  "group": "consumer_replay",
+  "tags": [
+    "head:7947dbd45511b60db7dfb192adeb64f8e05f1e3f"
+  ],
+  "ledger_key": "MCP HTTP gobby:call_tool",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "call_tool",
+    "arguments": {
+      "server_name": "gobby-skills",
+      "tool_name": "install_skill",
+      "arguments": {
+        "source": "@checkout@/skills/synthetic-override-matching",
+        "project_scoped": true
+      },
+      "session_id": "@session_id:caller@",
+      "project_id": "689d9cab-5411-5ee4-90ec-2da848c09697"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-skills-caller"
+      }
+    },
+    {
+      "file": {
+        "path": "skills/synthetic-override-matching/SKILL.md",
+        "text": "---\nname: synthetic-override-matching\ndescription: Synthetic caller override.\n---\n\nSynthetic override body.\n",
+        "mtime": "2026-01-01T00:00:00Z"
+      }
+    }
+  ],
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"installed\": true,\n  \"skill_id\": \"9cc318f3-5f61-54c2-a0bc-c7b0e1da1f71\",\n  \"skill_name\": \"synthetic-override-matching\",\n  \"source_type\": \"local\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false
+    }
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name",
+        "content",
+        "project_id",
+        "source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "9cc318f3-5f61-54c2-a0bc-c7b0e1da1f71",
+            "name": "synthetic-override-matching",
+            "content": "Synthetic override body.",
+            "project_id": "689d9cab-5411-5ee4-90ec-2da848c09697",
+            "source": "project"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}
