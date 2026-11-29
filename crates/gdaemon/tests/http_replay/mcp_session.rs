@@ -28,7 +28,7 @@ use gobby_core::route_family::RouteFamily;
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::compare::CompareLog;
 use gobby_daemon::front_door::health::BackendState;
-use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::heartbeat::HeartbeatHost;
 use gobby_daemon::serve::serve_doors;
@@ -44,7 +44,7 @@ use tokio::task::JoinHandle;
 
 use crate::common::{close_read_client, serve_http1};
 
-use super::backend::{Backends, Leg};
+use super::backend::{Backends, Door, Leg};
 use super::corpus::{Case, Kind};
 use super::differential::{
     Accept, DifferentialError, Extras, Observation, RecordedTarget, spawn_listener_target,
@@ -93,7 +93,7 @@ pub(super) fn replay_key() -> String {
 }
 
 /// The `authorization` value of every message: the replay key as a bearer credential.
-pub(super) fn replay_bearer() -> String {
+pub(crate) fn replay_bearer() -> String {
     format!("Bearer {}", replay_key())
 }
 
@@ -114,42 +114,60 @@ impl KeyResolver for ReplayKeyResolver {
     }
 }
 
-/// A compare listener for `families` proxying to `target`, built as the driver's other listeners
-/// are, whose authentication resolves the replay key.
+/// The key resolver of a listener that admits the replay key.
+pub(super) fn replay_resolver() -> Arc<dyn KeyResolver> {
+    Arc::new(ReplayKeyResolver {
+        replay_hash: api_key_format::hash(&replay_key()),
+    })
+}
+
+/// A compare listener built as `door` says, proxying to `target`, built as the driver's other
+/// listeners are, whose authentication resolves the replay key.
 async fn session_listener(
-    families: &[&'static dyn RouteFamily<FrontDoorState>],
+    door: &Door,
     backends: &Backends,
     target: SocketAddr,
     home: &Path,
 ) -> (SocketAddr, JoinHandle<()>) {
-    let resolver = ReplayKeyResolver {
-        replay_hash: api_key_format::hash(&replay_key()),
-    };
     let auth = Arc::new(
         AuthState::new(
             "driver-secret".into(),
-            Some(Arc::new(resolver)),
+            Some(replay_resolver()),
             Default::default(),
         )
         .expect("auth"),
     );
     let mut state = FrontDoorState::new(target, BackendState::Down, auth);
+    if let Some(context) = &door.context {
+        state.context = Arc::clone(context);
+    }
     state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
-    let table = RouteTable::new(families, backends.routes(), &state);
+    let table = RouteTable::new(&door.families, backends.routes(), &state);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind listener");
     let addr = listener.local_addr().expect("listener addr");
-    let door = FrontDoor::new(state, table);
+    let front_door = FrontDoor::new(state, table);
     let task = tokio::spawn(async move {
-        let doors = vec![(listener, door)];
+        let doors = vec![(listener, front_door)];
         let _ = serve_doors(doors, None, HeartbeatHost::new(), std::future::pending()).await;
     });
     (addr, task)
 }
 
+/// A session listener built as `door` says, with no family backend override, proxying to
+/// `target`: the door a caller drives with [`session_call`] itself. Dropping the task's handle
+/// does not stop it; the caller aborts it.
+pub(crate) async fn session_door(
+    door: &Door,
+    target: SocketAddr,
+    home: &Path,
+) -> (SocketAddr, JoinHandle<()>) {
+    session_listener(door, &Backends::new([]), target, home).await
+}
+
 /// The invocation transport of a kind:mcp case, when it names one.
-pub(super) fn transport(case: &Case) -> Option<&str> {
+pub(crate) fn transport(case: &Case) -> Option<&str> {
     case.invocation.as_ref()?.get("transport")?.as_str()
 }
 
@@ -210,10 +228,11 @@ fn call_message(invocation: &Value) -> Value {
     })
 }
 
-/// POST `message` to `/mcp` at `addr` over a fresh connection with `headers`, and read the whole
-/// answer.
+/// POST `message` to `/mcp` at `addr` over a fresh connection with `host` and `headers`, and
+/// read the whole answer.
 async fn post(
     addr: SocketAddr,
+    host: &str,
     headers: &[(&str, &str)],
     message: &Value,
 ) -> Result<Reply, DifferentialError> {
@@ -221,7 +240,7 @@ async fn post(
     let mut request = Request::builder()
         .method("POST")
         .uri("/mcp")
-        .header("host", "localhost")
+        .header("host", host)
         .header("connection", "close")
         .header("content-type", "application/json");
     for (name, value) in headers {
@@ -298,14 +317,23 @@ fn rpc_message(reply: &Reply, id: i64) -> Result<Value, DifferentialError> {
 
 /// Run one `tools/call` of `invocation` through an initialized session at `addr`, and return the
 /// call's JSON-RPC message, whatever its result or error. Every message carries the replay key as
-/// its bearer credential, as the recorder's carry its bootstrap key.
-pub(super) async fn session_call(
+/// its bearer credential, as the recorder's carry its bootstrap key, and `localhost` as its Host.
+pub(crate) async fn session_call(
     addr: SocketAddr,
+    invocation: &Value,
+) -> Result<Value, DifferentialError> {
+    session_call_as(addr, "localhost", invocation).await
+}
+
+/// [`session_call`] with `host` as the Host of every message.
+pub(crate) async fn session_call_as(
+    addr: SocketAddr,
+    host: &str,
     invocation: &Value,
 ) -> Result<Value, DifferentialError> {
     let bearer = replay_bearer();
     let headers = [("authorization", bearer.as_str()), ("accept", ACCEPT)];
-    let initialized = post(addr, &headers, &initialize_message()).await?;
+    let initialized = post(addr, host, &headers, &initialize_message()).await?;
     if initialized.status != 200 {
         return Err(shape(format!(
             "MCP initialize returned {}",
@@ -329,14 +357,14 @@ pub(super) async fn session_call(
         (SESSION_HEADER, session.as_str()),
         (PROTOCOL_HEADER, protocol.as_str()),
     ];
-    let notified = post(addr, &session_headers, &initialized_message()).await?;
+    let notified = post(addr, host, &session_headers, &initialized_message()).await?;
     if !matches!(notified.status, 200 | 202) {
         return Err(shape(format!(
             "MCP initialized notification returned {}",
             notified.status
         )));
     }
-    let call = post(addr, &session_headers, &call_message(invocation)).await?;
+    let call = post(addr, host, &session_headers, &call_message(invocation)).await?;
     rpc_message(&call, CALL_ID)
 }
 
@@ -355,7 +383,7 @@ pub(super) async fn session_leg(
         .as_ref()
         .ok_or_else(|| shape(format!("{} has no invocation", case.name)))?;
     let backends = Backends::new([(case.family.as_str(), backend)]);
-    let (addr, listener) = session_listener(families, &backends, target, home).await;
+    let (addr, listener) = session_listener(&Door::of(families), &backends, target, home).await;
     let _listener = Leg(vec![listener]);
     Ok(Observation {
         response: session_call(addr, invocation).await?,
@@ -365,19 +393,21 @@ pub(super) async fn session_leg(
 }
 
 /// Observe an MCP case over the http transport in proxy mode: the session goes through a listener
-/// whose family is proxied to a session stub answering the recording (or to a refused address for
-/// a `down` case), or to `backend` when one is given.
+/// built as `door` says, whose family is proxied to a session stub answering the recording (or to
+/// a refused address for a `down` case), or to `backend` when one is given.
 pub(super) async fn mcp_session_observe(
     case: &Case,
     home: &Path,
     window: &Window,
     backend: Option<SocketAddr>,
+    door: &Door,
 ) -> Result<Observation, DriverError> {
-    observe_through_stub(case, home, window, backend, session_stub).await
+    observe_through_door(case, home, window, backend, session_stub, door).await
 }
 
-/// [`mcp_session_observe`] with the self-replay target started by `stub` from the call answer it
-/// is to give, so a test can start a target whose accept or serve fails.
+/// [`mcp_session_observe`] through the compiled door, with the self-replay target started by
+/// `stub` from the call answer it is to give, so a test can start a target whose accept or serve
+/// fails.
 pub(super) async fn observe_through_stub<F, Fut>(
     case: &Case,
     home: &Path,
@@ -389,12 +419,29 @@ where
     F: FnOnce(Value) -> Fut,
     Fut: Future<Output = RecordedTarget>,
 {
+    observe_through_door(case, home, window, backend, stub, &Door::compiled()).await
+}
+
+/// [`observe_through_stub`] through a listener built as `door` says.
+async fn observe_through_door<F, Fut>(
+    case: &Case,
+    home: &Path,
+    window: &Window,
+    backend: Option<SocketAddr>,
+    stub: F,
+    door: &Door,
+) -> Result<Observation, DriverError>
+where
+    F: FnOnce(Value) -> Fut,
+    Fut: Future<Output = RecordedTarget>,
+{
     let invocation = case
         .invocation
         .as_ref()
         .ok_or_else(|| DriverError::Shape(format!("{} has no invocation", case.name)))?;
-    let (invocation, recording, lengths) =
-        large_body::expanded_exchange(invocation, recorded_response(case)?);
+    // A pattern token is answered as its rule's sample, as every other transport answers it.
+    let recording = super::with_pattern_samples(case, recorded_response(case)?);
+    let (invocation, recording, lengths) = large_body::expanded_exchange(invocation, recording);
     let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
     let (target, stub) = if let Some(backend) = backend {
         (backend, None)
@@ -408,7 +455,7 @@ where
         target
     } else {
         let backends = Backends::new([(case.family.as_str(), RouteBackend::Proxy)]);
-        let (addr, listener) = session_listener(FAMILIES, &backends, target, home).await;
+        let (addr, listener) = session_listener(door, &backends, target, home).await;
         leg.0.push(listener);
         addr
     };
@@ -426,7 +473,7 @@ where
 /// credential is refused with 401, `initialize` issues the session as an event stream, a later
 /// message without that session is refused with 400, the notification gets 202, and the call gets
 /// `call_reply` as an event stream.
-pub(super) fn stub_answer(
+pub(crate) fn stub_answer(
     message: &Value,
     authorization: Option<&str>,
     session: Option<&str>,

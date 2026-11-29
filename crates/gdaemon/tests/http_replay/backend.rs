@@ -17,6 +17,7 @@ use axum::http::{Request, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record, log_path};
@@ -135,12 +136,58 @@ pub async fn start_listener_task(
     target: SocketAddr,
     home: &Path,
 ) -> (SocketAddr, JoinHandle<()>) {
+    start_door_task(&Door::of(families), backends, target, home).await
+}
+
+/// The route families a driver listener is built from, the family context its state holds,
+/// and whether an HTTP case sent through it presents the replay key: [`Door::compiled`] is
+/// the compiled route families over the default context with no key, the door every replay
+/// uses unless its caller names another.
+#[derive(Clone)]
+pub struct Door {
+    pub families: Vec<&'static dyn RouteFamily<FrontDoorState>>,
+    pub context: Option<Arc<FamilyContext>>,
+    /// When set, the door's authentication resolves the replay key and every HTTP case sent
+    /// through it carries the replay key as its bearer credential, as the recorder's request
+    /// carried its bootstrap key. A door that authenticates the request itself needs it; one
+    /// that proxies the request whole does not.
+    pub replay_key: bool,
+}
+
+impl Door {
+    /// The compiled route families over the default family context.
+    pub fn compiled() -> Self {
+        Self::of(FAMILIES)
+    }
+
+    /// `families` over the default family context, with no key.
+    pub fn of(families: &[&'static dyn RouteFamily<FrontDoorState>]) -> Self {
+        Self {
+            families: families.to_vec(),
+            context: None,
+            replay_key: false,
+        }
+    }
+}
+
+/// As [`start_listener_task`], for the families and family context of `door`, resolving the
+/// replay key when the door presents it.
+pub async fn start_door_task(
+    door: &Door,
+    backends: &Backends,
+    target: SocketAddr,
+    home: &Path,
+) -> (SocketAddr, JoinHandle<()>) {
+    let resolver = door.replay_key.then(super::mcp_session::replay_resolver);
     let auth = Arc::new(
-        AuthState::new("driver-secret".into(), None, driver_bootstrap(home)).expect("auth"),
+        AuthState::new("driver-secret".into(), resolver, driver_bootstrap(home)).expect("auth"),
     );
     let mut state = FrontDoorState::new(target, BackendState::Down, auth);
+    if let Some(context) = &door.context {
+        state.context = Arc::clone(context);
+    }
     state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
-    let table = RouteTable::new(families, backends.routes(), &state);
+    let table = RouteTable::new(&door.families, backends.routes(), &state);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind listener");

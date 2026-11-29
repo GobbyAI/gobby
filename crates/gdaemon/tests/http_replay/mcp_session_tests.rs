@@ -257,6 +257,7 @@ fn synthetic_case(name: &str, family: &str, kind: Kind, transport: &str) -> Case
         db_delta: Vec::new(),
         side_effects: Vec::new(),
         cors_headers: false,
+        platform_http: false,
         normalizers: Map::new(),
         mask: json!([]),
         waiver: None,

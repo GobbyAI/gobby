@@ -98,6 +98,9 @@ mod mcp_cancel;
 #[cfg(unix)]
 mod mcp_discovery;
 
+#[path = "mcp_gateway.rs"]
+mod mcp_gateway;
+
 #[path = "mcp_guards.rs"]
 mod mcp_guards;
 
