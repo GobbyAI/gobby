@@ -82,6 +82,22 @@ fn screen(terminal: &Terminal<TestBackend>) -> String {
 }
 
 #[test]
+fn navigator_draws_the_safe_terminal_and_attention_names() {
+    let mut ws = scripted_workspace();
+    let pane = ws.pane_for_terminal("term-alpha").unwrap();
+    ws.pane_mut(pane).label = Some("Review\t\u{202e}\u{1b}notes".into());
+    ws.reconcile_subscribe_first().unwrap();
+    let chrome = current_project_chrome();
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| crate::ui::navigator::render_navigator(frame, frame.area(), &ws, &chrome))
+        .unwrap();
+
+    let text = screen(&terminal);
+    assert_eq!(text.matches("Review notes").count(), 3, "{text}");
+}
+
+#[test]
 fn seat_sidebar_renders_live_claim_from_roster_without_run_task_binding() {
     let mut ws = scripted_workspace();
     ws.daemon_mut().set_roster(json!({
