@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_list_cookie",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "daemon": "own",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP GET /api/auth/keys",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/keys",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "auth_keys_list_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "727"
+    },
+    "body": {
+      "keys": [
+        {
+          "id": "6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0301",
+          "hint": "liv1",
+          "label": "Synthetic live key",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "last_used_at": null,
+          "revoked_at": null
+        },
+        {
+          "id": "6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0302",
+          "hint": "rvd1",
+          "label": "Synthetic revoked key",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "created_at": "2026-01-01T00:00:01+00:00",
+          "last_used_at": null,
+          "revoked_at": "2026-01-02T00:00:00+00:00"
+        },
+        {
+          "id": "@mask@",
+          "hint": "@mask@",
+          "label": "local daemon",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "created_at": "@mask@",
+          "last_used_at": "@mask@",
+          "revoked_at": null
+        }
+      ]
+    }
+  },
+  "platform_http": true,
+  "mask": [
+    "/response/body/keys/2/id",
+    "/response/body/keys/2/hint",
+    "/response/body/keys/2/created_at",
+    "/response/body/keys/2/last_used_at"
+  ]
+}

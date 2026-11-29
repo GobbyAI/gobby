@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -315,10 +316,13 @@ def hooks_status(json_format: bool) -> None:
     hooks_disabled = False
     if project_json_path.exists():
         try:
-            with open(project_json_path) as f:
+            with open(project_json_path, encoding="utf-8") as f:
                 project_config = json.load(f)
-            hooks_disabled = project_config.get("hooks_disabled", False)
-        except (json.JSONDecodeError, OSError) as e:
+            if isinstance(project_config, dict):
+                hooks_disabled = project_config.get("hooks_disabled", False)
+            else:
+                logger.debug("Project config %s is not a JSON object", project_json_path)
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError) as e:
             logger.debug("Failed to read project config %s: %s", project_json_path, e)
 
     # Check env var
@@ -441,31 +445,12 @@ def hooks_disable() -> None:
     Sets hooks_disabled: true in .gobby/project.json. Global hooks
     will pass through silently for this project.
     """
-    from pathlib import Path
 
-    project_json_path = Path.cwd() / ".gobby" / "project.json"
+    def _disable(config: dict[str, Any]) -> dict[str, Any]:
+        config["hooks_disabled"] = True
+        return config
 
-    if not project_json_path.exists():
-        click.echo("No .gobby/project.json found in current directory.", err=True)
-        click.echo("Run 'gobby init' first to initialize this project.")
-        sys.exit(1)
-
-    try:
-        with open(project_json_path) as f:
-            config = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
-        click.echo(f"Failed to read project.json: {e}", err=True)
-        sys.exit(1)
-
-    config["hooks_disabled"] = True
-
-    try:
-        with open(project_json_path, "w") as f:
-            json.dump(config, f, indent=2)
-    except OSError as e:
-        click.echo(f"Failed to write project.json: {e}", err=True)
-        sys.exit(1)
-
+    _update_cwd_project_json(_disable)
     click.echo("Hooks disabled for this project.")
     click.echo("Hooks will pass through silently until re-enabled.")
 
@@ -476,7 +461,24 @@ def hooks_enable() -> None:
 
     Removes hooks_disabled from .gobby/project.json.
     """
+
+    def _enable(config: dict[str, Any]) -> dict[str, Any]:
+        config.pop("hooks_disabled", None)
+        return config
+
+    _update_cwd_project_json(_enable)
+    click.echo("Hooks re-enabled for this project.")
+
+
+def _update_cwd_project_json(mutate: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+    """Apply ``mutate`` to the current directory's project.json under its lock, or exit 1."""
     from pathlib import Path
+
+    from gobby.utils.project_metadata import (
+        ProjectMetadataInvalidError,
+        ProjectMetadataUnavailableError,
+    )
+    from gobby.utils.project_metadata import update as update_project_metadata
 
     project_json_path = Path.cwd() / ".gobby" / "project.json"
 
@@ -486,23 +488,21 @@ def hooks_enable() -> None:
         sys.exit(1)
 
     try:
-        with open(project_json_path) as f:
-            config = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
+        update_project_metadata(
+            project_json_path,
+            mutate,
+            serialize=lambda config: json.dumps(config, indent=2),
+            create=False,
+        )
+    except ProjectMetadataInvalidError as e:
         click.echo(f"Failed to read project.json: {e}", err=True)
         sys.exit(1)
-
-    if "hooks_disabled" in config:
-        del config["hooks_disabled"]
-
-    try:
-        with open(project_json_path, "w") as f:
-            json.dump(config, f, indent=2)
+    except ProjectMetadataUnavailableError as e:
+        click.echo(f"Failed to update project.json: {e}", err=True)
+        sys.exit(1)
     except OSError as e:
         click.echo(f"Failed to write project.json: {e}", err=True)
         sys.exit(1)
-
-    click.echo("Hooks re-enabled for this project.")
 
 
 # =============================================================================

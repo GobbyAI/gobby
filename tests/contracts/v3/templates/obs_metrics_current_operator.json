@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "obs_metrics_current_operator",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/metrics/current",
+  "request": {
+    "method": "GET",
+    "path": "/api/metrics/current",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": [
+    "/response/body/counters",
+    "/response/body/gauges",
+    "/response/body/histograms",
+    "/response/body/uptime_seconds"
+  ]
+}

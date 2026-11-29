@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_tab_adopt_unknown",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:create_tab",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "create_tab",
+    "arguments": {
+      "workspace": "38df0e83-89fb-5d19-864b-671abf058b91",
+      "project_id": "2f99d435-8a9f-5192-a769-a7bb25c87e7f",
+      "terminal_id": "0b5f0000-0000-4000-8000-00000000e404"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_tab_adopt_unknown.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "workspaces",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "ref",
+        "name"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "workspace_tabs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "workspace_id",
+        "position",
+        "title",
+        "layout"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "workspace_panes",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "tab_id",
+        "terminal_id",
+        "label"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

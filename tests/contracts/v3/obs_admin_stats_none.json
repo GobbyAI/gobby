@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "obs_admin_stats_none",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/admin/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/stats",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

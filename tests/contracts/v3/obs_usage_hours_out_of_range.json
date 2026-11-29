@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_hours_out_of_range",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/admin/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage",
+    "query": {
+      "hours": "8761"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "less_than_equal",
+          "loc": [
+            "query",
+            "hours"
+          ],
+          "msg": "Input should be less than or equal to 8760",
+          "input": "8761",
+          "ctx": {
+            "le": 8760
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "projects_register_soft_deleted",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP POST /api/projects/{project_id}/checkouts",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/373dda45-a1c4-581b-bb70-28559aa8b20e/checkouts",
+    "query": {},
+    "headers": {},
+    "body": {
+      "root_path": "relative/corpus-dir"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "projects_register_soft_deleted.sql"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "error": "SoftDeletedProjectRejectedError",
+        "message": "project 373dda45-a1c4-581b-bb70-28559aa8b20e is soft-deleted; HTTP register does not restore"
+      }
+    }
+  },
+  "mask": []
+}

@@ -9,12 +9,14 @@ from __future__ import annotations
 import fcntl
 import io
 import os
+import signal
 import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import psutil
 import pytest
 
 from tests.contracts import pilot_lifeline, pilot_teardown, recorder_v3_isolation
@@ -99,8 +101,9 @@ def test_a_surviving_daemon_tree_is_reported_and_the_hosts_still_stopped(
     def stop_hosts(directory: Path, *_args: object, **_kwargs: object) -> None:
         hosts_stopped.append(directory)
 
-    monkeypatch.setattr(pilot_lifeline, "_same_process", lambda _pid, _created: True)
-    monkeypatch.setattr(pilot_teardown, "stop_daemon_tree", surviving_tree)
+    daemon = FakeProcess(CREATED)
+    monkeypatch.setattr(pilot_lifeline, "_same_process", lambda _pid, _created: daemon)
+    monkeypatch.setattr(pilot_teardown, "stop_process_tree", surviving_tree)
     monkeypatch.setattr(pilot_teardown, "stop_run_hosts", stop_hosts)
     pilot_lifeline.stop_orphaned_run(os.getpid(), 0.0, run_root, socket_dir)
     assert "synthetic daemon process survived the kill" in capsys.readouterr().err, (
@@ -190,3 +193,112 @@ def test_every_writer_of_the_daemon_error_log_appends(
         f"a writer opened the daemon error log without append, so it can overwrite the "
         f"watchdog's report: {writers}"
     )
+
+
+REUSED_PID = 424242
+CREATED = 1_800_000_000.25
+
+
+class FakeProcess:
+    """A process the watchdog may meet under a reused pid; it records the signals it is sent.
+
+    ``gone`` stands for a process whose pid now names another one: psutil re-checks identity
+    before it signals, so every call on it raises ``NoSuchProcess``.
+    """
+
+    def __init__(self, created: float, cwd: Path | None = None, *, gone: bool = False) -> None:
+        self.pid = REUSED_PID
+        self.info = {"cwd": str(cwd) if cwd is not None else None}
+        self.created = created
+        self.gone = gone
+        self.signals: list[str] = []
+
+    def _check(self) -> None:
+        if self.gone:
+            raise psutil.NoSuchProcess(self.pid)
+
+    def create_time(self) -> float:
+        return self.created
+
+    def children(self, recursive: bool = False) -> list[FakeProcess]:
+        self._check()
+        return []
+
+    def send_signal(self, number: int) -> None:
+        self._check()
+        self.signals.append(f"signal {number}")
+
+    def kill(self) -> None:
+        self._check()
+        self.signals.append("kill")
+
+    def is_running(self) -> bool:
+        return not self.gone
+
+    def status(self) -> str:
+        self._check()
+        return str(psutil.STATUS_SLEEPING)
+
+
+def _serve_processes(monkeypatch: pytest.MonkeyPatch, *served: FakeProcess) -> None:
+    """``psutil.Process(pid)`` returns each of ``served`` in turn, the last one from then on."""
+    queue = list(served)
+
+    def lookup(_pid: int) -> FakeProcess:
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+
+    monkeypatch.setattr(psutil, "Process", lookup)
+
+
+def test_a_pid_reused_within_a_second_of_the_daemon_start_is_not_the_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve_processes(monkeypatch, FakeProcess(CREATED + 0.5))
+    assert not pilot_lifeline._same_process(REUSED_PID, CREATED), (
+        "a process started half a second after the daemon is taken for it"
+    )
+    _serve_processes(monkeypatch, FakeProcess(CREATED))
+    assert pilot_lifeline._same_process(REUSED_PID, CREATED), (
+        "the daemon at its exact create time is not recognised"
+    )
+
+
+def test_a_run_process_replaced_after_the_cwd_check_is_not_signalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    checked = FakeProcess(CREATED, run_root, gone=True)
+    replacement = FakeProcess(CREATED + 5.0, tmp_path / "elsewhere")
+    monkeypatch.setattr(psutil, "process_iter", lambda *_args, **_kwargs: iter([checked]))
+    _serve_processes(monkeypatch, replacement)
+    monkeypatch.setattr(psutil, "wait_procs", lambda procs, **_kwargs: (list(procs), []))
+    pilot_lifeline._kill_run_processes(run_root)
+    assert replacement.signals == [], "the sweep signalled the process that took a run pid"
+
+
+def test_a_daemon_replaced_after_its_identity_check_is_not_signalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    checked = FakeProcess(CREATED, gone=True)
+    replacement = FakeProcess(CREATED + 5.0)
+    monkeypatch.setattr(psutil, "process_iter", lambda *_args, **_kwargs: iter([]))
+    _serve_processes(monkeypatch, checked, replacement)
+    monkeypatch.setattr(psutil, "wait_procs", lambda procs, **_kwargs: (list(procs), []))
+    pilot_lifeline.stop_orphaned_run(REUSED_PID, CREATED, run_root, None)
+    assert replacement.signals == [], "the daemon stop signalled the process that took its pid"
+
+
+def test_a_watchdog_that_cannot_identify_the_daemon_fails_its_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(signal, "signal", lambda *_args: None)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(pilot_lifeline.STOP_LINE)))
+    _serve_processes(monkeypatch, FakeProcess(CREATED + 0.5))
+    argv = [str(REUSED_PID), repr(CREATED), str(tmp_path / "run"), ""]
+    assert pilot_lifeline.main(argv) == 1, "a watchdog over a reused pid came up"
+    captured = capsys.readouterr()
+    assert captured.out == "", "a watchdog over a reused pid reported ready"
+    assert f"pid {REUSED_PID}" in captured.err, "the refused start names no pid"

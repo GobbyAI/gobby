@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_json",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "2972c2d9-c63c-57fc-9863-37edcc4a56ee",
+      "path": "notes.json"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "size": 9,
+      "truncated": false,
+      "binary": false,
+      "image": false,
+      "mime_type": "application/json",
+      "extension": ".json",
+      "name": "notes.json",
+      "content": "{\"a\": 1}\n"
+    }
+  },
+  "mask": []
+}

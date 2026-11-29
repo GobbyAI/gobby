@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "projects_rebind_none",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP POST /api/projects/{project_id}/checkouts/{machine_id}/rebind",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/0b5f0000-0000-4000-8000-00000000a404/checkouts/21000000-0000-4000-8000-000000000002/rebind",
+    "query": {},
+    "headers": {},
+    "body": {
+      "root_path": "relative/corpus-dir"
+    }
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

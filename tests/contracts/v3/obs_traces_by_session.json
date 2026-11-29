@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "obs_traces_by_session",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "group": "traces",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/traces",
+  "request": {
+    "method": "GET",
+    "path": "/api/traces",
+    "query": {
+      "session_id": "0b5e0000-0000-4000-8000-000000000d5a"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_traces_spans.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "traces": [
+        {
+          "id": "0b5e00000000db01",
+          "project_id": "0b5e0000-0000-4000-8000-000000000d0b",
+          "trace_id": "0b5e0000000000000000000000000d02",
+          "root_span_name": "synthetic.root.beta",
+          "status": "ERROR",
+          "start_time_ns": 1763629300000000000,
+          "end_time_ns": 1763629300120000000,
+          "duration_ms": 120.0,
+          "timestamp": "@mask@"
+        },
+        {
+          "id": "0b5e00000000da01",
+          "project_id": "0b5e0000-0000-4000-8000-000000000d0a",
+          "trace_id": "0b5e0000000000000000000000000d01",
+          "root_span_name": "synthetic.root.alpha",
+          "status": "OK",
+          "start_time_ns": 1763629200000000000,
+          "end_time_ns": 1763629200050000000,
+          "duration_ms": 50.0,
+          "timestamp": "@mask@"
+        }
+      ],
+      "total": 2,
+      "limit": 50,
+      "offset": 0
+    }
+  },
+  "mask": [
+    "/response/body/traces/0/timestamp",
+    "/response/body/traces/1/timestamp"
+  ]
+}

@@ -3,21 +3,84 @@
 Every client is built with ``trust_env=False`` and ``follow_redirects=False`` on the numeric
 loopback origin of its target, and its transport is ``PolicyTransport``, which hands each final
 request to ``pilot_policy.check_send`` immediately before the wrapped transport sends it. A fresh
-client, with an empty cookie jar, is kept per credential.
+client, with an empty cookie jar, is kept per credential. A ``platform_http`` case gets its own
+client whose jar keeps no cookie a response sets: such a case sends each cookie it means to send
+in its own headers.
+
+A case whose request declares a ``multipart`` or raw ``content`` body (``platform_http.py``) is
+checked through ``declared_body_view``: its route must carry no tool call or pipeline run, its
+wire content type must match the declaration, and the send policy then checks a body-less copy,
+so every route, credential and header rule still applies.
 """
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Any
+from urllib.request import Request
 
 import httpx
 
-from tests.contracts import pilot_policy
+from tests.contracts import pilot_policy, platform_http
 
 LOOPBACK = "127.0.0.1"
+# The tool-carrying and pipeline routes, whose body the send policy must read as JSON.
+_JSON_ONLY_ROUTES = frozenset(
+    {
+        "/mcp",
+        *pilot_policy.BODY_TOOL_ROUTES,
+        pilot_policy.REST_TOOL_ROUTE,
+        pilot_policy.SERVER_LISTING_ROUTE,
+    }
+)
+
+
+class _KeepNoCookies(DefaultCookiePolicy):
+    """A jar policy that stores no cookie a response sets."""
+
+    def set_ok(self, cookie: Cookie, request: Request) -> bool:
+        return False
+
+
+def declared_body_view(
+    request: httpx.Request, *, case: Mapping[str, Any], origin: str
+) -> httpx.Request:
+    """The request the send policy checks: ``request`` itself, or a body-less copy of it.
+
+    Only a case whose request declares ``multipart`` or ``content`` gets the copy. Such a body is
+    refused on a tool-carrying route, on the pipeline run route and on a method without a body,
+    and when the wire content type (and, for ``content``, the bytes) differ from the declaration.
+    """
+    form = platform_http.declared_body_form(case)
+    if form is None:
+        return request
+    name = case.get("name", "?")
+    method = request.method.upper()
+    path = pilot_policy.canonical_path(request, origin=origin)
+    if method not in ("POST", "PUT", "PATCH"):
+        raise pilot_policy.SendRefusedError(f"{name}: a {form} body needs POST, PUT or PATCH")
+    if pilot_policy.route_shape(path) in _JSON_ONLY_ROUTES or (
+        (method, path) == pilot_policy.PIPELINE_RUN_ROUTE
+    ):
+        raise pilot_policy.SendRefusedError(f"{name}: {path} takes a JSON body only")
+    content = request.read()
+    content_type = request.headers.get("content-type", "")
+    declared = case["request"][form]
+    if form == "multipart":
+        matches = content_type.startswith("multipart/form-data; boundary=")
+    else:
+        matches = content_type == declared.get("content_type") and content == base64.b64decode(
+            str(declared.get("base64", "")), validate=True
+        )
+    if not matches:
+        raise pilot_policy.SendRefusedError(
+            f"{name}: the wire body differs from its declared {form}"
+        )
+    return httpx.Request(method, request.url, headers=request.headers)
 
 
 class PolicyTransport(httpx.BaseTransport):
@@ -74,7 +137,7 @@ class PolicyTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         pilot_policy.check_send(
-            request,
+            declared_body_view(request, case=self._case, origin=self._origin),
             case=self._case,
             run_root=self._run_root,
             origin=self._origin,
@@ -104,12 +167,18 @@ class ClientPool:
         self._inner = transport if transport is not None else httpx.HTTPTransport()
         self._timeout = timeout
         self._policy = policy
-        self._clients: dict[str, httpx.Client] = {}
+        self._clients: dict[tuple[str, bool], httpx.Client] = {}
 
     def client(self, case: Mapping[str, Any]) -> httpx.Client:
-        """The client for the case's credential, bound to ``case``."""
+        """The client for the case's credential, bound to ``case``.
+
+        A ``platform_http`` case gets a client of its own whose jar keeps no cookie a response
+        sets; every other case keeps httpx's default jar, as before.
+        """
         credential = str(case.get("credential", "none"))
-        client = self._clients.get(credential)
+        keeps_no_cookies = platform_http.opted_in(case)
+        key = (credential, keeps_no_cookies)
+        client = self._clients.get(key)
         if client is None:
             transport = PolicyTransport(
                 self._inner,
@@ -124,8 +193,9 @@ class ClientPool:
                 trust_env=False,
                 follow_redirects=False,
                 timeout=self._timeout,
+                cookies=CookieJar(policy=_KeepNoCookies()) if keeps_no_cookies else None,
             )
-            self._clients[credential] = client
+            self._clients[key] = client
         transport_of(client).bind(case)
         return client
 

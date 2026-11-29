@@ -1,0 +1,20 @@
+{
+  "name": "workspace_op_unknown_field",
+  "ledger_key": "WS message workspace_op",
+  "frames": [
+    {
+      "type": "workspace_op",
+      "op": "pane.split",
+      "request_id": "r1",
+      "pane": "p",
+      "axis": "horizontal",
+      "synthetic": 1
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"invalid_op\",\"reason\":\"Unknown fields: synthetic\",\"request_id\":\"r1\",\"type\":\"workspace_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

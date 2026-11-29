@@ -46,6 +46,7 @@ from tests.contracts import (
     pilot_replay,
     pilot_send,
     pilot_writer,
+    platform_http,
     recorder_v3_pins,
 )
 from tests.contracts.comms.fake_edge import FakeEdge
@@ -198,7 +199,7 @@ def apply_seed(
             if send_http is None:
                 raise RecorderError(f"seed step {index} is an http step with no sender")
             send_http(step["http"])
-        elif "git" in step or next(iter(step), "") in ("project", "principal", "team"):
+        elif "git" in step or next(iter(step), "") in ("project", "principal", "team", "files"):
             # Per-case seeds: applied before these steps, when the case is prepared.
             continue
         else:
@@ -481,6 +482,11 @@ def _normalize_response(
         masked = http_corpus.apply_masks({"response": response}, mask)["response"]
         return [_canonical_frame(frame) for frame in masked]
     response = http_corpus.redact_secrets(json_form(raw), keep)
+    if corpus_v3.case_kind(case) == "http" and platform_http.unredacted_session_cookie(response):
+        raise RecorderError(
+            f"{case.get('name')}: the session cookie value is not redacted; its route needs "
+            "a /session_cookie/value response secret field"
+        )
     if corpus_v3.case_kind(case) == "http":
         # As the Rust comparison does: unordered collections sort first, the masks then apply to
         # the sorted answer, and the field rules observe the masked answer.
@@ -527,6 +533,9 @@ def _run_case(
     timestamps the window ranks; its request then resolves against what they produced.
     """
     from tests.contracts.recorder_v3_case import prepare_case, resolve_step
+    from tests.contracts.recorder_v3_minted import attachment_ids_as_placeholders as minted_as
+    from tests.contracts.recorder_v3_minted import minted_attachment_ids
+    from tests.contracts.recorder_v3_seeds import response_paths_as_placeholders
 
     kind = corpus_v3.case_kind(case)
     seed = case.get("seed", [])
@@ -539,6 +548,8 @@ def _run_case(
     pool = pilot_send.ClientPool(origin, run_root=daemon.home.parent)
     run_registry = registry if registry is not None else SecretRegistry()
     window_start = datetime.now(UTC)
+    # The attachment ids an upload minted, which its answer and its captures write as placeholders.
+    minted: list[str] = []
     with closing(pool):
         client = pool.client(case)
         prepared = prepare_case(
@@ -608,7 +619,7 @@ def _run_case(
                 if context is None:
                     filled = with_captured_headers(sent, captured)
                     return _send(kind, filled, client, daemon, operator=operator, scratch=scratch)
-                return _send(
+                answer = _send(
                     kind,
                     with_captured_headers(prepared.sent, captured),
                     client,
@@ -616,6 +627,14 @@ def _run_case(
                     operator=operator,
                     scratch=scratch,
                     context=context,
+                )
+                minted.extend(minted_attachment_ids(case, answer))
+                answer = minted_as(answer, minted=minted)
+                # Only a case with a seeded checkout writes the run's own paths as placeholders.
+                if prepared.seeded.checkout is None:
+                    return answer
+                return response_paths_as_placeholders(
+                    answer, seeded=prepared.seeded, run_root=daemon.home.parent
                 )
 
             sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)
@@ -643,7 +662,7 @@ def _run_case(
         if effect["channel"] == "files_home_write":
             root = home_files_root(daemon.home, effect["match"])
             delta = files_delta(files_before[index], snapshot_files(root, effect["match"]["glob"]))
-            items: list[Any] = home_captures(delta, effect["match"])
+            items: list[Any] = minted_as(home_captures(delta, effect["match"]), minted=minted)
             check_home_captures(items, effect["match"], project_id=prepared.seeded.project_id)
         else:
             items = drained[index]
@@ -706,8 +725,7 @@ def _send(
             request["method"],
             request["path"],
             params=request["query"],
-            headers=headers,
-            json=request["body"],
+            **platform_http.body_arguments(request, headers),
         )
         # Raw, with allowlisted headers: the pipeline captures declared secrets first, and
         # _normalize_response then redacts by name and masks after sorting unordered collections.
@@ -806,7 +824,8 @@ def record_template(
     roles the case newly records in the run database must match that block. The after-pass
     block and the response secret fields go to the observation; the tags it derives follow the
     template's own tags, and a case the after-pass block names is refused unless the marker it
-    derived is the block's exception class.
+    derived is the block's exception class. ``response_secret_fields`` names the answer's
+    secret fields beyond the pilot's.
     """
     if seed_registry and registry is not None:
         pilot_replay._seed_registry(registry, daemon, run)
@@ -966,6 +985,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     edge.start()
     try:
         if args.family is not None:
+            from tests.contracts import pilot_policy
+            from tests.contracts.platform_secret_fields import platform_response_secret_fields
+
+            # The replay path's fields: a platform family's minted key or cookie is redacted,
+            # and the extra routes match no pilot family's case.
+            fields = platform_response_secret_fields(pilot_policy.load_policy())
             pilot_replay.record_family_to(
                 args.family,
                 out=args.out,
@@ -973,6 +998,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 scratch=scratch,
                 reverse=args.reverse,
                 cases=names,
+                response_secret_fields=fields,
                 edge=edge,
             )
             return 0
