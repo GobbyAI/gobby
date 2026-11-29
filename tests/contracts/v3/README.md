@@ -441,8 +441,9 @@ collection prefix on the docker test stack, named from a run token, and embeddin
 loopback fake edge (`tests/contracts/llm_edge.py`). The recording process deletes every store it issued when it exits.
 The graph counts answer names the run graph, so `/response/body/graph` is masked.
 
-The family's routes, and the `POST /api/auth/keys` route its minted API key recipe sends, are listed
-in its family policy file, `tests/contracts/family_policy/memory.json`, never in the pilot policy.
+The family's routes are listed in its family policy file, `tests/contracts/family_policy/memory.json`,
+never in the pilot policy. The `POST /api/auth/keys` route its minted API key recipe sends belongs to
+the auth family's policy file: each route is listed once across every policy file.
 
 The family is shared: the cases without a group run on one daemon. Four named groups run on their
 own daemons: `seeded` (cases that change seeded memories and dream runs, each seeded by SQL with
