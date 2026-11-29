@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -21,6 +23,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from gobby.sessions.liveness_monitor import _DEFAULT_POLL_INTERVAL
 from tests.contracts import pilot_large_body, pilot_policy
 from tests.contracts.comms.fake_edge import FakeEdge as FakeEdge
 from tests.contracts.normalizers_v3 import Window
@@ -148,6 +151,44 @@ def group_key(
     if "group" in case:
         return f"{family}/{case['group']}"
     return family
+
+
+# The monitor sleeps one whole interval before its first check, so on a daemon of its own a
+# terminal-context case is out of a poll's reach only while it ends before spawn + one interval.
+LIVENESS_POLL_SECONDS = _DEFAULT_POLL_INTERVAL
+
+
+class LivenessWindowError(RuntimeError):
+    """An isolated terminal-context case ended at or after its daemon's first liveness poll."""
+
+
+def check_liveness_window(
+    case: Mapping[str, Any], *, spawned_at: float, closed_at: float
+) -> float | None:
+    """Seconds from the daemon's spawn to the end of a terminal-context case, on the monotonic
+    clock; ``None`` for any other case. A case ending at or past the first poll is refused."""
+    if not seeds_terminal_context(case):
+        return None
+    elapsed = closed_at - spawned_at
+    if elapsed >= LIVENESS_POLL_SECONDS:
+        raise LivenessWindowError(
+            f"{case.get('name')}: liveness poll may have crossed this case window "
+            f"(it ended {elapsed:.2f} s after the daemon spawn; the first poll is due at "
+            f"{LIVENESS_POLL_SECONDS:.0f} s)"
+        )
+    return elapsed
+
+
+def _closed_case_window(case: Mapping[str, Any], daemon: Any) -> None:
+    """Check a terminal-context case that just ended against its daemon's first poll and report
+    its duration. The daemon's spawn time is read only for such a case."""
+    closed_at = time.monotonic()
+    if not seeds_terminal_context(case):
+        return
+    elapsed = check_liveness_window(case, spawned_at=daemon.spawned_at, closed_at=closed_at)
+    sys.stderr.write(
+        f"liveness window {case.get('name')}: ended {elapsed:.2f} s after the daemon spawn\n"
+    )
 
 
 def plan_groups(cases: Sequence[Mapping[str, Any]], manifest: Mapping[str, Any]) -> GroupPlan:
@@ -559,6 +600,7 @@ def record_family(
                             else response_secret_fields
                         ),
                     )
+                    _closed_case_window(templates[name], daemon)
                     entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
                     recorded.append(entry)
                     if hooks.on_case is not None:
@@ -709,6 +751,8 @@ class GroupDaemon:
             after_pass_observation=after_pass_observation,
             response_secret_fields=response_secret_fields,
         )
+        # Raised before the replay compares any delta, so a crossed window is named as such.
+        _closed_case_window(case, self.daemon)
         return Collected(
             response=recorded.get("response"),
             tags=tags,
