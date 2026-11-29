@@ -13,8 +13,8 @@ A binary the agent wire family does not know, or a script that does not exist, i
 ``FakeAgentsError`` before anything is written.
 
 ``apply_run_startup`` is the daemon start's applier for one startup entry: it installs the
-entry's fake agents, then applies the rest through the engine startup when the entry declares
-``engines`` and through the family startup otherwise.
+entry's fake agents and fixture MCP servers, then applies the rest through the family startup,
+whose ``engines`` key embeds at the recording process's shared LLM edge.
 """
 
 from __future__ import annotations
@@ -33,8 +33,6 @@ from tests.contracts.recorder_v3_isolation import PATH_BIN_NAME
 
 FAKE_AGENTS_KEY = "fake_agents"
 SCRIPT_SUFFIX = ".script.json"
-# The engine switches that need the loopback LLM edge, which apply_run_startup starts none of.
-EDGE_SWITCHES = ("memory", "code_index")
 # The daemon log line that follows the back notice of a start (gobby.sessions.daemon_notices).
 BACK_NOTICE_LINE = "Daemon notice sent:"
 BACK_NOTICE_CAP_SECONDS = 120.0
@@ -127,12 +125,10 @@ def apply_run_startup(
     """Apply one daemon's startup entry and return the files installed on its run PATH.
 
     The fake agents go into the run root's ``path-bin``; the fixture MCP servers are installed,
-    started and registered by ``recorder_v3_mcp_fixtures``. An entry with ``engines`` is applied
-    through the engine startup with run-unique stores, issued for removal at exit. A switch that
-    needs the LLM edge is refused, so no embedding value is written without an edge to serve it.
+    started and registered by ``recorder_v3_mcp_fixtures``. The family startup applies an
+    ``engines`` key on run-unique stores, issued for removal at exit, with embeddings at the
+    shared LLM edge (``recorder_v3_engines.apply_engines``), as a recording does.
     """
-    from tests.contracts import recorder_v3_stores as stores
-    from tests.contracts.recorder_v3_engines import issue_stores
     from tests.contracts.recorder_v3_mcp_fixtures import MCP_FIXTURES_KEY, install_mcp_fixtures
     from tests.contracts.recorder_v3_startup import apply_family_startup
 
@@ -149,28 +145,8 @@ def apply_run_startup(
                 entry[MCP_FIXTURES_KEY], database=database, project_root=project_root
             )
         )
-    if stores.ENGINES_KEY not in family:
-        apply_family_startup(
-            family,
-            database=database,
-            home=home,
-            project_root=project_root,
-            machine_id=machine_id,
-            signer_secrets=signer_secrets,
-        )
-        return tuple(sorted(written))
-    switches = family[stores.ENGINES_KEY]
-    edged = [name for name in EDGE_SWITCHES if isinstance(switches, Mapping) and switches.get(name)]
-    if edged:
-        raise stores.EngineStartupError(
-            f"the {edged[0]} engine switch needs the LLM edge, and this daemon start has none"
-        )
-    # With no edge switch on, the entry builder reads neither the edge URL nor the dimension.
-    run_entry = stores.engine_startup_entry(
-        family, stores=issue_stores(), edge_base_url="", embedding_dim=0
-    )
-    stores.apply_engine_startup(
-        run_entry,
+    apply_family_startup(
+        family,
         database=database,
         home=home,
         project_root=project_root,
