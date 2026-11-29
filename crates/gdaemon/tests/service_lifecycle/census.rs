@@ -3,7 +3,8 @@
 //!
 //! Each leg boots with the task-census recorder installed. The targets compared are those of the
 //! inventory tasks (`tests/contracts/runner_lifecycle.json`) that the worker ownership map
-//! (`tests/contracts/runner_worker_ownership.json`) gives a start-list entry, plus the lifespan
+//! (`tests/contracts/runner_worker_ownership.json`) gives a start-list entry as a task of its own
+//! (a row marked `"started_as": "awaited"` is awaited inline by its entry op), plus the lifespan
 //! monitors, observed by their passes. Creator frames differ by design between the legs, as the
 //! Rust leg starts each entry from its own op, so only the targets are compared.
 
@@ -44,7 +45,9 @@ fn owned_targets() -> BTreeMap<String, String> {
         .collect();
     let mut targets = BTreeMap::new();
     for row in ownership["rows"].as_array().expect("the ownership rows") {
-        if row["owner_kind"] != json!("r5_start") {
+        // A start its entry op awaits inline runs as no task of its own, so neither leg's census
+        // can record it.
+        if row["owner_kind"] != json!("r5_start") || row["started_as"] == json!("awaited") {
             continue;
         }
         let Some(task_id) = row["id"].as_str().and_then(|id| id.strip_prefix("task:")) else {
@@ -111,8 +114,9 @@ fn census_case(python_leg: bool) -> Case {
     }
 }
 
-/// Every owned target the Python leg starts the Rust leg starts, and the reverse, and both legs
-/// run the lifespan monitors.
+/// Both legs record a census, the Python leg starts every owned target (the inventory observed
+/// each one), the Rust leg starts each as many times as the Python leg, and both legs run the
+/// lifespan monitors.
 #[test]
 fn the_worker_start_list_starts_the_python_legs_owned_tasks() {
     let Some(_url) = test_hub() else { return };
@@ -123,11 +127,17 @@ fn the_worker_start_list_starts_the_python_legs_owned_tasks() {
     );
     let (python, python_monitors) = observe(start_python(census_case(true)));
     let (rust, rust_monitors) = observe(start(census_case(false)));
+    assert!(
+        !python.is_empty() && !rust.is_empty(),
+        "both legs recorded a census: python {} record(s), rust {} record(s)",
+        python.len(),
+        rust.len()
+    );
     let mut differences = Vec::new();
     for (target, row) in &owned {
-        let in_python = python.iter().any(|seen| seen == target);
-        let in_rust = rust.iter().any(|seen| seen == target);
-        if in_python != in_rust {
+        let in_python = python.iter().filter(|seen| *seen == target).count();
+        let in_rust = rust.iter().filter(|seen| *seen == target).count();
+        if in_python == 0 || in_python != in_rust {
             differences.push(format!(
                 "{target} ({row}): python {in_python}, rust {in_rust}"
             ));
@@ -140,7 +150,7 @@ fn the_worker_start_list_starts_the_python_legs_owned_tasks() {
     );
     assert!(
         differences.is_empty(),
-        "the legs start the same owned tasks:\n{}",
+        "the Python leg starts every owned task and the Rust leg starts each as often:\n{}",
         differences.join("\n")
     );
     for monitor in MONITORS {

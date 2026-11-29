@@ -285,6 +285,7 @@
       "owner_kind": "r5_start",
       "entry": "message_processor",
       "note": "the processor start moves from activate() to the entry op",
+      "started_as": "awaited",
       "loop_list_id": "message-processor-start",
       "successor": "HOOK-3",
       "cut": "CP-WAVE4-CUT"
