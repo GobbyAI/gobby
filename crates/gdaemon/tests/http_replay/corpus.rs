@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::corpus_pilot::check_multipart;
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
-use super::corpus_pilot::{check_git_delta, check_multipart, check_provider_loopback};
+use super::corpus_pilot::{check_git_delta, check_provider_loopback};
 use super::corpus_pilot::{
     check_pilot_keys, check_seed_capture, check_seed_expect, is_known_credential, is_seed_step,
     target_of,
