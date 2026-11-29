@@ -83,21 +83,6 @@ COMPONENT_RESIDUE = re.compile(
 SYNTHETIC_CONFINED = "0123456789abcdef"
 UNLISTED_FIELD = "synthetic_unlisted_copy"
 SOURCE_ROOT = Path(gobby.__file__).resolve().parent
-# The grant_error_response codes no a1_runtime case can record, each with its reason.
-UNRECORDABLE_GRANT_CODES = {
-    "signing_key_unavailable": (
-        "The challenge route answers its own 503 when managed_signing_key() is None "
-        "(src/gobby/servers/routes/runtime_handshake.py) before challenge_proof can raise the "
-        "code, and read_managed_signing_key creates the key when it is absent "
-        "(src/gobby/utils/local_token.py). The maintenance.py raise is in the maintenance "
-        "launch factory, not on a route."
-    ),
-    "wrong_capability": (
-        "The only route that answers a GrantRejection, GET /api/runtime/config, calls "
-        "present() with required=None (src/gobby/servers/routes/runtime_config.py), so the "
-        "capability check never runs there."
-    ),
-}
 RUNTIME_FAMILY = "a1_runtime"
 # A cannot_record row of the runtime family file that names a grant_error_response code carries
 # the code under this key; a row without it names no code.
@@ -628,7 +613,12 @@ def _grant_error_codes() -> tuple[dict[str, list[str]], set[str], list[str]]:
 
 
 def _unrecordable_grant_codes() -> Mapping[str, str]:
-    return UNRECORDABLE_GRANT_CODES
+    """The grant_error_response codes no a1_runtime case can record, each with its reason."""
+    return {
+        str(row[GRANT_CODE_KEY]): str(row.get("reason", ""))
+        for row in _runtime_rows()
+        if GRANT_CODE_KEY in row
+    }
 
 
 def _answers_code(response: Any, code: str) -> bool:
