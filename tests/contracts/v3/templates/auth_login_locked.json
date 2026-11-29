@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "auth_login_locked",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "daemon": "own",
+  "ledger_key": "HTTP POST /api/auth/login",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/login",
+    "query": {},
+    "headers": {},
+    "body": {"email": "test-user@gobby.local", "password": "@test_user_password@", "remember_me": false}
+  },
+  "seed": [
+    {"http": {"method": "POST", "path": "/api/auth/login", "credential": "none", "body": {"email": "test-user@gobby.local", "password": "wrong-password", "remember_me": false}, "expected_status": 401}},
+    {"http": {"method": "POST", "path": "/api/auth/login", "credential": "none", "body": {"email": "test-user@gobby.local", "password": "wrong-password", "remember_me": false}, "expected_status": 401}},
+    {"http": {"method": "POST", "path": "/api/auth/login", "credential": "none", "body": {"email": "test-user@gobby.local", "password": "wrong-password", "remember_me": false}, "expected_status": 401}},
+    {"http": {"method": "POST", "path": "/api/auth/login", "credential": "none", "body": {"email": "test-user@gobby.local", "password": "wrong-password", "remember_me": false}, "expected_status": 401}},
+    {"http": {"method": "POST", "path": "/api/auth/login", "credential": "none", "body": {"email": "test-user@gobby.local", "password": "wrong-password", "remember_me": false}, "expected_status": 401}}
+  ],
+  "platform_http": true,
+  "mask": []
+}

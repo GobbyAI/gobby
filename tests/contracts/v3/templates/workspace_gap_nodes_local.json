@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_nodes_local",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:list_nodes",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "list_nodes",
+    "arguments": {}
+  },
+  "daemon": "own",
+  "mask": [
+    "/response/result/nodes/0/hostname",
+    "/response/result/nodes/0/os",
+    "/response/result/nodes/0/first_seen",
+    "/response/result/nodes/0/last_seen"
+  ]
+}

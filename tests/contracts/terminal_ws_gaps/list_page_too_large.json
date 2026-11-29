@@ -1,0 +1,16 @@
+{
+  "name": "list_page_too_large",
+  "ledger_key": "WS message terminal_list",
+  "frames": [
+    {
+      "type": "terminal_list",
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"terminal_page_too_large\",\"request_id\":\"r1\",\"type\":\"terminal_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

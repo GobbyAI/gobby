@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_tree_not_directory",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/tree",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/tree",
+    "query": {
+      "project_id": "887fea64-5270-588b-a7c5-8db43d37601a",
+      "path": "README.md"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Path is not a directory"
+    }
+  },
+  "mask": []
+}

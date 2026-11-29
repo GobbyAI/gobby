@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "vite_down_post",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /{path:path}",
+  "request": {
+    "method": "POST",
+    "path": "/src/x",
+    "content": {
+      "content_type": "text/plain",
+      "base64": "YWJj"
+    }
+  },
+  "response": {
+    "status": 502,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "40"
+    },
+    "body": {
+      "detail": "Vite dev server unavailable"
+    }
+  },
+  "platform_http": true,
+  "mask": [],
+  "upstream": []
+}

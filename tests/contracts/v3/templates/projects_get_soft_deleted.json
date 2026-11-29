@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "projects_get_soft_deleted",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/projects/{project_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects/65b410ce-bf85-586e-af04-d49d075ed632",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "projects_get_soft_deleted.sql"
+    }
+  ],
+  "mask": []
+}

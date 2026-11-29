@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "auth_sign_in_link_exchange",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP GET /api/auth/sign-in",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/sign-in",
+    "query": {
+      "token": "@sign_in_token@"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 303,
+    "headers": {
+      "cache-control": "no-store",
+      "location": "/",
+      "referrer-policy": "no-referrer",
+      "content-length": "0"
+    },
+    "body": null,
+    "session_cookie": {
+      "name": "gobby_session",
+      "value": "@redacted:session_cookie@",
+      "attributes": [
+        "HttpOnly",
+        "Max-Age=3600",
+        "Path=/",
+        "SameSite=strict"
+      ]
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

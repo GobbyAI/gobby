@@ -41,6 +41,7 @@ from tests.contracts.recorder_v3_code_index import (
     index_code_index_project,
 )
 from tests.contracts.recorder_v3_isolation import (
+    GtermHostNotReadyError,
     isolated_daemon_env,
     prebuild_native_bin,
     require_provider_edge,
@@ -145,7 +146,9 @@ def first_start_on_fresh_ports[Started](
     Another process can take a picked port before the daemon binds it. A start whose daemon
     exits before health with an address-in-use bind error in its error log is made again from
     the top: ``start`` prepares its own run database and run root and picks its ports each
-    call. Any other failure, and the last attempt's, is raised as is.
+    call. A start whose gterm host missed its ready deadline is made again the same way, since
+    the run retries that host only on a one-day interval. Any other failure, and the last
+    attempt's, is raised as is.
     """
     if attempts < 1:
         raise ValueError(f"a daemon start needs at least one attempt, not {attempts}")
@@ -155,6 +158,8 @@ def first_start_on_fresh_ports[Started](
         except e2e.DaemonHealthTimeoutError as error:
             if not _lost_a_picked_port(error):
                 raise
+        except GtermHostNotReadyError:
+            continue
     return start()
 
 

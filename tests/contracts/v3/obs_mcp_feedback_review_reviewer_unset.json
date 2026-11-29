@@ -1,0 +1,88 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_review_reviewer_unset",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "HTTP POST /api/feedback/review",
+  "request": {
+    "method": "POST",
+    "path": "/api/feedback/review",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_feedback_review_reviewer_unset.sql"
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "feedback reviewer launch failed: configure session_feedback.review.agent with an enabled agent definition"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "feedback_review_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "dry_run",
+        "rows_considered",
+        "error"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "status": "failed",
+            "dry_run": false,
+            "rows_considered": 1,
+            "error": "feedback reviewer launch failed: configure session_feedback.review.agent with an enabled agent definition"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "session_feedback",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "reviewed",
+        "review_run_id"
+      ],
+      "normalizers": {},
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

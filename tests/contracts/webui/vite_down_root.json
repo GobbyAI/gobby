@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "vite_down_root",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /",
+  "request": {
+    "method": "GET",
+    "path": "/"
+  },
+  "response": {
+    "status": 502,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "40"
+    },
+    "body": {
+      "detail": "Vite dev server unavailable"
+    }
+  },
+  "platform_http": true,
+  "mask": [],
+  "upstream": []
+}
