@@ -312,9 +312,7 @@ async def test_first_touch_releases_clean_foreign_entry_despite_own_record(
     assert "shared.txt" not in _foreign_dirty(h)
     (h.repo / "shared.txt").write_text("requester edit\n", encoding="utf-8")
     _record_claimant_edit(h, "shared.txt")
-    commit = await h.handler._evaluate_rules(
-        h.event("git commit --only -m own -- shared.txt")
-    )
+    commit = await h.handler._evaluate_rules(h.event("git commit --only -m own -- shared.txt"))
     assert commit.decision == "allow", commit.reason
 
 

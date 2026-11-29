@@ -2379,9 +2379,7 @@ class TestLedgerDirtyState:
             capture_output=True,
         )
         session_var_manager.select_task_claim(SESSION_ID, "task-1", "#1")
-        session_var_manager.record_edited_files(
-            SESSION_ID, ["x.py"], checkout_root=str(other_root)
-        )
+        session_var_manager.record_edited_files(SESSION_ID, ["x.py"], checkout_root=str(other_root))
 
         async def local_status(
             cwd: str,
@@ -2453,7 +2451,7 @@ class TestLedgerDirtyState:
         assert len(warnings) == 1
 
     @pytest.mark.asyncio
-    async def test_git_in_another_checkout_never_releases_edits_made_elsewhere(
+    async def test_git_in_another_checkout_reconciles_edits_with_their_own_checkouts_git(
         self,
         handler: WorkflowHookHandler,
         session_var_manager: SessionVariableManager,
@@ -2469,12 +2467,13 @@ class TestLedgerDirtyState:
         # The session's git runs in /tmp; its edits live in another checkout.
         response = await handler._evaluate_rules(self._make_shell_event("git status"))
 
-        # Nothing edited in /tmp is verifiable there, so git is not even asked
-        # and both ledgers keep the other checkout's dirt.
+        # Nothing edited in /tmp is verifiable there, so only the edit's own
+        # checkout is asked; it reports the path clean, so the dirty ledger
+        # releases it and task history keeps it.
         assert response.decision == "allow"
-        assert status_calls == []
+        assert status_calls == [(str(tmp_path), {"a.py"})]
         variables = session_var_manager.get_variables(SESSION_ID)
-        assert variables["session_dirty_files"] == ["a.py"]
+        assert variables["session_dirty_files"] == []
         assert variables["task_edited_files"] == {"task-1": ["a.py"]}
 
     @pytest.mark.asyncio

@@ -398,6 +398,13 @@ async def foreign_dirty_edit_conflict(
                 for rel in rels
                 if rel in overlapped_here or not any(task_edit_path_covers(p, rel) for p in own)
             }
+            # A clean path is committed work, so this session's own record of it cannot keep a
+            # foreign entry alive; release those entries while the path is still clean.
+            held_own = scope_foreign_owners(owners, rels - candidates - operation_paths, set())
+            if held_own:
+                await _dirty_owned_paths_releasing_clean(
+                    db, held_own, set(held_own), checkout_root=root
+                )
             if not candidates:
                 continue
             candidates -= operation_paths
