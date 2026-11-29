@@ -16,28 +16,42 @@ fn resolve(pairs: &[(&str, &str)]) -> anyhow::Result<Option<IsolatedFalkor>> {
     isolated_falkor_from(&|name| env.get(name).cloned())
 }
 
+/// Every refused address is resolved before the single assertion, so one red run reports each
+/// port and the non-loopback host that the helper failed to refuse by name.
 #[test]
 fn refuses_live_and_production_ports() {
-    for port in REFUSED_FALKOR_PORTS {
-        let port = port.to_string();
-        let result = resolve(&[
+    let ports: Vec<String> = REFUSED_FALKOR_PORTS.iter().map(u16::to_string).collect();
+    let mut cases: Vec<(String, Vec<(&str, &str)>)> = ports
+        .iter()
+        .map(|port| {
+            (
+                port.clone(),
+                vec![
+                    ("GOBBY_TEST_FALKOR_PASSWORD", "fixture-only"),
+                    ("GOBBY_TEST_FALKOR_PORT", port.as_str()),
+                ],
+            )
+        })
+        .collect();
+    cases.push((
+        "10.0.0.5".to_string(),
+        vec![
             ("GOBBY_TEST_FALKOR_PASSWORD", "fixture-only"),
-            ("GOBBY_TEST_FALKOR_PORT", &port),
-        ]);
-        let refused = matches!(&result, Err(error) if error.to_string().contains(&port));
-        assert!(
-            refused,
-            "port {port} must be refused by name, got {result:?}"
-        );
-    }
-    let result = resolve(&[
-        ("GOBBY_TEST_FALKOR_PASSWORD", "fixture-only"),
-        ("GOBBY_TEST_FALKOR_HOST", "10.0.0.5"),
-    ]);
-    let refused = matches!(&result, Err(error) if error.to_string().contains("10.0.0.5"));
+            ("GOBBY_TEST_FALKOR_HOST", "10.0.0.5"),
+        ],
+    ));
+    let accepted: Vec<String> = cases
+        .iter()
+        .filter_map(|(refused_value, pairs)| {
+            let result = resolve(pairs);
+            let refused =
+                matches!(&result, Err(error) if error.to_string().contains(refused_value.as_str()));
+            (!refused).then(|| format!("{refused_value}: {result:?}"))
+        })
+        .collect();
     assert!(
-        refused,
-        "a non-loopback host must be refused by name, got {result:?}"
+        accepted.is_empty(),
+        "each live port and the non-loopback host must be refused by name; not refused: {accepted:#?}"
     );
 }
 

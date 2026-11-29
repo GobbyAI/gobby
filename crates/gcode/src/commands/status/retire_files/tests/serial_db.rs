@@ -132,24 +132,18 @@ impl Fixture {
     }
 
     fn enable_isolated_projections(&mut self) -> anyhow::Result<()> {
-        let graph_url = reqwest::Url::parse(&std::env::var("GCODE_RETIRE_TEST_FALKOR_URL")?)?;
+        let graph = isolated_graph_config(&|name| std::env::var(name).ok())?
+            .context("isolated graph store for the projection tests")?;
         let vector_url = reqwest::Url::parse(&std::env::var("GCODE_RETIRE_TEST_QDRANT_URL")?)?;
-        for url in [&graph_url, &vector_url] {
-            ensure!(
-                url.host_str() == Some("127.0.0.1"),
-                "test projections require explicit loopback endpoints"
-            );
-            ensure!(
-                ![None, Some(6379), Some(6380), Some(6333)].contains(&url.port()),
-                "production projection ports refused"
-            );
-        }
-        self.ctx.falkordb = Some(FalkorConfig {
-            host: "127.0.0.1".to_string(),
-            port: graph_url.port().context("graph test port")?,
-            password: graph_url.password().map(str::to_string),
-            graph_name: "gcode_retirement_test".to_string(),
-        });
+        ensure!(
+            vector_url.host_str() == Some("127.0.0.1"),
+            "test projections require explicit loopback endpoints"
+        );
+        ensure!(
+            ![None, Some(6379), Some(6380), Some(6333)].contains(&vector_url.port()),
+            "production projection ports refused"
+        );
+        self.ctx.falkordb = Some(graph);
         self.ctx.qdrant = Some(QdrantConfig {
             url: Some(vector_url.to_string().trim_end_matches('/').to_string()),
             api_key: None,

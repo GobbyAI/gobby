@@ -7,7 +7,8 @@ use std::fs;
 mod serial_db;
 
 /// The graph store the projection tests reach, resolved from `lookup` (an environment reader).
-/// `Ok(None)` means the live projection tests skip.
+/// `Ok(None)` means the live projection tests skip. `serial_db::Fixture::enable_isolated_projections`
+/// takes its graph store from here, so this is the fixture's own rule, not a copy.
 fn isolated_graph_config(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Option<crate::config::FalkorConfig>> {
@@ -39,9 +40,15 @@ fn isolated_graph_config_refuses_live_port() {
     };
     let result = isolated_graph_config(&lookup);
     let refused = matches!(&result, Err(error) if error.to_string().contains("16379"));
+    // Describe the outcome without the password the config carries.
+    let outcome = match &result {
+        Ok(Some(config)) => format!("Ok(Some({}:{}))", config.host, config.port),
+        Ok(None) => "Ok(None)".to_string(),
+        Err(error) => format!("Err({error:#})"),
+    };
     assert!(
         refused,
-        "the projection tests must refuse the live store port 16379, got {result:?}"
+        "the projection tests must refuse the live store port 16379, got {outcome}"
     );
 }
 

@@ -14,14 +14,25 @@ pub const ISOLATED_FALKOR_PORT: u16 = 26379;
 pub const REFUSED_FALKOR_PORTS: [u16; 4] = [6379, 6380, 6333, 16379];
 
 /// Where a graph test connects: the isolated store's address and password.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IsolatedFalkor {
     /// Always loopback.
     pub host: String,
     /// Never one of [`REFUSED_FALKOR_PORTS`].
     pub port: u16,
-    /// The isolated store's password.
+    /// The isolated store's password. [`std::fmt::Debug`] never prints it.
     pub password: String,
+}
+
+impl std::fmt::Debug for IsolatedFalkor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IsolatedFalkor")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// The isolated store from the process environment. `Ok(None)` means skip the test.
@@ -34,14 +45,8 @@ pub fn isolated_falkor() -> anyhow::Result<Option<IsolatedFalkor>> {
 pub fn isolated_falkor_from(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Option<IsolatedFalkor>> {
-    let port = lookup("GOBBY_TEST_FALKOR_PORT")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(ISOLATED_FALKOR_PORT);
-    Ok(Some(IsolatedFalkor {
-        host: lookup("GOBBY_TEST_FALKOR_HOST").unwrap_or_else(|| ISOLATED_FALKOR_HOST.to_string()),
-        port,
-        password: lookup("GOBBY_TEST_FALKOR_PASSWORD").unwrap_or_default(),
-    }))
+    let _ = lookup;
+    anyhow::bail!("isolated_falkor_from is not implemented yet")
 }
 
 /// A graph name unique to this call, so concurrent tests never share a graph.

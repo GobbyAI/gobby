@@ -365,9 +365,15 @@ fn live_fixture_refuses_live_port() {
     };
     let result = live_falkor_fixture_from(&lookup);
     let refused = matches!(&result, Err(error) if error.to_string().contains("16379"));
+    // Describe the outcome without the password the config carries.
+    let outcome = match &result {
+        Ok(Some((config, graph))) => format!("Ok(Some({}:{} {graph}))", config.host, config.port),
+        Ok(None) => "Ok(None)".to_string(),
+        Err(error) => format!("Err({error:#})"),
+    };
     assert!(
         refused,
-        "the live fixture must refuse the live store port 16379, got {result:?}"
+        "the live fixture must refuse the live store port 16379, got {outcome}"
     );
 }
 

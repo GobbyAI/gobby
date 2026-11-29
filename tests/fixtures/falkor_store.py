@@ -8,8 +8,7 @@ crates/gtest-support/src/falkor_store.rs.
 
 from __future__ import annotations
 
-import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 ISOLATED_FALKOR_HOST = "127.0.0.1"
 ISOLATED_FALKOR_PORT = 26379
@@ -26,13 +25,9 @@ class IsolatedFalkor:
 
     host: str
     port: int
-    password: str
+    password: str = field(repr=False)
 
 
 def isolated_falkor_or_skip() -> IsolatedFalkor:
     """The isolated store from the environment; skips without a password, refuses live ports."""
-    return IsolatedFalkor(
-        host=os.environ.get("GOBBY_TEST_FALKOR_HOST", ISOLATED_FALKOR_HOST),
-        port=int(os.environ.get("GOBBY_TEST_FALKOR_PORT", str(ISOLATED_FALKOR_PORT))),
-        password=os.environ.get("GOBBY_TEST_FALKOR_PASSWORD", ""),
-    )
+    raise FalkorStoreRefused("isolated_falkor_or_skip is not implemented yet")

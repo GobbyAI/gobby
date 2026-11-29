@@ -26,6 +26,14 @@ def test_refuses_live_port(monkeypatch: pytest.MonkeyPatch, port: int) -> None:
         isolated_falkor_or_skip()
 
 
+def test_refuses_non_loopback_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOBBY_TEST_FALKOR_PASSWORD", "fixture-only")
+    monkeypatch.setenv("GOBBY_TEST_FALKOR_HOST", "10.0.0.5")
+    monkeypatch.delenv("GOBBY_TEST_FALKOR_PORT", raising=False)
+    with pytest.raises(FalkorStoreRefused, match=r"10\.0\.0\.5"):
+        isolated_falkor_or_skip()
+
+
 def test_e2e_never_reads_live_container_password(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
