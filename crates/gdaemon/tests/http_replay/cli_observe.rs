@@ -32,7 +32,9 @@
 //! the run database before the child starts and after it exits, and its `external_argv` is the
 //! aliased stub capture of the tools the side effect names. A run database that cannot be read, a
 //! `cli_files_write` capture root that is not canonical before or after the child, or a side
-//! effect with no live capture fails the case loudly; none is answered from the recording.
+//! effect on a channel with no live capture fails the case loudly. The one side effect still
+//! answered from the recording is `cli_files_write`: the sealed path checks its capture roots
+//! but does not yet snapshot the files under them, so its captures are the recorded ones.
 //!
 //! The sealed run mirrors the Python recorder's sandbox layout: a temporary root holding `home`
 //! and `cwd`, with the CLI started in the case's cwd fixture (`cwd`): that empty `cwd`, or a fresh

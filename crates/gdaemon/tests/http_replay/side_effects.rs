@@ -71,12 +71,22 @@ fn glob_bytes(pattern: &[u8], path: &[u8]) -> bool {
 pub type FileSnapshot = BTreeMap<String, String>;
 
 /// Hash every regular file under `<home>/files`. A missing `files` directory is an empty
-/// snapshot.
+/// snapshot, since the daemon creates it on its first write. A `files` that is a symbolic link
+/// or not a directory is an error, never followed or skipped, as `home_files_root` of the Python
+/// recorder refuses it.
 pub fn files_home_snapshot(home: &Path) -> io::Result<FileSnapshot> {
     let files = home.join("files");
     let mut snapshot = FileSnapshot::new();
-    if files.is_dir() {
-        collect_files(&files, &files, &mut snapshot)?;
+    match files.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => collect_files(&files, &files, &mut snapshot)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the files capture root is not a directory of its own",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     Ok(snapshot)
 }
@@ -245,6 +255,27 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(snapshot, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_files_root_that_is_a_link_or_not_a_directory_is_refused() {
+        let linked = tempfile::tempdir().expect("home");
+        let elsewhere = linked.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::fs::write(elsewhere.join("a.json"), b"a").expect("write a");
+        std::os::unix::fs::symlink(&elsewhere, linked.path().join("files")).expect("root link");
+        let plain = tempfile::tempdir().expect("home");
+        std::fs::write(plain.path().join("files"), b"not a directory").expect("write files");
+        for (label, home) in [("a linked", &linked), ("a plain-file", &plain)] {
+            let refused = files_home_snapshot(home.path());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("capture root")),
+                "{label} files root is not refused: {refused:?}"
+            );
+        }
     }
 
     #[test]

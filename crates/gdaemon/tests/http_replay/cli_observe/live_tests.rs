@@ -1,6 +1,10 @@
-//! A CLI case run against a named daemon is compared on what its run did, never on its
-//! recording: the argv its stubbed tools received, the rows its run database gained or lost, and
-//! the files under a capture root that stays the canonical directory the run armed it on.
+//! A CLI case run against a named daemon is compared on what its run did: the argv its stubbed
+//! tools received and the rows its run database gained or lost. A `cli_files_write` capture root
+//! must stay the canonical directory the run armed it on, though its captures are still the
+//! recorded ones.
+//!
+//! The probe run databases live on the isolated test hub that `DATABASE_URL` names, accepted by
+//! the shared hub guard; a test that needs one prints a skip line when `DATABASE_URL` is unset.
 //!
 //! The Python recorder captures each channel live (`tests/contracts/recorder_v3.py`,
 //! `recorder_v3_cli.py` and `recorder_v3_cli_fixtures.py`). Its external argv is aliased as one
@@ -11,6 +15,10 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::hub_guard::{
+    DbUrlError, GuardMode, check_test_hub, database_url_for_tests,
+};
 use serde_json::{Map, Value, json};
 
 use super::super::corpus::{Case, parse_case};
@@ -169,9 +177,6 @@ async fn a_cli_file_capture_root_replaced_during_the_run_fails_the_case_loudly()
     );
 }
 
-/// The isolated test hub's own database, from which a probe run database is created and dropped.
-const HUB_URL: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test";
-
 /// The one table a probe run database holds, with one row of every JSON form the snapshot ports.
 const PROBE_TABLE: &str = "CREATE TABLE live_probe (\
      id integer PRIMARY KEY, name text, amount numeric, at_local timestamp, \
@@ -185,48 +190,34 @@ fn on_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| scope.spawn(work).join().expect("hub thread"))
 }
 
-/// A run database on the isolated test hub that holds [`PROBE_TABLE`], dropped with the value.
-struct ProbeDatabase {
-    name: String,
-}
-
-impl ProbeDatabase {
-    fn create() -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .subsec_nanos();
-        let name = format!("gobby_harness_{}_{nanos:012x}", std::process::id());
-        on_thread(|| {
-            let mut hub = postgres::Client::connect(HUB_URL, postgres::NoTls).expect("test hub");
-            hub.batch_execute(&format!("CREATE DATABASE {name}"))
-                .expect("create the probe run database");
-            let mut run = postgres::Client::connect(&Self::url_of(&name), postgres::NoTls)
-                .expect("probe run database");
-            run.batch_execute(PROBE_TABLE)
-                .expect("seed the probe table");
-        });
-        Self { name }
-    }
-
-    fn url_of(name: &str) -> String {
-        format!("postgresql://gobby_test:gobby_test@127.0.0.1:60892/{name}")
-    }
-
-    fn url(&self) -> String {
-        Self::url_of(&self.name)
-    }
-}
-
-impl Drop for ProbeDatabase {
-    fn drop(&mut self) {
-        let name = &self.name;
-        on_thread(|| {
-            if let Ok(mut hub) = postgres::Client::connect(HUB_URL, postgres::NoTls) {
-                let _ = hub.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
-            }
-        });
-    }
+/// A run database on the isolated test hub that `DATABASE_URL` names, accepted by the shared hub
+/// guard and holding [`PROBE_TABLE`]; it is dropped with the value. `None`, after a skip line,
+/// when `DATABASE_URL` is unset; a URL the guard refuses fails the test.
+fn probe_database() -> Option<RunDatabase> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => {
+            eprintln!("skipped: DATABASE_URL is not set");
+            return None;
+        }
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    assert_eq!(
+        guard.mode,
+        GuardMode::TestHub,
+        "a probe run database is created only on the isolated test hub"
+    );
+    let run = start_run_database(&guard).expect("start a probe run database");
+    on_thread(|| {
+        let mut client =
+            postgres::Client::connect(run.url(), postgres::NoTls).expect("probe run database");
+        client
+            .batch_execute(PROBE_TABLE)
+            .expect("seed the probe table");
+    });
+    Some(run)
 }
 
 /// A case whose one `db_delta` entry reads `columns` of the probe table and records `recorded`.
@@ -246,12 +237,14 @@ fn probe_table_case(columns: Value, recorded: Value) -> Case {
 
 #[test]
 fn a_live_snapshot_reads_each_column_in_the_python_recorders_json_form() {
-    let database = ProbeDatabase::create();
+    let Some(database) = probe_database() else {
+        return;
+    };
     let case = probe_table_case(
         json!("all"),
         json!({"added": [], "removed": [], "changed": []}),
     );
-    let url = database.url();
+    let url = database.url().to_owned();
     let tables = super::live::snapshot_tables(&case, &url).expect("snapshot");
     let row = &tables[0][0];
     let columns: Vec<&str> = row.keys().map(String::as_str).collect();
@@ -290,8 +283,10 @@ fn a_live_snapshot_reads_each_column_in_the_python_recorders_json_form() {
 
 #[tokio::test]
 async fn a_live_cli_run_matches_or_differs_on_the_rows_its_run_database_holds() {
-    let database = ProbeDatabase::create();
-    let url = database.url();
+    let Some(database) = probe_database() else {
+        return;
+    };
+    let url = database.url().to_owned();
     let unchanged = probe_table_case(
         json!(["id", "name"]),
         json!({"added": [], "removed": [], "changed": []}),
