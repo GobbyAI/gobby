@@ -3,7 +3,7 @@
 
 use gobby_core::json::python_float_repr;
 use serde_json::Value;
-use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 /// Python's `repr()` of `value` as `json.loads` builds it.
 pub(super) fn repr(value: &Value) -> String {
@@ -79,6 +79,31 @@ fn printable(c: char) -> bool {
             c.general_category_group(),
             GeneralCategoryGroup::Other | GeneralCategoryGroup::Separator
         )
+}
+
+/// The ASCII digit Python's `float()` reads for `c`: `c` itself when it is an ASCII digit,
+/// and for any other Unicode decimal digit (general category Nd) the ASCII digit of its
+/// value. Unicode assigns decimal digits only in runs of ten ascending from zero, so a
+/// digit's value is its distance from the start of its run of digits, modulo ten. The
+/// tables are the `unicode-properties` crate's, as `printable` reads them.
+pub(super) fn decimal_digit(c: char) -> Option<char> {
+    let decimal = |c: char| c.general_category() == GeneralCategory::DecimalNumber;
+    if c.is_ascii_digit() {
+        return Some(c);
+    }
+    if !decimal(c) {
+        return None;
+    }
+    let code = u32::from(c);
+    let mut start = code;
+    while start
+        .checked_sub(1)
+        .and_then(char::from_u32)
+        .is_some_and(decimal)
+    {
+        start -= 1;
+    }
+    char::from_digit((code - start) % 10, 10)
 }
 
 /// Whether the JSON `text` writes, outside its string literals, an integer literal Python's
@@ -201,6 +226,28 @@ mod tests {
             .map(|(at, c)| (*c, at < 4))
             .collect();
         assert_eq!(observed, wanted);
+    }
+
+    #[test]
+    fn decimal_digits_read_as_their_ascii_digit_and_other_numerals_do_not() {
+        let rows = [
+            ('7', Some('7')),
+            ('\u{660}', Some('0')),
+            ('\u{669}', Some('9')),
+            ('\u{966}', Some('0')),
+            ('\u{ff15}', Some('5')),
+            ('\u{1d7ce}', Some('0')),
+            ('\u{1d7d8}', Some('0')),
+            ('\u{1d7ff}', Some('9')),
+            ('a', None),
+            ('\u{b2}', None),
+            ('\u{bd}', None),
+            ('\u{216b}', None),
+            ('\u{3000}', None),
+        ];
+        let observed: Vec<(char, Option<char>)> =
+            rows.iter().map(|(c, _)| (*c, decimal_digit(*c))).collect();
+        assert_eq!(observed, rows);
     }
 
     #[test]

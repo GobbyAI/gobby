@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::py_text::{repr, writes_an_integer_held_as_float};
+use super::py_text::{decimal_digit, repr, writes_an_integer_held_as_float};
 
 /// The wrapper contract gmcp and Python share.
 const WRAPPER_CONTRACT: &str = include_str!(concat!(
@@ -293,13 +293,18 @@ pub fn wrapper_timeout(tool: &str, timeout: f64) -> Value {
 }
 
 /// Python's `float()` of a JSON value: a boolean is 0 or 1, a string is parsed, and any
-/// other kind has no float.
+/// other kind has no float. A string reads each Unicode decimal digit as its ASCII digit
+/// and refuses any other character outside ASCII once its surrounding whitespace is gone.
 fn python_float(value: &Value) -> Option<f64> {
     match value {
         Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
         Value::Number(number) => number.as_f64(),
         Value::String(text) => {
-            let text = text.trim();
+            let text: String = text
+                .trim()
+                .chars()
+                .map(|c| Some(c).filter(char::is_ascii).or_else(|| decimal_digit(c)))
+                .collect::<Option<_>>()?;
             let bytes = text.as_bytes();
             let underscores_between_digits = bytes.iter().enumerate().all(|(at, byte)| {
                 *byte != b'_'
