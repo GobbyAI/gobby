@@ -1,0 +1,207 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_start_conflicting_resolution",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "group": "merge_start_offline",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_start",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_start",
+    "arguments": {
+      "worktree_id": "d1000205-4000-4f00-8a01-000000000001",
+      "source_branch": "trunk",
+      "target_branch": "synthetic-incoming"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_merge_conflict"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_start_conflicting_resolution.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "resolution_id": "4cc5a885-3501-5b67-aa12-a110c66d7d28",
+    "tier": "human_review",
+    "needs_human_review": true,
+    "conflicts": [
+      {
+        "file": "README.md"
+      }
+    ],
+    "resolved_files": []
+  },
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "worktree_id",
+        "source_branch",
+        "target_branch",
+        "status",
+        "tier_used"
+      ],
+      "where": {
+        "worktree_id": "d1000205-4000-4f00-8a01-000000000001"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "4cc5a885-3501-5b67-aa12-a110c66d7d28",
+            "worktree_id": "d1000205-4000-4f00-8a01-000000000001",
+            "source_branch": "trunk",
+            "target_branch": "synthetic-incoming",
+            "status": "pending",
+            "tier_used": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {
+            "files": {
+              "before": {
+                "README.md": "f8e90579c6cd00b6e94902d02f198c86769f9c590c8055f24c0e2cfcd7b6ce4c",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": null,
+                "synthetic/post-commit.txt": null
+              },
+              "after": {
+                "README.md": "1683cded5574a17c59c85f981eb54a99d72d2910c95cbab2c7cfc62f32a879e2",
+                "synthetic/change.txt": null,
+                "notes/trunk.txt": null,
+                "synthetic/post-commit.txt": null
+              }
+            },
+            "markers": {
+              "before": [],
+              "after": [
+                "MERGE_HEAD",
+                "ORIG_HEAD"
+              ]
+            },
+            "status": {
+              "before": [],
+              "after": [
+                "UU README.md"
+              ]
+            },
+            "unmerged": {
+              "before": [],
+              "after": [
+                "100644 d2790bdb946d1095347ac0aa3c82f4c3de744b1f 1\tREADME.md",
+                "100644 128f1b44eae7f3378b938018a2029c03d658b319 2\tREADME.md",
+                "100644 8ab0cf68270345fdb73f6d09cf101bb604818117 3\tREADME.md"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "synthetic-resolver"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "synthetic-resolver",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "synthetic-resolver",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": "Resolve the following merge conflicts in README.md.\n\nReturn raw source only: no markdown fences, no explanations, no headings, and no conflict markers.\nReturn exactly one output chunk per conflict hunk, in the same order, separated by a line containing exactly ---HUNK SEPARATOR---.\nIf a hunk resolves to no code, output exactly __GOBBY_EMPTY_HUNK__ for that hunk.\nAn empty ours/theirs side below is intentional and means that side contributes no lines.\n\nCONFLICT 1:\n<<<<<<< HEAD\nSynthetic worktree.\n=======\nSynthetic incoming.\n>>>>>>> INCOMING\n\nReturn the resolved code chunks separated only by ---HUNK SEPARATOR---."
+              }
+            ],
+            "model": "synthetic-model",
+            "max_tokens": 8000
+          }
+        },
+        {
+          "fake": "synthetic-resolver",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "synthetic-resolver",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": "Resolve all merge conflicts in the following file README.md.\nReturn the full resolved file content as raw source only: no markdown fences, no explanations, no headings, and no conflict markers.\nAn empty ours/theirs side in a conflict block is intentional and means that side contributes no lines.\n\n<<<<<<< HEAD\nSynthetic worktree.\n=======\nSynthetic incoming.\n>>>>>>> synthetic-incoming\n"
+              }
+            ],
+            "model": "synthetic-model",
+            "max_tokens": 8000
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

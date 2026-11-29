@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_subset_empty_paths",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_subset",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_subset",
+    "arguments": {
+      "worktree_id": "009ca0d1-221b-4f36-9a41-f431ef90a101",
+      "source_branch": "trunk",
+      "paths": []
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "paths must be non-empty"
+  },
+  "mask": []
+}

@@ -168,6 +168,7 @@ MERGE_OUTCOMES = {
     ),
     "predict_conflicts": (
         "clean_pair",
+        "conflicting_pair",
         "empty_worktree_ids",
         "unknown_worktree",
         "ambiguous_worktree",
@@ -219,6 +220,7 @@ EXPECTED_MERGE_GAPS = (
     ("merge_start", "parallel_start"),
     ("merge_start", "storage_error"),
     ("merge_resolve", "llm_service_unavailable"),
+    ("merge_resolve", "llm_empty_at_resolver"),
     ("merge_resolve", "parallel_resolve"),
     ("merge_resolve", "resolver_error"),
     ("merge_apply", "managers_missing"),
@@ -228,7 +230,6 @@ EXPECTED_MERGE_GAPS = (
     ("merge_abort", "git_abort_failed"),
     ("analyze_merge_landscape", "worktree_manager_missing"),
     ("analyze_merge_landscape", "git_manager_missing"),
-    ("predict_conflicts", "conflicting_pair"),
     ("predict_conflicts", "worktree_manager_missing"),
     ("predict_conflicts", "git_manager_missing"),
     ("cherry_pick_into_worktree", "worktree_manager_missing"),
@@ -264,7 +265,7 @@ def test_merge_gap_has_in_process_evidence(tool: str, outcome: str) -> None:
         kwargs = twin.get("kwargs", {})
         assert "llm_service" in kwargs and kwargs.get("llm_service") is None
         expected = twin.get("expect", {}).get("result", {})
-        assert expected.get("failure_reason") == "llm_service_unavailable"
+        assert expected.get("failure_reason") == "llm_service_unavailable; llm_service_unavailable"
 
 
 @pytest.mark.parametrize(("name", "tool"), EXPECTED_MERGE)

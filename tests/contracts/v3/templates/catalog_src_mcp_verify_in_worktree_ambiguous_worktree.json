@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_verify_in_worktree_ambiguous_worktree",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:verify_in_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "verify_in_worktree",
+    "arguments": {
+      "worktree_id": "d1000251",
+      "command": "git status --porcelain"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_mcp_verify_in_worktree_ambiguous_worktree.sql"
+    }
+  ],
+  "mask": []
+}

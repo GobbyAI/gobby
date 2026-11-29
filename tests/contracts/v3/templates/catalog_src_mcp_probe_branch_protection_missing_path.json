@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_probe_branch_protection_missing_path",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:probe_branch_protection",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "probe_branch_protection",
+    "arguments": {}
+  },
+  "mask": []
+}

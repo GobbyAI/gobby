@@ -540,6 +540,20 @@ def test_startup_checkout_refuses_a_linked_worktree(
     assert sentinel.read_bytes() == b"synthetic linked-worktree sentinel\0"
 
 
+def test_startup_checkout_refuses_a_nested_linked_worktree(
+    repo: Path, startup_git: dict[str, object]
+) -> None:
+    linked = repo / "linked"
+    git(repo, "worktree", "add", "-b", "synthetic-linked", str(linked))
+    marker = (linked / ".git").read_bytes()
+
+    with pytest.raises(RecorderError, match="disposable temporary directory"):
+        with daemon_cases.harness_startup(startup_git, linked):
+            pytest.fail("Startup accepted a checkout inside another repository")
+
+    assert (linked / ".git").read_bytes() == marker
+
+
 def test_startup_checkout_refuses_dot_gobby_even_under_temp(
     tmp_path: Path, startup_git: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:

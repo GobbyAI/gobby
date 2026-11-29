@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_subset_ambiguous_worktree",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_subset",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_subset",
+    "arguments": {
+      "worktree_id": "d1000267",
+      "source_branch": "synthetic-side",
+      "paths": [
+        "synthetic/change.txt"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_src_mcp_merge_subset_ambiguous_worktree.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Ambiguous worktree reference 'd1000267' matches: d1000267-4000-4f00-8a01-000000000001, d1000267-4000-4f00-8a01-000000000004. Pass the full worktree UUID to disambiguate."
+  },
+  "mask": []
+}

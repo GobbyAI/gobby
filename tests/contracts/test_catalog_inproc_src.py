@@ -23,15 +23,19 @@ from typing import Any
 
 import pytest
 
+from tests.contracts import pilot_policy
 from tests.contracts.catalog import corpus
-from tests.contracts.catalog.catalog_src import targets
+from tests.contracts.catalog.catalog_src import merge_targets, targets
 
 pytestmark = pytest.mark.unit
 
 FAMILY = "catalog_src"
 CASES = {str(case["id"]): case for case in corpus.load_family(FAMILY)}
 # The family's replay builders, keyed by the target names its cases use.
-TARGETS: dict[str, Callable[..., Any]] = targets.status_targets()
+TARGETS: dict[str, Callable[..., Any]] = {
+    **targets.status_targets(),
+    "merge_fault": merge_targets.observe_merge_fault,
+}
 # The one parameter while no case is recorded, so the replay test fails rather than skipping.
 NO_CASE = "no_recorded_case"
 NODE_STATUS_TIMEOUT_MS = 15_000
@@ -73,9 +77,11 @@ def test_inproc_case_is_recorded(case_id: str, outcome: str | int) -> None:
 
 
 def test_recorded_inproc_cases_are_exactly_the_named_cases() -> None:
-    assert sorted(CASES) == sorted(EXPECTED_INPROC_IDS), (
-        "the recorded in-process cases differ from the list"
-    )
+    gaps = pilot_policy.load_family_policies()[FAMILY]["cannot_record"]
+    merge_ids = {
+        row["evidence"] for row in gaps if row["evidence"].startswith("catalog_src_inproc_")
+    }
+    assert set(CASES) == set(EXPECTED_INPROC_IDS) | merge_ids
 
 
 @pytest.mark.parametrize("case_id", REMOTE_IDS)

@@ -6,6 +6,168 @@
       "reason": "Rust replay must apply the same ordinal tokens as git_delta_items in tests/contracts/catalog/daemon_cases.py for new_commits: ordinal and map response SHAs or unique prefixes only at ordinal_response_paths.",
       "evidence": "tests/contracts/test_catalog_harness_git_delta.py",
       "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "Rust replay of startup_git checkouts",
+      "reason": "Rust replay must seed the daemon startup checkout for startup_git cases, preserve harness files, and serve a single case per seeded daemon.",
+      "evidence": "tests/contracts/test_catalog_harness_git_delta.py",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_start_parallel_start",
+      "reason": "The v3 recorder sends a single tool request per observation and cannot hold the resolution lock during merge_start.",
+      "evidence": "catalog_src_inproc_merge_start_parallel_start",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_start_storage_error",
+      "reason": "Isolated PostgreSQL startup uses the real resolution storage and the recorder cannot inject a lookup failure.",
+      "evidence": "catalog_src_inproc_merge_start_storage_error",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_resolve_llm_service_unavailable",
+      "reason": "Python can leave llm_service=None during initialization (runner_init/services.py:591-599). The isolated daemon initializes a service. The in-process registry observes llm_service_unavailable; llm_service_unavailable, once per resolver tier (resolver.py:519-526 and :679). Preserve this python_observed envelope as comparison evidence.",
+      "evidence": "catalog_src_inproc_merge_resolve_llm_service_unavailable",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_resolve_llm_empty_at_resolver",
+      "reason": "The loopback daemon case observes the adapter rejecting a blank response. The in-process registry makes LLMService.call_feature return None and observes llm_empty_response:synthetic.txt from each resolver tier.",
+      "evidence": "catalog_src_inproc_merge_resolve_llm_empty_at_resolver",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_resolve_parallel_resolve",
+      "reason": "The v3 recorder sends a single tool request per observation and cannot hold the resolution lock during merge_resolve.",
+      "evidence": "catalog_src_inproc_merge_resolve_parallel_resolve",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_resolve_resolver_error",
+      "reason": "A loopback HTTP failure becomes a resolver result. The recorder cannot make the resolver method raise at the registry boundary.",
+      "evidence": "catalog_src_inproc_merge_resolve_resolver_error",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_apply_managers_missing",
+      "reason": "The isolated recorder starts with both dependencies and has no case-level manager replacement.",
+      "evidence": "catalog_src_inproc_merge_apply_managers_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_apply_head_lookup_after_commit_failed",
+      "reason": "The recorder cannot make only the HEAD lookup fail after a successful Git commit.",
+      "evidence": "catalog_src_inproc_merge_apply_head_lookup_after_commit_failed",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_apply_malformed_conflict_never_reports_git_auto",
+      "reason": "Git creates well-formed conflict markers. The in-process resolver injects an unparseable Git result at the merge boundary.",
+      "evidence": "catalog_src_inproc_merge_apply_malformed_conflict_never_reports_git_auto",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_abort_managers_missing",
+      "reason": "The isolated recorder starts with both dependencies and has no case-level manager replacement.",
+      "evidence": "catalog_src_inproc_merge_abort_managers_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_abort_git_abort_failed",
+      "reason": "The recorder cannot inject a nonzero result for git merge --abort while preserving the resolution.",
+      "evidence": "catalog_src_inproc_merge_abort_git_abort_failed",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_analyze_merge_landscape_worktree_manager_missing",
+      "reason": "The isolated daemon initializes the worktree manager before registering these tools.",
+      "evidence": "catalog_src_inproc_analyze_merge_landscape_worktree_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_analyze_merge_landscape_git_manager_missing",
+      "reason": "The isolated daemon starts from an initialized project checkout and registers these tools with the Git manager.",
+      "evidence": "catalog_src_inproc_analyze_merge_landscape_git_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_predict_conflicts_worktree_manager_missing",
+      "reason": "The isolated daemon initializes the worktree manager before registering these tools.",
+      "evidence": "catalog_src_inproc_predict_conflicts_worktree_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_predict_conflicts_git_manager_missing",
+      "reason": "The isolated daemon starts from an initialized project checkout and registers these tools with the Git manager.",
+      "evidence": "catalog_src_inproc_predict_conflicts_git_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_cherry_pick_into_worktree_worktree_manager_missing",
+      "reason": "The isolated daemon initializes the worktree manager before registering these tools.",
+      "evidence": "catalog_src_inproc_cherry_pick_into_worktree_worktree_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_cherry_pick_into_worktree_git_manager_missing",
+      "reason": "The isolated daemon starts from an initialized project checkout and registers these tools with the Git manager.",
+      "evidence": "catalog_src_inproc_cherry_pick_into_worktree_git_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_subset_worktree_manager_missing",
+      "reason": "The isolated daemon initializes the worktree manager before registering these tools.",
+      "evidence": "catalog_src_inproc_merge_subset_worktree_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_subset_git_manager_missing",
+      "reason": "The isolated daemon starts from an initialized project checkout and registers these tools with the Git manager.",
+      "evidence": "catalog_src_inproc_merge_subset_git_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_merge_subset_git_add_failed_case",
+      "reason": "The recorder cannot make just git add fail after the subset checkout succeeds.",
+      "evidence": "catalog_src_inproc_merge_subset_git_add_failed",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_inspect_merge_state_worktree_manager_missing",
+      "reason": "The isolated daemon initializes the worktree manager before registering these tools.",
+      "evidence": "catalog_src_inproc_inspect_merge_state_worktree_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_inspect_merge_state_git_manager_missing",
+      "reason": "The isolated daemon starts from an initialized project checkout and registers these tools with the Git manager.",
+      "evidence": "catalog_src_inproc_inspect_merge_state_git_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_verify_in_worktree_worktree_manager_missing",
+      "reason": "The isolated daemon initializes the worktree manager before registering these tools.",
+      "evidence": "catalog_src_inproc_verify_in_worktree_worktree_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_verify_in_worktree_git_manager_missing",
+      "reason": "The isolated daemon starts from an initialized project checkout and registers these tools with the Git manager.",
+      "evidence": "catalog_src_inproc_verify_in_worktree_git_manager_missing",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_verify_in_worktree_status_failed_after_verification",
+      "reason": "The recorder cannot make just the final git status probe fail after verification succeeds.",
+      "evidence": "catalog_src_inproc_verify_in_worktree_status_failed_after_verification",
+      "owner": "Rust SRC chunk"
+    },
+    {
+      "item": "catalog_src_mcp_verify_in_worktree_command_timeout",
+      "reason": "A deterministic timeout requires a held process. The recorded verification lane uses the allowed Git commands and has no process-hold seam.",
+      "evidence": "catalog_src_inproc_verify_in_worktree_command_timeout",
+      "owner": "Rust SRC chunk"
     }
   ],
   "admits": [],
@@ -16,6 +178,22 @@
       {"method": "POST", "route": "/api/source-control/branches/checkout"},
       {"method": "GET", "route": "/api/source-control/branches/{branch_name:path}/commits"},
       {"method": "GET", "route": "/api/source-control/diff"}
+    ]
+  },
+  "tools": {
+    "gobby-merge": [
+      {"server": "gobby-merge", "tool": "merge_start"},
+      {"server": "gobby-merge", "tool": "merge_status"},
+      {"server": "gobby-merge", "tool": "merge_resolve"},
+      {"server": "gobby-merge", "tool": "merge_apply"},
+      {"server": "gobby-merge", "tool": "merge_abort"},
+      {"server": "gobby-merge", "tool": "verify_in_worktree"},
+      {"server": "gobby-merge", "tool": "probe_branch_protection"},
+      {"server": "gobby-merge", "tool": "analyze_merge_landscape"},
+      {"server": "gobby-merge", "tool": "predict_conflicts"},
+      {"server": "gobby-merge", "tool": "cherry_pick_into_worktree"},
+      {"server": "gobby-merge", "tool": "merge_subset"},
+      {"server": "gobby-merge", "tool": "inspect_merge_state"}
     ]
   }
 }

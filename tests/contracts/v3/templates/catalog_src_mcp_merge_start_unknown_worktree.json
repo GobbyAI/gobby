@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_start_unknown_worktree",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-merge:merge_start",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_start",
+    "arguments": {
+      "worktree_id": "009ca0d1-221b-4f36-9a41-f431ef90a101",
+      "source_branch": "synthetic-side"
+    }
+  },
+  "mask": []
+}

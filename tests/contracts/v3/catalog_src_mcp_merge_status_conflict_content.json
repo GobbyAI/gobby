@@ -1,0 +1,100 @@
+{
+  "schema_version": 3,
+  "name": "catalog_src_mcp_merge_status_conflict_content",
+  "kind": "mcp",
+  "family": "catalog_src",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+  ],
+  "ledger_key": "MCP gobby-merge:merge_status",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-merge",
+    "tool": "merge_status",
+    "arguments": {
+      "resolution_id": "d1000216-4000-4f00-8a01-000000000002",
+      "include_content": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "src_base"
+    },
+    {
+      "sql": "catalog_src_mcp_merge_status_conflict_content.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "resolution": {
+        "id": "d1000216-4000-4f00-8a01-000000000002",
+        "worktree_id": "d1000216-4000-4f00-8a01-000000000001",
+        "source_branch": "trunk",
+        "target_branch": "synthetic-side",
+        "status": "pending",
+        "tier_used": null,
+        "created_at": "@pattern@",
+        "updated_at": "@pattern@"
+      },
+      "conflicts": [
+        {
+          "id": "d1000216-4000-4f00-8a01-000000000003",
+          "resolution_id": "d1000216-4000-4f00-8a01-000000000002",
+          "file_path": "README.md",
+          "status": "pending",
+          "created_at": "@mask@",
+          "updated_at": "@mask@",
+          "ours_content": "Synthetic stored ours.",
+          "theirs_content": "Synthetic stored theirs.",
+          "resolved_content": null
+        }
+      ],
+      "pending_count": 1,
+      "resolved_count": 0
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {
+        "repos": [
+          "checkout"
+        ],
+        "paths": [
+          "README.md",
+          "synthetic/change.txt",
+          "notes/trunk.txt",
+          "synthetic/post-commit.txt"
+        ]
+      },
+      "recorded": [
+        {
+          "repo": "checkout",
+          "delta": {}
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/result/resolution/created_at": {
+      "name": "pattern",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "2026-01-01T00:00:00+00:00"
+    },
+    "/response/result/resolution/updated_at": {
+      "name": "pattern",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "2026-01-01T00:00:00+00:00"
+    }
+  },
+  "mask": [
+    "/response/result/conflicts/0/created_at",
+    "/response/result/conflicts/0/updated_at"
+  ]
+}
