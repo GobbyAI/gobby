@@ -217,9 +217,32 @@ def load_cases(corpus_dir: Path) -> list[dict[str, Any]]:
         _validate_case(case, file_name=file_name, version=version, families=families)
         if version == 3:
             _check_pilot_keys(case, file_name, manifest.get("groups", {}))
+            _check_request_loopbacks(case, file_name, manifest)
         cases.append(case)
     _check_backend_twins(cases)
     return cases
+
+
+def _check_request_loopbacks(
+    case: Mapping[str, Any], file_name: str, manifest: Mapping[str, Any]
+) -> None:
+    from tests.contracts.catalog.daemon_cases import map_request_loopbacks
+    from tests.contracts.pilot_replay import group_key, group_startup
+
+    names: set[str] = set()
+
+    def collect(found: re.Match[str]) -> str:
+        names.add(found.group(1))
+        return found.group(0)
+
+    map_request_loopbacks(case, collect)
+    if names:
+        startup = group_startup(group_key(case, manifest), case["family"], manifest) or {}
+        unknown = sorted(names.difference(startup.get("loopback_fakes", {})))
+        if unknown:
+            raise CorpusError(
+                f"{file_name}: request names the undeclared loopback fake {unknown[0]}"
+            )
 
 
 def _check_listed_files(corpus_dir: Path, listed: list[str]) -> None:

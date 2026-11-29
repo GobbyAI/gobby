@@ -31,7 +31,7 @@ import json
 import re
 import tempfile
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -203,6 +203,45 @@ def _substituted(
         else value
         for key, value in config.items()
     }
+
+
+def map_request_loopbacks(
+    case: Mapping[str, Any], replace: Callable[[re.Match[str]], str]
+) -> Mapping[str, Any]:
+    """Visit loopback placeholders in the HTTP request fields on a copy of the case."""
+    request = case.get("request")
+    if not isinstance(request, Mapping):
+        return case
+
+    def expand(value: Any) -> Any:
+        if isinstance(value, str):
+            return LOOPBACK_PLACEHOLDER.sub(replace, value)
+        if isinstance(value, Mapping):
+            return {key: expand(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [expand(item) for item in value]
+        return value
+
+    request_fields = ("path", "query", "headers", "body")
+    expanded = {
+        key: expand(value) if key in request_fields else value for key, value in request.items()
+    }
+    return {**case, "request": expanded}
+
+
+def expand_request_loopbacks(case: Mapping[str, Any], daemon: object) -> Mapping[str, Any]:
+    """Resolve the request's placeholders against fakes started with this daemon."""
+    fakes: Mapping[str, LoopbackProvider] = getattr(daemon, "loopback_fakes", {})
+
+    def fake_url(found: re.Match[str]) -> str:
+        name = found.group(1)
+        if name not in fakes:
+            raise RecorderError(
+                f"{case['name']}: request names the undeclared loopback fake {name}"
+            )
+        return fakes[name].base_url
+
+    return map_request_loopbacks(case, fake_url)
 
 
 def _start_qdrant(stack: ExitStack) -> tuple[QdrantContainer, HoldableProxy]:

@@ -714,6 +714,7 @@ def _send(
     """
     from tests.contracts.recorder_v3_case import case_headers
 
+    case = daemon_cases.expand_request_loopbacks(case, daemon)
     case = pilot_large_body.expand(b64json_placeholder.expand(case))
 
     def credential() -> dict[str, str]:
