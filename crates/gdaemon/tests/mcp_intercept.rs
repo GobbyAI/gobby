@@ -184,6 +184,14 @@ impl ToolFamily for FixtureFamily {
                         "schema": {"examples": [1e20, 1e-7], "description": "café"}
                     })))
                 }),
+                // Fails with the `error` and `hint` it was called with.
+                self.tool("native_echoed_failure", |arguments| {
+                    Some(Ok(json!({
+                        "success": false,
+                        "error": arguments.get("error").cloned().unwrap_or(Value::Null),
+                        "hint": arguments.get("hint").cloned().unwrap_or(Value::Null),
+                    })))
+                }),
                 // Panics with the `message` argument, or a fixed message without one.
                 self.tool("native_panic", |arguments| {
                     let message = arguments.get("message").and_then(Value::as_str);
@@ -1762,6 +1770,84 @@ async fn failure_text_and_wait_refusals_use_pythons_float_spelling() {
             native(3, "Error: Invalid wait timeout: -1e-07", true),
         )
     );
+}
+
+/// Each raw wait timeout with the refusal text Python prints for it, and whether that
+/// timeout was dispatched. Python strips the text before `float()` reads it, and refuses
+/// with `{raw_timeout!r}` (stdio_proxy.py:540-550).
+async fn wait_refusals(
+    rows: &[(&'static str, &'static str)],
+) -> (Vec<RefusalRow>, Vec<RefusalRow>) {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    gateway.ensure_entry(api_key_owner("key-1"));
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (raw, text)) in (2..).zip(rows) {
+        let probe = Probe::call(id, wait_tool(), json!({"timeout": raw}));
+        let body = send(&door, &probe).await.body;
+        observed.push((*raw, body, take(&gateway.dispatched).len()));
+        wanted.push((*raw, native(id, text, true), 0));
+    }
+    (observed, wanted)
+}
+
+/// A row's input, the answer body and the number of dispatches.
+type RefusalRow = (&'static str, String, usize);
+
+/// Each failure's `error` and `hint` with the text Python flattens it to: an f-string's
+/// `str()` of a list or dict spells each member with `repr()` (server.py:359-373).
+async fn flattened_failures(rows: &[(Value, &'static str)]) -> (Vec<String>, Vec<String>) {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    gateway.ensure_entry(api_key_owner("key-1"));
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (arguments, text)) in (2..).zip(rows) {
+        let probe = Probe::call(id, "native_echoed_failure", arguments.clone());
+        observed.push(send(&door, &probe).await.body);
+        wanted.push(native(id, text, true));
+    }
+    (observed, wanted)
+}
+
+#[tokio::test]
+async fn a_wait_refusal_escapes_non_printable_characters_as_pythons_repr_does() {
+    // Python's `repr()` escapes every character `str.isprintable()` refuses, not only
+    // ASCII control characters.
+    let (observed, wanted) = wait_refusals(&[
+        ("\u{a0}0", "Error: Invalid wait timeout: '\\xa00'"),
+        ("\u{85}0", "Error: Invalid wait timeout: '\\x850'"),
+        ("\u{2028}0", "Error: Invalid wait timeout: '\\u20280'"),
+    ])
+    .await;
+    assert_eq!(observed, wanted);
+}
+
+#[tokio::test]
+async fn a_flattened_list_or_dict_failure_escapes_non_printable_members_as_pythons_str_does() {
+    let (observed, wanted) = flattened_failures(&[(
+        json!({"error": ["\u{a0}", "\u{2028}", "\u{ad}"], "hint": {"k\u{85}": "\u{ad}"}}),
+        "Error: ['\\xa0', '\\u2028', '\\xad']\n\n{'k\\x85': '\\xad'}",
+    )])
+    .await;
+    assert_eq!(observed, wanted);
+}
+
+#[tokio::test]
+async fn ascii_control_characters_in_a_wait_refusal_or_flattened_failure_print_as_pythons_do() {
+    let waits = wait_refusals(&[
+        (" 0", "Error: Invalid wait timeout: ' 0'"),
+        ("\t0", "Error: Invalid wait timeout: '\\t0'"),
+        ("-1", "Error: Invalid wait timeout: '-1'"),
+    ])
+    .await;
+    let failures = flattened_failures(&[(
+        json!({"error": ["\u{7}", "plain"], "hint": {"a": "b\u{1f}"}}),
+        "Error: ['\\x07', 'plain']\n\n{'a': 'b\\x1f'}",
+    )])
+    .await;
+    assert_eq!((waits.0, failures.0), (waits.1, failures.1));
 }
 
 #[tokio::test]
