@@ -10,6 +10,8 @@ Rust replay must expand @loopback:<name>@ in request templates to the fake's bas
 
 Rust replay must arm hold_qdrant on the disposable proxy, discard case holds at teardown, and capture sorted aliases and exact collection point counts through qdrant_state after the answer.
 
+Rust replay must create the declared Qdrant startup collections and aliases in the disposable container before starting the daemon.
+
 ## LM Studio embedding switch recordings
 
 | Case | Replay expectation |

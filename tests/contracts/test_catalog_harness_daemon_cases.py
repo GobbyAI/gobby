@@ -782,9 +782,9 @@ def test_manifest_accepts_the_stub_and_loopback_startup_keys(tmp_path: Path) -> 
 
 # Each misshapen qdrant entry, with the words its refusal must carry.
 BAD_QDRANT_ENTRIES = {
-    "a list": ({"qdrant": []}, "qdrant must be an empty object"),
-    "null": ({"qdrant": None}, "qdrant must be an empty object"),
-    "an option": ({"qdrant": {"port": 1}}, "qdrant must be an empty object"),
+    "a list": ({"qdrant": []}, "qdrant must be an object"),
+    "null": ({"qdrant": None}, "qdrant must be an object"),
+    "an option": ({"qdrant": {"port": 1}}, "qdrant has unknown options"),
     "its own url": (
         {"qdrant": {}, "config": {"databases.qdrant.url": "http://127.0.0.1:1"}},
         "config names no databases.qdrant.url",

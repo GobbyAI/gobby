@@ -246,7 +246,9 @@ def expand_request_loopbacks(case: Mapping[str, Any], daemon: object) -> Mapping
     return map_request_loopbacks(case, fake_url)
 
 
-def _start_qdrant(stack: ExitStack) -> tuple[QdrantContainer, HoldableProxy]:
+def _start_qdrant(
+    stack: ExitStack, fixture: Mapping[str, Any]
+) -> tuple[QdrantContainer, HoldableProxy]:
     """Start a disposable Qdrant container, and a holdable proxy in front of it, on ``stack``.
 
     The container is removed when the stack closes, also when the daemon's scope raises.
@@ -255,6 +257,8 @@ def _start_qdrant(stack: ExitStack) -> tuple[QdrantContainer, HoldableProxy]:
     if not precondition.available:
         raise StartupError(f"the {QDRANT_KEY} startup key needs docker: {precondition.reason}")
     container = stack.enter_context(QdrantContainer(run_token=uuid.uuid4().hex[:16]))
+    if fixture:
+        container.seed(fixture.get("collections", {}), fixture.get("aliases", {}))
     proxy = stack.enter_context(HoldableProxy(container.url))
     return container, proxy
 
@@ -290,7 +294,9 @@ def harness_startup(
     written = install_stub_executables(run_root, _stubs(stub_entries, tuple(triggers.values())))
     stub_names = tuple(path.name for path in written)
     with ExitStack() as stack:
-        container, proxy = _start_qdrant(stack) if QDRANT_KEY in startup else (None, None)
+        container = proxy = None
+        if QDRANT_KEY in startup:
+            container, proxy = _start_qdrant(stack, startup[QDRANT_KEY])
         fakes = {
             name: stack.enter_context(_fake(name, entry, triggers.get(name)))
             for name, entry in fake_entries.items()

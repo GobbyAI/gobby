@@ -20,7 +20,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -148,6 +148,21 @@ class QdrantContainer:
     def url(self) -> str:
         """The container's HTTP origin on loopback."""
         return f"http://{LOOPBACK_HOST}:{self.port}"
+
+    def seed(self, collections: Mapping[str, int], aliases: Mapping[str, str]) -> None:
+        """Populate the disposable container before the daemon connects."""
+        with httpx.Client(base_url=self.url, trust_env=False, timeout=10.0) as client:
+            for name, dimension in collections.items():
+                client.put(
+                    f"/collections/{quote(name, safe='')}",
+                    json={"vectors": {"size": dimension, "distance": "Cosine"}},
+                ).raise_for_status()
+            if aliases:
+                actions = [
+                    {"create_alias": {"alias_name": alias, "collection_name": target}}
+                    for alias, target in aliases.items()
+                ]
+                client.post("/collections/aliases", json={"actions": actions}).raise_for_status()
 
     def _docker(self, *args: str) -> subprocess.CompletedProcess[str]:
         return _run_docker([str(self.docker), *args])

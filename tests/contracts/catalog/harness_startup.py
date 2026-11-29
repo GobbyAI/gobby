@@ -11,9 +11,10 @@ applier's input.
   ``config`` value is replaced by that fake's base URL. A ``port`` binds that fixed port;
   omitted, the port is ephemeral. A ``hold`` of ``true`` keeps that reply back until the case
   ends, so a case on the daemon lists the fake in a ``provider_loopback`` side effect.
-- ``qdrant``: ``{}``. A disposable docker Qdrant is started behind a holdable proxy for the
-  daemon, and the daemon's Qdrant URL points at the proxy. The container is removed when the
-  daemon's scope ends. The entry's ``config`` then names no ``databases.qdrant.url`` of its own.
+- ``qdrant``: ``{collections?, aliases?}``. The harness seeds a disposable Qdrant before
+  starting the daemon behind a holdable proxy. Collections map names to vector dimensions,
+  and aliases map names to declared collections. The container is removed when the daemon's
+  scope ends. The entry's ``config`` then names no ``databases.qdrant.url`` of its own.
 - ``startup_git``: ``{history, detach?, staged?}``. Replaces the temporary checkout with a
   declared ``git_histories`` entry after startup and before the single case runs. That case
   names the repository ``.`` in ``git_delta``.
@@ -32,6 +33,7 @@ STARTUP_GIT_KEY = "startup_git"
 HARNESS_STARTUP_KEYS = frozenset({"stubs", "loopback_fakes", QDRANT_KEY, STARTUP_GIT_KEY})
 LOOPBACK_PLACEHOLDER = re.compile(r"@loopback:([A-Za-z0-9_-]+)@")
 _FAKE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_QDRANT_NAME = re.compile(r"[A-Za-z0-9_-]+(?:@[A-Za-z0-9_-]+)?")
 _STUB_REPLY_KEYS = frozenset({"argv", "stdout", "stderr", "exit_code"})
 _FAKE_KEYS = frozenset({"port", "replies", "down_until_stub"})
 _FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers", "hold"})
@@ -39,6 +41,32 @@ _FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers", "ho
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _qdrant_fixture_problem(value: Any) -> str | None:
+    if not isinstance(value, dict):
+        return "qdrant must be an object"
+    if set(value) - {"collections", "aliases"}:
+        return "qdrant has unknown options"
+    collections = value.get("collections", {})
+    if not isinstance(collections, dict):
+        return "qdrant collections must map names to dimensions"
+    for name, dimension in collections.items():
+        if not isinstance(name, str) or _QDRANT_NAME.fullmatch(name) is None:
+            return f"invalid qdrant collection name {name!r}"
+        if not _is_int(dimension) or dimension <= 0:
+            return f"qdrant collection {name!r} needs a positive integer dimension"
+    aliases = value.get("aliases", {})
+    if not isinstance(aliases, dict):
+        return "qdrant aliases must map names to declared collections"
+    for alias, target in aliases.items():
+        if not isinstance(alias, str) or _QDRANT_NAME.fullmatch(alias) is None:
+            return f"invalid qdrant alias name {alias!r}"
+        if alias in collections:
+            return f"qdrant alias {alias!r} conflicts with a collection"
+        if not isinstance(target, str) or target not in collections:
+            return f"qdrant alias {alias!r} targets missing collection {target!r}"
+    return None
 
 
 def qdrant_hold_problem(value: Any) -> str | None:
@@ -170,8 +198,8 @@ def harness_startup_problem(entry: Mapping[str, Any]) -> str | None:
     if "stubs" in entry and (problem := _stubs_problem(entry["stubs"])) is not None:
         return problem
     if QDRANT_KEY in entry:
-        if entry[QDRANT_KEY] != {}:
-            return f"{QDRANT_KEY} must be an empty object"
+        if (problem := _qdrant_fixture_problem(entry[QDRANT_KEY])) is not None:
+            return problem
         config = entry.get("config")
         if isinstance(config, dict) and QDRANT_URL_KEY in config:
             return f"a {QDRANT_KEY} entry's config names no {QDRANT_URL_KEY}: the harness sets it"
