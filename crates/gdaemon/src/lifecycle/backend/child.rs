@@ -239,7 +239,7 @@ impl BackendChild {
             self.finish_stderr().await;
             return Ok(Drained {
                 status,
-                leader_killed: sent && status.signal() == Some(libc::SIGKILL),
+                leader_killed: drain_killed_leader(sent, true, status),
             });
         }
         // A Rust-mode drain returns when the leader exits inside the grace, so its caller closes
@@ -250,8 +250,7 @@ impl BackendChild {
             status = self.child.wait() => Some(status?),
             () = sleep_until(Instant::now() + deadline) => None,
         };
-        // A kill that found no group to signal sent nothing, so it ended no leader.
-        let leader_killed = self.kill_group()? && exited.is_none();
+        let sent = self.kill_group()?;
         let status = match exited {
             Some(status) => status,
             None => timeout(Duration::from_secs(5), self.child.wait()).await??,
@@ -259,7 +258,7 @@ impl BackendChild {
         self.finish_stderr().await;
         Ok(Drained {
             status,
-            leader_killed,
+            leader_killed: drain_killed_leader(sent, exited.is_none(), status),
         })
     }
 
@@ -288,6 +287,14 @@ impl BackendChild {
         self.group = None;
         Ok(sent)
     }
+}
+
+/// Whether a drain's SIGKILL ended the group leader. A kill that found no group sent nothing,
+/// and a leader reaped inside the grace was not running when it was sent. A leader that exited
+/// on its own just as the grace ended, with a descendant left in the group, takes the delivered
+/// kill as a zombie and keeps its own status.
+pub(super) fn drain_killed_leader(sent: bool, past_grace: bool, status: ExitStatus) -> bool {
+    sent && past_grace
 }
 
 impl Drop for BackendChild {

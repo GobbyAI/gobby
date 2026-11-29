@@ -1760,3 +1760,22 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_drain_kill_ends_the_leader_only_when_the_leader_dies_of_it() {
+    use super::child::drain_killed_leader;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::ExitStatus;
+
+    let killed = ExitStatus::from_raw(libc::SIGKILL);
+    let exited = ExitStatus::from_raw(0);
+    assert!(drain_killed_leader(true, true, killed));
+    // The deadline edge: the leader exited on its own as the grace ended, and the kill was
+    // delivered to the descendant it left, so the leader keeps its own status.
+    assert!(!drain_killed_leader(true, true, exited));
+    assert!(!drain_killed_leader(false, true, killed), "no group took the kill");
+    assert!(
+        !drain_killed_leader(true, false, killed),
+        "a leader reaped inside the grace was not running at the kill"
+    );
+}
