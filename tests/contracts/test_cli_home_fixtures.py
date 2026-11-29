@@ -14,12 +14,12 @@ import pytest
 from tests.contracts import recorder_v3, recorder_v3_cli
 from tests.contracts.cli_send_policy import CliSendRefusedError, check_cli_send
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon, _apply_schema, _write_envelope_key
-from tests.contracts.recorder_v3_redact import KEK_NAME
 from tests.contracts.recorder_v3_cli_fixtures import (
     FIXTURES_FILE,
     CliFilesCapture,
     stage_transcript_archive,
 )
+from tests.contracts.recorder_v3_redact import KEK_NAME
 from tests.contracts.test_recorder_v3_cli_fixtures import (
     FAMILY_DAEMON_URL,
     _credential,
