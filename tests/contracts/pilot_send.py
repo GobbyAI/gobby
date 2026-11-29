@@ -149,7 +149,7 @@ class PolicyTransport(httpx.BaseTransport):
         families = self._families
         if self._keys:
             # The run's signed headers are computed over the bytes that leave, then checked
-            # with the rest of the request.
+            # with the rest of the request. A streamed body (multipart) is read first.
             if families is None:
                 families = pilot_policy.load_family_policies(policy=self._policy)
             signed = pilot_signing.send_time_headers(
@@ -157,7 +157,7 @@ class PolicyTransport(httpx.BaseTransport):
                 self._case,
                 method=request.method.upper(),
                 path=request.url.path,
-                body=request.content,
+                body=request.read(),
                 timestamp=int(time.time()),
                 keys=self._keys,
             )
