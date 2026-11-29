@@ -381,9 +381,12 @@ fn wall_seconds() -> Result<f64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64())
 }
 
-/// W2 and W3 from a SIGTERM at `sigterm_at`, through the pulse. The exchange drains beside them
-/// to its own end, so a reply in flight reaches its caller even when the reap comes first
-/// (P9.4). `drain_by` ends by the worker deadline plus its join slack, inside `reap_end`.
+/// W2 and W3 from a SIGTERM at `sigterm_at`, through the pulse. The exchange keeps its link
+/// until the leader has exited or its deadline has passed: the worker reads a closed link as its
+/// end, so an idle link closed beside the SIGTERM could end the worker before its handler starts
+/// Python's shutdown. Its driver task runs throughout, so a reply in flight reaches its caller
+/// even when the reap comes first (P9.4). `drain_by` ends by the worker deadline plus its join
+/// slack, inside `reap_end`.
 async fn drain_from_sigterm(
     backend: &mut BackendChild,
     exchange: Option<ExchangeDriver>,
@@ -394,12 +397,15 @@ async fn drain_from_sigterm(
 ) -> Result<ExitStatus> {
     let worker_deadline = budget.worker_deadline(sigterm_at);
     let reap_end = budget.reap_end(sigterm_at);
+    let (terminated, on_terminated) = tokio::sync::oneshot::channel();
     let drain = async move {
+        // A wait that failed drops the sender, which ends this wait too.
+        let _ = on_terminated.await;
         if let Some(exchange) = exchange {
             exchange.drain_by(worker_deadline).await;
         }
     };
-    let ended = end_worker(backend, signalled, worker_deadline, reap_end);
+    let ended = end_worker(backend, signalled, worker_deadline, reap_end, terminated);
     pulse
         .through(None, async {
             let (ended, ()) = tokio::join!(ended, drain);
@@ -409,14 +415,16 @@ async fn drain_from_sigterm(
 }
 
 /// W2 and W3: the drain's wait for the leader up to `deadline`, then its sweep of the group and
-/// the reap by `reap_end`.
+/// the reap by `reap_end`. `terminated` is sent once the wait ends.
 async fn end_worker(
     backend: &mut BackendChild,
     signalled: bool,
     deadline: Instant,
     reap_end: Instant,
+    terminated: tokio::sync::oneshot::Sender<()>,
 ) -> Result<ExitStatus> {
     backend.await_leader(signalled, deadline).await?;
+    let _ = terminated.send(());
     phase("worker_terminated");
     let status = backend.sweep_and_reap(reap_end).await?;
     phase("worker_reaped");
