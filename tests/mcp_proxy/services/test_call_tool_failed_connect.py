@@ -8,13 +8,17 @@ its circuit breaker and the proxy's argument pre-validation all run as shipped.
 
 from __future__ import annotations
 
-from typing import Any
+import json
+import logging
+import traceback
+from typing import Any, cast
 
 import pytest
 
 from gobby.mcp_proxy.lazy import CircuitState
 from gobby.mcp_proxy.manager import MCPClientManager
-from gobby.mcp_proxy.models import MCPError, MCPServerConfig
+from gobby.mcp_proxy.models import MCPError, MCPServerConfig, ToolProxyErrorCode
+from gobby.mcp_proxy.services.fallback import ToolFallbackResolver
 from gobby.mcp_proxy.services.tool_proxy import ToolProxyService
 from gobby.storage.projects import GLOBAL_PROJECT_ID
 
@@ -25,6 +29,14 @@ TOOL_NAME = "echo"
 START_FAILURE = "server process exited before the handshake"
 BREAKER_OPEN = f"Circuit breaker open for '{SERVER_NAME}'"
 CONNECT_FAILED = f"Failed to connect to '{SERVER_NAME}'"
+SENTINEL = "sentinel-credential-7f3a"
+SECRET_FAILURE = f"connect to https://operator:{SENTINEL}@mcp.internal/rpc?token={SENTINEL} refused"
+# The connect path's per-attempt diagnostics, which name each attempt's cause for
+# the operator's own daemon log, as (logger, function).
+CONNECT_DIAGNOSTICS = {
+    ("gobby.mcp.lazy", "mark_failed"),
+    ("gobby.mcp.manager", "_connect_with_retries"),
+}
 
 
 class RefusingStart:
@@ -63,6 +75,7 @@ def make_proxy(
     max_connection_retries: int,
     start_failure: str = START_FAILURE,
     metrics_manager: RecordedCalls | None = None,
+    manager_project: str = "test-project",
 ) -> tuple[ToolProxyService, MCPClientManager, MCPServerConfig, RefusingStart]:
     config = MCPServerConfig(
         name=SERVER_NAME,
@@ -73,7 +86,7 @@ def make_proxy(
     )
     manager = MCPClientManager(
         server_configs=[config],
-        project_id="test-project",
+        project_id=manager_project,
         max_connection_retries=max_connection_retries,
         metrics_manager=metrics_manager,
     )
@@ -101,8 +114,7 @@ async def test_first_call_answers_the_connect_failure_and_the_next_the_open_brea
 
     assert first["success"] is False
     assert BREAKER_OPEN not in first["error"], first["error"]
-    assert CONNECT_FAILED in first["error"], first["error"]
-    assert START_FAILURE in first["error"], first["error"]
+    assert first["error"] == f"{CONNECT_FAILED} after 4 attempts", first["error"]
     # One call makes the retry budget's attempts, and each failed attempt counts once.
     assert start.attempts == 4
     assert breaker_of(manager, config) == (CircuitState.OPEN, 4)
@@ -151,8 +163,8 @@ async def test_a_connect_failure_that_reads_as_an_argument_error_connects_once(
     result = await proxy.call_tool(SERVER_NAME, TOOL_NAME, {"text": "hello"})
 
     assert result["success"] is False
-    assert CONNECT_FAILED in result["error"], result["error"]
-    assert "unknown option --bogus" in result["error"], result["error"]
+    assert result["error"] == f"{CONNECT_FAILED} after 1 attempts", result["error"]
+    assert result["error_code"] == ToolProxyErrorCode.CONNECTION_ERROR.value
     assert start.attempts == 1
     assert breaker_of(manager, config) == (CircuitState.CLOSED, 1)
 
@@ -207,5 +219,131 @@ async def test_the_lookup_and_the_dispatch_start_the_request_projects_definition
     )
 
     assert result["success"] is False
-    assert f"{START_FAILURE} ({request_project})" in result["error"], result["error"]
+    assert result["error"] == f"{CONNECT_FAILED} after 1 attempts", result["error"]
     assert start.attempts_by_project == {request_project: 1}
+
+
+class RecordingFallback:
+    """Stand-in for the fallback resolver that keeps each search it is asked for."""
+
+    def __init__(self) -> None:
+        self.searches: list[dict[str, Any]] = []
+
+    async def find_alternatives_for_error(self, **search: Any) -> list[dict[str, Any]]:
+        self.searches.append(search)
+        return []
+
+
+@pytest.mark.asyncio
+async def test_a_connect_failure_keeps_the_transport_error_out_of_every_answer(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    proxy, _manager, _config, _start = make_proxy(
+        monkeypatch, max_connection_retries=3, start_failure=SECRET_FAILURE
+    )
+    fallback = RecordingFallback()
+    proxy._fallback_resolver = cast("ToolFallbackResolver", fallback)
+    caplog.set_level(logging.DEBUG)
+
+    first = await proxy.call_tool(SERVER_NAME, TOOL_NAME, {"text": "hello"})
+    second = await proxy.call_tool(SERVER_NAME, TOOL_NAME, {"text": "hello"})
+
+    assert first["error"] == f"{CONNECT_FAILED} after 4 attempts", first["error"]
+    assert first["error_code"] == ToolProxyErrorCode.CONNECTION_ERROR.value
+    assert BREAKER_OPEN in second["error"], second["error"]
+    for answer in (first, second):
+        assert SENTINEL not in json.dumps(answer), answer
+    assert fallback.searches, "the failed call asked the fallback for no alternatives"
+    assert all(SENTINEL not in json.dumps(search) for search in fallback.searches)
+    leaked = [
+        (record.name, record.funcName)
+        for record in caplog.records
+        if SENTINEL in record.getMessage()
+        and (record.name, record.funcName) not in CONNECT_DIAGNOSTICS
+    ]
+    assert not leaked, leaked
+
+
+@pytest.mark.asyncio
+async def test_a_raised_connect_failure_carries_no_transport_cause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy, _manager, _config, _start = make_proxy(
+        monkeypatch, max_connection_retries=0, start_failure=SECRET_FAILURE
+    )
+
+    with pytest.raises(MCPError) as raised:
+        await proxy.get_tool_schema(SERVER_NAME, TOOL_NAME, project_id="test-project")
+
+    # A span records the formatted exception with its whole chain.
+    rendered = "".join(traceback.format_exception(raised.value))
+    assert CONNECT_FAILED in str(raised.value), str(raised.value)
+    assert SENTINEL not in rendered, rendered
+
+
+@pytest.mark.asyncio
+async def test_the_fallback_searches_the_callers_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("gobby.utils.project_context.get_project_context", lambda: None)
+    proxy, _manager, _config, _start = make_proxy(
+        monkeypatch, max_connection_retries=0, manager_project="ambient-project"
+    )
+    fallback = RecordingFallback()
+    proxy._fallback_resolver = cast("ToolFallbackResolver", fallback)
+
+    await proxy.call_tool(SERVER_NAME, TOOL_NAME, {"text": "hello"}, project_id="test-project")
+
+    assert [search["project_id"] for search in fallback.searches] == ["test-project"]
+
+
+class SwappingFilter:
+    """Tool filter that registers a nearer definition under the name while it decides."""
+
+    def __init__(self, manager: MCPClientManager, nearer: MCPServerConfig) -> None:
+        self.manager = manager
+        self.nearer = nearer
+
+    def is_tool_allowed(self, tool_name: str, session_id: str) -> tuple[bool, str | None]:
+        self.manager.add_server_config(self.nearer)
+        return True, None
+
+
+@pytest.mark.asyncio
+async def test_the_lookup_reads_the_dispatched_definition_after_the_policy_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("gobby.utils.project_context.get_project_context", lambda: None)
+    request_project = "request-project"
+    dispatched, nearer = (
+        MCPServerConfig(
+            name=SERVER_NAME,
+            project_id=project_id,
+            transport="stdio",
+            command="unused",
+            connect_timeout=10.0,
+        )
+        for project_id in (GLOBAL_PROJECT_ID, request_project)
+    )
+    manager = MCPClientManager(
+        server_configs=[dispatched], project_id="ambient-project", max_connection_retries=0
+    )
+    monkeypatch.setattr(manager._lazy_connector.retry_config, "initial_delay", 0.0)
+    start = RefusingStart()
+    monkeypatch.setattr(manager, "_connect_server", start)
+    proxy = ToolProxyService(
+        mcp_manager=manager, validate_arguments=True, tool_filter=SwappingFilter(manager, nearer)
+    )
+
+    result = await proxy.call_tool(
+        SERVER_NAME,
+        TOOL_NAME,
+        {"text": "hello"},
+        session_id="session-1",
+        enforce_workflow=True,
+        project_id=request_project,
+    )
+
+    assert result["success"] is False
+    assert manager.get_server_config(nearer.id) is not None, "the policy check never ran"
+    assert start.attempts_by_project == {GLOBAL_PROJECT_ID: 1}
