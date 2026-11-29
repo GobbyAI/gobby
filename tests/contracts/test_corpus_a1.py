@@ -98,6 +98,15 @@ UNRECORDABLE_GRANT_CODES = {
         "capability check never runs there."
     ),
 }
+RUNTIME_FAMILY = "a1_runtime"
+# A cannot_record row of the runtime family file that names a grant_error_response code carries
+# the code under this key; a row without it names no code.
+GRANT_CODE_KEY = "grant_error_code"
+# The grant_error_response codes no route can answer (record-lines, 9c review, the OPEN line).
+UNREACHABLE_GRANT_CODES = ("signing_key_unavailable", "wrong_capability")
+# The planned maintenance-principal handshake success, which the port omits (ruling O57).
+MAINTENANCE_HANDSHAKE_CASE = "a1_runtime_handshake_maintenance_ok"
+UNREACHABLE_BRANCH = "not ported: unreachable branch"
 
 
 def _cases(*families: str) -> list[dict[str, Any]]:
@@ -653,3 +662,67 @@ def test_every_grant_error_code_is_recorded_or_cannot_record() -> None:
     )
     blank = sorted(code for code, reason in unrecordable.items() if not reason.strip())
     assert not blank, f"cannot_record grant codes without a reason: {blank}"
+
+
+def _runtime_rows() -> list[Mapping[str, Any]]:
+    """The cannot_record rows of the runtime family file, or none when the file is absent."""
+    document = pilot_policy.load_family_policies().get(RUNTIME_FAMILY, {})
+    return list(document.get("cannot_record", []))
+
+
+def test_a1_runtime_family_policy_lists_the_unreachable_maintenance_handshake() -> None:
+    rows = [row for row in _runtime_rows() if MAINTENANCE_HANDSHAKE_CASE in str(row.get("item"))]
+    assert len(rows) == 1, (
+        f"the {RUNTIME_FAMILY} family policy holds {len(rows)} cannot_record rows for "
+        f"{MAINTENANCE_HANDSHAKE_CASE}"
+    )
+    assert rows[0].get("reason") == UNREACHABLE_BRANCH, (
+        f"the {MAINTENANCE_HANDSHAKE_CASE} row gives the reason {rows[0].get('reason')!r}"
+    )
+    assert str(rows[0].get("owner", "")).strip(), (
+        f"the {MAINTENANCE_HANDSHAKE_CASE} row names no owner"
+    )
+    assert GRANT_CODE_KEY not in rows[0], f"the {MAINTENANCE_HANDSHAKE_CASE} row names a grant code"
+    recorded = {str(case["name"]) for case in _cases(RUNTIME_FAMILY)}
+    assert MAINTENANCE_HANDSHAKE_CASE not in recorded, (
+        f"{MAINTENANCE_HANDSHAKE_CASE} is listed as cannot_record and is also recorded"
+    )
+
+
+def test_a1_runtime_family_policy_lists_the_unrecordable_grant_codes() -> None:
+    listed = {
+        str(row[GRANT_CODE_KEY]): str(row.get("reason", ""))
+        for row in _runtime_rows()
+        if GRANT_CODE_KEY in row
+    }
+    assert sorted(listed) == sorted(UNREACHABLE_GRANT_CODES), (
+        f"the {RUNTIME_FAMILY} family policy lists the grant codes {sorted(listed)} as "
+        f"cannot_record, not {sorted(UNREACHABLE_GRANT_CODES)}"
+    )
+    blank = sorted(code for code, reason in listed.items() if not reason.strip())
+    assert not blank, f"family policy grant code rows without a reason: {blank}"
+
+
+def test_grant_code_coverage_reads_cannot_record_rows_from_the_family_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "family_policy"
+    directory.mkdir()
+    code, reason = "synthetic_unreachable_code", "synthetic reason"
+    rows = [
+        {
+            "item": "A synthetic grant code",
+            "reason": reason,
+            "owner": "synthetic",
+            GRANT_CODE_KEY: code,
+        },
+        {"item": "A synthetic row naming no code", "reason": "other", "owner": "synthetic"},
+    ]
+    document = {"family": RUNTIME_FAMILY, "cannot_record": rows, "admits": []}
+    (directory / f"{RUNTIME_FAMILY}.json").write_text(json.dumps(document))
+    monkeypatch.setattr(pilot_policy, "FAMILY_POLICY_DIR", directory)
+    read = dict(_unrecordable_grant_codes())
+    assert read == {code: reason}, (
+        f"the grant code coverage reads the cannot_record codes {sorted(read)}, not the "
+        f"{RUNTIME_FAMILY} family policy's code rows"
+    )
