@@ -728,7 +728,9 @@ def test_refusal_only_grant_status_row_refuses_admitting_credential(tmp_path: Pa
         "reason": "synthetic row",
         "read": [],
     }
-    policy = {**pilot_policy.load_policy(), "grant_status": [status_row]}
+    pilot = pilot_policy.load_policy()
+    kept = [row for row in pilot["grant_status"] if row["route"] != status_row["route"]]
+    policy = {**pilot, "grant_status": [*kept, status_row]}
     admitting = _case("synthetic_status", "grant_for:holder", "GET", "/api/embeddings/status")
     counting, error = _send(tmp_path / "grant", admitting, policy=policy)
     _assert_refused(counting, error, "an admitting grant on a refusal-only row")
