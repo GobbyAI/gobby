@@ -18,6 +18,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -304,10 +305,74 @@ def _hub_only_constant() -> set[str]:
     raise AssertionError("HUB_ONLY_STARTUP_PHASES literal not found")
 
 
+def _worker_gate_names(create: ast.AST) -> set[str]:
+    """The bare names that ImportFrom nodes in ``create`` bind from a gobby.worker.* module."""
+    return {
+        alias.asname or alias.name
+        for node in ast.walk(create)
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("gobby.worker.")
+        for alias in node.names
+    }
+
+
+def _is_worker_gate_assignment(statement: ast.stmt, names: set[str]) -> bool:
+    """True for ``self.<attr> = <name>(...)`` where ``<name>`` is one of ``names``.
+
+    Only that one shape matches: one ``self`` attribute target, and a value that calls a bare
+    imported worker name. Any other assignment to ``self`` is the runner's own work.
+    """
+    if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+        return False
+    target, value = statement.targets[0], statement.value
+    return (
+        isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "self"
+        and isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id in names
+    )
+
+
+def _without_worker_gate_assignments(statements: list[ast.stmt], names: set[str]) -> list[ast.stmt]:
+    """``statements`` minus the worker-gate assignments, and the same for the body of a try."""
+    kept: list[ast.stmt] = []
+    for statement in statements:
+        if _is_worker_gate_assignment(statement, names):
+            continue
+        if isinstance(statement, ast.Try):
+            statement = copy.copy(statement)
+            statement.body = [
+                item for item in statement.body if not _is_worker_gate_assignment(item, names)
+            ]
+        kept.append(statement)
+    return kept
+
+
 def _normalized_create_statements() -> list[ast.AST]:
-    """The top-level statements of GobbyRunner.create in the digest's normalized form (5.8): the
-    docstring and the gobby.worker imports are dropped, and each phase_scope block is replaced by
-    its body."""
+    """The top-level statements of GobbyRunner.create, normalized for the digest."""
+    create: ast.AsyncFunctionDef | ast.FunctionDef | None = None
+    for node in _parse(RUNNER_FILE).body:
+        if isinstance(node, ast.ClassDef) and node.name == "GobbyRunner":
+            for item in node.body:
+                if (
+                    isinstance(item, ast.AsyncFunctionDef | ast.FunctionDef)
+                    and item.name == "create"
+                ):
+                    create = item
+    assert create is not None, "GobbyRunner.create not found"
+    return _normalize_create_body(create)
+
+
+def _normalize_create_body(create: ast.AsyncFunctionDef | ast.FunctionDef) -> list[ast.AST]:
+    """The top-level statements of ``create`` in the digest's normalized form: the
+    docstring and the gobby.worker imports are dropped, each phase_scope block is replaced by its
+    body, and each worker-gate assignment (``self.<attr> = <name>(...)`` with ``<name>`` imported
+    from gobby.worker in the same body) is dropped from create's top level and its try body.
+
+    The worker-gate statements belong to the worker facade, which reads its own mode in create
+    and hands the answer to construction. They are not the runner's construct work that the
+    digest pins, so reading the gate in create leaves the digest unchanged."""
 
     class _Normalize(ast.NodeTransformer):
         def visit_ImportFrom(self, node: ast.ImportFrom) -> ast.AST | None:
@@ -326,17 +391,7 @@ def _normalized_create_statements() -> list[ast.AST]:
                 return node.body
             return node
 
-    create: ast.AsyncFunctionDef | ast.FunctionDef | None = None
-    for node in _parse(RUNNER_FILE).body:
-        if isinstance(node, ast.ClassDef) and node.name == "GobbyRunner":
-            for item in node.body:
-                if (
-                    isinstance(item, ast.AsyncFunctionDef | ast.FunctionDef)
-                    and item.name == "create"
-                ):
-                    create = item
-    assert create is not None, "GobbyRunner.create not found"
-    body = list(create.body)
+    body = _without_worker_gate_assignments(list(create.body), _worker_gate_names(create))
     first = body[0] if body else None
     if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
         if isinstance(first.value.value, str):
@@ -873,6 +928,52 @@ def test_create_body_matches_base_digest() -> None:
     inventory = _inventory()
     assert _create_body_digest() == inventory["create_body"]["sha256"]
     _git("cat-file", "-e", f"{inventory['base']['commit']}^{{commit}}")
+
+
+def _synthetic_create(*extra: str) -> ast.AsyncFunctionDef:
+    """A create of the runner's shape whose try body reads the worker gate, then runs ``extra``."""
+    lines = [
+        "async def create(cls):",
+        "    self = cls.__new__(cls)",
+        "    try:",
+        "        from gobby.worker.gate import phase_scope, worker_gate_active",
+        "        from gobby.worker.phase_ids import InitPhase",
+        "        self.worker_form = worker_gate_active()",
+        *(f"        {line}" for line in extra),
+        "        async with phase_scope(InitPhase.STORAGE_AND_CONFIG, self):",
+        "            pass",
+        "    except BaseException:",
+        "        raise",
+    ]
+    (create,) = ast.parse("\n".join(lines)).body
+    assert isinstance(create, ast.AsyncFunctionDef)
+    return create
+
+
+def _assigned_self_attrs(statements: list[ast.stmt]) -> list[str]:
+    return [
+        target.attr
+        for statement in statements
+        if isinstance(statement, ast.Assign)
+        for target in statement.targets
+        if isinstance(target, ast.Attribute)
+    ]
+
+
+def test_create_normalization_drops_only_the_worker_gate_assignment() -> None:
+    """The digest's normalizer drops ``self.<attr> = <worker name>()`` and keeps any other self
+    assignment, including one whose value names a worker import without calling it."""
+    create = _synthetic_create("self.started = begin()", "self.gate = worker_gate_active")
+    (try_block,) = [node for node in _normalize_create_body(create) if isinstance(node, ast.Try)]
+    assert _assigned_self_attrs(try_block.body) == ["started", "gate"]
+
+
+def test_marker_blocks_skip_only_the_worker_gate_assignment() -> None:
+    """The marker walk passes over the worker-gate assignment but still rejects an unrelated self
+    assignment between markers."""
+    assert len(_marker_blocks_of(_synthetic_create())) == 1
+    with pytest.raises(AssertionError, match="'Assign'"):
+        _marker_blocks_of(_synthetic_create("self.started = begin()"))
 
 
 def test_cites_into_runner_py_have_no_line_numbers() -> None:
@@ -1513,14 +1614,21 @@ def _marker_blocks() -> list[tuple[str, list[ast.stmt]]]:
     """(phase id, body) of each phase_scope block of GobbyRunner.create, in source order.
 
     The body excludes the marker itself, so ``phase_scope`` is not counted as a seam. Every other
-    statement of the create try body must be a marker block, or a phase import.
+    statement of the create try body must be a marker block, a phase import, or a worker-gate
+    assignment (``self.<attr> = <name>(...)`` with ``<name>`` imported from gobby.worker in the
+    same body). A worker-gate assignment belongs to the worker facade, which reads its own mode
+    there for construction to use. It is not construct work, so no phase owns it.
     """
-    create = _function_def(RUNNER_MODULE, CREATE)
+    return _marker_blocks_of(_function_def(RUNNER_MODULE, CREATE))
+
+
+def _marker_blocks_of(create: FunctionNode) -> list[tuple[str, list[ast.stmt]]]:
     (try_block,) = [node for node in create.body if isinstance(node, ast.Try)]
     names = _phase_names()
+    gate_names = _worker_gate_names(create)
     blocks: list[tuple[str, list[ast.stmt]]] = []
     for stmt in try_block.body:
-        if isinstance(stmt, ast.ImportFrom):
+        if isinstance(stmt, ast.ImportFrom) or _is_worker_gate_assignment(stmt, gate_names):
             continue
         assert isinstance(stmt, ast.AsyncWith), (stmt.lineno, type(stmt).__name__)
         marker = stmt.items[0].context_expr

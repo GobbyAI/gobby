@@ -3,6 +3,7 @@
 import asyncio
 import json
 import webbrowser
+from collections.abc import Awaitable, Callable
 from urllib.parse import quote
 
 import click
@@ -16,11 +17,25 @@ from gobby.cli.mcp_proxy import (
 )
 from gobby.cli.runtime import require_cli_database
 from gobby.mcp_proxy.models import MCPError, MCPServerConfig
-from gobby.mcp_proxy.oauth import MCPOAuthStorage, authorize_server
 from gobby.mcp_proxy.oauth_keepalive import oauth_state_shape
 from gobby.storage.mcp import LocalMCPManager
 from gobby.storage.projects import GLOBAL_PROJECT_ID
 from gobby.storage.secrets import SecretStore
+
+
+async def authorize_server(
+    config: MCPServerConfig,
+    store: SecretStore,
+    timeout: float,
+    open_browser: Callable[[str], Awaitable[None]],
+) -> None:
+    """Run the OAuth flow, loading the MCP client only when a login is asked for.
+
+    Every proxy command imports this module, and the MCP client takes seconds to import.
+    """
+    from gobby.mcp_proxy import oauth
+
+    await oauth.authorize_server(config, store, timeout, open_browser)
 
 
 @mcp_proxy.command("auth")
@@ -99,6 +114,8 @@ def oauth_shape(ctx: click.Context, name: str, global_scope: bool) -> None:
         url=row.url,
         requires_oauth=True,
     )
+    from gobby.mcp_proxy.oauth import MCPOAuthStorage
+
     storage = MCPOAuthStorage(store, config)
 
     async def load() -> dict[str, str | None]:
