@@ -57,7 +57,8 @@ pub async fn admit(
         .is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX));
     let break_glass = matching_break_glass(state, headers, peer);
     let authorizations = headers.get_all(AUTHORIZATION);
-    if let Some(bearer) = authorizations.iter().find_map(agent_bearer) {
+    let bearer = authorizations.iter().find_map(agent_bearer);
+    if bearer.is_some() {
         let restart_intent = path == RESTART_PATH
             || (path == SHUTDOWN_PATH
                 && query_arg(parts, "restart_supervisor")
@@ -66,12 +67,6 @@ pub async fn admit(
                     == Some(true));
         if !restart_intent || authorizations.iter().count() != 1 {
             return Err(presence_refusal(path));
-        }
-        if !browser_cookie {
-            if let Some(credential) = break_glass {
-                return Ok(Caller::BreakGlass(credential.to_owned()));
-            }
-            return admit_managed(state, ports, parts, body, Some(bearer), Caller::Managed).await;
         }
     }
 
@@ -94,8 +89,19 @@ pub async fn admit(
             "browser_authority_refused",
         ));
     }
-    if path == RESTART_PATH && has_signed_headers(headers) {
-        return admit_managed(state, ports, parts, body, None, Caller::Signed).await;
+    if has_signed_restart_headers(parts) {
+        let caller = if bearer.is_some() {
+            Caller::Managed
+        } else {
+            Caller::Signed
+        };
+        return admit_managed(state, ports, parts, body, bearer, caller).await;
+    }
+    if let Some(bearer) = bearer {
+        if let Some(credential) = break_glass {
+            return Ok(Caller::BreakGlass(credential.to_owned()));
+        }
+        return admit_managed(state, ports, parts, body, Some(bearer), Caller::Managed).await;
     }
     if api_key {
         return Ok(Caller::ApiKey(copy_headers(
@@ -174,14 +180,19 @@ fn copy_headers(headers: &HeaderMap, names: impl IntoIterator<Item = &'static st
     selected
 }
 
-fn has_signed_headers(headers: &HeaderMap) -> bool {
-    SIGNED_HEADERS
-        .iter()
-        .all(|name| headers.contains_key(*name))
+fn has_signed_restart_headers(parts: &Parts) -> bool {
+    parts.method == axum::http::Method::POST
+        && parts.uri.path() == RESTART_PATH
+        && SIGNED_HEADERS
+            .iter()
+            .any(|name| parts.headers.contains_key(*name))
 }
 
 fn signed_headers(headers: &HeaderMap) -> Option<SignedHeaders> {
-    let get = |name| Some(headers.get(name)?.to_str().ok()?.to_owned());
+    let get = |name| {
+        let value = headers.get(name)?.to_str().ok()?;
+        (!value.is_empty()).then(|| value.to_owned())
+    };
     let [payload, nonce, mac] = SIGNED_HEADERS;
     Some(SignedHeaders {
         payload: get(payload)?,
@@ -198,7 +209,7 @@ async fn admit_managed(
     bearer: Option<&str>,
     caller: Caller,
 ) -> Result<Caller, Response<Body>> {
-    let (signed, body) = if has_signed_headers(&parts.headers) {
+    let (signed, body) = if has_signed_restart_headers(parts) {
         let Some(signed) = signed_headers(&parts.headers) else {
             return Err(signed_rejected());
         };
