@@ -2,6 +2,11 @@
   "family": "catalog_ai",
   "cannot_record": [
     {
+      "item": "Rust replay debt: binary file seeds",
+      "reason": "Rust seed loader must accept content_base64 file seeds (tests/contracts/recorder_v3_seeds.py, key content_base64)",
+      "owner": "Rust replay"
+    },
+    {
       "item": "Daemon case: catalog_ai_providers_usage_single_flight, two concurrent GET /api/providers/agy/usage requests sharing one in-flight refresh",
       "reason": "one request per case (recorder_v3.py:607-620); two concurrent GETs sharing one refresh are not expressible; the in-process case capacity_single_flight (catalog/catalog_ai) is the evidence",
       "owner": "Rust AI chunk (AI-1C, #25983 successors): prove single flight over the route with its own concurrency test"

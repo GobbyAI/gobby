@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.contracts.recorder_v3_seeds import SeedError, apply_file_seed
+from tests.contracts.recorder_v3_seeds import MAX_FILE_SEED_BYTES, SeedError, apply_file_seed
 
 pytestmark = pytest.mark.unit
 
@@ -44,6 +44,10 @@ def test_binary_file_seed_writes_exact_bytes_and_mtime(tmp_path: Path) -> None:
     assert written.stat().st_mtime == datetime.fromisoformat(MTIME).timestamp()
 
 
+def test_binary_file_seed_pins_the_decoded_size_limit() -> None:
+    assert MAX_FILE_SEED_BYTES == 65_536
+
+
 def test_binary_file_seed_accepts_exactly_65536_decoded_bytes(tmp_path: Path) -> None:
     data = bytes(range(256)) * 256
     written = apply_file_seed(
@@ -55,7 +59,7 @@ def test_binary_file_seed_accepts_exactly_65536_decoded_bytes(tmp_path: Path) ->
 
 
 def test_binary_file_seed_refuses_65537_decoded_bytes(tmp_path: Path) -> None:
-    encoded = base64.b64encode(b"x" * 65_537).decode()
+    encoded = base64.b64encode(b"x" * (MAX_FILE_SEED_BYTES + 1)).decode()
     with pytest.raises(SeedError, match="65536"):
         apply_file_seed(
             "file",
