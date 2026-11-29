@@ -35,6 +35,8 @@ pub(crate) const NATIVE_STOP_BOUND: Duration = Duration::from_secs(5);
 const DRAIN_BOUND: Duration = Duration::from_secs(35);
 /// The whole lease-loss teardown.
 const LEASE_LOSS_BOUND: Duration = Duration::from_secs(5);
+/// With no stop budget, the aborted tasks get this long past the stop bound to finish (T1).
+const ABORT_JOIN_BOUND: Duration = Duration::from_millis(250);
 
 /// One `periodic.*` request. The exchange that carries it writes the frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,7 +438,8 @@ impl Lease {
     /// Stops the lease: the admission task is aborted, every group and native task is told at
     /// once, the natives and then the groups are joined under one bound, and what is left at
     /// the bound, or at `deadline` when that comes first, is aborted. The warn line names each
-    /// task still running then.
+    /// task still running then. Without a `deadline`, the aborted tasks are joined until 250 ms
+    /// past the bound and then detached.
     async fn stop(mut self, mode: Mode, deadline: Option<Instant>) {
         let bound = match mode {
             Mode::Drain => DRAIN_BOUND,
@@ -479,12 +482,27 @@ impl Lease {
                 "periodic tasks outlived their stop bound; aborting them"
             );
         }
-        // A native's thread drops its future there; the join below waits for that, and a
-        // caller's own bound (T1) detaches a drop that blocks.
+        // A native's thread drops its future there; the join below waits for that. A stop
+        // budget's caller bounds it with its own T1. Without one it is bounded here, 250 ms
+        // past the stop bound, and a drop that blocks is detached: dropping the set leaves its
+        // blocking threads to finish alone.
         self.natives.cancel();
         groups.abort_all();
-        self.natives.join().await;
-        while groups.join_next().await.is_some() {}
+        let natives = &mut self.natives;
+        let aborted = async {
+            natives.join().await;
+            while groups.join_next().await.is_some() {}
+        };
+        if deadline.is_some() {
+            aborted.await;
+        } else if timeout_at(end + ABORT_JOIN_BOUND, aborted).await.is_err() {
+            let pending = self.natives.running();
+            tracing::warn!(
+                ?mode,
+                ?pending,
+                "aborted periodic tasks did not finish inside 250 ms; detaching them"
+            );
+        }
     }
 }
 

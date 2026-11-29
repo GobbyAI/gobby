@@ -40,11 +40,16 @@ impl NativeTasks {
     pub(super) fn spawn(&mut self, name: String, task: impl Future<Output = ()> + Send + 'static) {
         let runtime = Handle::current();
         let mut cancel = self.cancel.subscribe();
+        // A dropped set cancels as well. The guard `wait_for` returns holds the watch's read
+        // lock, so it is dropped here, before the select drops `task`: a drop that blocks must
+        // not hold that lock, or the set's next cancel blocks its caller's thread with it.
+        let cancelled = async move {
+            let _ = cancel.wait_for(|cancelled| *cancelled).await;
+        };
         let run = async move {
             tokio::select! {
                 () = task => {}
-                // A dropped set cancels as well.
-                _ = cancel.wait_for(|cancelled| *cancelled) => {}
+                () = cancelled => {}
             }
         };
         let handle = match runtime.runtime_flavor() {
