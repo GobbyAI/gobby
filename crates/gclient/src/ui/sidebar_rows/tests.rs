@@ -1029,6 +1029,7 @@ fn a_seat_line_one_shares_its_pane_title_beside_its_ref() {
     for (manual, title) in [
         (None, "Architect"),
         (Some("Field notes"), "Field notes"),
+        (Some("Field\t\u{202e}\u{1b}notes"), "Field notes"),
         (Some("Final notes"), "Final notes"),
         (None, "Architect"),
     ] {
