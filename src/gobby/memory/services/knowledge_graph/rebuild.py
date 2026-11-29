@@ -157,6 +157,16 @@ class KnowledgeGraphRebuildService:
         kg_service = self._kg_service_provider()
         if not kg_service:
             return {"success": False, "error": "KnowledgeGraphService not initialized"}
+        # A clear excludes rebuilds and the background job's extractions like a
+        # rebuild does, so no extraction in flight marks a memory processed over
+        # the requeue. The clear and the requeue run as one shielded unit: a
+        # cancelled clear still requeues before the exclusion is released.
+        async with _rebuild_lock, _pause_background_graph_job():
+            return await finish_before_release(self._clear_and_requeue(kg_service, project_id))
+
+    async def _clear_and_requeue(
+        self, kg_service: KnowledgeGraphService, project_id: str | None
+    ) -> dict[str, Any]:
         cleared = await kg_service.clear_graph(project_id=project_id)
         # The project clear deletes Memory nodes by their owning project_id, so the
         # requeue uses the owner scope rather than the project's visible memories.
