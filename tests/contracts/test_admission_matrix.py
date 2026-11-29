@@ -162,11 +162,10 @@ SESSIONS_TOOLS = {
     "set_handoff",
     "release_composer",
     "set_status_line",
-    "capture_output",
-    "send_keys",
-    "send_wake",
-    "terminate_terminal",
 }
+# The four terminal tools are schema-only in the sessions family (R9); their rows belong to the
+# terminal corpus (family_policy/terminal_gap.json).
+SCHEMA_ONLY_SESSIONS_TOOLS = {"capture_output", "send_keys", "send_wake", "terminate_terminal"}
 WORKTREE_TOOLS = {
     "create_worktree",
     "get_worktree",
@@ -473,7 +472,11 @@ def test_tool_inventory_holds_the_registrations_and_no_spawn_send() -> None:
     sessions = {("gobby-sessions", tool) for tool in SESSIONS_TOOLS}
     hub = {("gobby-hub", "list_cross_project_sessions")}
     assert _block_tools(_family("sessions_mcp"), "sessions") == sessions | hub, (
-        "the sessions tool block differs from the 24 registrations and the hub listing"
+        "the sessions tool block differs from the 20 behavioural registrations and the hub listing"
+    )
+    schema_only = {("gobby-sessions", tool) for tool in SCHEMA_ONLY_SESSIONS_TOOLS}
+    assert _block_tools(_family("terminal_gap"), "terminal_gap_tools") == schema_only, (
+        "the terminal corpus does not own the four schema-only sessions tools"
     )
     worktree_family = _family("worktrees")
     worktrees = {("gobby-worktrees", tool) for tool in WORKTREE_TOOLS}
