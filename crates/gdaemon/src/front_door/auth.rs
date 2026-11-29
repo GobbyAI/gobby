@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use gobby_core::api_key_format;
 use gobby_core::family::IDENTITY_ENTRY_HEADERS;
 use gobby_core::postgres_pool::Pool;
@@ -123,7 +123,29 @@ impl AuthState {
         })
     }
 
-    pub async fn authenticate(&self, headers: &mut HeaderMap) -> Result<(), Box<Response<Body>>> {
+    /// Resolves the request's API key into identity headers. On a public path a plain
+    /// request is never refused for its credential: one that does not resolve is
+    /// forwarded with no identity and its `Authorization` unchanged, as the backend's
+    /// own middleware passes public paths before it examines a credential.
+    pub async fn authenticate(
+        &self,
+        request: &mut Request<Body>,
+    ) -> Result<(), Box<Response<Body>>> {
+        let public =
+            !super::ws::is_upgrade(request.headers()) && is_public_path(request.uri().path());
+        let headers = request.headers_mut();
+        match self.resolve_identity(headers).await {
+            Err(_) if public => {
+                for name in authenticated_headers() {
+                    headers.remove(name);
+                }
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    async fn resolve_identity(&self, headers: &mut HeaderMap) -> Result<(), Box<Response<Body>>> {
         for name in authenticated_headers() {
             headers.remove(name);
         }
@@ -162,6 +184,30 @@ impl AuthState {
         }
         Ok(())
     }
+}
+
+/// The path prefixes the backend serves without authentication. A prefix matches the
+/// path itself and any path continuing it past a `/`.
+pub const PUBLIC_PREFIXES: [&str; 3] = ["/api/auth", "/api/comms/webhooks", "/assets"];
+
+/// The exact paths the backend serves without authentication.
+pub const PUBLIC_PATHS: [&str; 7] = [
+    "/",
+    "/api/health",
+    "/api/admin/startup-progress",
+    "/api/runtime/handshake/challenge",
+    "/api/runtime/signed-request/nonce",
+    "/favicon.ico",
+    "/logo.png",
+];
+
+/// Whether the raw request path is one the backend serves without authentication.
+pub fn is_public_path(path: &str) -> bool {
+    PUBLIC_PATHS.contains(&path)
+        || PUBLIC_PREFIXES.iter().any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
 }
 
 /// The header carrying the front-door secret, which proves to the backend that a request

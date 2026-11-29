@@ -263,6 +263,7 @@ def send_seed_http(
             str(step["credential"]),
             context=context,
             landed=lambda: recorder_credential_headers(client, step["credential"], operator),
+            request=step,
         )
         if context is not None:
             headers.update(step.get("headers") or {})

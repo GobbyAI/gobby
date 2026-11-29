@@ -29,7 +29,7 @@ from gobby.identity import hash_password
 from gobby.storage.api_keys import ensure_local_api_key
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils.local_token import read_managed_signing_key
-from tests.contracts import pilot_signing, pilot_teardown
+from tests.contracts import pilot_key_set, pilot_policy, pilot_signing, pilot_teardown
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.recorder_v3_agents import (
     FAKE_AGENTS_KEY,
@@ -101,6 +101,10 @@ class RecorderDaemon:
     git_histories: Mapping[str, Any] = field(default_factory=dict)
     # The run's signer keys by signed header block; the daemon holds their halves as secrets.
     signer_keys: Mapping[str, pilot_signing.SignerKey] = field(default_factory=dict, repr=False)
+    # Every family's issued token declarations by block name, and the run's key for each, whose
+    # public half this daemon's provider edge serves as the declared key set.
+    issued_tokens: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    issued_keys: Mapping[str, pilot_key_set.RunKey] = field(default_factory=dict, repr=False)
 
     def operator_headers(self) -> dict[str, str]:
         """Bearer headers for the bootstrap key, read from the isolated home."""
@@ -438,6 +442,22 @@ def apply_signed_startup(
     return signer_keys, written
 
 
+def serve_issued_keys(
+    edge: pilot_key_set.KeySetEdge,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, pilot_key_set.RunKey]]:
+    """Every family's issued token declarations by block name (the family files on disk when
+    ``families`` is None), and one run's fresh key for each, whose public half ``edge`` now
+    serves at the declaration's key set URL. The keys stay in memory."""
+    families = families if families is not None else pilot_policy.load_family_policies()
+    declarations = {
+        str(entry): declaration
+        for document in families.values()
+        for entry, declaration in (document.get("issued_tokens") or {}).items()
+    }
+    return declarations, pilot_key_set.serve_run_key_sets(edge, declarations)
+
+
 @contextmanager
 def isolated_daemon(
     database_url: str,
@@ -485,10 +505,14 @@ def isolated_daemon(
         read_managed_signing_key(home / "bootstrap.yaml")
         signer_keys: dict[str, pilot_signing.SignerKey] = {}
         written: tuple[str, ...] = ()
+        issued_tokens: dict[str, Mapping[str, Any]] = {}
+        issued_keys: dict[str, pilot_key_set.RunKey] = {}
         if startup is not None:
             signer_keys, written = apply_signed_startup(
                 startup, database=database, home=home, project_root=root
             )
+            # Served before the start, so the daemon's first key-set fetch reads this run's.
+            issued_tokens, issued_keys = serve_issued_keys(present_edge)
         # The seeding pool is closed before the start: a daemon a replay module shares across
         # its tests holds no pool of this process open past the test that started it.
         database.close()
@@ -516,6 +540,8 @@ def isolated_daemon(
                     test_user_password_hash=password_hash,
                     git_histories=dict((startup or {}).get("git_histories") or {}),
                     signer_keys=signer_keys,
+                    issued_tokens=issued_tokens,
+                    issued_keys=issued_keys,
                 )
                 if startup is not None and startup.get("channels"):
                     _await_live_channel(daemon, present_edge)

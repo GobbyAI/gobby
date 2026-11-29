@@ -7,18 +7,23 @@ redelivered branches, the attachment refusals, the operator-message recovery and
 joins, and the WebSocket ``communications_event`` push for each event kind Python emits. State
 reaches each behaviour in ``MUST_RECORD`` (seeded channels, callers and identities, the loopback
 provider edge, Python-written mailbox rows, Slack, Discord and Telegram webhook requests the
-recorder signs at send time with the run's own keys, and a Telegram decision click carrying the
-callback token the daemon sent the edge), so each needs a recorded case, and a row in the
+recorder signs at send time with the run's own keys, a Telegram decision click carrying the
+callback token the daemon sent the edge, and a Teams inbound whose bearer the recorder issues
+at send time under the run's own key set), so each needs a recorded case, and a row in the
 family's cannot-record file never closes one.
 
 Only a daemon-run pipeline step may compose a status report, so its success is recorded through
 the pipeline run route: one case runs a synthetic pipeline, declared in the family file, whose
 single step composes the report. That case is the one family case off the comms surfaces.
 
-The behaviour in ``OWED`` follows in a later commit, because it needs a send the recorder does
-not build yet: a signed Teams inbound (send_proactive_message). Until then an owed
-behaviour has no case and no cannot-record row, and the later commit moves it into
-``MUST_RECORD``. ``MAY_INDEX``, the behaviours a cannot-record row may close, is empty. The
+A Teams proactive send needs the conversation reference that only a verified inbound stores, so
+its case first sends a Teams inbound whose bearer the family file declares as an issued token:
+the provider edge serves the run's public key at the declared key set, and the token is issued
+just before the seed leaves, so the case holds only the credential name.
+
+``OWED`` is empty: every behaviour the family covers now has its case. A behaviour added to it
+later, because it needs a send the recorder does not build yet, has no case and no
+cannot-record row until its commit moves it into ``MUST_RECORD``. ``MAY_INDEX``, the behaviours a cannot-record row may close, is empty. The
 compose_status_report forbidden refusal stays recorded. Every test
 first requires the family's cases, so none passes on an absent corpus. The operator CLI rows are
 recorded by the CLI family, so this family holds no CLI case.
@@ -31,9 +36,11 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_signing
 from tests.contracts.comms.credential_scan import find_credential_shapes
+from tests.contracts.comms.fake_edge import EDGE_DIR
 
 FAMILY = "comms_ext"
 BASE_FAMILY = "communications"
@@ -345,10 +352,10 @@ BEHAVIOURS = frozenset(
         *(_success_item(tool) for tool in REFUSAL_ONLY_TOOLS),
     }
 )
-# The behaviour a later commit records, needing a send the recorder does not build yet: the
-# signed Teams inbound that a proactive send needs. It has no case and no cannot-record row until
-# that commit moves it to MUST_RECORD.
-OWED = frozenset({_success_item("send_proactive_message")})
+# The behaviours a later commit records, each needing a send the recorder does not build yet.
+# Each has no case and no cannot-record row until that commit moves it to MUST_RECORD; none is
+# owed now.
+OWED: frozenset[str] = frozenset()
 # The behaviours seeded state reaches, which only a recorded case covers.
 MUST_RECORD = BEHAVIOURS - OWED
 # The behaviours a family-file row may close: none.
@@ -608,6 +615,60 @@ def test_interaction_ping_reaches_a_startup_discord_channel_through_an_ed25519_s
     assert secrets, f"{FAMILY_POLICY.name} declares no Ed25519 signer on {route}"
     declared = set(startup.get("secrets", []) or [])
     assert set(secrets) <= declared, f"Ed25519 signer secrets the startup never seeds: {secrets}"
+
+
+PROACTIVE_CASE = "comms_ext_mcp_send_proactive_message_ok"
+TEAMS_EDGE = EDGE_DIR / "teams.json"
+
+
+def _https_host(url: Any) -> str | None:
+    """The host of an https URL, or None for anything else."""
+    parts = urlsplit(str(url))
+    return parts.hostname if parts.scheme == "https" else None
+
+
+def test_the_teams_inbound_bearer_is_issued_for_the_seeded_channel_on_edge_hosts() -> None:
+    by_name = {str(case["name"]): case for case in _cases()}
+    case = by_name.get(PROACTIVE_CASE)
+    assert case is not None, f"no case {PROACTIVE_CASE}"
+    assert _tool_succeeded("send_proactive_message", [case]), f"{PROACTIVE_CASE} did not succeed"
+    edge_hosts = set(json.loads(TEAMS_EDGE.read_text(encoding="utf-8"))["hosts"])
+    declared = json.loads(FAMILY_POLICY.read_text(encoding="utf-8")).get("issued_tokens", {})
+    seeds = [
+        step["http"]
+        for step in case.get("seed", []) or []
+        if isinstance(step, Mapping) and isinstance(step.get("http"), Mapping)
+    ]
+    channel = next(seed for seed in seeds if seed.get("path") == "/api/comms/channels")
+    inbound = next(
+        seed for seed in seeds if str(seed.get("path")).startswith("/api/comms/webhooks/")
+    )
+    label = str(inbound.get("credential", "")).removeprefix("issued:")
+    assert label in declared, f"{PROACTIVE_CASE} inbound names no declared issued token"
+    declaration = declared[label]
+    problems: list[str] = []
+    if declaration.get("route") != WEBHOOK_KEY.removeprefix("HTTP "):
+        problems.append("the issued token is declared off the webhook route")
+    if declaration.get("claims", {}).get("aud") != channel["body"]["secrets"]["app_id"]:
+        problems.append("the token audience is not the seeded channel's app id")
+    if _https_host(declaration.get("key_set")) not in edge_hosts:
+        problems.append("the key set is not an https URL on a Teams edge host")
+    if _https_host(inbound["body"].get("serviceUrl")) not in edge_hosts:
+        problems.append("the inbound serviceUrl is not an https URL on a Teams edge host")
+    if any(
+        "authorization" in {str(name).lower() for name in seed.get("headers") or {}}
+        for seed in seeds
+    ):
+        problems.append("a seed writes an Authorization header the sender issues")
+    captured = {
+        str(request.get("host"))
+        for effect in case.get("side_effects", []) or []
+        if isinstance(effect, Mapping) and effect.get("channel") == "provider_edge"
+        for request in effect.get("recorded") or []
+    }
+    if not captured or not captured <= edge_hosts:
+        problems.append("the proactive send reached no Teams edge host or another host")
+    assert not problems, f"{PROACTIVE_CASE}: {problems}"
 
 
 def test_attachment_refusals_are_recorded() -> None:
