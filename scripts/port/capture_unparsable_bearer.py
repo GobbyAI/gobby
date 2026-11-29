@@ -29,7 +29,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 from fastapi import FastAPI
@@ -38,6 +38,11 @@ from fastapi.testclient import TestClient
 from gobby.servers.auth_service import AuthService
 from gobby.servers.middleware.auth import AuthMiddleware
 from gobby.storage.hub.postgres import PostgresHubDatabase
+
+if TYPE_CHECKING:
+    from gobby.servers.http import HTTPServer
+
+WORKTREE = Path(__file__).resolve().parents[2]
 
 COMMAND = (
     "DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test "
@@ -95,10 +100,25 @@ async def _send_raw(app: FastAPI, method: str, path: str, authorization: bytes) 
         return await client.request(method, path, headers=[(b"Authorization", authorization)])
 
 
+def _test_hub_url() -> str | None:
+    """DATABASE_URL when the shared, connection-free test-hub guard accepts it, else None.
+
+    `python -I` leaves the worktree off sys.path, and the guard lives in its tests tree.
+    """
+    if str(WORKTREE) not in sys.path:
+        sys.path.insert(0, str(WORKTREE))
+    from tests.fixtures.hub_guard import HubGuardError, check_test_hub
+
+    try:
+        return check_test_hub(os.environ.get("DATABASE_URL"), os.environ).base
+    except HubGuardError as exc:
+        print(f"DATABASE_URL must name the isolated test hub: {exc}", file=sys.stderr)
+        return None
+
+
 def main(output: Path) -> int:
-    url = os.environ["DATABASE_URL"]
-    if "60892" not in url or "gobby_test" not in url:
-        print("DATABASE_URL must name the isolated test hub", file=sys.stderr)
+    url = _test_hub_url()
+    if url is None:
         return 2
     consulted: list[PostgresHubDatabase] = []
 
@@ -118,7 +138,8 @@ def main(output: Path) -> int:
         app = FastAPI()
         app.add_middleware(
             AuthMiddleware,
-            server=SimpleNamespace(auth_service=service, run_db=_run_db),
+            # The middleware needs only these two of its server; it reads `services` if present.
+            server=cast("HTTPServer", SimpleNamespace(auth_service=service, run_db=_run_db)),
         )
 
         @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
