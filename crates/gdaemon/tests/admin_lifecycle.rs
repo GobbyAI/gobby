@@ -15,6 +15,7 @@ use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use serde_json::{Value, json};
 
 use gobby_daemon as daemon;
+mod admission_fixes;
 pub(crate) mod support;
 use support::{Failure, Script, context, key, peer, ports, request, state};
 
@@ -200,16 +201,21 @@ async fn assert_managed(path: &str, scheme: &str) {
     assert_eq!(observed.method, Method::POST);
     assert_eq!(observed.raw_path, path);
     assert_eq!(observed.raw_query, query);
-    assert_eq!(observed.body, "fixture");
     assert_eq!(observed.bearer.as_deref(), Some(AGENT));
-    assert_eq!(
-        observed.signed,
-        Some(SignedHeaders {
-            payload: "payload".into(),
-            nonce: "nonce".into(),
-            mac: "mac".into(),
-        })
-    );
+    if path == RESTART_PATH {
+        assert_eq!(observed.body, "fixture");
+        assert_eq!(
+            observed.signed,
+            Some(SignedHeaders {
+                payload: "payload".into(),
+                nonce: "nonce".into(),
+                mac: "mac".into(),
+            })
+        );
+    } else {
+        assert!(observed.body.is_empty());
+        assert!(observed.signed.is_none());
+    }
     assert_eq!(observed.identity.len(), 5);
     assert_eq!(
         observed.identity["x-gobby-caller-project-id"],
