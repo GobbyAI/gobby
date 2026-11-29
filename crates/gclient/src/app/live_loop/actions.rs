@@ -350,11 +350,8 @@ pub(super) async fn handle_live_action(
                 } else {
                     RenameKind::Terminal
                 };
-                let title = crate::ui::pane_chrome::pane_identity(
-                    workspace,
-                    chrome,
-                    workspace.pane(pane_id),
-                );
+                let title =
+                    crate::ui::pane_chrome::pane_rename_title(workspace, workspace.pane(pane_id));
                 open_live_rename(chrome, kind, title);
             }
         }

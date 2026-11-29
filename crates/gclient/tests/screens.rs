@@ -256,8 +256,10 @@ fn agent_rows() -> (Workspace, Chrome) {
     }));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().expect("install roster");
-    ws.open_terminal("term-agent", "native", "epoch")
+    let agent = ws
+        .open_terminal("term-agent", "native", "epoch")
         .expect("open agent terminal");
+    ws.pane_mut(agent).label = None;
     ws.open_terminal("term-bare", "native", "epoch")
         .expect("open bare terminal");
     let bare = ws.pane_for_terminal("term-bare").expect("bare pane");

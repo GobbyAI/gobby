@@ -653,6 +653,20 @@ class WorkspaceOps(WorkspacePaneIOMixin):
         await self._emit("pane.renamed", target.workspace.id, panes=(renamed,))
         return renamed
 
+    async def publish_pane_label(self, pane_id: str) -> None:
+        """Publish the current pane row after an automatic label reset commits."""
+        async with self._publish_fence:
+            try:
+                target = await self._db(self._resolve, pane_id, None)
+            except WorkspaceOpError as exc:
+                if exc.code == "not_found":
+                    return
+                raise
+            if target.pane is not None:
+                await self._emit(
+                    "pane.renamed", target.workspace.id, panes=(target.pane,), fenced=False
+                )
+
     async def pane_close(self, actor: str, pane: str, *, node: str | None = None) -> LayoutChange:
         """Remove a pane; kill its terminal when it owns a pending, live or orphaned one.
 

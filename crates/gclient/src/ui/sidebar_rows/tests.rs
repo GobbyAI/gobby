@@ -264,8 +264,10 @@ fn agent_rows_render_three_lines_with_the_model_slug() {
     }));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().unwrap();
-    ws.open_terminal("term-effort", "native", "epoch").unwrap();
-    ws.open_terminal("term-bare", "native", "epoch").unwrap();
+    for terminal in ["term-effort", "term-bare"] {
+        let pane = ws.open_terminal(terminal, "native", "epoch").unwrap();
+        ws.pane_mut(pane).label = None;
+    }
 
     let mut chrome = Chrome::dark();
     chrome.sidebar.all_sessions = false;

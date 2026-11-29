@@ -342,10 +342,7 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
                 .or_else(|| run.and_then(|(_, run)| run.provider.clone()))
                 .or_else(|| session.and_then(|(_, session)| session.source.clone()))
                 .filter(|provider| !provider.is_empty());
-            // The name ladder: the agent definition, then the
-            // pane's own name, and the short terminal id for a roster entry with
-            // no pane open. The provider is no rung: it rides on the row's second
-            // line with the model.
+            // A manual pane label overrides the definition's display name.
             let agent_definition_name = entry
                 .definition
                 .clone()
@@ -363,8 +360,11 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
             } else {
                 terminal_id
             };
-            let name = agent_definition_name
-                .clone()
+            let name = pane
+                .and_then(|pane| pane.label.as_deref())
+                .filter(|label| !label.is_empty())
+                .map(str::to_owned)
+                .or_else(|| agent_definition_name.clone())
                 .or_else(|| pane.map(|pane| pane.display_name().to_string()))
                 .unwrap_or_else(|| short_terminal_id(anchor).to_string());
             let machine_id = [

@@ -43,6 +43,7 @@ from gobby.storage.terminals import (
     TerminalManager,
     native_locator_key,
 )
+from gobby.storage.workspace_pane_labels import set_pane_label_observer
 from gobby.storage.workspaces import (
     LayoutChange,
     WorkspaceManager,
@@ -159,6 +160,7 @@ def _live_terminal(
     backend: Literal["native"],
     *,
     session_id: str | None = None,
+    agent_run_id: str | None = None,
 ) -> Terminal:
     terminal_id = str(uuid.uuid4())
     pending = terminals.create_pending(
@@ -169,6 +171,7 @@ def _live_terminal(
         terminal_id,
         machine_id=LOCAL_MACHINE_ID,
         session_id=session_id,
+        agent_run_id=agent_run_id,
     )
     host_terminal_id = str(uuid.uuid4())
     live = terminals.promote_to_live(
@@ -679,7 +682,42 @@ async def test_pane_title_clears_for_a_new_session_on_the_same_terminal(harness:
     assert original is not None and original.label == "Field notes"
 
     h.sessions.update_status(first.id, "expired")
-    assert h.terminals.bind_session(terminal.id, second.id, h.project_id) is not None
+    resets: list[str] = []
+    set_pane_label_observer(h.db, resets.append)
+    with h.db.transaction():
+        assert h.terminals.bind_session(terminal.id, second.id, h.project_id) is not None
+        assert not resets
+    rebound = h.workspaces.get_pane_for_terminal(terminal.id)
+    assert rebound is not None and rebound.label is None
+    assert resets == [pane.id]
+    await h.ops.publish_pane_label(pane.id)
+    assert h.events[-1]["kind"] == "pane.renamed"
+    assert h.events[-1]["panes"][0]["label"] is None
+
+
+async def test_managed_pane_title_clears_when_the_runs_child_session_changes(
+    harness: _Harness,
+) -> None:
+    h = harness
+    parent = _session(h, "pane-run-parent", h.project_id)
+    first = _session(h, "first-pane-child", h.project_id, parent)
+    second = _session(h, "second-pane-child", h.project_id, parent)
+    runs = LocalAgentRunManager(h.db)
+    run = runs.create(parent_session_id=parent.id, provider="claude", prompt="work")
+    terminal = _live_terminal(
+        h.terminals, h.project_id, "native", session_id=first.id, agent_run_id=run.id
+    )
+    runs.update_runtime(run.id, terminal_id=terminal.id)
+    workspace = await h.ops.workspace_create(OPERATOR, "managed-seat-rebind")
+    created = await h.ops.tab_create(OPERATOR, workspace.id, h.project_id, terminal_id=terminal.id)
+    pane = created.panes[0]
+    await h.ops.pane_rename(OPERATOR, pane.id, "Explicit launch title")
+
+    assert runs.update_child_session(run.id, first.id) is not None
+    original = h.workspaces.get_pane_for_terminal(terminal.id)
+    assert original is not None and original.label == "Explicit launch title"
+
+    assert runs.update_child_session(run.id, second.id) is not None
     rebound = h.workspaces.get_pane_for_terminal(terminal.id)
     assert rebound is not None and rebound.label is None
 

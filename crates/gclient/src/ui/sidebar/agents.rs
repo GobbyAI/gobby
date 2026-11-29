@@ -15,6 +15,7 @@ use std::cmp::Reverse;
 use super::{render_band, render_section_rows, SidebarHits};
 use crate::app::project_tabs::TabSet;
 use crate::app::sidebar_model::{urgency, AgentEntry, SidebarModel};
+use crate::app::Pane;
 use crate::ui::chrome::{Chrome, RowState, WorkspaceView};
 use crate::ui::hit::SidebarSection;
 use crate::ui::pane_chrome::sandbox_mark;
@@ -43,21 +44,10 @@ pub fn agent_label(agent: &AgentEntry) -> String {
     }
 }
 
-fn agent_title(agent: &AgentEntry) -> String {
-    let Some(reference) = agent.session_ref.as_deref() else {
-        return agent.name.clone();
-    };
-    let Some(at) = agent.name.find(reference) else {
-        return agent.name.clone();
-    };
-    let title = agent.name[at + reference.len()..]
-        .trim_start_matches(':')
-        .trim();
-    if title.is_empty() {
-        agent.name.clone()
-    } else {
-        title.to_string()
-    }
+pub(crate) fn agent_pane_title(agent: &AgentEntry, pane: Option<&Pane>) -> String {
+    pane.and_then(|pane| pane.label.as_deref())
+        .filter(|label| !label.is_empty())
+        .map_or_else(|| agent.definition_label(), str::to_owned)
 }
 
 fn short_session_ref(reference: &str) -> &str {
@@ -319,15 +309,17 @@ fn agent_candidate<W: WorkspaceView>(ws: &W, chrome: &Chrome, visible: Visible<'
     let Visible { agent, state, .. } = visible;
     let focused = chrome.focused_pane();
     let pane = ws.pane_for_terminal(&agent.terminal_id);
+    let session_pane = pane.filter(|_| agent.session_id.is_some());
+    let title = agent_pane_title(agent, session_pane.map(|id| ws.pane(id)));
     Candidate {
         row: SidebarRow {
             id: agent.entry_id.clone(),
-            definition: agent.definition_label(),
+            definition: title,
             reference: agent_reference(ws, chrome, agent),
             task: agent.task_ref.clone().zip(agent.task_title.clone()),
             status_line: agent.status_line.clone(),
             model_slug: agent.model_slug(),
-            label: agent_title(agent),
+            label: agent.name.clone(),
             kind: RowKind::Agent,
             state,
             active: focused.is_some() && pane == focused,
