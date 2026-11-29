@@ -382,6 +382,7 @@ pub async fn perform_handshake<C: WorkerChannel>(
         json!({ "credential": credential }),
         MAX_WORKER_REQUEST_BYTES,
         MAX_WORKER_REPLY_BYTES,
+        Some(HANDSHAKE_REPLY_DEADLINE),
     )
     .await?;
     let value = into_result(&call, reply)?;
@@ -422,6 +423,7 @@ pub async fn perform_initialize<C: WorkerChannel>(
         initialize_body(phase, steps),
         MAX_WORKER_REQUEST_BYTES,
         MAX_WORKER_REPLY_BYTES,
+        Some(COMMAND_REPLY_DEADLINE),
     )
     .await?;
     let value = into_result(&call, reply)?;
@@ -444,12 +446,37 @@ pub async fn perform_invoke<C: WorkerChannel>(
         json!({ "op": op, "params": params }),
         MAX_DOMAIN_OP_REQUEST_BYTES,
         MAX_DOMAIN_OP_REPLY_BYTES,
+        Some(COMMAND_REPLY_DEADLINE),
     )
     .await?;
     into_result(&call, reply)
 }
 
-/// Builds one request, checks its bound, makes one exchange and validates the reply.
+/// Sends a recovery step's op invocation and returns its encoded result. A recovery step may
+/// run longer than any command deadline, so its reply is awaited with no deadline; a lost
+/// channel is still an unknown outcome.
+pub async fn perform_recovery_invoke<C: WorkerChannel>(
+    channel: &mut C,
+    session: &mut WorkerSession,
+    op: &str,
+    params: Value,
+) -> Result<Value, WorkerCallError> {
+    let (call, reply) = exchange(
+        channel,
+        session,
+        INVOKE,
+        json!({ "op": op, "params": params }),
+        MAX_DOMAIN_OP_REQUEST_BYTES,
+        MAX_DOMAIN_OP_REPLY_BYTES,
+        None,
+    )
+    .await?;
+    into_result(&call, reply)
+}
+
+/// Builds one request, checks its bound, makes one exchange and validates the reply. With a
+/// `deadline`, a reply that misses it is lost; with none, the reply is awaited until the
+/// channel answers or fails.
 async fn exchange<C: WorkerChannel>(
     channel: &mut C,
     session: &mut WorkerSession,
@@ -457,6 +484,7 @@ async fn exchange<C: WorkerChannel>(
     body: Value,
     request_limit: usize,
     reply_limit: usize,
+    deadline: Option<Duration>,
 ) -> Result<(Call, Reply), WorkerCallError> {
     let call = Call {
         command,
@@ -478,15 +506,15 @@ async fn exchange<C: WorkerChannel>(
             limit: request_limit,
         });
     }
-    // A handshake waits for the shorter deadline. A reply that misses its deadline is lost.
-    let deadline = if command == HANDSHAKE {
-        HANDSHAKE_REPLY_DEADLINE
-    } else {
-        COMMAND_REPLY_DEADLINE
+    let outcome = match deadline {
+        Some(deadline) => timeout(deadline, channel.exchange(&request, reply_limit))
+            .await
+            .unwrap_or(Err(ChannelError)),
+        None => channel.exchange(&request, reply_limit).await,
     };
-    let reply_bytes = match timeout(deadline, channel.exchange(&request, reply_limit)).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(ChannelError)) | Err(_) => return Err(call.unknown()),
+    let reply_bytes = match outcome {
+        Ok(bytes) => bytes,
+        Err(ChannelError) => return Err(call.unknown()),
     };
     let reply = read_reply(&reply_bytes, &call).map_err(|violation| call.violation(violation))?;
     Ok((call, reply))
