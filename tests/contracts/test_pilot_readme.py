@@ -4,7 +4,7 @@ Each list is read from the module or data file the loader accepts, never typed o
 README must write each name as an exact code span (a backticked token), so prose that happens to
 contain a word such as ``project`` does not satisfy the test. The send inventory and the family
 policy directory are named by their constants in ``pilot_policy``, and the record command for a
-family is the recorder's own ``--family`` invocation (plan 7.1, commit 12; ruling D4).
+family is the recorder's own ``--family`` invocation.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ CONTRACTS = Path(__file__).resolve().parent
 V3_DIR = CONTRACTS / "v3"
 README = V3_DIR / "README.md"
 INVALID_PREFIX = "invalid:"
-RECORD_COMMAND = "python -m tests.contracts.recorder_v3 --family {family}"
+RECORD_COMMAND = "uv run python -m tests.contracts.recorder_v3 --family {family}"
 RERECORDING_STEPS = ("--reverse", "--pins", "diff -r")
 OWN_DAEMON_RULE = '"daemon": "own"'
 GROUP_KEY = '"group": "'

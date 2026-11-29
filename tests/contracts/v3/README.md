@@ -3,7 +3,7 @@
 This directory holds the schema 3 cases. The manifest lists every case file, in replay order.
 The loader refuses any other JSON file here, except the two declared vectors `grant_encoding.json` and `landing_freeze_vector.json`.
 Raw templates live in `templates/`, and the loader never reads them. The recorder
-(`python -m tests.contracts.recorder_v3`) reads the templates and writes the recorded case files to
+(`uv run python -m tests.contracts.recorder_v3`) reads the templates and writes the recorded case files to
 its `--out` directory. The manifest and the templates are committed by hand.
 
 ## Pilot families
@@ -39,8 +39,9 @@ gives each case its group:
 - Every other case of a shared family joins the family's main group.
 
 A named group's startup is the family's startup plus the group's entry in the manifest `groups`
-block. Its definitions are added to the family's kind by kind, its `sql` files run after the
-family's, and its other keys replace the family's values. An own group with no entry of its own
+block. Its definitions are added to the family's kind by kind. For an own-daemon group its `sql`
+files run after the family's; for a named group on a shared daemon its `sql` replaces the
+family's. Its other keys replace the family's values. An own group with no entry of its own
 uses the family's startup as it is (`group_startup` in the same module).
 
 The manifest declares these groups:
@@ -58,24 +59,24 @@ Each pilot family has a record command of its own. Without `--out`, the command 
 family's case files into `tests/contracts/v3/`:
 
 ```
-python -m tests.contracts.recorder_v3 --family tasks_http
-python -m tests.contracts.recorder_v3 --family tasks_mcp
-python -m tests.contracts.recorder_v3 --family hooks
-python -m tests.contracts.recorder_v3 --family closure
-python -m tests.contracts.recorder_v3 --family closure_nodefault
-python -m tests.contracts.recorder_v3 --family gateway
-python -m tests.contracts.recorder_v3 --family callers
-python -m tests.contracts.recorder_v3 --family a1_config
-python -m tests.contracts.recorder_v3 --family a1_publisher
-python -m tests.contracts.recorder_v3 --family a1_runtime
+uv run python -m tests.contracts.recorder_v3 --family tasks_http
+uv run python -m tests.contracts.recorder_v3 --family tasks_mcp
+uv run python -m tests.contracts.recorder_v3 --family hooks
+uv run python -m tests.contracts.recorder_v3 --family closure
+uv run python -m tests.contracts.recorder_v3 --family closure_nodefault
+uv run python -m tests.contracts.recorder_v3 --family gateway
+uv run python -m tests.contracts.recorder_v3 --family callers
+uv run python -m tests.contracts.recorder_v3 --family a1_config
+uv run python -m tests.contracts.recorder_v3 --family a1_publisher
+uv run python -m tests.contracts.recorder_v3 --family a1_runtime
 ```
 
 Before the corpus is written, a family is recorded twice into scratch directories outside the
 checkout, once in forward order and once reversed:
 
 ```
-python -m tests.contracts.recorder_v3 --family <family> --out <scratch A>
-python -m tests.contracts.recorder_v3 --family <family> --reverse --out <scratch B>
+uv run python -m tests.contracts.recorder_v3 --family <family> --out <scratch A>
+uv run python -m tests.contracts.recorder_v3 --family <family> --reverse --out <scratch B>
 diff -r <scratch A> <scratch B>
 ```
 
@@ -194,8 +195,9 @@ A case's `seed` list holds one object per step, applied in order (`apply_seed` i
 
 The `project`, `principal`, `git` and `team` seeds are applied when the case is prepared. The
 `http` and `sql` steps run in order. All seeds run after the daemon is ready and before the
-before-snapshots. Every seed id is derived from the case name, so a case's project and run ids
-are the same in every run. Templates name principals by label, and the send path resolves the
+before-snapshots. Every seed id is derived from the case name. A case's project id is the same in every run, but
+its agent-run ids carry a per-run token, so they differ between runs (`recorder_v3_seeds.py`, and
+`run_token` in `recorder_v3_case.py`). Templates name principals by label, and the send path resolves the
 placeholders listed under Secrets and placeholders.
 
 ## Send policy
@@ -212,7 +214,7 @@ The inventory is the data file `pilot_policy.json`, read through `POLICY_PATH`. 
 - `routes`: the route blocks. A route the pilot restricts as refusal-only or never sent is listed
   there, and a success on it is admitted only through a family's `admits` entry.
 - `tools`: the MCP tool entries, by server.
-- `activation`: the route block for the activation routes. On a path that this block covers, the
+- `activation`: a block inside `routes`, the route block for the activation routes. On a path that this block covers, the
   check counts only this block's pairs, so no family admit or other block reaches it.
 - `global_state`: the cases that read or write state outside their own project and session.
 - `cannot_record`: the items the corpus cannot record, each with its reason and owner.
@@ -297,8 +299,8 @@ Request placeholders, resolved on the send path (`resolve_placeholders` in
   the order of their first case. `--reverse` reverses the case order inside each group and keeps
   the group order.
 - A group starts one run database and one daemon. Its startup is applied before the daemon starts.
-  A started daemon that holds a definition row its startup does not declare is refused
-  (`check_started_inventory` in `tests/contracts/pilot_replay.py`).
+  A started daemon that holds a definition row its startup does not declare is refused,
+  but only when the startup declares definitions (`check_started_inventory` in `tests/contracts/pilot_replay.py` returns early otherwise).
 - Within a case, the order is: seeds after the daemon is ready, the before-snapshot of each
   `db_delta` table, the capture listeners, the request, the drain of the captures, and the
   after-snapshot. Every observed value is normalized before it is compared or recorded.
@@ -328,8 +330,7 @@ The config, mcp, ws and cli families have no startup entry. The startup keys of 
 The startup channel is `corpus-slack`, a Slack channel with the fixed id
 `5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001` and the destination `C0CORPUS0001`. The channel's
 `default_destination` is required: a Slack send with no destination in its metadata or attached
-session fails without it (`src/gobby/communications/outbound.py:205-220`,
-`src/gobby/communications/adapters/base.py:180-191`). Its bot token and signing secret are
+session fails without it (`enrich_metadata` in `src/gobby/communications/outbound.py`, which applies the default destination, and `platform_destination` in `src/gobby/communications/adapters/base.py`, which refuses a missing one). Its bot token and signing secret are
 `$secret:` references. The recorder generates each secret value at run time and writes it under
 the daemon's home, so the recorded config shows the `$secret:` reference, not the value. The
 gobby_chat row that a communications-enabled daemon creates at every start is recorded too, with
@@ -353,7 +354,7 @@ and records both empty: a refusal reaches no provider and writes no row.
 ## Unordered collections
 
 The channel list answers (`comms_channels_list`, `comms_mcp_list_channels`) come from a read with
-no `ORDER BY` (`list_channels`, `src/gobby/storage/communications.py:84-92`), so row order is not part of the contract. Each declares the collection rule
+no `ORDER BY` (`list_channels` in `src/gobby/storage/communications.py`), so row order is not part of the contract. Each declares the collection rule
 `{"name": "unordered", "key": "name"}` on its list pointer. The Python and Rust normalizers sort
 that list by the JSON text of the key field, on the recording and the replay alike, before the
 case's positional normalizers and masks apply. A reversed list matches; a changed channel is a
@@ -383,7 +384,7 @@ capture are observed from the Rust code, not served from the recording.
 
 The voice cases run with voice and speech-to-text enabled by the voice startup entry. The voice
 routes are grant-gated, and the grant carries the `audio_transcribe` capability only when both keys
-are on (`src/gobby/runtime_grants/service.py:177-181`). The three HTTP voice cases present a runtime
+are on (`_audio_transcribe_enabled` in `src/gobby/runtime_grants/service.py`). The three HTTP voice cases present a runtime
 grant (`X-Gobby-Runtime-Grant`) that the daemon's own handshake issues for the recording machine and
 project. No speech engine is installed or downloaded for the corpus: nothing warms a model, so the
 warmup statuses are `idle`.
