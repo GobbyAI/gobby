@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from scripts.parity_waivers import DIFF, PASSED, WAIVED, Waiver
-from tests.contracts import corpus_v3, http_corpus, recorder_v3, v3_pins
+from tests.contracts import corpus_v3, http_corpus, pilot_replay, recorder_v3, v3_pins
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError, classify_replay
 from tests.contracts.recorder_daemon_v3 import own_run_daemon
@@ -800,7 +800,11 @@ def test_v3_proxy_self_replay(case: dict[str, Any], v3_replay_edge: tuple[FakeEd
     another case's writes, and each case's daemon start counts against its own test only.
     """
     edge, scratch = v3_replay_edge
-    startup = recorder_v3.startup_for(case["family"], corpus_v3.load_manifest(corpus_v3.V3_DIR))
+    startup = pilot_replay.group_startup(
+        f"{pilot_replay.OWN_PREFIX}{case['name']}",
+        case["family"],
+        corpus_v3.load_manifest(corpus_v3.V3_DIR),
+    )
     with own_run_daemon(startup=startup, edge=edge) as (run, daemon):
         outcome = recorder_v3.replay_case(
             run,
