@@ -30,6 +30,8 @@ use crate::front_door::compare::CompareLog;
 use crate::front_door::health::BackendState;
 use crate::front_door::routes::{FAMILIES, RouteTable};
 use crate::front_door::{FrontDoor, FrontDoorState};
+#[cfg(any(unix, windows))]
+use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
 use crate::websocket::transport::NativeWs;
@@ -228,24 +230,23 @@ where
 }
 
 #[cfg(unix)]
-pub(super) async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = terminate.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
+pub(super) async fn shutdown_signal(_mode: RunnerMode) {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
             }
         }
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+}
+
+#[cfg(windows)]
+#[allow(dead_code, reason = "Windows serve has no configured supervisor yet")]
+pub(super) async fn shutdown_signal(_mode: RunnerMode) {
+    let _ = tokio::signal::ctrl_c().await;
 }

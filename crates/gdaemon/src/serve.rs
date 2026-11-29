@@ -313,7 +313,7 @@ where
                 doors,
                 tls.map(|loaded| loaded.config),
                 heartbeat,
-                shutdown_signal(),
+                shutdown_signal(RunnerMode::Python),
             )
             .await;
             channel.abort();
@@ -534,7 +534,7 @@ where
             },
             async {
                 tokio::select! {
-                    () = shutdown_signal() => {},
+                    () = shutdown_signal(runner) => {},
                     finished = &mut lifecycle => { owner_result = Some(finished); },
                 }
             },
