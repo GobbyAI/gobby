@@ -726,8 +726,9 @@ fn expand_token(text: &str, window: &Window, sequence: &mut u64) -> String {
     }
 }
 
-/// A per-run harness database on the isolated test hub that a probe's sealed run names. No probe
-/// dials it.
+/// A per-run harness database on the isolated test hub that a probe's sealed run names. The hub
+/// holds no such database: only a probe whose case declares a `db_delta` dials it, and that
+/// probe's live snapshot fails loudly.
 const PROBE_RUN_DATABASE_URL: &str =
     "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_harness_4242_0123456789ab";
 

@@ -369,7 +369,10 @@ class CliFilesCapture:
     """One ``cli_files_write`` side effect: the files the child wrote under its home or cwd.
 
     A cli run arms the capture once its sandbox and its cwd fixture are open, just before the
-    child starts, so the sandbox's own writes fall before the snapshot.
+    child starts, so the sandbox's own writes fall before the snapshot. The capture root must be
+    a directory that is its own resolved path when the capture arms and again when it drains; a
+    root that is missing, or that is or passes through a symbolic link, fails the case loudly
+    instead of being followed or skipped.
     """
 
     root_name: str
@@ -379,13 +382,23 @@ class CliFilesCapture:
 
     def arm(self, sandbox: CliSandbox) -> None:
         self.root = sandbox.home if self.root_name == "home" else sandbox.cwd
+        self._check_root("at arming")
         self.before = snapshot_files(self.root, self.glob)
 
     def drain(self) -> list[dict[str, str]]:
         """The created, modified and removed paths since the capture was armed."""
         if self.root is None:
             raise RecorderError("a cli_files_write capture was never armed by a cli run")
+        self._check_root("at draining")
         return files_captures(files_delta(self.before, snapshot_files(self.root, self.glob)))
+
+    def _check_root(self, when: str) -> None:
+        root = self.root
+        if root is None or root.is_symlink() or not root.is_dir() or root.resolve() != root:
+            raise RecorderError(
+                f"the cli_files_write capture root {self.root_name} is not a canonical "
+                f"directory {when}"
+            )
 
 
 def cli_files_capture(match: Mapping[str, Any]) -> CliFilesCapture:

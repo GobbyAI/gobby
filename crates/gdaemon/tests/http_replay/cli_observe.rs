@@ -28,8 +28,11 @@
 //! checkout, its venv and the interpreter prefix are aliased in the run's output as
 //! `@root:checkout@`, `@root:venv@` and `@root:interpreter@`.
 //!
-//! The database and `pg_notify` are not observed in-process, so the `db_delta` and side effects of
-//! either leg come from the recording, as they do for an HTTP observation.
+//! A run against a named daemon is compared on what it did (`live`): its `db_delta` is read from
+//! the run database before the child starts and after it exits, and its `external_argv` is the
+//! aliased stub capture of the tools the side effect names. A run database that cannot be read, a
+//! `cli_files_write` capture root that is not canonical before or after the child, or a side
+//! effect with no live capture fails the case loudly; none is answered from the recording.
 //!
 //! The sealed run mirrors the Python recorder's sandbox layout: a temporary root holding `home`
 //! and `cwd`, with the CLI started in the case's cwd fixture (`cwd`): that empty `cwd`, or a fresh
@@ -67,6 +70,8 @@ mod cwd_tests;
 #[cfg(test)]
 #[path = "cli_observe/env_tests.rs"]
 mod env_tests;
+#[path = "cli_observe/live.rs"]
+mod live;
 #[cfg(test)]
 #[path = "cli_observe/live_tests.rs"]
 mod live_tests;
@@ -98,23 +103,26 @@ pub(super) fn observe_cli(
     window: &Window,
     transports: &Transports,
 ) -> Result<Observation, DriverError> {
-    let response = match transports.cli_daemon_url.as_deref() {
-        None => expanded(recorded_response(case)?, window),
+    match transports.cli_daemon_url.as_deref() {
+        None => Ok(Observation {
+            response: expanded(recorded_response(case)?, window),
+            db_delta: self_db_delta(case, window)?,
+            side_effects: self_side_effects(case, window)?,
+        }),
         Some(url) => {
-            run_sealed_with_database(
+            let run = run_sealed_with_database(
                 case,
                 &transports.gobby,
                 url,
                 transports.cli_database_url.as_deref(),
-            )?
-            .response
+            )?;
+            Ok(Observation {
+                db_delta: live::db_delta(case, &run.db_snapshots, window)?,
+                side_effects: live::side_effects(case, &run.external_argv, window)?,
+                response: run.response,
+            })
         }
-    };
-    Ok(Observation {
-        response,
-        db_delta: self_db_delta(case, window)?,
-        side_effects: self_side_effects(case, window)?,
-    })
+    }
 }
 
 /// The loopback host and port of a daemon URL `http(s)://<host>:<port>[/]`. The host must be a
@@ -333,6 +341,9 @@ fn sealed(
     let edge_error = |error| shape(format!("{}: {error}", case.name));
     let (edge_case, earlier) = routed.start_case().map_err(edge_error)?;
     command.envs(edge_env(routed));
+    let capture_roots = live::capture_roots(case, &home, &cwd)?;
+    live::check_capture_roots(case, &capture_roots, "before the child started")?;
+    let tables_before = live::snapshot_tables(case, database_url)?;
     // A not-found spawn of a present entry point is an absent `#!` interpreter.
     let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -353,6 +364,8 @@ fn sealed(
             case.name
         )));
     }
+    live::check_capture_roots(case, &capture_roots, "after the child exited")?;
+    let tables_after = live::snapshot_tables(case, database_url)?;
     let calls = captured_argv(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The sandbox root was created by this run, so it is owned by the account the child ran as.
     let account_uid = std::fs::metadata(&root).map_err(DriverError::Io)?.uid();
@@ -360,5 +373,6 @@ fn sealed(
         response: alias_response(&ran.response, &run),
         timed_out: ran.timed_out,
         external_argv: alias_external_argv(&calls, &run, account_uid),
+        db_snapshots: tables_before.into_iter().zip(tables_after).collect(),
     })
 }

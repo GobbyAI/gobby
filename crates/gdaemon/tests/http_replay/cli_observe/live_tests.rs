@@ -62,8 +62,14 @@ fn quiet_case(db_delta: Value, side_effects: Value) -> Case {
 /// The replay of `case` run live through the probe `body`: its classification, or the driver
 /// error that stopped the run.
 async fn replay(case: &Case, body: &str) -> Result<Replay, DriverError> {
+    replay_on(case, body, PROBE_RUN_DATABASE_URL).await
+}
+
+/// [`replay`] with `database_url` as the replay target's run database.
+async fn replay_on(case: &Case, body: &str, database_url: &str) -> Result<Replay, DriverError> {
     let dir = tempfile::tempdir().expect("probe dir");
-    let transports = transports_for(probe(dir.path(), "gobby-live-probe", body));
+    let mut transports = transports_for(probe(dir.path(), "gobby-live-probe", body));
+    transports.cli_database_url = Some(database_url.to_owned());
     let home = tempfile::tempdir().expect("home");
     let window = open_window();
     let observed = observe(case, home.path(), &window, &transports).await?;
@@ -160,5 +166,150 @@ async fn a_cli_file_capture_root_replaced_during_the_run_fails_the_case_loudly()
         loud,
         "a capture root that stopped being canonical during the run did not fail the case \
          loudly, naming the case and its capture root: {replayed:?}"
+    );
+}
+
+/// The isolated test hub's own database, from which a probe run database is created and dropped.
+const HUB_URL: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test";
+
+/// The one table a probe run database holds, with one row of every JSON form the snapshot ports.
+const PROBE_TABLE: &str = "CREATE TABLE live_probe (\
+     id integer PRIMARY KEY, name text, amount numeric, at_local timestamp, \
+     at_whole timestamp, at_zoned timestamptz, ref uuid, body jsonb, raw bytea); \
+     INSERT INTO live_probe VALUES (1, 'probe', 1.50, '2026-01-02 03:04:05.5', \
+     '2026-01-02 03:04:05', '2026-01-02 03:04:05.5+00', \
+     '00000000-0000-4000-8000-000000000001', '{\"k\": [1, \"v\"]}', '\\x0102')";
+
+/// Runs `work` on a thread of its own, since the synchronous client cannot run inside a runtime.
+fn on_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| scope.spawn(work).join().expect("hub thread"))
+}
+
+/// A run database on the isolated test hub that holds [`PROBE_TABLE`], dropped with the value.
+struct ProbeDatabase {
+    name: String,
+}
+
+impl ProbeDatabase {
+    fn create() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .subsec_nanos();
+        let name = format!("gobby_harness_{}_{nanos:012x}", std::process::id());
+        on_thread(|| {
+            let mut hub = postgres::Client::connect(HUB_URL, postgres::NoTls).expect("test hub");
+            hub.batch_execute(&format!("CREATE DATABASE {name}"))
+                .expect("create the probe run database");
+            let mut run = postgres::Client::connect(&Self::url_of(&name), postgres::NoTls)
+                .expect("probe run database");
+            run.batch_execute(PROBE_TABLE)
+                .expect("seed the probe table");
+        });
+        Self { name }
+    }
+
+    fn url_of(name: &str) -> String {
+        format!("postgresql://gobby_test:gobby_test@127.0.0.1:60892/{name}")
+    }
+
+    fn url(&self) -> String {
+        Self::url_of(&self.name)
+    }
+}
+
+impl Drop for ProbeDatabase {
+    fn drop(&mut self) {
+        let name = &self.name;
+        on_thread(|| {
+            if let Ok(mut hub) = postgres::Client::connect(HUB_URL, postgres::NoTls) {
+                let _ = hub.batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+            }
+        });
+    }
+}
+
+/// A case whose one `db_delta` entry reads `columns` of the probe table and records `recorded`.
+fn probe_table_case(columns: Value, recorded: Value) -> Case {
+    quiet_case(
+        json!([{
+            "table": "live_probe",
+            "key": ["id"],
+            "columns": columns,
+            "normalizers": {},
+            "order": "set",
+            "recorded": recorded,
+        }]),
+        json!([]),
+    )
+}
+
+#[test]
+fn a_live_snapshot_reads_each_column_in_the_python_recorders_json_form() {
+    let database = ProbeDatabase::create();
+    let case = probe_table_case(
+        json!("all"),
+        json!({"added": [], "removed": [], "changed": []}),
+    );
+    let url = database.url();
+    let tables = super::live::snapshot_tables(&case, &url).expect("snapshot");
+    let row = &tables[0][0];
+    let columns: Vec<&str> = row.keys().map(String::as_str).collect();
+    assert_eq!(
+        columns,
+        [
+            "id", "name", "amount", "at_local", "at_whole", "at_zoned", "ref", "body", "raw"
+        ],
+        "a snapshot row does not keep the table's column order"
+    );
+    let plain: Map<String, Value> = row
+        .iter()
+        .filter(|(column, _)| *column != "at_zoned")
+        .map(|(column, value)| (column.clone(), value.clone()))
+        .collect();
+    assert_eq!(
+        Value::Object(plain),
+        json!({
+            "id": 1,
+            "name": "probe",
+            "amount": "1.50",
+            "at_local": "2026-01-02T03:04:05.500000",
+            "at_whole": "2026-01-02T03:04:05",
+            "ref": "00000000-0000-4000-8000-000000000001",
+            "body": {"k": [1, "v"]},
+            "raw": "\\x0102",
+        }),
+        "a snapshot value is not in the JSON form Python's json_form gives it"
+    );
+    let zoned = row["at_zoned"].as_str().unwrap_or_default();
+    assert!(
+        zoned.contains(":04:05.500000") && zoned.chars().nth(26).is_some_and(|c| "+-".contains(c)),
+        "a timestamptz is not in Python's isoformat with microseconds and an offset: {zoned:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_live_cli_run_matches_or_differs_on_the_rows_its_run_database_holds() {
+    let database = ProbeDatabase::create();
+    let url = database.url();
+    let unchanged = probe_table_case(
+        json!(["id", "name"]),
+        json!({"added": [], "removed": [], "changed": []}),
+    );
+    let replayed = replay_on(&unchanged, "exit 0\n", &url).await;
+    assert!(
+        matches!(replayed, Ok(Replay::Match)),
+        "a live run that left its run database's table as recorded does not match: {replayed:?}"
+    );
+
+    let ghost = probe_table_case(
+        json!(["id", "name"]),
+        json!({"added": [{"id": 2, "name": "ghost"}], "removed": [], "changed": []}),
+    );
+    let replayed = replay_on(&ghost, "exit 0\n", &url).await;
+    assert!(
+        matches!(&replayed, Ok(Replay::Diff { pointer }) if pointer.contains("db_delta")),
+        "a live run whose run database never gained the recorded row is not a db_delta \
+         difference: {replayed:?}"
     );
 }
