@@ -441,3 +441,32 @@ async def test_the_lookup_reads_the_dispatched_definition_after_the_policy_check
     assert result["success"] is False
     assert manager.get_server_config(nearer.id) is not None, "the policy check never ran"
     assert start.attempts_by_project == {GLOBAL_PROJECT_ID: 1}
+
+
+@pytest.mark.asyncio
+async def test_an_oauth_server_without_a_secret_store_keeps_its_reason() -> None:
+    config = MCPServerConfig(
+        name=SERVER_NAME,
+        project_id="test-project",
+        transport="http",
+        url="https://mcp.internal/rpc",
+        requires_oauth=True,
+        connect_timeout=10.0,
+    )
+    manager = MCPClientManager(
+        server_configs=[config],
+        project_id="test-project",
+        max_connection_retries=1,
+        preconnect_servers=[SERVER_NAME],
+    )
+
+    try:
+        startup = await manager.connect_all([config])
+    finally:
+        await manager.disconnect_all()
+
+    assert startup == {config.id: False}
+    # The reason is Gobby's own, so it is kept in full rather than reduced to its type.
+    reason = "MCP OAuth requires a database-backed secret store"
+    assert manager.health[config.id].last_error == reason
+    assert manager.get_lazy_connection_states()[config.id]["last_error"] == reason
