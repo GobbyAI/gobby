@@ -14,7 +14,7 @@ import re
 import secrets
 import shutil
 import subprocess
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -26,6 +26,7 @@ import httpx
 import pytest
 
 from tests.contracts import (
+    http_corpus,
     pilot_policy,
     pilot_replay,
     pilot_scan,
@@ -48,6 +49,7 @@ from tests.contracts.recorder_v3_credentials import (
 )
 from tests.contracts.recorder_v3_redact import (
     MIN_SECRET_CHARS,
+    ConfinedFieldMismatchError,
     SecretRegistry,
     SecretTooShortError,
     placeholder,
@@ -232,6 +234,217 @@ def test_capture_registers_a_url_password_component() -> None:
     assert not whole_dsn, "a URL password selector registers the whole URL"
     assert echo_redacted, "the bare password is not redacted outside its URL"
     assert shaped, "the redacted URL does not keep its shape with a placeholder as its password"
+
+
+DSN_POINTER = "/body/grant/capabilities/postgres/dsn"
+SECRET_NAMED_UNDECLARED = "token"
+UNDECLARED_LABEL = "undeclared secret-named field"
+CONFINED_KIND = "deployment_token"
+
+
+def _at(document: Any, pointer: str) -> Any:
+    node = document
+    for token in pointer.lstrip("/").split("/"):
+        node = node.get(token) if isinstance(node, Mapping) else None
+    return node
+
+
+def _place(document: dict[str, Any], pointer: str, value: Any) -> None:
+    """Set ``value`` at ``pointer``, making each missing object on the way."""
+    tokens = pointer.lstrip("/").split("/")
+    node = document
+    for token in tokens[:-1]:
+        node = node.setdefault(token, {})
+    node[tokens[-1]] = value
+
+
+def _confined_fields() -> list[Mapping[str, Any]]:
+    fields: list[Mapping[str, Any]] = pilot_policy.load_policy()["CONFINED_FIELDS"]
+    return fields
+
+
+def _confined_places() -> list[str]:
+    return [
+        str(place)
+        for field in _confined_fields()
+        if field.get("kind") == CONFINED_KIND
+        for place in field.get("places", [])
+    ]
+
+
+def _handshake_case() -> dict[str, Any]:
+    method, _, path = HANDSHAKE_ROUTE.partition(" ")
+    return {
+        "schema_version": 3,
+        "name": "synthetic_handshake_ok",
+        "kind": "http",
+        "family": "synthetic",
+        "backend": "up",
+        "credential": "operator",
+        "request": {"method": method, "path": path, "query": {}, "headers": {}, "body": {}},
+        "mask": [],
+    }
+
+
+@contextmanager
+def _recorder_sender(
+    tmp_path: Path, registry: SecretRegistry, body: Mapping[str, Any]
+) -> Iterator[recorder_v3._CaseSender]:
+    """The recorder's own http send to a stub that answers ``body``, as the pipeline drives it."""
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=dict(body)))
+    with httpx.Client(base_url="http://127.0.0.1:1", transport=transport) as client:
+
+        def deliver(sent: Mapping[str, Any]) -> Any:
+            return recorder_v3._send("http", sent, client, None, operator={}, scratch=tmp_path)
+
+        yield recorder_v3._CaseSender(run_home=tmp_path, registry=registry, deliver=deliver)
+
+
+def _collected(
+    case: Mapping[str, Any], sender: Any, fields: Sequence[Mapping[str, Any]]
+) -> tuple[Any, Exception | None]:
+    """The pipeline's recorded answer, or the refusal it raised; a refusal names no value."""
+    try:
+        collected = pilot_replay.collect_redact_normalize(
+            case, daemon=sender, after_pass_observation=None, response_secret_fields=fields
+        )
+    except (SecretTooShortError, ConfinedFieldMismatchError) as error:
+        return None, error
+    return collected.response, None
+
+
+def _replay_refusal(
+    case: Mapping[str, Any], sender: Any, fields: Sequence[Mapping[str, Any]]
+) -> str | None:
+    try:
+        pilot_replay.replay_case(case, daemon=sender, response_secret_fields=fields)
+    except pilot_replay.ReplayMismatchError as error:
+        return str(error)
+    return None
+
+
+def test_declared_response_fields_are_captured_before_name_redaction(tmp_path: Path) -> None:
+    password = f"{secrets.token_urlsafe(18)}/{secrets.token_urlsafe(18)}"
+    values = {
+        "grant signature": secrets.token_hex(32),
+        "grant payload_checksum": secrets.token_hex(32),
+        "postgres dsn password": password,
+        "falkordb password": secrets.token_urlsafe(32),
+        "qdrant api_key": secrets.token_urlsafe(32),
+        UNDECLARED_LABEL: secrets.token_urlsafe(32),
+    }
+    grant = {
+        "signature": values["grant signature"],
+        "payload_checksum": values["grant payload_checksum"],
+        "capabilities": {
+            "postgres": {"mode": "direct", "dsn": _dsn(password)},
+            "falkordb": {"mode": "direct", "password": values["falkordb password"]},
+            "qdrant": {"mode": "direct", "api_key": values["qdrant api_key"]},
+        },
+    }
+    # The undeclared value is never registered, so it is echoed nowhere: a raw copy would be a
+    # secret shape that replay refuses, which is the scan working, not the order under test.
+    registered = {label: value for label, value in values.items() if label != UNDECLARED_LABEL}
+    body = {
+        "grant": grant,
+        SYNTHETIC_ECHO: " ".join(registered.values()),
+        SECRET_NAMED_UNDECLARED: values[UNDECLARED_LABEL],
+    }
+    fields = _policy_fields()
+    declared = {
+        str(field["pointer"]): str(field["kind"])
+        for field in fields
+        if field.get("route") == HANDSHAKE_ROUTE and "#" not in str(field.get("pointer", ""))
+    }
+    assert declared, "no plain pointer is declared for the handshake route"
+    case = _handshake_case()
+    registry = SecretRegistry()
+    with _recorder_sender(tmp_path, registry, body) as sender:
+        control, control_error = _collected(case, sender, ())
+        response, error = _collected(case, sender, fields)
+        recorded = {**case, "response": response}
+        refusal = None if error is not None else _replay_refusal(recorded, sender, fields)
+    # Each check is computed before its assert, so a failure prints pointers and labels only.
+    named = control_error is None and all(
+        _at(control, pointer) == http_corpus.SECRET for pointer in declared
+    )
+    assert named, "with no declared field a secret-named grant field is not name redacted"
+    assert error is None, f"a declared field reached the registry after name redaction: {error}"
+    wrong = sorted(
+        pointer for pointer, kind in declared.items() if _at(response, pointer) != placeholder(kind)
+    )
+    shaped = _keeps_dsn_shape(_at(response, DSN_POINTER))
+    leaks = _surviving_labels(json.dumps(response), values)
+    undeclared = _at(response, f"/body/{SECRET_NAMED_UNDECLARED}") == http_corpus.SECRET
+    assert not wrong, f"declared fields not recorded as their registry placeholder: {wrong}"
+    assert shaped, "the recorded DSN does not keep its shape with a placeholder as its password"
+    assert not leaks, f"the recorded answer leaves these values raw: {leaks}"
+    assert undeclared, "a secret-named field that no declared field selects is not name redacted"
+    assert refusal is None, f"the recorded answer does not replay: {refusal}"
+
+
+def test_confined_places_are_written_as_the_redacted_form(tmp_path: Path) -> None:
+    places = _confined_places()
+    assert places and all(place.startswith("/body/") for place in places), (
+        "the confined value has no listed place in the answer body"
+    )
+    confined = secrets.token_hex(8)
+    answer: dict[str, Any] = {"body": {"status": "ok"}}
+    for place in places:
+        _place(answer, place, confined)
+    case = _handshake_case()
+    registry = SecretRegistry()
+    registry.confine(confined, CONFINED_KIND)
+    with _recorder_sender(tmp_path, registry, answer["body"]) as sender:
+        response, error = _collected(case, sender, _policy_fields())
+        recorded = {**case, "response": response}
+        refusal = None if error is not None else _replay_refusal(recorded, sender, _policy_fields())
+    assert error is None, f"the confined answer is refused: {error}"
+    wrong = sorted(place for place in places if _at(response, place) != placeholder(CONFINED_KIND))
+    text = json.dumps(response)
+    survives, hits = confined in text, registry.remaining_hits(text)
+    assert not wrong, f"confined places not written as the registry's redacted form: {wrong}"
+    assert not survives, "the confined value survives in the recorded answer"
+    assert hits == [], f"the recorded answer still holds {hits}"
+    assert refusal is None, f"the recorded answer does not replay: {refusal}"
+
+
+def test_confined_redaction_writes_listed_places_and_refuses_another_value() -> None:
+    fields, places = _confined_fields(), _confined_places()
+    assert places, "the confined value has no listed place"
+    confined = secrets.token_hex(8)
+    registry = SecretRegistry()
+    registry.confine(confined, CONFINED_KIND)
+    answer: dict[str, Any] = {"status": 200, "headers": {}, "body": {SYNTHETIC_ECHO: confined}}
+    for place in places:
+        _place(answer, place, confined)
+    original = json.loads(json.dumps(answer))
+    redacted = registry.redact_confined(answer, fields)
+    wrong = sorted(place for place in places if _at(redacted, place) != placeholder(CONFINED_KIND))
+    assert not wrong, f"listed confined places not written as the placeholder: {wrong}"
+    kept = _at(redacted, f"/body/{SYNTHETIC_ECHO}") == confined
+    hits = registry.remaining_hits(json.dumps(redacted))
+    assert kept and hits == [CONFINED_KIND], "the value outside its places is not left to refuse"
+    unchanged = answer == original
+    assert unchanged, "the confined redaction changed its input"
+    for empty in (None, ""):
+        blank: dict[str, Any] = {"status": 200, "headers": {}, "body": {}}
+        for place in places:
+            _place(blank, place, empty)
+        assert registry.redact_confined(blank, fields) == blank, f"a {empty!r} place is rewritten"
+    other: dict[str, Any] = {"status": 200, "headers": {}, "body": {}}
+    printed = [confined]
+    for place in places:
+        printed.append(secrets.token_hex(8))
+        _place(other, place, printed[-1])
+    try:
+        registry.redact_confined(other, fields)
+    except ConfinedFieldMismatchError as refused:
+        message: str | None = str(refused)
+    else:
+        message = None
+    assert message is not None, "a listed place holding another value is not refused"
+    assert not any(value in message for value in printed), "the refusal prints a value"
 
 
 def test_key_material_leaves_are_captured_on_any_route() -> None:

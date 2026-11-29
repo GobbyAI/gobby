@@ -17,7 +17,12 @@ from tests.contracts.recorder_v3_redact import SecretRegistry
 
 PIN_DIR = Path(__file__).resolve().parent / "v3_pins"
 # Families pinned in another family's module: family to module.
-PIN_MODULES = {"closure_nodefault": "closure"}
+PIN_MODULES = {
+    "a1_config": "a1",
+    "a1_publisher": "a1",
+    "a1_runtime": "a1",
+    "closure_nodefault": "closure",
+}
 
 
 class PinError(ValueError):
@@ -38,7 +43,18 @@ def pin_text(family: str, file_names: list[str]) -> str:
     lines = [f'"""{summary}"""', ""]
     if file_names:
         lines.append(f"{constant}: tuple[str, ...] = (")
-        lines.extend(f'    "{name}",' for name in file_names)
+        line_length = 100
+        chunk_width = line_length - len('        ""')
+        for name in file_names:
+            line = f'    "{name}",'
+            if len(line) <= line_length:
+                lines.append(line)
+                continue
+            lines.append("    (")
+            for offset in range(0, len(name), chunk_width):
+                chunk = name[offset : offset + chunk_width]
+                lines.append(f'        "{chunk}"')
+            lines.append("    ),")
         lines.append(")")
     else:
         lines.append(f"{constant}: tuple[str, ...] = ()")

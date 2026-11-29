@@ -713,6 +713,27 @@ def test_refusal_only_rows_are_decided_by_the_grant_header_not_the_caller_kind(
     assert not refused, f"grantless session and run cases refused on refusal-only rows: {refused}"
 
 
+def test_refusal_only_row_sends_a_declared_expired_agent_run(tmp_path: Path) -> None:
+    policy = pilot_policy.load_policy()
+    rows = _refusal_only_rows(policy)
+    assert rows, "the policy lists no refusal-only row"
+    # The expired-run recipe presents the run token with the run and session headers.
+    headers = _headers("agent_run:caller", "")
+    refused: list[str] = []
+    for index, (method, route) in enumerate(rows):
+        case = _case("synthetic_expired_run", "agent_run_expired:caller", method, route)
+        outcome = _sent_or_refused(
+            tmp_path / str(index), case, headers=headers, body=_post_body(method)
+        )
+        if outcome != "sent":
+            refused.append(f"{method} {route}: {outcome}")
+    assert not refused, f"an expired agent run is refused on refusal-only rows: {refused}"
+    # The daemon refuses the presented expired token, so the kind is classed as refusing.
+    assert "agent_run_expired" in pilot_policy.REFUSING_KINDS, (
+        "the expired agent run is not a refusing kind"
+    )
+
+
 def test_files_proxy_hop_header_is_a_listed_template_override(tmp_path: Path) -> None:
     case = _case(
         "synthetic_files_hop",
@@ -805,12 +826,13 @@ def test_mcp_path_refuses_non_operator_credential_and_selector_headers(
     _assert_refused(*_send(tmp_path, case, headers=headers, body=body), f"{detail} by {mode}")
 
 
-ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 8, "gobby_mnt_": 1}
+# No pilot case issues a maintenance role: the handshake refuses a maintenance token's execution,
+# which is bound already while the token is live.
+ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 8, "gobby_mnt_": 0}
 HANDSHAKES = {
     "a1_runtime_handshake_operator_ok": "gobby_ix_",
     "a1_runtime_handshake_agent_run_ok": "gobby_agent_",
     "a1_runtime_handshake_tool_ok": "gobby_agent_",
-    "a1_runtime_handshake_maintenance_ok": "gobby_mnt_",
 }
 
 
@@ -858,11 +880,14 @@ def test_global_state_check_requires_isolation_and_tags() -> None:
         case("tasks_ops_reindex_tasks_all_projects", daemon="own"),
         case("hooks_fence_operator_unpinned"),
         case("hooks_fence_operator_mismatch", tags=["scope:peer-resolvable"]),
+        case("agents_http_cancel_foreign_machine"),
+        case("agents_http_cancel_foreign_machine", daemon="own"),
         case("gateway_rest_native_ok"),
     ]
     problems = pilot_scan.check_global_state("synthetic", cases=cases)
     flagged = sorted(line.split(":", 1)[0] for line in problems)
     assert flagged == [
+        "agents_http_cancel_foreign_machine",
         "gateway_rest_store_failure_inline",
         "hooks_fence_operator_unpinned",
         "tasks_mcp_list_cross_project_tasks_ok",

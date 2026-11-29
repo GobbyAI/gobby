@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_ui_settings_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP GET /api/config/ui-settings",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/ui-settings",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {}
+  },
+  "db_delta": [],
+  "mask": []
+}

@@ -58,7 +58,14 @@ BODY_TOOL_ROUTES = frozenset({"/api/mcp/tools/call", "/api/mcp/tools/schema"})
 SERVER_LISTING_ROUTE = "/api/mcp/{server_name}/tools"
 # Kinds a recipe builds to be refused; every other kind is an admitting credential.
 REFUSING_KINDS = frozenset(
-    {"none", "invalid", "session_unbound", "agent_run_unbound", "cookie_revoked"}
+    {
+        "none",
+        "invalid",
+        "session_unbound",
+        "agent_run_unbound",
+        "agent_run_expired",
+        "cookie_revoked",
+    }
 )
 SESSION_KINDS = frozenset({"session"})
 # Kinds that carry no grant header. A grant route refuses them, so a refusal-only row sends them.

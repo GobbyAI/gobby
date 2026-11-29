@@ -53,7 +53,14 @@ TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("bearer", re.compile(r"Bearer\s+(?!@)[A-Za-z0-9._~+/=-]+")),
     ("set_cookie", re.compile(r"set-cookie", re.IGNORECASE)),
     ("database_url_password", re.compile(r"postgres(?:ql)?://[^\s:/@\"']+:(?!@)[^\s@\"'/]+@")),
-    ("libpq_password", re.compile(r"password=(?![\s\"'&]|$)", re.IGNORECASE)),
+    # A keyword DSN whose whole password the registry wrote as its placeholder holds no secret;
+    # any text joined to the placeholder before the next separator is still a password.
+    (
+        "libpq_password",
+        re.compile(
+            r"password=(?![\s\"'&]|$|@redacted:[a-z0-9_]+@(?:[\s\"'&]|\\\"|$))", re.IGNORECASE
+        ),
+    ),
     ("hub_password", re.compile(rf"(?<![A-Za-z0-9_]){_PASSWORD}(?![A-Za-z0-9_])")),
     ("hub_password_encoded", re.compile(rf"%3a{_PASSWORD}%40", re.IGNORECASE)),
     ("hub_password_encoded", re.compile(rf"%253a{_PASSWORD}%2540", re.IGNORECASE)),

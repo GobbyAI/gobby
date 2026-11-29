@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_challenge_interactive",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/runtime/handshake/challenge",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake/challenge",
+    "query": {},
+    "headers": {},
+    "body": {
+      "nonce": "c3ludGhldGljLW5vbmNl",
+      "kind": "interactive"
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

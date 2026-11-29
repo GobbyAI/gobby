@@ -1091,7 +1091,7 @@ mod tests {
         let effects = recorded_side_effects(&case).expect("side_effects recorded");
         assert_eq!(
             effects,
-            vec![json!([{"channel": "gobby_config_changed", "payload": "@seq@"}])],
+            vec![json!([{"channel": "gobby_config_changed", "payload": "@seq:1@"}])],
             "a side effect's recorded value is its capture list"
         );
     }

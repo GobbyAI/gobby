@@ -26,6 +26,9 @@ mod large_body;
 mod normalize;
 #[cfg(test)]
 mod pilot_format_tests;
+mod secret_places;
+#[cfg(test)]
+mod secret_places_tests;
 mod side_effects;
 mod signed_headers;
 mod soak;
@@ -37,7 +40,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use backend::{Backends, Leg, WsHop, start_listener_task, start_ws_hop};
-use compare::{comparison_document, first_difference, normalized_document};
+use compare::{first_difference, normalized_document, recorded_document};
 use corpus::{
     Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects, under_response,
 };
@@ -309,7 +312,7 @@ fn masked_recording(
     side_effects: &[Value],
     window: &Window,
 ) -> Result<Value, DriverError> {
-    let document = comparison_document(response, db_delta, side_effects);
+    let document = recorded_document(case, response, db_delta, side_effects);
     normalize_document(&document, &case.mask, &[], window).map_err(DriverError::Normalize)
 }
 
@@ -833,23 +836,6 @@ async fn v2_proxy_driver_replay() {
             .await
             .expect("observe");
         let replay = classify(case, &no_waivers(), &observed, &open_window()).expect("classify");
-        if case.name == "runtime_handshake_challenge" {
-            // Known gap (report item): the handshake is gdaemon-authored with no Python counterpart,
-            // and the proxy-mode front door answers it natively instead of the recorded answer. Its
-            // waiver (`runtime.handshake.native-extension`) lives in docs/contracts/parity-waivers.json,
-            // which this driver reads but does not own, so the gap is pinned here until that waiver
-            // is registered and the case is classified as a native extension.
-            assert_eq!(
-                replay,
-                Replay::Diff {
-                    pointer: "/response/status".to_owned()
-                },
-                "{} (proxy mode, known gap)",
-                case.name
-            );
-            assert_ne!(observed.response["status"], json!(200), "{}", case.name);
-            continue;
-        }
         assert_eq!(replay, Replay::Match, "{} (proxy mode)", case.name);
     }
 }

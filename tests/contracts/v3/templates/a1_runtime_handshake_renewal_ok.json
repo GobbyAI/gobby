@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_handshake_renewal_ok",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "agent_run_expired:seat",
+  "ledger_key": "HTTP POST /api/runtime/handshake",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake",
+    "query": {},
+    "headers": {},
+    "body": {
+      "machine_id": "21000000-0000-4000-8000-000000000002",
+      "project_id": "681371d4-3538-52ae-851e-1a67978dc483"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "gobby_agent_auth.principal_bindings",
+      "key": [
+        "managed_execution_id",
+        "credential_generation"
+      ],
+      "columns": [
+        "managed_execution_id",
+        "role_name",
+        "owner_kind",
+        "credential_generation"
+      ],
+      "normalizers": {
+        "managed_execution_id": "uuid_ordinal",
+        "role_name": "alias"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/response/body/grant/capabilities/postgres/valid_until",
+    "/response/body/grant/issued_at",
+    "/response/body/grant/expires_at"
+  ],
+  "side_effects": [
+    {
+      "channel": "files_home_write",
+      "match": {
+        "root": "runtime",
+        "glob": "managed-executions/*/*"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/grant/principal/execution_id": "uuid_ordinal",
+    "/response/body/grant/principal/session_id": "uuid_ordinal",
+    "/response/body/grant/capabilities/postgres/role_name": "alias",
+    "/response/body/grant/capabilities/postgres/dsn": {
+      "name": "pattern",
+      "pattern": "gobby_(?:agent|mnt|ix)_[0-9a-f_]+|gobby_harness_[0-9]+_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+      "sample": "gobby_harness_0_0"
+    }
+  }
+}
