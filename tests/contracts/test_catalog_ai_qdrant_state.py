@@ -280,11 +280,39 @@ def test_loader_refuses_an_unknown_qdrant_state_match_key(tmp_path: Path) -> Non
         _load(tmp_path, side_effects=[{**STATE, "match": {"surprise": True}}])
 
 
+def test_loader_accepts_a_qdrant_state_wait(tmp_path: Path) -> None:
+    effect = {
+        **STATE,
+        "match": {"wait_for_absent": {"collection": "retired", "deadline_seconds": 30}},
+    }
+    assert _load(tmp_path, side_effects=[effect]) == [_case(side_effects=[effect])]
+
+
+@pytest.mark.parametrize("deadline", [True, 0, -1, float("inf"), "30"])
+def test_loader_refuses_a_qdrant_state_wait_without_a_positive_deadline(
+    tmp_path: Path, deadline: object
+) -> None:
+    effect = {
+        **STATE,
+        "match": {"wait_for_absent": {"collection": "retired", "deadline_seconds": deadline}},
+    }
+    with pytest.raises(CorpusError, match=rf"{CASE}.*qdrant_state.*deadline_seconds"):
+        _load(tmp_path, side_effects=[effect])
+
+
 def test_family_policy_records_qdrant_fixture_replay_debt() -> None:
     policy = Path(__file__).parent / "catalog" / FAMILY / "family-policy.md"
     assert (
         "Rust replay must create the declared Qdrant startup collections and aliases "
         "in the disposable container before starting the daemon."
+    ) in policy.read_text(encoding="utf-8")
+
+
+def test_family_policy_records_qdrant_wait_replay_debt() -> None:
+    policy = Path(__file__).parent / "catalog" / FAMILY / "family-policy.md"
+    assert (
+        "Rust replay must poll the disposable Qdrant in qdrant_state until the declared "
+        "collection is absent, then capture state or fail the case at its declared deadline."
     ) in policy.read_text(encoding="utf-8")
 
 
@@ -407,6 +435,50 @@ def test_qdrant_state_records_sorted_aliases_and_counts_after_the_answer(
             ]
         ]
     assert not _container_present(tracked_containers[0])
+
+
+@pytest.mark.parametrize("disappears", [True, False])
+def test_qdrant_state_waits_after_the_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disappears: bool
+) -> None:
+    replies = [
+        ScriptedReply("GET", "/aliases", body={"result": {"aliases": []}}),
+        ScriptedReply(
+            "GET",
+            "/collections",
+            body={"result": {"collections": [{"name": "retired"}]}},
+        ),
+        ScriptedReply("POST", "/collections/retired/points/count", body={"result": {"count": 0}}),
+    ]
+    if disappears:
+        replies.append(ScriptedReply("GET", "/collections", body={"result": {"collections": []}}))
+    effect = {
+        **STATE,
+        "match": {
+            "wait_for_absent": {
+                "collection": "retired",
+                "deadline_seconds": 3 if disappears else 0.2,
+            }
+        },
+    }
+    with (
+        LoopbackProvider("fake-qdrant", replies) as upstream,
+        HoldableProxy(upstream.base_url) as proxy,
+    ):
+
+        def send(*_args: Any, **_kwargs: Any) -> dict[str, int]:
+            assert not upstream.requests()
+            return {"status": 200}
+
+        monkeypatch.setattr(recorder_v3, "_send", send)
+        daemon = _daemon(tmp_path, proxy=proxy)
+        if disappears:
+            observed = _run(daemon, effects=[effect])
+            assert observed.side_effects == [[{"aliases": [], "collections": []}]]
+        else:
+            with pytest.raises(recorder_v3.RecorderError, match=rf"{CASE}.*retired.*0.2"):
+                _run(daemon, effects=[effect])
+            assert all(request["path"] == "/collections" for request in upstream.requests())
 
 
 def test_qdrant_teardown_removes_the_container_by_id_after_case_failure(
