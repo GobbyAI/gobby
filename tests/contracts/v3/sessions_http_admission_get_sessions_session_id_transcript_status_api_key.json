@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "api_key:minted",
   "tags": [
-    "head:778b87de61f8b8180b6ab1ac9ec13153b95bc291"
+    "head:e0ef5c086bd1d74df97fa050f2f2a9920a978d4f"
   ],
   "ledger_key": "HTTP GET /api/sessions/{session_id}/transcript/status",
   "request": {

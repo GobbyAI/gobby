@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:d3afa8e66cc493f65209b2b40f91b04950cb834d"
+    "head:e0ef5c086bd1d74df97fa050f2f2a9920a978d4f"
   ],
   "ledger_key": "MCP gobby-worktrees:get_worktree",
   "invocation": {

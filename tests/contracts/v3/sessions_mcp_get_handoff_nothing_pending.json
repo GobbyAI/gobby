@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:4ff63c55e052bcaeffb6df942b8a080144c92191"
+    "head:e0ef5c086bd1d74df97fa050f2f2a9920a978d4f"
   ],
   "ledger_key": "MCP gobby-sessions:get_handoff",
   "invocation": {

@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:39cd583e9393817f61b4d81d29c31364f044af8c"
+    "head:e0ef5c086bd1d74df97fa050f2f2a9920a978d4f"
   ],
   "ledger_key": "MCP HTTP gobby:get_tool_schema",
   "invocation": {

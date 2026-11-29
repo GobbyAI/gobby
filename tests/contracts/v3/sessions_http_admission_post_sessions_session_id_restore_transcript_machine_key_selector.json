@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:ffb85b5631973bca5187b312149f20de7269abfc"
+    "head:e0ef5c086bd1d74df97fa050f2f2a9920a978d4f"
   ],
   "ledger_key": "HTTP POST /api/sessions/{session_id}/restore-transcript",
   "request": {

@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:2a6241eb76f3e068be928471741bfd763a2bc6bd"
+    "head:e0ef5c086bd1d74df97fa050f2f2a9920a978d4f"
   ],
   "ledger_key": "MCP gobby-clones:get_clone",
   "invocation": {

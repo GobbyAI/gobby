@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:8e72736ef72b8c227d0faba0acf6cb885d1305bb"
+    "head:e0ef5c086bd1d74df97fa050f2f2a9920a978d4f"
   ],
   "ledger_key": "MCP gobby-sessions:register_session",
   "invocation": {

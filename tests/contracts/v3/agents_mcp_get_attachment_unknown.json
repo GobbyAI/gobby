@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "session:caller",
   "tags": [
-    "head:456a8adbb2c94b7d5909babef049e6a391715b88"
+    "head:e0ef5c086bd1d74df97fa050f2f2a9920a978d4f"
   ],
   "ledger_key": "MCP gobby-agents:get_attachment",
   "invocation": {
