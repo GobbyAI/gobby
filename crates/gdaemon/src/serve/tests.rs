@@ -822,3 +822,19 @@ fn no_worker_form_routes_logging_with_gdaemon_as_rotation_owner() -> Result<()> 
     );
     Ok(())
 }
+
+/// The accept loops serve as soon as they are spawned, before the shutdown future is first
+/// polled, so a SIGTERM sent once `/api/health` answers must already have a handler. Without
+/// one the signal's default action kills the process and graceful shutdown never runs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_signal_handles_sigterm_before_it_is_first_polled() {
+    let shutdown = shutdown_signal();
+
+    // SAFETY: signals this test's own process; nextest runs each test in its own process.
+    assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("a SIGTERM delivered before the first poll must resolve the shutdown future");
+}
