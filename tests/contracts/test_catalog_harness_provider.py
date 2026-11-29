@@ -466,3 +466,54 @@ def test_the_startup_shape_refuses_a_non_boolean_hold(hold: Any) -> None:
     assert problem is not None and "hold is a boolean" in problem, (
         f"a hold of {hold!r} is not refused as a non-boolean: {problem}"
     )
+
+
+def test_the_loader_accepts_a_provider_loopback_effect_in_request_order(tmp_path: Path) -> None:
+    match = {"fakes": ["synthetic_llm"], "order": "request"}
+    ordered = {"channel": "provider_loopback", "match": match}
+    accepted = _load_refusal(_corpus(tmp_path / "ordered", ordered))
+    assert accepted is None, f"the loader refused a request-ordered capture: {accepted}"
+
+
+@pytest.mark.parametrize("order", ["requests", "arrival", "", 1, None], ids=repr)
+def test_the_loader_refuses_an_unknown_provider_loopback_order(tmp_path: Path, order: Any) -> None:
+    match = {"fakes": ["synthetic_llm"], "order": order}
+    effect = {"channel": "provider_loopback", "match": match}
+    refusal = _load_refusal(_corpus(tmp_path / "unknown-order", effect))
+    assert refusal is not None and "order" in refusal and "synthetic_loopback" in refusal, (
+        f"an order of {order!r} loads or is refused without naming the case: {refusal}"
+    )
+
+
+ORDER_FAKE = "synthetic_concurrent"
+ORDER_REPLIES = (
+    ScriptedReply("POST", "/v1/choice", body={"choice": "synthetic"}),
+    ScriptedReply("GET", "/v1/models", body={"data": []}),
+)
+
+
+def _captured_order(tmp_path: Path, match: dict[str, Any]) -> list[tuple[str, str]]:
+    # The POST arrives first, as the concurrent model call can when the host is loaded.
+    with LoopbackProvider(ORDER_FAKE, ORDER_REPLIES) as fake, _client() as client:
+        daemon = _daemon(tmp_path, {ORDER_FAKE: fake})
+        effect = {"channel": "provider_loopback", "match": {"fakes": [ORDER_FAKE], **match}}
+        daemon_cases.case_boundary(daemon, [effect], None)
+        with daemon_cases.loopback_capture(daemon, effect) as capture:
+            client.post(f"{fake.base_url}/v1/choice", json={"question": "synthetic"})
+            client.get(f"{fake.base_url}/v1/models")
+            drained = capture.drain()
+    return [(item["method"], item["path"]) for item in drained]
+
+
+def test_a_provider_loopback_capture_keeps_arrival_order_by_default(tmp_path: Path) -> None:
+    captured = _captured_order(tmp_path, {})
+    assert captured == [("POST", "/v1/choice"), ("GET", "/v1/models")], (
+        f"the default capture is not in arrival order: {captured}"
+    )
+
+
+def test_a_request_ordered_capture_sorts_by_request_not_arrival(tmp_path: Path) -> None:
+    captured = _captured_order(tmp_path, {"order": "request"})
+    assert captured == [("GET", "/v1/models"), ("POST", "/v1/choice")], (
+        f"the request-ordered capture follows arrival: {captured}"
+    )
