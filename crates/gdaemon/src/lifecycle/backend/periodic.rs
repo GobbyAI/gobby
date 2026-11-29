@@ -260,7 +260,9 @@ impl BackendSupervisor {
 
     /// A Stop's W0 (J7, J13d): fences the lease's periodic work and starts its drain, cut at
     /// `min(t0 + NATIVE_STOP_BOUND + 250 ms, reap_end(sigterm_cap) - 250 ms)`. The lifetime's
-    /// end awaits it under T1. A restart keeps the work, which serves the next generation.
+    /// end awaits it under T1. A restart keeps the work, which serves the next generation; a
+    /// Restart that a pending marker turns into Stopped cuts it when that exit is decided. Once
+    /// cut, a further call does nothing.
     pub(super) fn begin_periodic_cut(&self, budget: &StopBudget) {
         let Some(driver) = lock(&self.lease_work.driver).take() else {
             return;

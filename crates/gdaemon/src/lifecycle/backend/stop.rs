@@ -185,6 +185,8 @@ impl BackendSupervisor {
             };
             if !finished {
                 tracing::warn!(target: "gobby.daemon", "stop marker still pending; not respawning");
+                // The lifetime ends here, so a Restart's periodic work is cut under its budget.
+                self.begin_periodic_cut(&budget);
                 return Ok(StopEnd::Exit(SupervisorExit::Stopped));
             }
         }
@@ -230,6 +232,10 @@ impl BackendSupervisor {
             if pending {
                 tracing::warn!(target: "gobby.daemon", "stop marker pending: file system stalled");
             }
+        }
+        // A pending marker ends a Restart's lifetime, so its periodic work is cut here.
+        if pending && request.intent == StopIntent::Restart {
+            self.begin_periodic_cut(&budget);
         }
         match request.intent {
             StopIntent::Restart if !pending => None,
