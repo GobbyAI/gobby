@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+    "head:cfffebb4bfffbaac402b159739311dffba8ec322"
   ],
   "ledger_key": "CLI gobby memory rebuild-crossrefs",
   "invocation": {

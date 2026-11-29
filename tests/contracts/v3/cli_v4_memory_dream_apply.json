@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+    "head:cfffebb4bfffbaac402b159739311dffba8ec322"
   ],
   "ledger_key": "CLI gobby memory dream",
   "invocation": {
@@ -34,7 +34,7 @@
   ],
   "response": {
     "exit": 0,
-    "stdout": "Started dream run: @uuid:1@\n[coordinator] scope=all-due pass=1 batch=1 completed=2 remaining=0 mutations=0\nDream run @uuid:1@ completed\nSwept 1/1 project(s): 0 mutation(s) total\n  - @uuid:2@: 0 mutation(s) (run @uuid:3@)\n",
+    "stdout": "Started dream run: @uuid:1@\n[coordinator] scope=all-due pass=1 batch=1 completed=1 remaining=0 mutations=0\nDream run @uuid:1@ completed\nSwept 1/1 project(s): 0 mutation(s) total\n  - @uuid:2@: 0 mutation(s) (run @uuid:3@)\n",
     "stderr": ""
   },
   "db_delta": [
@@ -96,14 +96,6 @@
             "applied": true,
             "status": "completed",
             "dry_run": false
-          },
-          {
-            "run_id": "@uuid:1@",
-            "memory_id": "f5350c4e-eb3f-5e66-a696-f68ef5c7d0c9",
-            "action": "keep",
-            "applied": true,
-            "status": "completed",
-            "dry_run": false
           }
         ],
         "removed": [],
@@ -131,14 +123,6 @@
             "column": "last_dreamed_at",
             "before": null,
             "after": "@mask@"
-          },
-          {
-            "key": {
-              "id": "f5350c4e-eb3f-5e66-a696-f68ef5c7d0c9"
-            },
-            "column": "last_dreamed_at",
-            "before": null,
-            "after": "2026-11-28T23:01:43.012890+00:00"
           }
         ]
       }

@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:c11061137e27dcbdf648ce425bbb46e2b70d994d"
+    "head:cfffebb4bfffbaac402b159739311dffba8ec322"
   ],
   "ledger_key": "CLI gobby memory stats",
   "invocation": {
@@ -25,7 +25,7 @@
   ],
   "response": {
     "exit": 0,
-    "stdout": "Memory Statistics:\n  Total Memories: 1\n  By Type:\n    fact: 1\n",
+    "stdout": "Memory Statistics:\n  Total Memories: 2\n  By Type:\n    fact: 2\n",
     "stderr": ""
   },
   "mask": []
