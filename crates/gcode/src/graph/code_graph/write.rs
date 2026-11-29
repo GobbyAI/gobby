@@ -13,12 +13,19 @@ use std::collections::{BTreeSet, HashSet};
 use super::connection::with_required_core_graph;
 use crate::graph::report::hotspot_snapshot::{invalidate_after_write, invalidate_snapshots};
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "bounded batches are wired by plan commit 4 green")
+)]
+mod bulk;
 mod deletion;
 mod inheritance;
 mod mutation;
 mod support;
 mod sync_plan;
 
+#[cfg(test)]
+pub(crate) use bulk::hold_observer;
 pub(crate) use deletion::{
     cleanup_orphans_queries, clear_project_query, count_file_projection_nodes_query,
     delete_content_version_queries, delete_empty_file_node_query, delete_file_graph_queries,

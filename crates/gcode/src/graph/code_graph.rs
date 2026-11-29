@@ -22,6 +22,8 @@ pub use read::{
 #[cfg(test)]
 pub(crate) use read::{MAX_GRAPH_LIMIT, collect_paged_graph_results};
 pub(crate) use write::delete_content_version;
+#[cfg(test)]
+pub(crate) use write::hold_observer;
 pub use write::{
     CodeGraph, GraphOrphanCleanup, cleanup_deleted_files, cleanup_orphans, clear_project,
     sync_file_graph, sync_no_fact_file, with_code_graph,

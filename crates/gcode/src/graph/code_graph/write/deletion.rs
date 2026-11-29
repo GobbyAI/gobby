@@ -475,6 +475,19 @@ pub(crate) fn clear_project_query(project_id: &str) -> anyhow::Result<TypedQuery
     )
 }
 
+/// The bounded-batch clear of one project namespace, each query taking `$limit`: label-anchored
+/// relationship deletes first, so no batch is sized by a hub node's degree, then node deletes.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the batched clear is wired by plan commit 4 green"
+    )
+)]
+pub(crate) fn clear_project_queries(project_id: &str) -> anyhow::Result<Vec<TypedQuery>> {
+    Ok(vec![clear_project_query(project_id)?])
+}
+
 #[cfg(test)]
 pub(crate) fn project_scopes_query() -> TypedQuery {
     TypedQuery::new(format!(
