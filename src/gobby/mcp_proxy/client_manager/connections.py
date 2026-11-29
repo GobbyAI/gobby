@@ -136,9 +136,10 @@ async def _connect_with_retries(
             )
             await asyncio.sleep(delay)
 
-    raise MCPConnectFailed(
-        f"Failed to connect to '{label}' after {attempts} attempts: {last_error}"
-    ) from last_error
+    # Each attempt's error was logged by mark_failed above. The typed failure leaves
+    # it off both its message and its chain, because a formatted traceback (a span's
+    # recorded exception) prints every chained cause.
+    raise MCPConnectFailed(label, attempts) from None
 
 
 async def connect_all(manager: Any, configs: list[MCPServerConfig] | None) -> dict[str, bool]:

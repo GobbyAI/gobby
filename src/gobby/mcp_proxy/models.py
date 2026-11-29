@@ -61,7 +61,18 @@ class MCPAuthorizationRequired(MCPError):
 
 
 class MCPConnectFailed(MCPError):
-    """Every connect attempt in one call's retry budget failed."""
+    """Every connect attempt in one call's retry budget failed.
+
+    The message names only the server label and the attempt count, so it is safe
+    to return, log and trace. A transport error can carry a credential-bearing URL
+    or other private configuration; each attempt's own error stays in the connect
+    path's per-attempt diagnostics in the daemon log.
+    """
+
+    def __init__(self, label: str, attempts: int) -> None:
+        self.label = label
+        self.attempts = attempts
+        super().__init__(f"Failed to connect to '{label}' after {attempts} attempts")
 
 
 class TemplateOwnedFieldsError(ValueError):

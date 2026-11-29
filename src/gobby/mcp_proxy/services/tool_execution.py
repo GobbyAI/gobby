@@ -511,8 +511,9 @@ async def _call_tool_impl(
     if should_check_schema:
         validation_schema_result: dict[str, Any] | None = None
         try:
+            # Pinned to the dispatched definition: the name may select another one by now.
             validation_schema_result = await service.get_tool_schema(
-                server_name, tool_name, project_id=project_id
+                server_name, tool_name, project_id=project_id, server_id=dispatch_id
             )
         except Exception as schema_error:
             # The lookup resolves the dispatch's own definition, so its connect attempts
@@ -765,42 +766,49 @@ async def _execute_tool(
         return result
 
     except Exception as e:
+        connect_failed = _connect_failure_cause(e)
         if isinstance(e, TimeoutError):
             error_message = (
                 f"Tool call timed out after {timeout:g} seconds"
                 if timeout is not None
                 else "Tool call timed out"
             )
+        elif connect_failed is not None:
+            # The typed failure's own text, never a wrapper's, which may add the
+            # transport error it was raised from.
+            error_message = str(connect_failed)
         else:
             error_message = str(e) or type(e).__name__
         if not is_internal:
             error_message, counts = strip_invisible_unicode(error_message)
             log_invisible_counts(counts, "third-party MCP error")
-        is_argument_error = service._is_argument_error(error_message)
+        # A connect failure is a connection error by type, whatever its label reads as.
+        is_argument_error = connect_failed is None and service._is_argument_error(error_message)
         log_failure = logger.debug if is_argument_error else logger.warning
         log_failure("Tool call failed: %s/%s: %s", server_name, tool_name, error_message)
 
         response: dict[str, Any] = {
             "success": False,
             "error": error_message,
-            "error_code": service._classify_error(error_message, e),
+            "error_code": (
+                ToolProxyErrorCode.CONNECTION_ERROR.value
+                if connect_failed is not None
+                else service._classify_error(error_message, e)
+            ),
             "server_name": server_name,
             "tool_name": tool_name,
         }
 
         if is_argument_error:
             input_schema: dict[str, Any] | None = None
-            # A server that just failed to connect has no schema to read without
-            # connecting again.
-            if _connect_failure_cause(e) is None:
-                try:
-                    schema_result = await service.get_tool_schema(
-                        server_name, tool_name, project_id=project_id
-                    )
-                    if schema_result.get("success"):
-                        input_schema = schema_result.get("tool", {}).get("inputSchema", {})
-                except Exception as schema_error:
-                    logger.debug("Could not fetch schema for error enrichment: %s", schema_error)
+            try:
+                schema_result = await service.get_tool_schema(
+                    server_name, tool_name, project_id=project_id, server_id=dispatch_id
+                )
+                if schema_result.get("success"):
+                    input_schema = schema_result.get("tool", {}).get("inputSchema", {})
+            except Exception as schema_error:
+                logger.debug("Could not fetch schema for error enrichment: %s", schema_error)
             response = await asyncio.to_thread(
                 build_invalid_arguments_response,
                 server_name=server_name,
@@ -813,12 +821,8 @@ async def _execute_tool(
 
         if service._fallback_resolver:
             try:
-                project_id = service._mcp_manager.project_id
-                if not project_id:
-                    from gobby.utils.project_context import get_project_context
-
-                    ctx = get_project_context()
-                    project_id = ctx.get("id") if ctx else None
+                # The caller's resolved project scopes the search; an ambient project
+                # could name servers and tools the caller cannot see.
                 if project_id:
                     suggestions = await service._fallback_resolver.find_alternatives_for_error(
                         server_name=server_name,

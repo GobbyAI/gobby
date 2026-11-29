@@ -633,7 +633,7 @@ class TestCallToolFallback:
 
     @pytest.mark.asyncio
     async def test_call_tool_exception_no_project_id(self, mock_internal_manager):
-        """Test fallback when project_id is not available."""
+        """With no caller or ambient project, the fallback searches the global scope."""
         mock_mcp_manager = MagicMock()
         from gobby.storage.projects import GLOBAL_PROJECT_ID
 
@@ -643,6 +643,7 @@ class TestCallToolFallback:
         mock_mcp_manager.call_tool = AsyncMock(side_effect=Exception("Tool failed"))
 
         mock_fallback = AsyncMock()
+        mock_fallback.find_alternatives_for_error.return_value = []
 
         proxy = ToolProxyService(
             mcp_manager=mock_mcp_manager,
@@ -656,8 +657,10 @@ class TestCallToolFallback:
 
         assert result["success"] is False
         assert result["fallback_suggestions"] == []
-        # Fallback resolver should not be called without project_id
-        mock_fallback.find_alternatives_for_error.assert_not_called()
+        # The caller's resolved scope, never an ambient project, bounds the search.
+        mock_fallback.find_alternatives_for_error.assert_awaited_once()
+        search = mock_fallback.find_alternatives_for_error.await_args
+        assert search is not None and search.kwargs["project_id"] == GLOBAL_PROJECT_ID
 
     @pytest.mark.asyncio
     async def test_call_tool_fallback_fails(self, mock_mcp_manager, mock_internal_manager):
