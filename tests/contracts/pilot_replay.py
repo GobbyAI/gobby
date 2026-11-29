@@ -114,10 +114,36 @@ class GroupPlan:
     groups: dict[str, list[str]] = field(default_factory=dict)
 
 
-def group_key(case: Mapping[str, Any], manifest: Mapping[str, Any]) -> str:
+# The liveness monitor (src/gobby/sessions/liveness_monitor.py) expires, on each 30 s poll once
+# the daemon is ready, an active session row whose terminal_context names no live owning process.
+# A row of that shape that a seed leaves on a shared daemon is expired inside a later case's
+# window, so a case whose seed names a terminal context runs on a daemon of its own.
+TERMINAL_CONTEXT_KEY = "terminal_context"
+
+
+def seeds_terminal_context(case: Mapping[str, Any], *, seed_dir: Path | None = None) -> bool:
+    """Whether any seed step of ``case`` (its SQL file text, or the step itself) names a
+    terminal context."""
+    from tests.contracts.recorder_v3 import SEED_DIR
+
+    directory = SEED_DIR if seed_dir is None else seed_dir
+    for step in case.get("seed") or []:
+        text = (directory / str(step["sql"])).read_text() if "sql" in step else json.dumps(step)
+        if TERMINAL_CONTEXT_KEY in text:
+            return True
+    return False
+
+
+def group_key(
+    case: Mapping[str, Any], manifest: Mapping[str, Any], *, seed_dir: Path | None = None
+) -> str:
     """The daemon group a case runs in: its family, a named group, or its own daemon."""
     family = str(case.get("family", ""))
-    if case.get("daemon") == "own" or family not in manifest.get("shared_families", []):
+    if (
+        case.get("daemon") == "own"
+        or family not in manifest.get("shared_families", [])
+        or seeds_terminal_context(case, seed_dir=seed_dir)
+    ):
         return f"{OWN_PREFIX}{case['name']}"
     if "group" in case:
         return f"{family}/{case['group']}"
