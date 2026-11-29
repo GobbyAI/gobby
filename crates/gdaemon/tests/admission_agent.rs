@@ -25,7 +25,7 @@ use gobby_daemon::front_door::admission::agent::{
     AgentAuthority, AgentRequest, AuthorityUnavailable, classify,
 };
 use gobby_daemon::front_door::admission::matrix::{
-    AGENT_CAPABILITY_MATRIX, AgentRoute, capability_allows,
+    AGENT_CAPABILITY_MATRIX, AgentRoute, NATIVE_ONLY_ROWS, capability_allows,
 };
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
@@ -915,4 +915,82 @@ async fn a_token_without_a_kind_is_admitted_with_an_empty_kind() {
         exp: NOW + 3600,
     }));
     assert_eq!(outcome, expected);
+}
+
+/// The native cancel route (ruling R60), which Python's table does not hold.
+const CANCEL: &str = "/api/mcp/tools/cancel";
+
+#[test]
+fn the_native_only_rows_are_the_bound_cancel_route_and_none_is_in_python_s_table() {
+    assert_eq!(
+        NATIVE_ONLY_ROWS,
+        [AgentRoute {
+            method: "POST",
+            route: CANCEL,
+            bind_identity: true,
+        }]
+    );
+    let vectors: Value = serde_json::from_str(VECTORS).expect("the vectors file parses");
+    let python = vectors["capability_matrix"]
+        .as_array()
+        .expect("the vectors file carries Python's matrix");
+    for row in NATIVE_ONLY_ROWS {
+        assert!(
+            !python.iter().any(|entry| entry["route"] == row.route),
+            "{} is in Python's table",
+            row.route
+        );
+    }
+}
+
+#[test]
+fn the_cancel_route_is_admitted_only_as_post_on_its_own_path() {
+    let route = |method: &[u8], path: &str| matched(method, path).map(|row| row.route);
+    assert_eq!(route(b"POST", CANCEL), Some(CANCEL));
+    assert_eq!(route(b"post", "/api/mcp/tools/cancel/"), Some(CANCEL));
+    for method in [&b"GET"[..], b"PUT", b"PATCH", b"DELETE", b"OPTIONS"] {
+        assert_eq!(route(method, CANCEL), None, "{method:?}");
+    }
+    for path in [
+        "/api/mcp/tools/cancel/one",
+        "/api/mcp/tools//cancel",
+        "/api/mcp/tools/cancelled",
+        "/api/mcp/tool/cancel",
+    ] {
+        assert_eq!(route(b"POST", path), None, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_bearer_on_the_cancel_route_needs_its_verified_session() {
+    let home = KeyHome::new(&KEY);
+    let authority = Counting::live();
+    let token = mint(&KEY, run_mint());
+    let cancel = |headers: HeaderMap| {
+        let (home, authority, token) = (&home, &authority, &token);
+        async move { decide(token, home, authority, &Method::POST, CANCEL, &headers).await }
+    };
+    let no_session = headers(&[
+        ("x-gobby-project-id", PROJECT),
+        ("x-gobby-agent-run-id", RUN),
+    ]);
+    let other_session = headers(&[
+        ("x-gobby-project-id", PROJECT),
+        ("x-gobby-session-id", OTHER_SESSION),
+        ("x-gobby-agent-run-id", RUN),
+    ]);
+    assert_eq!(
+        [
+            cancel(bound_run_headers()).await,
+            cancel(HeaderMap::new()).await,
+            cancel(no_session).await,
+            cancel(other_session).await,
+        ],
+        [
+            admitted(run_mint()),
+            refused("identity_mismatch"),
+            refused("identity_mismatch"),
+            refused("identity_mismatch"),
+        ]
+    );
 }
