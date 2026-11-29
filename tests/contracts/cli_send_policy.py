@@ -5,10 +5,11 @@ case's argv (``@root:home@`` and ``@root:cwd@`` to the family sandbox's home and
 ``@run:database_url@`` to the run's own database URL), then refuses the case unless:
 
 - the invocation gives only the keys a cli invocation has (``argv``, ``stdin``, ``timeout_s``,
-  ``sandbox``, ``cwd``, ``archive``, ``plan``, ``reset_service_start`` and
-  ``transcript_archive``), so a misspelled mode key never falls back to the default mode;
+  ``sandbox``, ``cwd``, ``archive``, ``plan``, ``reset_service_start``, ``transcript_archive``
+  and ``aged_build_cache``), so a misspelled mode key never falls back to the default mode;
 - its ``reset_service_start``, when given, is a boolean;
 - its ``transcript_archive``, when given, selects an external ID the fixture file lists;
+- its ``aged_build_cache``, when given, selects a build folder the fixture file lists;
 - its ``cwd``, when it gives one, names a fixture cli_cwd_fixtures.json lists;
 - its ``archive``, when it gives one, beside the ``archive`` cwd only, names an archive variant
   that file lists, and its ``plan``, beside the ``plan`` cwd only, names a plan variant it lists;
@@ -78,6 +79,8 @@ PLAN_VARIANTS = frozenset(_CWD_DOCUMENT[PLAN_CWD]["variants"])
 RESET_SERVICE_START_KEY = "reset_service_start"
 TRANSCRIPT_ARCHIVE_KEY = "transcript_archive"
 TRANSCRIPT_ARCHIVE_VARIANTS = frozenset(_CWD_DOCUMENT[TRANSCRIPT_ARCHIVE_KEY]["variants"])
+AGED_BUILD_CACHE_KEY = "aged_build_cache"
+AGED_BUILD_CACHE_VARIANTS = frozenset(_CWD_DOCUMENT[AGED_BUILD_CACHE_KEY]["variants"])
 # The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
 INVOCATION_KEYS = frozenset(
     {
@@ -90,6 +93,7 @@ INVOCATION_KEYS = frozenset(
         PLAN_KEY,
         RESET_SERVICE_START_KEY,
         TRANSCRIPT_ARCHIVE_KEY,
+        AGED_BUILD_CACHE_KEY,
     }
 )
 # Each variant key, its required cwd if any, and the variants the fixture file lists.
@@ -97,6 +101,7 @@ _VARIANT_KEYS = (
     (ARCHIVE_KEY, ARCHIVE_CWD, ARCHIVE_VARIANTS),
     (PLAN_KEY, PLAN_CWD, PLAN_VARIANTS),
     (TRANSCRIPT_ARCHIVE_KEY, None, TRANSCRIPT_ARCHIVE_VARIANTS),
+    (AGED_BUILD_CACHE_KEY, None, AGED_BUILD_CACHE_VARIANTS),
 )
 POLICY_KEYS = frozenset(
     {"default_mode", "modes", "placeholders", "reserved_ports", "url_schemes", "rows"}

@@ -12,8 +12,8 @@ use super::text_alias::{
     TextAliasError, account_uid, alias_external_argv, alias_response, alias_texts, run_text,
     with_run_database,
 };
+use super::{PROBE_RUN_DATABASE_URL, read_value, v3_case};
 use super::{Replay, Transports, classify, contracts_dir, no_waivers, observe, open_window};
-use super::{read_value, v3_case};
 
 /// The number of vectors in `cli_text_alias_vectors.json`.
 const VECTOR_COUNT: usize = 20;
@@ -285,6 +285,7 @@ async fn a_replayed_cli_case_matches_a_recording_whose_home_daemon_port_and_ids_
     let mut transports = Transports::recorded();
     transports.gobby = run_text_probe(dir.path());
     transports.cli_daemon_url = Some(TARGET_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let window = open_window();
     let observed = observe(&case, home.path(), &window, &transports)

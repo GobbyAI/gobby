@@ -17,7 +17,7 @@ use super::super::cli_send_policy::{
     ARCHIVE_KEY, PLAN_KEY, POLICY_PATH, SendRoots, check_cli_send, load_cli_policy,
 };
 use super::super::corpus::{Case, parse_case};
-use super::super::{Transports, observe, open_window, v3_case};
+use super::super::{PROBE_RUN_DATABASE_URL, Transports, observe, open_window, v3_case};
 use super::cwd::{CWD_FIXTURES_PATH, archive_fixture, case_cwd, git_fixture, plan_fixture};
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
@@ -40,6 +40,7 @@ fn transports_for(gobby: PathBuf) -> Transports {
     let mut transports = Transports::recorded();
     transports.gobby = gobby;
     transports.cli_daemon_url = Some(TARGET_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     transports
 }
 
@@ -63,7 +64,8 @@ fn a_declared_transcript_archive_has_the_shared_gzip_bytes() {
         "transcript-probe",
         "exec /usr/bin/od -An -v -tx1 \"$GOBBY_HOME/session_transcripts/cli-fixture-transcript.jsonl.gz\"",
     );
-    let result = super::run_sealed(&case, &binary, TARGET_URL);
+    let result =
+        super::run_sealed_with_database(&case, &binary, TARGET_URL, Some(PROBE_RUN_DATABASE_URL));
     assert!(
         result.is_ok(),
         "the transcript fixture was refused: {result:?}"
@@ -96,11 +98,111 @@ fn invalid_transcript_archive_variants_are_refused() {
         json!(null),
     ] {
         case.invocation.as_mut().expect("CLI invocation")["transcript_archive"] = variant;
-        let result = super::run_sealed(&case, &binary, TARGET_URL);
+        let result = super::run_sealed_with_database(
+            &case,
+            &binary,
+            TARGET_URL,
+            Some(PROBE_RUN_DATABASE_URL),
+        );
         let error = result.expect_err("an undeclared variant must be refused");
         let detail = error.to_string();
         assert!(
             detail.contains("transcript_archive") && detail.contains("variant"),
+            "{detail}"
+        );
+    }
+}
+
+/// The archive directory the shared fixture file names under the sealed home.
+fn transcript_dir(home: &Path) -> PathBuf {
+    let dir = fixtures()["transcript_archive"]["dir"]
+        .as_str()
+        .expect("transcript archive dir")
+        .to_owned();
+    home.join(dir)
+}
+
+fn stage_transcript(home: &Path) -> Result<(), String> {
+    let invocation = json!({"transcript_archive": "cli-fixture-transcript"});
+    super::cwd::stage_transcript_archive(home, &invocation)
+}
+
+#[test]
+fn a_transcript_archive_directory_symlink_is_refused() {
+    let home = tempfile::tempdir().expect("sealed home");
+    let outside = tempfile::tempdir().expect("outside directory");
+    std::os::unix::fs::symlink(outside.path(), transcript_dir(home.path()))
+        .expect("fixture symlink");
+    let result = stage_transcript(home.path());
+    assert!(
+        matches!(&result, Err(detail) if detail.contains("sealed CLI home")),
+        "a symlinked archive directory was staged: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(outside.path()).expect("outside").count(),
+        0
+    );
+}
+
+#[test]
+fn a_transcript_archive_file_symlink_is_refused() {
+    let home = tempfile::tempdir().expect("sealed home");
+    let outside = tempfile::tempdir().expect("outside directory");
+    let target = outside.path().join("target.jsonl.gz");
+    std::fs::write(&target, b"outside").expect("outside file");
+    let dir = transcript_dir(home.path());
+    std::fs::create_dir(&dir).expect("archive dir");
+    std::os::unix::fs::symlink(&target, dir.join("cli-fixture-transcript.jsonl.gz"))
+        .expect("fixture symlink");
+    let result = stage_transcript(home.path());
+    assert!(
+        matches!(&result, Err(detail) if detail.contains("sealed CLI home")),
+        "a symlinked archive file was staged: {result:?}"
+    );
+    assert_eq!(std::fs::read(&target).expect("outside file"), b"outside");
+}
+
+#[test]
+fn a_declared_aged_build_folder_has_the_shared_bytes_and_times() {
+    let mut case = case_with_cwd(json!("scratch"));
+    case.invocation.as_mut().expect("CLI invocation")["aged_build_cache"] =
+        json!("cli-fixture-stale");
+    let dir = tempfile::tempdir().expect("probe directory");
+    let binary = probe(
+        dir.path(),
+        "build-age-probe",
+        r#"exec python3 -c 'from pathlib import Path
+import os
+folder = Path(os.environ["GOBBY_HOME"]) / "cache/sandbox/cargo-target/cli-fixture-stale"
+file = folder / "build.txt"
+print(file.stat().st_mtime_ns, folder.stat().st_mtime_ns)
+print(file.read_text(), end="")'"#,
+    );
+    let result =
+        super::run_sealed_with_database(&case, &binary, TARGET_URL, Some(PROBE_RUN_DATABASE_URL));
+    assert!(result.is_ok(), "the build fixture was refused: {result:?}");
+    let response = result.expect("sealed replay").response;
+    assert_eq!(response["exit"], 0, "{response}");
+    let spec = &fixtures()["aged_build_cache"];
+    let mtime = spec["mtime"].as_u64().expect("shared mtime") * 1_000_000_000;
+    let body = spec["variants"]["cli-fixture-stale"]["text"]
+        .as_str()
+        .expect("shared file content");
+    assert_eq!(response["stdout"], format!("{mtime} {mtime}\n{body}"));
+}
+
+#[test]
+fn invalid_aged_build_variants_are_refused() {
+    for variant in [
+        json!("not-listed"),
+        json!("../outside"),
+        json!(3),
+        json!(null),
+    ] {
+        let detail = invocation_refusal(json!({"argv": ["status"], "aged_build_cache": variant}))
+            .expect("an undeclared build fixture must be refused");
+        assert!(
+            detail.contains("aged_build_cache") && detail.contains("variant"),
             "{detail}"
         );
     }
@@ -298,7 +400,8 @@ fn a_checkout_cwd_without_a_seeded_checkout_is_refused() {
     let case = case_with_cwd(json!("checkout"));
     let dir = tempfile::tempdir().expect("probe dir");
     let binary = probe(dir.path(), "gobby-checkout-marker", "exit 0\n");
-    let outcome = super::run_sealed(&case, &binary, TARGET_URL);
+    let outcome =
+        super::run_sealed_with_database(&case, &binary, TARGET_URL, Some(PROBE_RUN_DATABASE_URL));
     let message = outcome
         .err()
         .map(|error| error.to_string())
@@ -331,7 +434,8 @@ fn a_real_cli_reads_the_replay_seed_from_its_checkout() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../.venv/bin/gobby"
     ));
-    let outcome = super::run_sealed(&case, binary, TARGET_URL);
+    let outcome =
+        super::run_sealed_with_database(&case, binary, TARGET_URL, Some(PROBE_RUN_DATABASE_URL));
     assert!(
         outcome.is_ok(),
         "the seeded checkout was refused: {:?}",
@@ -585,10 +689,10 @@ fn an_archive_cwd_is_refused_when_the_sealed_home_holds_a_daemon_pid_file() {
 }
 
 #[tokio::test]
-async fn the_sealed_cli_child_runs_under_test_protection_with_no_isolated_home_marker() {
-    // Under test protection with no isolated-home marker, the CLI's daemon stop returns before
-    // it reads a pid file or port, signals a process or sweeps for daemons, as the Python
-    // sandbox's child env does.
+async fn the_sealed_cli_child_runs_under_test_protection_marked_with_its_sealed_home() {
+    // Under test protection with the isolated-home marker naming the sealed home, the CLI's
+    // daemon stop reads pid files only under that home and signals a pid only while it holds
+    // that home's daemon lock, as the Python sandbox's child env does.
     let (value, _) = v3_case("cli_schema_help.json");
     let case = parse_case(&value).expect("the cli case loads");
     let dir = tempfile::tempdir().expect("probe dir");
@@ -610,8 +714,8 @@ async fn the_sealed_cli_child_runs_under_test_protection_with_no_isolated_home_m
     let observed = outcome.expect("checked above");
     assert_eq!(
         observed.response["stdout"],
-        json!("protect=1\nmarker=unset\n"),
-        "the sealed CLI child does not run under test protection without an isolated-home marker"
+        json!("protect=1\nmarker=@root:home@\n"),
+        "the sealed CLI child does not run under test protection marked with its sealed home"
     );
 }
 

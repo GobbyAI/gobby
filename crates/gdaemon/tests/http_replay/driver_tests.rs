@@ -51,8 +51,8 @@ use super::corpus::parse_case;
 use super::corpus_pilot::V3_KEY_ORDER;
 use super::large_body::{LARGE_BODY_BYTES, expand, placeholder};
 use super::{
-    Case, DriverError, Observation, Replay, TEXT_FIN, Transports, classify, expand_token, expanded,
-    frame, no_waivers, observe, open_window, v3_case,
+    Case, DriverError, Observation, PROBE_RUN_DATABASE_URL, Replay, TEXT_FIN, Transports, classify,
+    expand_token, expanded, frame, no_waivers, observe, open_window, v3_case,
 };
 use crate::common::TIMEOUT;
 
@@ -189,6 +189,7 @@ async fn a_cli_case_observes_the_stdout_of_its_entry_point() {
     transports.gobby = probe_script(dir.path(), "probe output");
     // A CLI case runs its entry point only against a named daemon; nothing listens at port 1.
     transports.cli_daemon_url = Some("http://127.0.0.1:1".to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let observed = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -211,6 +212,7 @@ async fn a_missing_cli_entry_point_is_a_typed_error_naming_the_case_and_the_path
     let mut transports = Transports::recorded();
     transports.gobby = absent.clone();
     transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -246,6 +248,7 @@ async fn an_entry_point_whose_interpreter_is_gone_is_a_typed_error_naming_the_in
     let mut transports = Transports::recorded();
     transports.gobby = entry;
     transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -275,6 +278,7 @@ async fn an_entry_point_whose_bare_name_interpreter_is_gone_names_that_interpret
     let mut transports = Transports::recorded();
     transports.gobby = entry;
     transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -303,6 +307,7 @@ async fn the_debug_form_of_a_missing_entry_point_carries_the_sync_hint() {
     let mut transports = Transports::recorded();
     transports.gobby = absent.clone();
     transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -332,6 +337,7 @@ async fn the_replayed_cli_runs_with_test_protection_set() {
     let mut transports = Transports::recorded();
     transports.gobby = entry;
     transports.cli_daemon_url = Some(PROBE_DAEMON_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let observed = observe(&case, home.path(), &open_window(), &transports)
         .await

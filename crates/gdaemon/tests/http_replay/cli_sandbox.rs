@@ -20,8 +20,9 @@
 //!   interpreter's base prefix are declared roots of the run's text aliases ([`host_roots`]).
 //!   A checkout with no venv interpreter is a [`HostRootError::MissingInterpreter`] naming the
 //!   path and `uv sync --frozen`, which the replay reports as its typed missing CLI error.
-//! - The home's `machine_id` file holds the fixed synthetic id Python's `SANDBOX_MACHINE_ID`
-//!   names ([`write_machine_id`]), so every case runs as the machine a family seed registers.
+//! - The home's `machine_id` file holds the machine the isolated daemon of the run runs as,
+//!   Python's `SANDBOX_MACHINE_ID` ([`write_machine_id`]), so the CLI and its daemon run as one
+//!   machine, the one a family seed registers.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -34,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::db_delta::Row;
 use super::{DriverError, shape};
 
 #[path = "cli_sandbox/edge.rs"]
@@ -119,8 +121,9 @@ fn publish_shared_gdaemon() -> std::io::Result<PathBuf> {
     }
 }
 
-/// The machine every CLI case runs as, Python's `SANDBOX_MACHINE_ID`.
-const SANDBOX_MACHINE_ID: &str = "5a4db0c5-0000-4000-8000-00000000c11a";
+/// The machine every CLI case runs as, Python's `SANDBOX_MACHINE_ID`: the isolated daemon's own
+/// machine, which `tests/contracts/cli_machine_identity.json` pins for both sides.
+const SANDBOX_MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
 
 /// Write [`SANDBOX_MACHINE_ID`] to `<home>/machine_id` at mode 0600, where the CLI's machine id
 /// resolver reads it.
@@ -228,13 +231,15 @@ pub(super) fn host_roots() -> Result<[(&'static str, String); 3], HostRootError>
 
 /// One CLI run: its `{exit, stdout, stderr}` response, whether its timeout expired, and the
 /// `{"tool", "argv"}` calls its stubbed external tools captured, which the sealed run reads from
-/// its sandbox's capture file ([`captured_argv`]).
+/// its sandbox's capture file ([`captured_argv`]), and the before and after rows of each
+/// `db_delta` entry's table that the sealed run read from its run database.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CliRun {
     pub response: Value,
     pub timed_out: bool,
     pub external_argv: Vec<Value>,
     pub file_effects: Vec<(usize, Value)>,
+    pub db_snapshots: Vec<(Vec<Row>, Vec<Row>)>,
 }
 
 /// The case's `timeout_s` (a positive number), or [`CLI_TIMEOUT_SECONDS`] when it gives none.
@@ -435,5 +440,6 @@ pub(super) fn run_with_timeout(
         timed_out,
         external_argv: Vec::new(),
         file_effects: Vec::new(),
+        db_snapshots: Vec::new(),
     })
 }

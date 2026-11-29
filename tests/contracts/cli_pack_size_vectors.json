@@ -22,5 +22,35 @@
     "ports": {"daemon": 39117},
     "stdout": "Other output:\n  gobby/bootstrap.yaml (910B)\nEstimated size: 910B (before compression)\n",
     "aliased": "Other output:\n  gobby/bootstrap.yaml (910B)\nEstimated size: 910B (before compression)\n"
+  },
+  {
+    "roots": {"cwd": "/tmp/record-run/cwd"},
+    "ports": {"daemon": 39117},
+    "stdout": "Pack contents (dry run):\n\n  gobby/bootstrap.yaml (910B)\n\nEstimated size: 910B (before compression)\n",
+    "aliased": "Pack contents (dry run):\n\n  gobby/bootstrap.yaml (910B)\n\nEstimated size: 910B (before compression)\n"
+  },
+  {
+    "roots": {"home": "/tmp/record-run/home"},
+    "ports": {"daemon": 39117},
+    "stdout": "Pack contents (dry run):\n\nEstimated size: 910B (before compression)\n  gobby/bootstrap.yaml (910B)\n",
+    "aliased": "Pack contents (dry run):\n\nEstimated size: 910B (before compression)\n  gobby/bootstrap.yaml (@bytes:bootstrap@)\n"
+  },
+  {
+    "roots": {"home": "/tmp/record-run/home"},
+    "ports": {"daemon": 39117},
+    "stdout": "Pack contents (dry run):\n\n  gobby/bootstrap.yaml (910B)\n  gobby/bootstrap.yaml (911B)\n\nEstimated size: 1.8KB (before compression)\n",
+    "aliased": "Pack contents (dry run):\n\n  gobby/bootstrap.yaml (@bytes:bootstrap@)\n  gobby/bootstrap.yaml (911B)\n\nEstimated size: @bytes:pack_total@ (before compression)\n"
+  },
+  {
+    "roots": {"home": "/tmp/record-run/home"},
+    "ports": {"daemon": 39117},
+    "stdout": "Pack contents (dry run):\n\n  gobby/bootstrap.yaml (910B)\n\nEstimated size: 910B (before compression)",
+    "aliased": "Pack contents (dry run):\n\n  gobby/bootstrap.yaml (@bytes:bootstrap@)\n\nEstimated size: @bytes:pack_total@ (before compression)"
+  },
+  {
+    "roots": {"home": "/tmp/record-run/home"},
+    "ports": {"daemon": 39117},
+    "stdout": "Pack contents (dry run):\n\n  gobby/bootstrap.yaml (1.2MB)\n  gobby/files/ (3.4GB, 2 files)\n\nEstimated size: 3.4GB (before compression)\n",
+    "aliased": "Pack contents (dry run):\n\n  gobby/bootstrap.yaml (@bytes:bootstrap@)\n  gobby/files/ (3.4GB, 2 files)\n\nEstimated size: @bytes:pack_total@ (before compression)\n"
   }
 ]

@@ -54,7 +54,12 @@ from typing import Any
 
 import yaml
 
-from tests.contracts.cli_send_policy import ARCHIVE_KEY, PLAN_KEY, TRANSCRIPT_ARCHIVE_KEY
+from tests.contracts.cli_send_policy import (
+    AGED_BUILD_CACHE_KEY,
+    ARCHIVE_KEY,
+    PLAN_KEY,
+    TRANSCRIPT_ARCHIVE_KEY,
+)
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
 from tests.contracts.recorder_v3_delta import (
     CliFileSnapshot,
@@ -108,6 +113,34 @@ def stage_transcript_archive(sandbox: CliSandbox, invocation: Mapping[str, Any])
         raise CliSandboxError("the transcript archive must stay in the sealed CLI home")
     directory.mkdir(exist_ok=True)
     archive.write_bytes(data)
+
+
+def stage_aged_build_cache(sandbox: CliSandbox, invocation: Mapping[str, Any]) -> None:
+    """Stage an unowned build folder with a fixed age under the CLI build root."""
+    if AGED_BUILD_CACHE_KEY not in invocation:
+        return
+    name = invocation[AGED_BUILD_CACHE_KEY]
+    spec = json.loads(FIXTURES_FILE.read_text(encoding="utf-8"))[AGED_BUILD_CACHE_KEY]
+    if (
+        not isinstance(name, str)
+        or _CASE_DIR_NAME.fullmatch(name) is None
+        or name not in spec["variants"]
+    ):
+        raise CliSandboxError(f"invalid {AGED_BUILD_CACHE_KEY} variant {name!r}")
+    variant = spec["variants"][name]
+    folder = sandbox.home / spec["dir"] / name
+    built = folder / variant["file"]
+    if (
+        not folder.is_relative_to(sandbox.home)
+        or built.parent != folder
+        or built.resolve() != built
+    ):
+        raise CliSandboxError("the build cache fixture must stay in the sealed CLI home")
+    folder.mkdir(parents=True, exist_ok=True)
+    built.write_bytes(variant["text"].encode())
+    mtime = spec["mtime"]
+    for path in (built, folder):
+        os.utime(path, (mtime, mtime))
 
 
 def _git_spec() -> dict[str, Any]:
@@ -303,13 +336,17 @@ def open_case_cwd(
     seeded_checkout: Path | None = None,
     run_root: Path | None = None,
 ) -> Path:
-    """The cwd ``case`` runs in: its ``invocation.cwd`` fixture, opened fresh for this run."""
+    """The cwd ``case`` runs in: its ``invocation.cwd`` fixture, opened fresh for this run.
+
+    A ``project`` fixture is refused when no family project is open or its directory does not
+    exist, so the CLI never starts in a missing cwd.
+    """
     name = str(case.get("name", "<unnamed>"))
     fixture = (case.get("invocation") or {}).get(CWD_KEY, DEFAULT_CWD)
     if fixture == DEFAULT_CWD:
         return sandbox.cwd
     if fixture == "project":
-        if project_dir is None:
+        if project_dir is None or not project_dir.is_dir():
             raise CliSandboxError(
                 f"cli case {name!r} names the project cwd fixture, but no family project is open"
             )
@@ -353,7 +390,10 @@ class CliFilesCapture:
     """One ``cli_files_write`` side effect: the files the child wrote under its home or cwd.
 
     A cli run arms the capture once its sandbox and its cwd fixture are open, just before the
-    child starts, so the sandbox's own writes fall before the snapshot.
+    child starts, so the sandbox's own writes fall before the snapshot. The capture root must be
+    a directory that is its own resolved path when the capture arms and again when it drains; a
+    root that is missing, or that is or passes through a symbolic link, fails the case loudly
+    instead of being followed or skipped.
     """
 
     root_name: str
@@ -363,13 +403,23 @@ class CliFilesCapture:
 
     def arm(self, sandbox: CliSandbox) -> None:
         self.root = sandbox.home if self.root_name == "home" else sandbox.cwd
+        self._check_root("at arming")
         self.before = snapshot_cli_files(self.root, self.glob)
 
     def drain(self) -> list[dict[str, str]]:
         """The created, modified and removed paths since the capture was armed."""
         if self.root is None:
             raise RecorderError("a cli_files_write capture was never armed by a cli run")
+        self._check_root("at draining")
         return cli_files_captures(self.before, snapshot_cli_files(self.root, self.glob))
+
+    def _check_root(self, when: str) -> None:
+        root = self.root
+        if root is None or root.is_symlink() or not root.is_dir() or root.resolve() != root:
+            raise RecorderError(
+                f"the cli_files_write capture root {self.root_name} is not a canonical "
+                f"directory {when}"
+            )
 
 
 def cli_files_capture(match: Mapping[str, Any]) -> CliFilesCapture:
