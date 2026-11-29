@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:8a81015e5d661dea2d3c891ffd819bf99eadf166"
+    "head:b27eabad4eb0961317cc2d88ddc1755187402af8"
   ],
   "ledger_key": "CLI gobby tasks commit unlink",
   "invocation": {
@@ -25,6 +25,9 @@
   "seed": [
     {
       "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_tasks_no_checkout.sql"
     }
   ],
   "response": {

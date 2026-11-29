@@ -22,6 +22,9 @@
   "seed": [
     {
       "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_tasks_no_checkout.sql"
     }
   ],
   "mask": []

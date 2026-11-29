@@ -2,7 +2,8 @@
 -- so no case sees another case's writes: the project's expansion runs, plans and tasks are
 -- removed first (dependencies go with their tasks), then six synthetic tasks are seeded.
 -- The plan fixture project's code index row, which cli_v2_code_index.sql adds for the isolated
--- daemon's machine, is removed too; that machine's own checkouts stay.
+-- daemon's machine, is removed too; that machine's own checkouts stay. So are the tasks of the
+-- project with no checkout, which cli_v2_tasks_no_checkout.sql moves #4 into.
 -- #1 is an epic with the child #2; #3 blocks #2; #4 is closed with the git fixture's commit
 -- linked; #5 is escalated; #6 stands alone.
 DELETE FROM code_indexed_project_states
@@ -10,7 +11,8 @@ WHERE machine_id = '21000000-0000-4000-8000-000000000002'
   AND project_id = '5a4db0c5-0000-4000-8000-00000000c11b';
 DELETE FROM expansion_runs WHERE project_id = '00000000-0000-0000-0000-000000000e2e';
 DELETE FROM plans WHERE project_id = '00000000-0000-0000-0000-000000000e2e';
-DELETE FROM tasks WHERE project_id = '00000000-0000-0000-0000-000000000e2e';
+DELETE FROM tasks
+WHERE project_id IN ('00000000-0000-0000-0000-000000000e2e', 'c2000000-0000-4000-8000-0000000000f0');
 INSERT INTO tasks (id, project_id, title, priority, task_type, review_status, category, review_fail_count, seq_num, path_cache, parent_task_id, labels, commits, closed_reason, closed_at, escalated_at, escalation_reason, is_escalated, created_at, updated_at)
 VALUES
   ('c2000000-0000-4000-8000-000000000001', '00000000-0000-0000-0000-000000000e2e', 'Synthetic parent epic', 1, 'epic', 'pending', 'code', 0, 1, '1', NULL, '[]', NULL, NULL, NULL, NULL, NULL, FALSE, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
