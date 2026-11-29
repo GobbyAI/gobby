@@ -152,6 +152,39 @@ fn the_expired_run_credential_is_a_known_kind() {
     );
 }
 
+/// The invalid runtime-grant forms, in the order the recipe lists them.
+const GRANT_FORMS: [&str; 7] = [
+    "grant_tampered",
+    "grant_wrong_deployment",
+    "grant_wrong_schema",
+    "grant_wrong_api_contract",
+    "grant_stale_epoch",
+    "grant_expired",
+    "grant_revoked",
+];
+
+/// Each invalid grant form is a known form, a case declaring it loads, and the form list ends
+/// with them in the recipe's order.
+#[test]
+fn the_invalid_grant_forms_are_known_forms_in_order() {
+    for form in GRANT_FORMS {
+        let name = format!("invalid:{form}");
+        assert!(
+            is_known_credential(&name),
+            "{name} is not a known credential"
+        );
+        let parsed = parse_case(&case("pilot_probe_grant_form", &name, &[]));
+        assert!(
+            parsed.is_ok(),
+            "a case declaring {name} is refused: {parsed:?}"
+        );
+    }
+    assert!(
+        INVALID_FORMS.ends_with(&GRANT_FORMS),
+        "the invalid forms do not end with the grant forms in order: {INVALID_FORMS:?}"
+    );
+}
+
 #[test]
 fn r2_target_key() {
     let backend = case(

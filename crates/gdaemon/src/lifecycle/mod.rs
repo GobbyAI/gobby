@@ -3,11 +3,16 @@
 #[cfg(unix)]
 pub mod pid_file;
 
+pub mod recovery;
+
 pub mod shutdown_intent;
 
 pub mod worker_channel;
 
 pub mod worker_handshake;
+
+#[cfg(test)]
+pub(crate) mod test_channel;
 
 #[cfg(unix)]
 pub mod backend;
