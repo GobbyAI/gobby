@@ -2103,6 +2103,156 @@ async fn a_stalled_wait_with_a_null_timeout_is_guarded_for_the_wrapper_limit() {
     );
 }
 
+/// Python's `float()` reads every Unicode decimal digit as its ASCII digit and strips
+/// Unicode whitespace, so a wait timeout written in Arabic-Indic, Devanagari or full-width
+/// digits that reads as zero or less is refused with its raw text, with nothing dispatched
+/// (stdio_proxy.py:542-550; read-only probe of the worktree's Python over each text).
+#[tokio::test]
+async fn a_wait_timeout_in_unicode_decimal_digits_that_is_not_positive_is_refused() {
+    let (observed, wanted) = wait_refusals(&[
+        ("\u{660}", "Error: Invalid wait timeout: '\u{660}'"),
+        ("\u{966}", "Error: Invalid wait timeout: '\u{966}'"),
+        ("\u{ff10}", "Error: Invalid wait timeout: '\u{ff10}'"),
+        ("-\u{665}", "Error: Invalid wait timeout: '-\u{665}'"),
+        (
+            "\u{660}.\u{660}",
+            "Error: Invalid wait timeout: '\u{660}.\u{660}'",
+        ),
+        (
+            "\u{3000}\u{660}\u{3000}",
+            "Error: Invalid wait timeout: '\\u3000\u{660}\\u3000'",
+        ),
+    ])
+    .await;
+    assert_eq!(observed, wanted);
+}
+
+/// A wait timeout in Unicode decimal digits above the wrapper limit, mixed with ASCII
+/// digits, with an exponent, or with an underscore between two digits, reads as Python's
+/// `float()` reads it and is capped before dispatch (wait_tools.py:131-153).
+#[tokio::test]
+async fn a_wait_timeout_in_unicode_decimal_digits_above_the_limit_is_capped() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let wait = wait_tool();
+    let rows = [
+        ("\u{669}\u{660}\u{660}", "900.0"),
+        ("\u{96f}\u{966}\u{966}", "900.0"),
+        ("\u{ff19}\u{ff10}\u{ff10}", "900.0"),
+        ("\u{669}0\u{660}", "900.0"),
+        ("\u{669}e\u{662}", "900.0"),
+        ("\u{661}_\u{660}\u{660}\u{660}", "1000.0"),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (raw, requested)) in (2..).zip(rows) {
+        let probe = Probe::call(id, wait, json!({"timeout": raw}));
+        let (answer, passes, seen, relayed, _) = serve(&gateway, &door, &probe).await;
+        observed.push((raw, answer, passes.len(), seen, relayed));
+        let capped = format!(
+            "{{\n  \"output\": \"done\",\n  \"_mcp_metadata\": {{\n    \"requested_timeout_seconds\": {requested},\n    \"effective_timeout_seconds\": 300.0,\n    \"wait_timeout_capped_by_mcp_wrapper\": true\n  }}\n}}"
+        );
+        wanted.push((
+            raw,
+            native(id, &capped, false),
+            1,
+            vec![dispatched(wait, json!({"timeout": 300.0}))],
+            0,
+        ));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A stalled wait whose timeout is written in Unicode decimal digits, with a sign, a
+/// decimal point, an exponent or surrounding Unicode whitespace, is guarded for the value
+/// Python's `float()` reads plus the wrapper's grace, and dispatched unchanged
+/// (wait_tools.py:131-147, 187-202). The request does no socket I/O, so the clock is paused.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_wait_with_a_unicode_digit_timeout_is_guarded_for_that_timeout() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let wait = wait_tool();
+    let peer = PEER.parse().expect("a fixture peer");
+    let rows = [
+        ("\u{665}", "5.0", 10_000),
+        ("\u{ff15}", "5.0", 10_000),
+        ("1\u{660}", "10.0", 15_000),
+        ("+\u{665}", "5.0", 10_000),
+        ("\u{660}.\u{665}", "0.5", 5_500),
+        ("\u{665}e-\u{661}", "0.5", 5_500),
+        ("\u{2003}\u{665}\u{2003}", "5.0", 10_000),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (raw, timeout, millis)) in (2..).zip(rows) {
+        let arguments = json!({"timeout": raw, "stall": true});
+        let probe = Probe::call(id, wait, arguments.clone());
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let started = tokio::time::Instant::now();
+        // Every row's guard ends well before this bound; an unguarded call never answers.
+        let answered = tokio::time::timeout(
+            Duration::from_secs(60),
+            door.handle(probe.build(), peer, false),
+        )
+        .await
+        .ok();
+        let elapsed = started.elapsed();
+        let answer = match answered {
+            Some(response) => {
+                let body = response.into_body().collect().await.expect("SSE body");
+                let text = String::from_utf8(body.to_bytes().to_vec()).expect("UTF-8 SSE");
+                Some((elapsed, text))
+            }
+            None => None,
+        };
+        observed.push((raw, answer, take(&gateway.dispatched)));
+        let timed_out = format!(
+            "{{\n  \"completed\": false,\n  \"timeout_seconds\": {timeout},\n  \"effective_timeout_seconds\": {timeout},\n  \"mcp_wrapper_timeout\": true,\n  \"background_call_continues\": true,\n  \"tool_name\": \"{wait}\"\n}}"
+        );
+        wanted.push((
+            raw,
+            Some((Duration::from_millis(millis), native(id, &timed_out, false))),
+            vec![dispatched(wait, arguments)],
+        ));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A superscript digit, a vulgar fraction or a Roman numeral is numeric but not a decimal
+/// digit, and doubled underscores sit between no two digits, so Python's `float()` refuses
+/// each text: the wait is neither refused nor capped, and is dispatched unchanged
+/// (stdio_proxy.py:542-545, wait_tools.py:143-147).
+#[tokio::test]
+async fn a_wait_timeout_pythons_float_refuses_is_dispatched_unchanged() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let wait = wait_tool();
+    let done = "{\n  \"output\": \"done\"\n}";
+    let rows = [
+        "\u{b2}",
+        "\u{bd}",
+        "\u{2153}",
+        "\u{216b}",
+        "\u{2167}",
+        "\u{661}__\u{660}",
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, raw) in (2..).zip(rows) {
+        let probe = Probe::call(id, wait, json!({"timeout": raw}));
+        let (answer, passes, seen, relayed, _) = serve(&gateway, &door, &probe).await;
+        observed.push((raw, answer, passes.len(), seen, relayed));
+        wanted.push((
+            raw,
+            native(id, done, false),
+            1,
+            vec![dispatched(wait, json!({"timeout": raw}))],
+            0,
+        ));
+    }
+    assert_eq!(observed, wanted);
+}
+
 #[tokio::test]
 async fn a_panicking_tool_gets_pythons_wrapper_answer_with_or_without_the_wait_guard() {
     let gateway = Gateway::new().await;
