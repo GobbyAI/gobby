@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout_at};
 
 use super::{BackendSupervisor, SupervisorExit};
-use crate::lifecycle::stop::budget::{StopBudget, T1_JOBS};
+use crate::lifecycle::stop::budget::{StopBudget, T1_JOBS, T2_LEASE, T3_GUARD, T4_SERVICES};
 use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -32,9 +32,11 @@ const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
 const CUT_MARGIN: Duration = Duration::from_millis(250);
 
 /// T1's end for a stop's periodic cut whose cancellation deadline is `deadline`, read at `now`
-/// (J18): 250 ms past the deadline, or past `now` when the cut came later.
-fn t1_join_end(_budget: &StopBudget, deadline: Instant, now: Instant) -> Instant {
-    deadline.max(now) + T1_JOBS
+/// (J18): 250 ms past the deadline, or past `now` when the cut came later, and no later than the
+/// stop's teardown less T2, T3 and T4, so a late cut leaves the later phases their time. A join
+/// the cap ends takes T1's fallback: the warn line, and the aborted tasks are left behind.
+fn t1_join_end(budget: &StopBudget, deadline: Instant, now: Instant) -> Instant {
+    (deadline.max(now) + T1_JOBS).min(budget.teardown - (T2_LEASE + T3_GUARD + T4_SERVICES))
 }
 
 type BuildRegistry = Arc<dyn Fn() -> Arc<Registry> + Send + Sync>;
@@ -279,9 +281,9 @@ impl BackendSupervisor {
 
     /// A Stop's W0 (J7, J13d): fences the lease's periodic work and starts its drain, cut at
     /// `min(t0 + NATIVE_STOP_BOUND + 250 ms, reap_end(sigterm_cap) - 250 ms)`. The lifetime's
-    /// end awaits it under T1, counted from the cut or from this call when it came later. A
-    /// restart keeps the work, which serves the next generation. Once cut, a further call does
-    /// nothing.
+    /// end awaits it until [`t1_join_end`]: T1 counted from the cut, or from this call when it came
+    /// later, capped so T2 to T4 keep their time. A restart keeps the work, which serves the
+    /// next generation. Once cut, a further call does nothing.
     pub(super) fn begin_periodic_cut(&self, budget: &StopBudget) {
         let Some(driver) = lock(&self.lease_work.driver).take() else {
             return;

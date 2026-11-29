@@ -29,18 +29,18 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::t1_join_end;
 use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::recovery::RECOVERY_ORDER;
 use crate::lifecycle::recovery::driver::{HorizonRule, RecoveryDriver, RecoveryRow, Round};
+use crate::lifecycle::stop::budget::{StopBudget, T2_LEASE, T3_GUARD, T4_SERVICES};
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_exchange::{ExchangeError, LendFuture, Request, Retire, lend};
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, RunnerMode, WORKER_PROTOCOL_VERSION, WorkerCallError, WorkerSession,
 };
-use super::t1_join_end;
-use crate::lifecycle::stop::budget::{StopBudget, T2_LEASE, T3_GUARD, T4_SERVICES};
 use crate::lifecycle::worker_ops::OpError;
 use crate::periodic::{
     AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
