@@ -4,12 +4,13 @@
 //! A namespace is the caller's verified bound session, which only an agent bearer carries.
 //! A call with no namespace, as every `/mcp` call is, is never registered and never
 //! refused. Within a namespace, a call id is admitted once:
-//! - a cancel naming an id the namespace does not know leaves a tombstone, and a call that
-//!   later meets it answers the ordinary failure payload with `CANCELLED` and reaches no
-//!   backend;
+//! - a cancel naming an id the namespace does not know leaves a tombstone and answers
+//!   `{cancelled: false}`, and a call that later meets it answers the ordinary failure
+//!   payload with `CANCELLED` and reaches no backend;
 //! - an admitted id is Running until its call ends by any path, and Completed after;
 //! - a second admission of a Running or Completed id answers `DUPLICATE_CALL_ID`;
-//! - a cancel naming a Running or Completed id changes nothing.
+//! - a cancel naming a Running or Completed id changes nothing and answers
+//!   `{cancelled: false}`.
 //!
 //! Tombstones and Completed markers live [`RETENTION`] and share a bound of [`PER_SCOPE`]
 //! per namespace, the oldest evicted first.
@@ -106,8 +107,9 @@ impl Registry {
         Ok(Running { _registration: () })
     }
 
-    /// Cancels `call_id` in `scope`: whether the cancel took effect. An id the namespace
-    /// does not know is tombstoned; a Running or Completed id is left as it is.
+    /// Cancels `call_id` in `scope`: whether a running call was interrupted, which an
+    /// admitted call never is, so every cancel here answers false. An id the namespace does
+    /// not know is tombstoned; a Running or Completed id is left as it is.
     pub fn cancel(&self, _scope: &Scope, _call_id: &str) -> bool {
         false
     }

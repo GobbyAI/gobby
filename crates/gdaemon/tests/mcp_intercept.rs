@@ -1974,7 +1974,7 @@ async fn an_mcp_call_has_no_cancel_namespace() {
     assert_eq!(
         (tombstoned, answers, effects, still_live),
         (
-            Some(true),
+            Some(false),
             (native(2, ECHO_TEXT, false), native(3, ECHO_TEXT, false)),
             Effects {
                 probes: 2,

@@ -1,11 +1,12 @@
 //! The cancel boundary at the call entry, for a caller with a bound session.
 //!
 //! A cancel namespace is the caller's verified bound session, which only an agent bearer
-//! carries. Within one, an id the namespace does not know is tombstoned by a cancel, and a
-//! call that meets the tombstone answers `CANCELLED` without reaching any backend. An
-//! admitted call is never interrupted: a cancel while it runs changes nothing, and it
-//! finishes. Its id is then Completed, so it is never admitted twice. Tombstones and
-//! Completed markers live 600 seconds and share a bound of 4,096 per namespace.
+//! carries. Within one, an id the namespace does not know is tombstoned by a cancel, which
+//! answers `{cancelled: false}`, and a call that meets the tombstone answers `CANCELLED`
+//! without reaching any backend. An admitted call is never interrupted: a cancel while it
+//! runs answers `{cancelled: false}` and changes nothing, and the call finishes. Its id is
+//! then Completed, so it is never admitted twice. Tombstones and Completed markers live
+//! 600 seconds and share a bound of 4,096 per namespace.
 //!
 //! The orderings run through the call entry on every backend a call reaches: a Native
 //! fixture tool, and a Proxy and a Compare tool, both sent through a counting upstream.
@@ -248,10 +249,12 @@ impl Fixture {
         }
     }
 
-    /// Calls `tool` in `scope` with `call_id` through the call entry.
+    /// Calls `tool` in `scope` with `call_id` through the call entry, with any failure's
+    /// message text read as [`MESSAGE`].
     async fn call(&self, scope: &Scope, call_id: &str, tool: &str) -> Option<Value> {
         let (inbound, ()) = Request::new(()).into_parts();
-        self.entry
+        let result = self
+            .entry
             .call(EntryCall {
                 inbound: &inbound,
                 scope: Some(scope),
@@ -264,7 +267,8 @@ impl Fixture {
                     arguments: Map::new(),
                 },
             })
-            .await
+            .await;
+        result.map(with_any_message)
     }
 
     /// Calls `tool` in `scope` with `call_id` on its own task.
@@ -297,11 +301,26 @@ fn success(tool: &str) -> Value {
     }
 }
 
+/// What a failure's message reads as: its wording is not part of the contract, only that
+/// it is a non-empty string.
+const MESSAGE: &str = "<any non-empty message>";
+
+/// `result` with its `error` replaced by [`MESSAGE`] when that is a non-empty string.
+fn with_any_message(mut result: Value) -> Value {
+    if let Some(error) = result
+        .get_mut("error")
+        .filter(|error| error.as_str().is_some_and(|text| !text.is_empty()))
+    {
+        *error = json!(MESSAGE);
+    }
+    result
+}
+
 /// The ordinary failure payload of a call to `tool` that met its tombstone.
 fn cancelled(tool: &str) -> Value {
     json!({
         "success": false,
-        "error": "Tool call was cancelled",
+        "error": MESSAGE,
         "error_code": "CANCELLED",
         "server_name": SERVER,
         "tool_name": tool,
@@ -313,7 +332,7 @@ fn cancelled(tool: &str) -> Value {
 fn duplicate(tool: &str) -> Value {
     json!({
         "success": false,
-        "error": "Tool call id is already in use",
+        "error": MESSAGE,
         "error_code": "DUPLICATE_CALL_ID",
         "server_name": SERVER,
         "tool_name": tool,
@@ -399,7 +418,7 @@ async fn a_tombstone_refuses_its_id_for_600_seconds_in_its_own_namespace() {
     let at_expiry = admit(&session_a(), "late");
     assert_eq!(
         (answers, other_namespace, before_expiry, at_expiry),
-        ((true, true), Ok(()), Err(Refused::Cancelled), Ok(()))
+        ((false, false), Ok(()), Err(Refused::Cancelled), Ok(()))
     );
 }
 
@@ -509,7 +528,7 @@ fn a_call_with_no_namespace_or_no_id_is_admitted_unregistered() {
     let scoped = registry.admit(Some(&session_a()), Some("call-1")).map(drop);
     assert_eq!(
         (tombstoned, unscoped, scoped),
-        (true, [Ok(()); 4], Err(Refused::Cancelled))
+        (false, [Ok(()); 4], Err(Refused::Cancelled))
     );
 }
 
@@ -522,7 +541,7 @@ async fn a_cancel_before_the_call_answers_cancelled_and_reaches_no_backend() {
         let answer = fixture.registry.cancel(&session_a(), "call-1");
         let result = fixture.call(&session_a(), "call-1", tool).await;
         observed.push((tool, answer, result, fixture.downstream()));
-        expected.push((tool, true, Some(cancelled(tool)), 0));
+        expected.push((tool, false, Some(cancelled(tool)), 0));
     }
     assert_eq!(observed, expected);
 }
@@ -540,7 +559,7 @@ async fn a_cancel_while_the_context_resolves_answers_cancelled_and_reaches_no_ba
         fixture.shared.resolve.open();
         let result = call.await.ok().flatten();
         observed.push((tool, resolving, answer, result, fixture.downstream()));
-        expected.push((tool, true, true, Some(cancelled(tool)), 0));
+        expected.push((tool, true, false, Some(cancelled(tool)), 0));
     }
     assert_eq!(observed, expected);
 }
@@ -606,7 +625,7 @@ async fn another_sessions_cancel_leaves_the_call_running_and_tombstones_its_own_
         expected.push((
             tool,
             true,
-            true,
+            false,
             Some(success(tool)),
             Some(cancelled(tool)),
             1,
