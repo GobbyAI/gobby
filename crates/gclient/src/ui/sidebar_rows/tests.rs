@@ -969,11 +969,15 @@ fn a_seat_line_one_shares_its_pane_title_beside_its_ref() {
             "terminal": {"terminal_id": format!("term-{id}"), "backend": "native"}
         })
     };
-    ws.daemon_mut().set_roster(json!({
-        "epoch": "e1",
-        "seq": 1,
-        "entries": ids.map(seat)
+    let mut entries = ids.map(seat).to_vec();
+    entries.push(json!({
+        "entry_id": "run:pending",
+        "project_id": "proj-alpha",
+        "provider": "codex",
+        "definition": "Pending definition",
+        "terminal": {"terminal_id": "term-pending", "backend": "native"}
     }));
+    ws.daemon_mut().set_roster(json!({"epoch": "e1", "seq": 1, "entries": entries}));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().unwrap();
     let [named, ..] = ids.map(|id| {
@@ -983,6 +987,8 @@ fn a_seat_line_one_shares_its_pane_title_beside_its_ref() {
         ws.pane_mut(pane).label = None;
         pane
     });
+    let pending = ws.open_terminal("term-pending", "native", "epoch").unwrap();
+    ws.pane_mut(pending).label = Some("Pending title".into());
 
     let mut chrome = Chrome::dark();
     chrome.open_tab(named, "Fixed tab");
@@ -998,6 +1004,12 @@ fn a_seat_line_one_shares_its_pane_title_beside_its_ref() {
     };
 
     assert_eq!(line_one("sess-named"), "   #77: Architect");
+    let pending_row = rows.iter().find(|row| row.id == "run:pending").unwrap();
+    assert_eq!(line_text(&row_line(pending_row, 34, &chrome, 0)), "   Pending title");
+    assert_eq!(
+        crate::ui::pane_chrome::pane_identity(&ws, &chrome, ws.pane(pending)),
+        "Pending title"
+    );
     assert_eq!(
         line_one("sess-bare-ref"),
         "   #78: default",
