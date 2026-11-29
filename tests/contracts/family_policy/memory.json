@@ -59,13 +59,6 @@
   ],
   "admits": [],
   "routes": {
-    "recipes": [
-      {
-        "method": "POST",
-        "route": "/api/auth/keys",
-        "reason": "the api_key recipe mints a second key of the operator's user and machine"
-      }
-    ],
     "http": [
       {"method": "DELETE", "route": "/api/memories/{memory_id}"},
       {"method": "GET", "route": "/api/memories"},

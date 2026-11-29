@@ -38,12 +38,6 @@
         "method": "GET",
         "route": "/api/code-index/graph/symbol/{symbol_id}/neighbors"
       }
-    ],
-    "status": [
-      {
-        "method": "GET",
-        "route": "/api/admin/status"
-      }
     ]
   }
 }
