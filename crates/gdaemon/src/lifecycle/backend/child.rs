@@ -19,7 +19,10 @@ use gobby_terminals::write_api::TokenLease;
 use rand::RngCore;
 use std::{
     io::{self, Write as _},
-    os::fd::{AsRawFd, OwnedFd},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::process::ExitStatusExt as _,
+    },
     process::{ExitStatus, Stdio},
     time::Duration,
 };
@@ -240,10 +243,24 @@ impl BackendChild {
                 leader_killed: false,
             });
         }
-        // The drain returns when the leader exits inside the grace, so its caller sees the exit
-        // then. Any descendant it left is killed at once, as the wait loop kills a group whose
-        // leader exited on its own; the group ID stays reserved while a member lives. A leader
-        // still alive at the grace's end is killed with its group and reaped.
+        // A Python-mode runner has no worker generation and no admission watch, so its drain
+        // keeps the group leader unreaped through the whole grace: its PID cannot be reused for
+        // an unrelated group even if a launcher exits before its TERM-ignoring descendant. Then
+        // it kills and reaps the command. The leader was killed only when SIGKILL ended it.
+        if self.generation.is_none() {
+            sleep_until(Instant::now() + deadline).await;
+            let sent = self.kill_group()?;
+            let status = timeout(Duration::from_secs(5), self.child.wait()).await??;
+            self.finish_stderr().await;
+            return Ok(Drained {
+                status,
+                leader_killed: sent && status.signal() == Some(libc::SIGKILL),
+            });
+        }
+        // A Rust-mode drain returns when the leader exits inside the grace, so its caller closes
+        // admission at the exit. Any descendant it left is killed at once, as the wait loop kills
+        // a group whose leader exited on its own; the group ID stays reserved while a member
+        // lives. A leader still alive at the grace's end is killed with its group and reaped.
         let exited = tokio::select! {
             status = self.child.wait() => Some(status?),
             () = sleep_until(Instant::now() + deadline) => None,
