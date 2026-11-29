@@ -630,7 +630,15 @@ There is no `Closed` state. A stop does not change admission. Only the events be
 
 ### Events and edges
 
-Each event carries the round number of its spawn. An event for any other round is ignored.
+Each event carries the round number of its spawn. An event for any other round is ignored, except
+that a `reset` with a higher round number moves the state to that round.
+
+The round number is the supervisor's spawn count (`Round.n` in
+`crates/gdaemon/src/lifecycle/recovery/driver.rs`). It is a separate counter from the wire generation
+that `GenerationSource` draws for each spawn. Both start at 1 and advance once for each spawn, so
+they hold the same value, but no code checks that. The report's `generation` and the admission
+error line carry the round number. The `stop drain: worker drained` line carries the wire
+generation.
 
 - `bound`: `Unbound` to `Pending`. It is sent when the `http_serve` entry replies `bound`.
 - `carry_set(complete, cause)`: `Pending` to `Sealed { complete }`. It is sent where the recovery
@@ -651,7 +659,9 @@ Each event carries the round number of its spawn. An event for any other round i
 
 The gate matches on the method and the raw request path, before any decoding. Front-door auth runs
 before the gate. A request that front-door auth refuses gets that refusal in every state. Native
-routes are answered before the gate, so the gate never sees them.
+routes that gdaemon serves itself are answered before the gate, so the gate never sees them.
+`/api/health` is the exception: gdaemon forwards it through the gate and then adds its own block
+(see Report).
 
 | Request | Unbound | Pending | Sealed | Open |
 |---|---|---|---|---|
@@ -719,21 +729,27 @@ The report appears in four places:
   reap leaves it as it is.
 
 The protected-run check in `src/gobby/cli/_daemon_protected_runs.py` reads a gated 503. It runs
-before `gobby stop` (`_do_stop` in `src/gobby/cli/daemon_lifecycle.py`), `gobby restart`
-(`_restart_backend` in the same file), `gobby cutover` (`src/gobby/cli/cutover.py`) and hub backup
-(`src/gobby/cli/hub_backup/cli.py`) stop the daemon or write anything. The rules are:
+before `gobby stop` (`_do_stop` in `src/gobby/cli/daemon_lifecycle.py`) and `gobby restart`
+(`_restart_backend` in the same file) stop the daemon. It runs before `gobby cutover`
+(`src/gobby/cli/cutover.py`) stops the daemon or promotes a binary, after the candidate build. It
+runs before hub backup (`src/gobby/cli/hub_backup/cli.py`) stops the daemon or writes its staging
+directory, and hub backup runs it only when it finds a running daemon and the target is not a
+rehearsal. The rules are:
 
 - A 503 whose `backend.admission` has `state` `unbound` or `sealed`, and whose
   `opened_worker_live` is exactly `false`, means no protected run.
 - Any other 503, any 401, any other non-200 answer, and any answer without a run list is unknown.
-- An unknown answer refuses the command. The refusal comes before any stop. `--force` proceeds, and
-  the output says the answer was unknown.
+- An unknown answer refuses the command, before any stop. `gobby stop`, `gobby restart` and hub
+  backup take `--force`. With it they proceed, and the output says the answer was unknown.
+  `gobby cutover` has no `--force`. An unknown answer refuses it, and the refusal says to stop the
+  daemon with `gobby stop --force`, then re-run.
 
-The probe is a `GET`. Reads are forwarded in `Pending` and `Sealed`, so the probe gets a gated 503
-only in `Unbound`, or when gdaemon cannot reach the worker in `Pending` or `Sealed`. While the 503
-reports `opened_worker_live` as `true`, the answer is unknown. A fresh gdaemon starts in that state,
-so its stop refuses until its first worker opens, unless `--force` is given. Once a round opens, the
-gate forwards the probe, and Python answers it.
+The probe is a `GET`. Reads are forwarded in `Pending`, `Sealed` and `Open`, so the probe gets a
+gated 503 in `Unbound`, or when gdaemon cannot reach the worker in any other state. Only an
+`unbound` or `sealed` 503 can read as no protected run. While the 503 reports `opened_worker_live`
+as `true`, the answer is unknown. A fresh gdaemon starts in that state, so its stop refuses while
+its first round is `Unbound` (before the listener binds), unless `--force` is given. From `Pending`
+on, the gate forwards the probe, and Python answers it.
 
 `gobby stop` asks the daemon to stop over `POST /api/admin/shutdown`. A write gets 503 while the
 gate is closed. The stop then falls back to the native signal path. `gobby status` reads
@@ -743,8 +759,8 @@ gate is closed. The stop then falls back to the native signal path. `gobby statu
 
 ### Before READY
 
-The five initialize phases run with SIGTERM at Python's default action. A SIGTERM ends the worker
-with status -15, and nothing is unwound. Admission is `Unbound`, so nothing has been forwarded.
+The five initialize phases run with SIGTERM at Python's default action. A SIGTERM kills the worker
+by signal 15, and nothing is unwound. Admission is `Unbound`, so nothing has been forwarded.
 
 ### At READY
 
@@ -753,8 +769,8 @@ before it writes that reply (`src/gobby/worker/facade.py`). `_Serving.arm` in
 `src/gobby/worker/channel.py` is the callback. Arming does three things:
 
 1. It binds the lease to the runner, when the worker has one. The runner's daemon lease is set,
-   and its runtime grants and front-door secret are bound. The lease view was read-only before
-   serving.
+   and its runtime grants and front-door secret are bound. The lease view is a read-only view of
+   gdaemon's lease. The worker binds it before serving and attaches it to the runner only at READY.
 2. It installs Python's signal handlers (`setup_signal_handlers` in
    `src/gobby/runner_maintenance/lifecycle.py`) for SIGTERM and SIGINT. A handler reads the shutdown
    intent record and calls `runner.request_shutdown`. Then it sets the stop event.
@@ -814,17 +830,22 @@ supervisor runs it at shutdown and on lease loss.
 
 - The drain sends SIGTERM to the worker's process group, when gdaemon owns that group. It then
   waits for the worker to exit, up to `drain_timeout`. That is 17 seconds by default, set in
-  `crates/gdaemon/src/lifecycle/backend.rs`. The drain returns when the worker exits.
+  `crates/gdaemon/src/lifecycle/backend.rs`. The drain returns when the worker exits. When gdaemon
+  does not own the group, the drain sends no signal and waits for the exit with no deadline.
 - A worker still alive at the deadline is killed with its group and reaped. The reap is bounded
   at 5 seconds. A process that the worker left in the group is killed at once when the worker exits.
-- Admission stays `Open` through the worker's own grace. Stop hooks that arrive during the grace
-  are forwarded. After the Stop-hook grace, Python closes its HTTP admission. The close is
+- In the shutdown drain, admission stays `Open` through the worker's own grace, so Stop hooks that
+  arrive during the grace are forwarded. After the Stop-hook grace, Python closes its HTTP
+  admission. The close is
   `_close_http_admission` in `src/gobby/runner_lifecycle_shutdown.py`, and it sets
   `http_admission_closed`. The worker's middleware in `src/gobby/servers/middleware/auth.py` reads
-  that flag and refuses requests from then on.
-- After the worker is reaped, the drain logs `stop drain: worker drained` at info on the
-  `gobby.lifecycle` target, with the fields `pid`, `generation`, `code`, `signal` and
-  `leader_killed`. Then it resets admission.
+  that flag and refuses requests from then on. A lease-loss drain resets admission before it sends
+  SIGTERM.
+- The shutdown drain (`drain_for_shutdown`) logs `stop drain: worker drained` at info on the
+  `gobby.lifecycle` target after the worker is reaped. The fields are `pid`, `generation` (the wire
+  generation), `code`, `signal` and `leader_killed`. It then resets admission. A lease-loss drain
+  resets admission before it drains and logs no such line. Neither does the drain that follows an
+  expired `exit_grace`.
 - A worker that announces its own stop has `exit_grace` to exit before gdaemon drains it. The default
   is 60 seconds, set in `crates/gdaemon/src/lifecycle/backend.rs`.
 - An exit that no drain caused resets admission when gdaemon observes it. A restart intent respawns
