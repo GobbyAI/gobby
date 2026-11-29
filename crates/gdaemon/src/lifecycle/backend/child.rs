@@ -47,9 +47,20 @@ pub(crate) struct BackendChild {
     pub(super) last_line: watch::Receiver<String>,
     /// The parent's attachment to the worker this child serves, or None when it serves none.
     pub(super) worker: Option<WorkerAttachment>,
+    /// The generation of that worker's session, kept after the attachment moves to its exchange.
+    generation: Option<u64>,
     /// Whether the leader was still unreaped at the last group sweep.
     #[cfg(test)]
     pub(super) leader_unreaped_at_sweep: Option<bool>,
+}
+
+/// How a drained child ended: its status, and whether the drain sent the SIGKILL that ended a
+/// leader still alive at the grace's end. A leader that exited on its own reads false even when
+/// the drain then killed descendants it left in the group.
+#[derive(Debug)]
+pub(super) struct Drained {
+    pub(super) status: ExitStatus,
+    pub(super) leader_killed: bool,
 }
 
 impl BackendChild {
@@ -194,6 +205,7 @@ impl BackendChild {
             _write_token: write_token,
             stderr,
             last_line,
+            generation: worker.as_ref().map(|worker| worker.session.generation()),
             worker,
             #[cfg(test)]
             leader_unreaped_at_sweep: None,
@@ -201,11 +213,8 @@ impl BackendChild {
     }
 
     /// The generation of the worker session this child serves, or None when it serves none.
-    #[cfg(test)]
     pub(super) fn worker_generation(&self) -> Option<u64> {
-        self.worker
-            .as_ref()
-            .map(|worker| worker.session.generation())
+        self.generation
     }
 
     pub(super) async fn finish_stderr(&mut self) {
@@ -221,21 +230,35 @@ impl BackendChild {
         }
     }
 
-    pub(super) async fn drain(&mut self, deadline: Duration) -> Result<ExitStatus> {
+    pub(super) async fn drain(&mut self, deadline: Duration) -> Result<Drained> {
         if !self.signal_owned_group(libc::SIGTERM)? {
             self.group = None;
             let status = self.child.wait().await?;
             self.finish_stderr().await;
-            return Ok(status);
+            return Ok(Drained {
+                status,
+                leader_killed: false,
+            });
         }
-        // Keep the group leader unreaped through the grace window: its PID
-        // cannot be reused for an unrelated group even if a launcher exits
-        // before its TERM-ignoring descendant. Then kill and reap the command.
-        sleep_until(Instant::now() + deadline).await;
-        self.kill_group()?;
-        let status = timeout(Duration::from_secs(5), self.child.wait()).await??;
+        // The drain returns when the leader exits inside the grace, so its caller sees the exit
+        // then. Any descendant it left is killed at once, as the wait loop kills a group whose
+        // leader exited on its own; the group ID stays reserved while a member lives. A leader
+        // still alive at the grace's end is killed with its group and reaped.
+        let exited = tokio::select! {
+            status = self.child.wait() => Some(status?),
+            () = sleep_until(Instant::now() + deadline) => None,
+        };
+        // A kill that found no group to signal sent nothing, so it ended no leader.
+        let leader_killed = self.kill_group()? && exited.is_none();
+        let status = match exited {
+            Some(status) => status,
+            None => timeout(Duration::from_secs(5), self.child.wait()).await??,
+        };
         self.finish_stderr().await;
-        Ok(status)
+        Ok(Drained {
+            status,
+            leader_killed,
+        })
     }
 
     /// The Rust-mode drain: SIGTERM to the owned group, a wait for the leader until
@@ -244,35 +267,51 @@ impl BackendChild {
     pub(super) async fn drain_until(
         &mut self,
         worker_deadline: impl FnOnce(Instant) -> Instant,
-    ) -> Result<ExitStatus> {
+    ) -> Result<Drained> {
         let signalled = self.signal_owned_group(libc::SIGTERM)?;
+        let grouped = signalled && self.group.is_some();
         let deadline = worker_deadline(Instant::now());
-        self.await_leader(signalled, deadline).await?;
-        self.sweep_and_reap(Instant::now() + KILL_REAP).await
+        let exited = self.await_leader(signalled, deadline).await?;
+        let reap_end = Instant::now() + KILL_REAP;
+        // A leader alive at the deadline was killed by the sweep, or alone by `await_leader`.
+        let swept = self.kill_group()?;
+        let status = self.reap_by(reap_end).await?;
+        Ok(Drained {
+            status,
+            leader_killed: !exited && (swept || !grouped),
+        })
     }
 
     /// The drain's wait (W2), after a SIGTERM that `signalled` the owned group: the leader is
     /// polled until it exits or `deadline` passes. With no owned group the leader alone is
-    /// waited for, then killed at the deadline.
-    pub(super) async fn await_leader(&mut self, signalled: bool, deadline: Instant) -> Result<()> {
+    /// waited for, then killed at the deadline. Returns whether the leader exited by then.
+    pub(super) async fn await_leader(
+        &mut self,
+        signalled: bool,
+        deadline: Instant,
+    ) -> Result<bool> {
         let Some(leader) = self.group.filter(|_| signalled) else {
             self.group = None;
-            match timeout_at(deadline, self.child.wait()).await {
-                Ok(status) => drop(status?),
-                Err(_) => self.child.start_kill()?,
-            }
-            return Ok(());
+            return match timeout_at(deadline, self.child.wait()).await {
+                Ok(status) => status.map(|_| true).map_err(Into::into),
+                Err(_) => {
+                    self.child.start_kill()?;
+                    Ok(false)
+                }
+            };
         };
         // Poll the leader without reaping it, so its PID still names the group at the sweep: a
         // descendant it leaves behind dies with the group even when the leader exits first.
-        while !leader_has_exited(leader) {
+        loop {
+            if leader_has_exited(leader) {
+                return Ok(true);
+            }
             let now = Instant::now();
             if now >= deadline {
-                break;
+                return Ok(false);
             }
             sleep_until(deadline.min(now + LEADER_POLL)).await;
         }
-        Ok(())
     }
 
     /// The drain's end (W3): always a sweep of the owned group, then the reap and the stderr
@@ -326,7 +365,8 @@ impl BackendChild {
         Ok(status)
     }
 
-    pub(super) fn kill_group(&mut self) -> io::Result<()> {
+    /// Kills the owned group. Returns whether SIGKILL was delivered to it.
+    pub(super) fn kill_group(&mut self) -> io::Result<bool> {
         #[cfg(test)]
         if self.group.is_some() {
             self.leader_unreaped_at_sweep = Some(self.child.id().is_some());
@@ -335,7 +375,7 @@ impl BackendChild {
         // Drop included, once a caller may have reaped the leader.
         let signalled = self.signal_owned_group(libc::SIGKILL);
         self.group = None;
-        signalled.map(drop)
+        signalled
     }
 }
 

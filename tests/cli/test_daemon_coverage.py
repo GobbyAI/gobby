@@ -219,27 +219,64 @@ class TestStopCommand:
         with patch("gobby.cli.daemon_lifecycle.fetch_protected_runs", return_value=[]) as fetch:
             yield fetch
 
+    @patch("gobby.cli.daemon_lifecycle._request_admin_stop", return_value=None)
+    @patch("gobby.cli.daemon_lifecycle.fetch_protected_runs", return_value=[])
     @patch(
         "gobby.cli.daemon_lifecycle.get_service_status",
         return_value={"installed": False, "running": False},
     )
     @patch("gobby.cli.daemon_lifecycle.stop_daemon_util", return_value=True)
-    def test_stop_success(self, _stop: MagicMock, _svc: MagicMock, runner: CliRunner) -> None:
+    def test_stop_success(
+        self,
+        _stop: MagicMock,
+        _svc: MagicMock,
+        mock_fetch: MagicMock,
+        mock_admin: MagicMock,
+        runner: CliRunner,
+    ) -> None:
         config = MagicMock()
         config.daemon_port = 60887
         result = runner.invoke(stop, [], obj=_cli_runtime(config), catch_exceptions=False)
         assert result.exit_code == 0
+        assert result.output == ""
+        mock_fetch.assert_called_once_with(60887)
+        mock_admin.assert_called_once_with(
+            60887, force=True, drain_terminals=False, restart_supervisor=False
+        )
+        _stop.assert_called_once_with(
+            quiet=False, shutdown_intent="stop", shutdown_source="cli_stop", drain_terminals=False
+        )
 
+    @patch("gobby.cli.daemon_lifecycle._request_admin_stop", return_value=None)
+    @patch("gobby.cli.daemon_lifecycle.fetch_protected_runs", return_value=[])
     @patch(
         "gobby.cli.daemon_lifecycle.get_service_status",
         return_value={"installed": False, "running": False},
     )
     @patch("gobby.cli.daemon_lifecycle.stop_daemon_util", return_value=False)
-    def test_stop_failure(self, _stop: MagicMock, _svc: MagicMock, runner: CliRunner) -> None:
+    def test_stop_failure(
+        self,
+        _stop: MagicMock,
+        _svc: MagicMock,
+        mock_fetch: MagicMock,
+        mock_admin: MagicMock,
+        runner: CliRunner,
+    ) -> None:
         config = MagicMock()
+        config.daemon_port = 60887
         result = runner.invoke(stop, [], obj=_cli_runtime(config), catch_exceptions=False)
         assert result.exit_code == 1
+        assert result.output == ""
+        mock_fetch.assert_called_once_with(60887)
+        mock_admin.assert_called_once_with(
+            60887, force=True, drain_terminals=False, restart_supervisor=False
+        )
+        _stop.assert_called_once_with(
+            quiet=False, shutdown_intent="stop", shutdown_source="cli_stop", drain_terminals=False
+        )
 
+    @patch("gobby.cli.daemon_lifecycle._request_admin_stop", return_value=None)
+    @patch("gobby.cli.daemon_lifecycle.fetch_protected_runs", return_value=[])
     @patch("gobby.cli.daemon_lifecycle._services_stop", return_value=True)
     @patch("gobby.cli.daemon_lifecycle.get_gobby_home", return_value=Path("/fake"))
     @patch(
@@ -253,16 +290,24 @@ class TestStopCommand:
         _svc: MagicMock,
         _home: MagicMock,
         mock_services: MagicMock,
+        mock_fetch: MagicMock,
+        mock_admin: MagicMock,
         runner: CliRunner,
     ) -> None:
         config = MagicMock()
         config.daemon_port = 60887
         result = runner.invoke(stop, ["--docker"], obj=_cli_runtime(config), catch_exceptions=False)
         assert result.exit_code == 0
+        mock_fetch.assert_called_once_with(60887)
+        mock_admin.assert_called_once_with(
+            60887, force=True, drain_terminals=False, restart_supervisor=False
+        )
         mock_services.assert_called_once()
         assert mock_services.call_count == 1
         assert mock_services.call_args is not None
 
+    @patch("gobby.cli.daemon_lifecycle._request_admin_stop", return_value=None)
+    @patch("gobby.cli.daemon_lifecycle.fetch_protected_runs", return_value=[])
     @patch("gobby.cli.daemon_lifecycle._services_stop", return_value=False)
     @patch("gobby.cli.daemon_lifecycle.get_gobby_home", return_value=Path("/fake"))
     @patch(
@@ -276,6 +321,8 @@ class TestStopCommand:
         _svc: MagicMock,
         _home: MagicMock,
         _services: MagicMock,
+        mock_fetch: MagicMock,
+        mock_admin: MagicMock,
         runner: CliRunner,
     ) -> None:
         config = MagicMock(daemon_port=60887)
@@ -284,6 +331,10 @@ class TestStopCommand:
 
         assert result.exit_code == 1
         assert "Stopping Docker containers" in result.output
+        mock_fetch.assert_called_once_with(60887)
+        mock_admin.assert_called_once_with(
+            60887, force=True, drain_terminals=False, restart_supervisor=False
+        )
         _services.assert_called_once_with(Path("/fake"))
 
 

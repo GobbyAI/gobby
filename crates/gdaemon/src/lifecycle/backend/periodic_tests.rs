@@ -1507,6 +1507,113 @@ async fn the_node_machine_local_lifecycle_slot_succeeds_on_a_node() {
     }
 }
 
+/// A script whose one op group never finishes: each poll answers `running`, so the group polls
+/// the worker at the poll backoff for as long as gdaemon keeps sending it frames.
+fn endless_poll_script(record_sigterm: bool) -> Value {
+    json!({
+        "periodic_groups": [FREE_A],
+        "periodic.poll": {"reply": {"status": "running"}},
+        "record_sigterm": record_sigterm,
+    })
+}
+
+/// The op group of [`endless_poll_script`], with no other op group.
+fn endless_poll_groups() -> Vec<GroupSpec> {
+    vec![native_group(), python_group(FREE_A, Vec::new())]
+}
+
+/// The wall-clock millisecond of spawn 1's first recorded SIGTERM.
+fn sigterm_ms(home: &Path) -> Option<u64> {
+    records(home)
+        .into_iter()
+        .find(|record| record["spawn"] == json!(1) && record["kind"] == json!("signal"))
+        .and_then(|record| record["ms"].as_u64())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_drain_sends_the_signalled_worker_no_periodic_frame() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(endless_poll_groups());
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &endless_poll_script(true),
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let home = tempdir.path().to_path_buf();
+    let polling = supervise(&mut supervisor, async {
+        ready_ran(&home, 1).await
+            && wait_until(ADMIT_WAIT, || {
+                periodic_calls(&home, 1)
+                    .iter()
+                    .filter(|call| call["name"] == json!("periodic.poll"))
+                    .count()
+                    >= 2
+            })
+            .await
+    })
+    .await;
+    assert!(polling, "the op group was polling before the stop");
+    let signalled = sigterm_ms(&home).expect("the stop drain signalled the worker");
+    let late: Vec<Value> = periodic_calls(&home, 1)
+        .into_iter()
+        .filter(|call| call["ms"].as_u64().is_some_and(|ms| ms > signalled))
+        .collect();
+    // The worker stamps a frame when it reads it and the signal when its handler runs, so a
+    // frame gdaemon wrote before the stop can still read as later than the signal. The one
+    // group has at most one exchange in flight, so a correct drain shows at most that one
+    // frame. An exchange left open keeps polling through the 5 s grace and shows several.
+    assert!(
+        late.len() <= 1,
+        "gdaemon sent the signalled worker periodic frames during its drain: {late:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_announced_stop_sends_the_worker_no_further_periodic_frame() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(endless_poll_groups());
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &endless_poll_script(false),
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    let home = tempdir.path().to_path_buf();
+    let (polling, before, grew) = supervise(&mut supervisor, async {
+        let polling = ready_ran(&home, 1).await
+            && wait_until(ADMIT_WAIT, || periodic_calls(&home, 1).len() >= 3).await;
+        // The worker announces its own stop, as Python's admin shutdown route does before it
+        // requests the runner's shutdown.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is past the epoch")
+            .as_secs_f64();
+        std::fs::write(
+            home.join("shutdown_intent_active.json"),
+            json!({"timestamp": now, "intent": "stop", "source": "http_shutdown"}).to_string(),
+        )
+        .expect("write the intent marker");
+        // The supervisor reads the marker on its next one-second heartbeat, which nothing
+        // outside it signals, so the test waits out two beats and then watches a quiet window
+        // in which the endless poll would otherwise write at least one frame.
+        // test-quality: allow SLEEP_IN_TEST -- real-time heartbeat with no observable read
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let before = periodic_calls(&home, 1).len();
+        let grew = wait_until(QUIET, || periodic_calls(&home, 1).len() > before).await;
+        (polling, before, grew)
+    })
+    .await;
+    assert!(polling, "the op group was polling before the announcement");
+    assert!(
+        !grew,
+        "gdaemon kept sending the announced worker periodic frames past call {before}: {:?}",
+        periodic_calls(&home, 1)
+    );
+}
+
 // The lifecycle op handle.
 
 /// A recovery op the fixture serves with no params; its default reply is 0.

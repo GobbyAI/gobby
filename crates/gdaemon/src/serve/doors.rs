@@ -54,6 +54,7 @@ pub async fn serve(
 /// What `run` adds to every listener's [`FrontDoorState`]; `serve` sets only `families`.
 #[derive(Default)]
 pub(super) struct ListenerShared {
+    pub(super) admission: Option<crate::front_door::admission::AdmissionHandle>,
     #[cfg(unix)]
     pub(super) runtime: Option<Arc<crate::state::RuntimeState>>,
     pub(super) native: NativeRoutes,
@@ -83,6 +84,7 @@ pub(super) async fn serve_with_runtime(
     } in listeners
     {
         let mut state = FrontDoorState {
+            admission: shared.admission.clone(),
             #[cfg(unix)]
             runtime: shared.runtime.clone(),
             native: shared.native.clone(),

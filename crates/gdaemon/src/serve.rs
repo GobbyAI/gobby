@@ -344,8 +344,8 @@ where
             return Ok(());
         };
         // The recovery order runs only for a worker served by the Rust runner.
-        let recovery = (form == StartForm::Worker && supervisor.runner_mode() == RunnerMode::Rust)
-            .then(|| (RecoveryRegistry::default(), RecoveryProgress::new()));
+        let (writer, admission) = crate::state::worker_admission(form, runner).unzip();
+        let recovery = writer.as_ref().map(|_| (RecoveryRegistry::default(), RecoveryProgress::new()));
         let pool = pool.context("backend requires database_url")?;
         let database_url = bootstrap
             .database_url
@@ -475,14 +475,14 @@ where
             secret.clone(),
             (form == StartForm::Worker).then(|| state.write_token.clone()),
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
-        );
+        ).with_admission(admission.clone());
         let retire = tokio::spawn({
             let native_ws = native_ws.clone();
             let backend = state.backend.clone();
             async move { native_ws.retire_on_backend_change(backend).await }
         });
-        if let (Some((native, progress, start_horizon_ms)), Ok(started)) =
-            (recovery, started.as_ref())
+        if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
+            (recovery, started.as_ref(), writer)
         {
             supervisor = supervisor.with_recovery(Arc::new(RecoveryDriver::new(
                 RECOVERY_ORDER,
@@ -492,7 +492,7 @@ where
                 progress,
                 bootstrap.mode,
                 start_horizon_ms,
-            )));
+            ).with_admission(writer)));
         }
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let (context, mut lifecycle) = match started {
@@ -523,6 +523,7 @@ where
             tls.map(|loaded| loaded.config),
             auth,
             ListenerShared {
+                admission,
                 runtime: Some(state),
                 native: native_routes,
                 compare_log: Some(compare_log),

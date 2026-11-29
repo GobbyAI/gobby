@@ -68,7 +68,11 @@ pub(crate) async fn admit_generation(
     succeeded: &BTreeSet<RecoverySlot>,
     registry: &Registry,
     deps: AdmissionDeps,
+    gate: Option<(crate::front_door::admission::AdmissionHandle, u64)>,
 ) -> Option<Admission> {
+    if let Some((admission, round)) = gate {
+        admission.wait_open(round).await.ok()?;
+    }
     let mut gated = Vec::new();
     for (index, spec) in registry.groups().iter().enumerate() {
         if spec.is_native_only() {

@@ -36,7 +36,8 @@ use super::transport_support::{
     canonical, close_after_upgrade, close_frame, close_leg, close_unregistered, handshake,
     is_loopback, same_bytes, send_leg,
 };
-use crate::front_door::health::{BackendState, unavailable};
+use crate::front_door::admission::{self, AdmissionHandle};
+use crate::front_door::health::{BackendState, unavailable, unavailable_with_admission};
 use crate::lifecycle::backend::BackendStatus;
 
 /// Connect, handshake and the first private frame share this budget.
@@ -199,6 +200,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct NativeWs {
     inner: Arc<Inner>,
+    admission: Option<AdmissionHandle>,
 }
 
 impl NativeWs {
@@ -209,6 +211,7 @@ impl NativeWs {
         backend: SocketAddr,
     ) -> Self {
         Self {
+            admission: None,
             inner: Arc::new(Inner {
                 broker,
                 secret,
@@ -221,6 +224,11 @@ impl NativeWs {
         }
     }
 
+    pub(crate) fn with_admission(mut self, admission: Option<AdmissionHandle>) -> Self {
+        self.admission = admission;
+        self
+    }
+
     /// Admits one public upgrade on `entry`.
     pub async fn accept(
         &self,
@@ -228,12 +236,43 @@ impl NativeWs {
         entry: EntryMode,
         peer: SocketAddr,
     ) -> Response<Body> {
+        self.accept_with_backend_state(request, entry, peer, BackendState::Down)
+            .await
+    }
+
+    pub(crate) async fn accept_with_backend_state(
+        &self,
+        request: Request<Body>,
+        entry: EntryMode,
+        peer: SocketAddr,
+        backend_state: BackendState,
+    ) -> Response<Body> {
+        let refusal = admission::admit(
+            self.admission.as_ref(),
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+        )
+        .err();
+        if let Some(snapshot) = refusal
+            && entry == EntryMode::Direct
+        {
+            return unavailable_with_admission(
+                self.inner.backend,
+                backend_state,
+                None,
+                Some(snapshot),
+            );
+        }
         let mut request = request;
         let response = match handshake(&request) {
             Ok(response) => response,
             Err(refusal) => return *refusal,
         };
         let upgrade = hyper::upgrade::on(&mut request);
+        if refusal.is_some() {
+            return self.unavailable_for(entry, response, upgrade);
+        }
         let Some(captured) = self.captured() else {
             return self.unavailable_for(entry, response, upgrade);
         };

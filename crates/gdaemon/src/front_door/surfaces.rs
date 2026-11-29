@@ -374,7 +374,10 @@ impl RouteFamily<FrontDoorState> for WsNativeFamily {
             } else {
                 return Ok(request);
             };
-            Err(state.native_ws.accept(request, entry, peer).await)
+            Err(state
+                .native_ws
+                .accept_with_backend_state(request, entry, peer, state.backend_state)
+                .await)
         })
     }
 }

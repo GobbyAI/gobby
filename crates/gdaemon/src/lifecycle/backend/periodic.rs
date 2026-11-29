@@ -212,15 +212,21 @@ impl BackendSupervisor {
             self.lease_work.retire.clone(),
         )));
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
-            let succeeded = self
-                .recovery_driver()
-                .map(|recovery| recovery.succeeded())
-                .unwrap_or_default();
-            driver.attach(Attachment {
+            let recovery = self.recovery_driver();
+            let attachment = Attachment {
                 generation,
                 port: Arc::new(client),
-                succeeded,
-            });
+                succeeded: recovery
+                    .map(|recovery| recovery.succeeded())
+                    .unwrap_or_default(),
+            };
+            if let Some((admission, round)) =
+                recovery.and_then(|recovery| recovery.admission_for_round())
+            {
+                driver.attach_after_open(attachment, admission, round);
+            } else {
+                driver.attach(attachment);
+            }
         }
     }
 
@@ -230,6 +236,15 @@ impl BackendSupervisor {
             .as_ref()
             .map(ExchangeDriver::generation);
         retire_applies(retire, attached)
+    }
+
+    /// Sends a stopping worker no further frame: the attached exchange takes no new request
+    /// and answers every unbegun one `Closed`, so the periodic groups and any admission still
+    /// waiting end without writing. The link stays open, so the worker finishes its own stop.
+    pub(super) fn stop_generation_frames(&self) {
+        if let Some(exchange) = lock(&self.lease_work.attached).as_ref() {
+            exchange.stop_admission();
+        }
     }
 
     /// Ends the attached generation once its worker is gone or being replaced: the watch reads

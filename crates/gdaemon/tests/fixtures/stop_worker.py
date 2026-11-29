@@ -117,7 +117,9 @@ class StopWorker(base._Worker):
             asyncio.get_running_loop().call_later(delay, os._exit, 0)
             self.exit_scheduled = True
 
-    async def answer(self, op: str, params: dict[str, Any], default: object) -> object:
+    async def answer(
+        self, op: str, params: dict[str, Any], default: object, kind: str = "op"
+    ) -> object:
         if op == base.READY:
             self.ready = True
         # The recovery order calls some of the same ops before READY; only later calls are held.
@@ -132,7 +134,7 @@ class StopWorker(base._Worker):
             await asyncio.sleep(int(action["hold_ms"]) / 1000)
             self.record({"kind": "reply", "name": op})
             return action["reply"] if "reply" in action else default
-        return await super().answer(op, params, default)
+        return await super().answer(op, params, default, kind)
 
 
 async def serve(worker: base._Worker, channel_fd: int, credential: str) -> None:

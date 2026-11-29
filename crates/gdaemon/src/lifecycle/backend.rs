@@ -12,6 +12,7 @@ use super::{
 use crate::family_start::{Disposition, disposition};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
+use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::startup::gate::{GateError, StartGate};
 use crate::startup::progress::shared;
 use anyhow::{Context, Result, ensure};
@@ -20,6 +21,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::Write as _,
+    os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::Arc,
@@ -42,17 +44,9 @@ pub(crate) use child::BackendChild;
 use child::lock_reporting;
 use handshake::HandshakeStep;
 use monitor::Pulse;
-// The unit tests reach these through `use super::*`; the moved child code imports its own.
+// The unit tests reach this through `use super::*`; the moved child code imports its own.
 #[cfg(test)]
-use spawn::spawn_bounded;
-#[cfg(test)]
-use std::{
-    io,
-    os::fd::{AsRawFd, OwnedFd},
-    process::Stdio,
-};
-#[cfg(test)]
-use tokio::process::Command;
+use std::io;
 
 pub use gobby_core::family::BackendStatus;
 pub use monitor::{HEARTBEAT_LOCK_LIMIT, LeaseScoped};
@@ -157,6 +151,9 @@ pub struct BackendSupervisor {
     /// The recovery order's driver, installed by `with_recovery`. Only a Rust-mode supervisor
     /// reaches it, through `recovery_driver`.
     recovery: Option<Arc<RecoveryDriver>>,
+    /// The worker start list: the compiled order unless `with_service_list` replaced it. Only a
+    /// Rust-mode supervisor reaches it, through `service_list`.
+    services: &'static [StartEntry],
     /// The lease's periodic and exchange drivers and the current-client watch.
     lease_work: periodic::LeaseWork,
     /// The one stop reservation the admin rows and the signals share.
@@ -206,6 +203,7 @@ impl BackendSupervisor {
             spawns: true,
             gate: None,
             recovery: None,
+            services: SERVICE_START_ORDER,
             lease_work: periodic::LeaseWork::new(),
             stop,
             stop_requests: tokio::sync::Mutex::new(stop_requests),
@@ -233,6 +231,20 @@ impl BackendSupervisor {
         self.stop.clone()
     }
 
+    /// Replaces the compiled worker start list with `list`. Production keeps the compiled order.
+    pub fn with_service_list(mut self, list: &'static [StartEntry]) -> Self {
+        self.services = list;
+        self
+    }
+
+    /// The start list a spawned worker runs: none in Python mode.
+    pub fn service_list(&self) -> &[StartEntry] {
+        match self.mode {
+            RunnerMode::Python => &[],
+            RunnerMode::Rust => self.services,
+        }
+    }
+
     /// The runner mode the worker handshake runs for.
     pub fn runner_mode(&self) -> RunnerMode {
         self.mode
@@ -250,7 +262,7 @@ impl BackendSupervisor {
     /// Drains a child outside a stop: at a shutdown, a lease loss or a lingering announced exit.
     /// Every such drain goes through here. Rust mode waits for the leader up to 28 s from SIGTERM
     /// and always sweeps the group; Python mode keeps its whole `drain_timeout` sleep.
-    async fn drain_child(&self, backend: &mut BackendChild) -> Result<ExitStatus> {
+    async fn drain_child(&self, backend: &mut BackendChild) -> Result<child::Drained> {
         match self.mode {
             RunnerMode::Rust => backend.drain_until(budget::from_sigterm).await,
             RunnerMode::Python => backend.drain(self.config.drain_timeout).await,
@@ -555,7 +567,9 @@ impl BackendSupervisor {
                             .await;
                     }
                     HandshakeStep::LeaseLost => {
+                        self.reset_admission();
                         self.drain_child(&mut backend).await?;
+                        self.worker_reaped();
                         self.state.send_replace(BackendStatus::Stopped);
                         return Ok(SupervisorExit::LeaseLost);
                     }
@@ -625,9 +639,11 @@ impl BackendSupervisor {
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                            self.reset_admission();
                             // The link is retired before the worker is drained.
                             self.end_generation();
                             self.drain_child(&mut backend).await?;
+                            self.worker_reaped();
                             self.state.send_replace(BackendStatus::Stopped);
                             return Ok(SupervisorExit::LeaseLost);
                         }
@@ -635,6 +651,8 @@ impl BackendSupervisor {
                             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
                             if let Some(intent) = pulse.through(None, markers.pending(now)).await? {
                                 announced = Some((intent, Instant::now()));
+                                // The worker announced its own stop: it gets no further frame.
+                                self.stop_generation_frames();
                             }
                         }
                         // A backend that announced its own exit gets the grace to leave on its
@@ -643,7 +661,7 @@ impl BackendSupervisor {
                             && seen.elapsed() >= self.config.exit_grace
                         {
                             let drain = self.drain_child(&mut backend);
-                            break (pulse.through(None, drain).await?, true, None);
+                            break (pulse.through(None, drain).await?.status, true, None);
                         }
                     }
                     // A Retire for the attached generation drains its worker through the stop
@@ -689,6 +707,8 @@ impl BackendSupervisor {
                 // `wait_and_sweep` killed its group before the reap, including exit 78.
                 pulse.through(None, backend.finish_stderr()).await;
             }
+            // The leader is reaped and its group is killed: the worker it opened is gone.
+            self.worker_reaped();
             if started_at.elapsed() >= Duration::from_secs(30) {
                 crashes = 0;
             }
@@ -746,6 +766,19 @@ impl BackendSupervisor {
         }
     }
 
+    fn reset_admission(&self) {
+        if let Some(driver) = self.recovery_driver() {
+            driver.reset_admission();
+        }
+    }
+
+    /// Call only after an exit status was read for the round's child.
+    fn worker_reaped(&self) {
+        if let Some(driver) = self.recovery_driver() {
+            driver.note_worker_reaped();
+        }
+    }
+
     /// Drains a child after a shutdown was observed, and returns the exit its intent asks for.
     async fn drain_for_shutdown(
         &self,
@@ -753,8 +786,26 @@ impl BackendSupervisor {
         markers: &mut IntentMarker,
         pulse: &mut Pulse<'_>,
     ) -> Result<SupervisorExit> {
+        // The generation stays Open through the worker's grace, so the Stop hooks it sends then
+        // are forwarded; Python closes its own admission inside that grace. Admission closes once
+        // the worker is reaped. A drain that fails returns to run_ending, whose
+        // note_child_exited closes it.
+        // The worker gets no frame once its stop begins; its link stays open through the grace.
+        self.stop_generation_frames();
+        let pid = backend.child.id();
         // The lease keeps its heartbeat through the drain, as through the pre-release end.
-        pulse.through(None, self.drain_child(backend)).await?;
+        let drained = pulse.through(None, self.drain_child(backend)).await?;
+        tracing::info!(
+            target: "gobby.lifecycle",
+            pid,
+            generation = backend.worker_generation(),
+            code = ?drained.status.code(),
+            signal = ?drained.status.signal(),
+            leader_killed = drained.leader_killed,
+            "stop drain: worker drained"
+        );
+        self.reset_admission();
+        self.worker_reaped();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         if matches!(
             pulse.through(None, markers.after_exit(now)).await?,

@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
+use crate::front_door::admission::AdmissionHandle;
 use crate::periodic::AdmissionDeps;
 use crate::periodic::admission::{Admission, AdmittedGroup, PlanSegment, admit_generation};
 use crate::periodic::native_tasks::NativeTasks;
@@ -126,7 +127,7 @@ enum Mode {
 }
 
 enum Command {
-    Attach(Attachment),
+    Attach(Attachment, Option<(AdmissionHandle, u64)>),
     Detach(u64),
     /// Drain, with the join bound cut at the deadline when one is given.
     Drain(Option<Instant>),
@@ -165,7 +166,18 @@ impl DriverHandle {
 
     /// Spawns `attachment`'s admission task.
     pub fn attach(&self, attachment: Attachment) {
-        let _ = self.commands.send(Command::Attach(attachment));
+        let _ = self.commands.send(Command::Attach(attachment, None));
+    }
+
+    pub(crate) fn attach_after_open(
+        &self,
+        attachment: Attachment,
+        admission: AdmissionHandle,
+        round: u64,
+    ) {
+        let _ = self
+            .commands
+            .send(Command::Attach(attachment, Some((admission, round))));
     }
 
     /// Aborts `generation`'s admission task and drops its cursors and queue.
@@ -258,7 +270,7 @@ async fn command_loop(
     let (end, deadline) = loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(Command::Attach(attachment)) => lease.attach(attachment),
+                Some(Command::Attach(attachment, admission)) => lease.attach(attachment, admission),
                 Some(Command::Detach(generation)) => lease.detach(generation),
                 Some(Command::Drain(deadline)) => break (Mode::Drain, deadline),
                 Some(Command::LeaseLost) | None => break (Mode::LeaseLost, None),
@@ -324,7 +336,7 @@ impl Lease {
         *self.mode.borrow() == Mode::Run
     }
 
-    fn attach(&mut self, attachment: Attachment) {
+    fn attach(&mut self, attachment: Attachment, gate: Option<(AdmissionHandle, u64)>) {
         if !self.running() {
             return;
         }
@@ -353,6 +365,7 @@ impl Lease {
                     &succeeded,
                     &registry,
                     deps,
+                    gate,
                 ) => admission,
             };
             if let Some(admission) = admission {

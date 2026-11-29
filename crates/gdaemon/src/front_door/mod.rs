@@ -1,6 +1,7 @@
 //! `gdaemon serve` front door: owns the public ports and proxies to the Python
 //! backend on `127.0.0.1:<port + 100>`.
 
+pub mod admission;
 pub mod auth;
 pub mod challenge;
 pub mod claims;
@@ -16,6 +17,10 @@ pub mod terminal_api;
 pub mod tls;
 pub mod waivers;
 pub mod ws;
+
+#[cfg(test)]
+#[path = "admission/tests.rs"]
+mod admission_tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -38,6 +43,7 @@ pub struct FrontDoorState {
     pub native: crate::nodes::NativeRoutes,
     #[cfg(unix)]
     pub runtime: Option<Arc<crate::state::RuntimeState>>,
+    pub admission: Option<admission::AdmissionHandle>,
     pub target: SocketAddr,
     pub backend_state: BackendState,
     pub client: ProxyClient,
@@ -62,6 +68,7 @@ impl FrontDoorState {
             native: crate::nodes::NativeRoutes::default(),
             #[cfg(unix)]
             runtime: None,
+            admission: None,
             target,
             backend_state,
             client: proxy::client(),
@@ -86,6 +93,19 @@ impl FrontDoorState {
         {
             None
         }
+    }
+}
+
+impl FrontDoorState {
+    pub(super) fn backend_unavailable(&self) -> Response<Body> {
+        health::unavailable_with_admission(
+            self.target,
+            self.backend_state,
+            self.backend_wait().as_deref(),
+            self.admission
+                .as_ref()
+                .map(admission::AdmissionHandle::snapshot),
+        )
     }
 }
 
@@ -180,6 +200,16 @@ impl FrontDoor {
             }
         } else if state.ws_listener {
             upgrade_required()
+        } else if request.uri().path() == "/api/health"
+            && request.method() == axum::http::Method::GET
+            && let Some(admission) = &state.admission
+        {
+            let mut request = request;
+            request
+                .headers_mut()
+                .remove(axum::http::header::ACCEPT_ENCODING);
+            let response = table.dispatch(&state, request).await;
+            health::with_admission_report(response, admission, state.context.degraded()).await
         } else {
             table.dispatch(&state, request).await
         }
