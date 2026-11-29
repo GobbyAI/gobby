@@ -239,12 +239,21 @@ fn check_fakes(fakes: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The longest pace a fake reply may carry (Python `MAX_FAKE_REPLY_DELAY_MS`), as the shared
+/// `fake_reply_pacing_vectors.json` bounds it.
+const MAX_FAKE_REPLY_DELAY_MS: u64 = 60_000;
+
 fn check_fake_reply(reply: &Value) -> Result<(), &'static str> {
     let reply = object_with_keys(
         reply,
-        &["body", "headers", "hold", "method", "path", "status"],
+        &[
+            "body", "delay_ms", "headers", "hold", "method", "path", "status",
+        ],
     )
-    .ok_or("a fake reply names only ['body', 'headers', 'hold', 'method', 'path', 'status']")?;
+    .ok_or(
+        "a fake reply names only ['body', 'delay_ms', 'headers', 'hold', 'method', 'path', \
+         'status']",
+    )?;
     let path = reply
         .get("path")
         .and_then(Value::as_str)
@@ -258,6 +267,13 @@ fn check_fake_reply(reply: &Value) -> Result<(), &'static str> {
     }
     if !reply.get("hold").is_none_or(Value::is_boolean) {
         return Err("a fake reply hold is a boolean");
+    }
+    if !reply.get("delay_ms").is_none_or(|delay| {
+        delay
+            .as_u64()
+            .is_some_and(|ms| ms <= MAX_FAKE_REPLY_DELAY_MS)
+    }) {
+        return Err("a fake reply delay_ms is a non-negative integer of at most 60000");
     }
     if !reply.get("headers").is_none_or(|headers| {
         headers

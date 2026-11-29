@@ -79,7 +79,7 @@ mod live;
 mod live_tests;
 
 use super::cli_sandbox::{
-    CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
+    ChildRelay, CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
     invocation_timeout, run_with_timeout, stub_path, write_machine_id,
 };
 use super::cli_send_policy::{
@@ -193,7 +193,8 @@ fn missing_entry_point(binary: &Path, cwd: &Path) -> Option<PathBuf> {
 }
 
 /// Run the case as [`run_sealed_with_database`] does, with its child's provider calls routed
-/// through `edge`. Any provider hit without a scripted reply fails the case.
+/// through `edge`. Any provider hit of the child's without a scripted reply fails the case; one the
+/// daemon sends through the same edge while the child runs does not.
 pub(super) fn run_sealed_through(
     case: &Case,
     binary: &Path,
@@ -342,7 +343,10 @@ fn sealed(
     };
     let edge_error = |error| shape(format!("{}: {error}", case.name));
     let (edge_case, earlier) = routed.start_case().map_err(edge_error)?;
-    command.envs(edge_env(routed));
+    // The child's own relay tells its edge hosts from the ones its daemon asks for meanwhile.
+    let relay =
+        ChildRelay::start(routed).map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    command.envs(edge_env(relay.edge()));
     let capture_roots = live::capture_roots(case, &home, &cwd)?;
     live::check_capture_roots(case, &capture_roots, "before the child started")?;
     let tables_before = live::snapshot_tables(case, database_url)?;
@@ -357,7 +361,10 @@ fn sealed(
             DriverError::Io(error)
         }
     })?;
-    let reached = routed.unscripted_since(earlier).map_err(edge_error)?;
+    let child_hosts = relay.hosts().map_err(edge_error)?;
+    drop(relay);
+    let mut reached = routed.unscripted_since(earlier).map_err(edge_error)?;
+    reached.retain(|host| child_hosts.contains(host));
     drop(edge_case);
     if !reached.is_empty() {
         return Err(shape(format!(

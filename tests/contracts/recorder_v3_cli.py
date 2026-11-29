@@ -32,6 +32,7 @@ worktree replays in another. A case run beside the ``archive`` cwd fixture's arc
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -50,6 +51,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from gobby.utils.env import E2E_ISOLATED_HOME_ENV
+from tests.contracts.cli_edge_relay import ChildEdgeRelay
 from tests.contracts.cli_send_policy import RESET_SERVICE_START_KEY, check_cli_send
 from tests.contracts.cli_text_aliases import (
     RunText,
@@ -156,10 +158,15 @@ def edge_env(edge: CliProviderEdge) -> dict[str, str]:
     }
 
 
-def check_edge_hits(name: str, hits: Sequence[Mapping[str, Any]]) -> None:
-    """Refuse the case ``name`` when any of ``hits`` is to a host no edge script answers."""
+def check_edge_hits(
+    name: str, hits: Sequence[Mapping[str, Any]], child_hosts: frozenset[str]
+) -> None:
+    """Refuse the case ``name`` when any of ``hits`` is to a host no edge script answers and
+    the CLI child itself asked for (``child_hosts``, its relay's log). A hit whose host only the
+    run's daemon asked for while the child ran is the daemon's, never the child's."""
     scripted = scripted_edge_hosts()
-    unscripted = sorted({str(hit["host"]) for hit in hits} - scripted)
+    reached = {str(hit["host"]) for hit in hits} & child_hosts
+    unscripted = sorted(reached - scripted)
     if unscripted:
         raise CliProviderEdgeError(
             f"{name}: the CLI child reached the provider host(s) {unscripted} through the run's "
@@ -604,9 +611,11 @@ def send_cli_case(
     and so is each open external argv capture view of the sandbox, with the same run text the
     response is aliased with. A timeout notice names the case's raw argv, never the expanded one.
     With the run's provider ``edge`` the child's provider calls go through it, so a case's
-    ``provider_edge`` capture holds them as an HTTP case's holds its daemon's. A request the edge
-    logged while the child ran, to a host no edge script answers, fails the case closed
-    (``CliProviderEdgeError``, naming the case and the host).
+    ``provider_edge`` capture holds them as an HTTP case's holds its daemon's. The child reaches
+    the edge through its own relay (``cli_edge_relay``). A request the edge logged while the
+    child ran, to a host no edge script answers and that the child's relay was asked for, fails
+    the case closed (``CliProviderEdgeError``, naming the case and the host); one only the run's
+    daemon sent meanwhile does not.
     """
     from tests.contracts.recorder_v3_cli_fixtures import (
         archive_path,
@@ -641,14 +650,18 @@ def send_cli_case(
         view.run = run_roots
     # Read, never cleared: the case boundary owns the edge's generation and its capture views.
     earlier = len(edge.hits()) if edge is not None else 0
-    result = run_cli(
-        sent.argv,
-        sandbox=sandbox,
-        stdin=invocation.get("stdin"),
-        timeout_s=invocation_timeout(invocation),
-        shown_argv=invocation["argv"],
-        edge=edge,
-    )
-    if edge is not None:
-        check_edge_hits(str(case["name"]), edge.hits()[earlier:])
+    with contextlib.ExitStack() as stack:
+        # The child reaches the edge through a relay of its own, so the relay's log says which
+        # of the edge's hits are the child's and which the run's daemon sent meanwhile.
+        relay = stack.enter_context(ChildEdgeRelay(edge)) if edge is not None else None
+        result = run_cli(
+            sent.argv,
+            sandbox=sandbox,
+            stdin=invocation.get("stdin"),
+            timeout_s=invocation_timeout(invocation),
+            shown_argv=invocation["argv"],
+            edge=relay,
+        )
+    if edge is not None and relay is not None:
+        check_edge_hits(str(case["name"]), edge.hits()[earlier:], relay.hosts())
     return alias_cli_response(result.response, run_roots)
