@@ -171,22 +171,6 @@
         "tool": "set_status_line"
       },
       {
-        "server": "gobby-sessions",
-        "tool": "capture_output"
-      },
-      {
-        "server": "gobby-sessions",
-        "tool": "send_keys"
-      },
-      {
-        "server": "gobby-sessions",
-        "tool": "send_wake"
-      },
-      {
-        "server": "gobby-sessions",
-        "tool": "terminate_terminal"
-      },
-      {
         "server": "gobby-hub",
         "tool": "list_cross_project_sessions"
       }

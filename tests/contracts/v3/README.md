@@ -8,7 +8,7 @@ its `--out` directory. The manifest and the templates are committed by hand.
 
 ## Pilot families
 
-The ten pilot families are the manifest families that no landed case file belongs to. The
+The pilot families are the manifest families that no landed case file belongs to. The
 landed families (`config`, `mcp`, `ws`, `cli`, `communications` and `voice`) keep the sections
 below. The manifest key `shared_families` names the pilot families whose cases share one
 daemon per group, described under Daemon groups.
@@ -23,6 +23,11 @@ daemon per group, described under Daemon groups.
 - `a1_config`: the runtime config routes. Shared. Startup keys: `sql`.
 - `a1_publisher`: the config publisher at daemon start. Not shared, so each case runs in a daemon of its own. The family has no startup key; each case's group carries that case's `sql` file.
 - `a1_runtime`: the runtime grant routes, with managed challenge, issuance and rotation, signed requests and renewal. Shared. Startup keys: `definitions`.
+- `sessions_http`: the session routes of the HTTP API and their admission matrix. Shared. Startup keys: `definitions`, `git_histories`.
+- `sessions_mcp`: the gobby-sessions tools, their schemas and the set_handoff gates. Shared. Startup keys: `definitions`, `git_histories`.
+- `agents_http`: the agent and attention routes of the HTTP API and their admission matrix. Shared. Startup keys: `definitions`.
+- `agents_mcp`: the gobby-agents messaging, attachment, wait and team tools and recipient admission. Shared. Startup keys: `definitions`.
+- `worktrees`: the worktree and clone tools and routes on temporary repositories, with their admission matrix. Shared. Startup keys: `definitions`, `git_histories`. Two replay targets read it: `worktrees` and `worktrees_http`.
 
 `--pins` writes each family's pin module under `tests/contracts/v3_pins/`. `a1_config`,
 `a1_publisher` and `a1_runtime` share the `a1` module, and `closure_nodefault` shares the
@@ -52,6 +57,8 @@ The manifest declares these groups:
 - `policy_untrusted`, under `closure`, adds the same rule from a custom source.
 - `store_failure`, under `gateway`, has an empty entry. Its two cases are the inline store-failure cases, and it adds nothing to the family startup.
 - The `a1_publisher` groups are `a1_publisher_empty_store_ok`, `a1_publisher_removed_key_dropped`, `a1_publisher_restart_key_ok`, `a1_publisher_stored_revision_ok`, `a1_publisher_stored_template_ok` and `a1_publisher_stored_value_ok`. Each is the group of the case of the same name, and adds that case's `sql` file.
+- `machine_wide`, under `agents_http`, has an empty entry. Its cases are the machine-wide admission cells, which answer from a daemon with no seeded row.
+- `daemon_project`, under `worktrees`, adds `worktrees_group_daemon_project.sql`: one stale active clone in the daemon's own project.
 
 ## Recording a family
 
@@ -69,6 +76,11 @@ uv run python -m tests.contracts.recorder_v3 --family callers
 uv run python -m tests.contracts.recorder_v3 --family a1_config
 uv run python -m tests.contracts.recorder_v3 --family a1_publisher
 uv run python -m tests.contracts.recorder_v3 --family a1_runtime
+uv run python -m tests.contracts.recorder_v3 --family sessions_http
+uv run python -m tests.contracts.recorder_v3 --family sessions_mcp
+uv run python -m tests.contracts.recorder_v3 --family agents_http
+uv run python -m tests.contracts.recorder_v3 --family agents_mcp
+uv run python -m tests.contracts.recorder_v3 --family worktrees
 ```
 
 Before the corpus is written, a family is recorded twice into scratch directories outside the

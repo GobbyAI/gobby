@@ -40,7 +40,8 @@ FAULT_PREFIX = f"{FAMILY}_fault_"
 SCHEMA_FIELDS = ("name", "description", "inputSchema")
 HANDOFF = ("gobby-sessions", "set_handoff")
 HANDOFF_TABLE = "session_handoffs"
-# The terminal tools: this family records their schemas only; the terminal corpus owns calls.
+# The terminal tools: this family records their schemas only; the terminal corpus owns their
+# calls and their inventory rows (tests/contracts/family_policy/terminal_gap.json).
 SCHEMA_ONLY = frozenset(
     {
         ("gobby-sessions", "send_keys"),
@@ -131,18 +132,21 @@ def _effective() -> Mapping[str, Any]:
     return pilot_policy.effective_policy(policy, pilot_policy.load_family_policies(policy=policy))
 
 
-def _tools() -> list[tuple[str, str]]:
+def _behaviour_tools() -> list[tuple[str, str]]:
     tools = [
         (str(entry["server"]), str(entry["tool"]))
         for entries in _family_file().get("tools", {}).values()
         for entry in entries
     ]
     assert tools, "the sessions_mcp family file lists no tool"
+    inventoried = SCHEMA_ONLY.intersection(tools)
+    assert not inventoried, f"the terminal family inventories {sorted(inventoried)}, not this one"
     return tools
 
 
-def _behaviour_tools() -> list[tuple[str, str]]:
-    return [tool for tool in _tools() if tool not in SCHEMA_ONLY]
+def _tools() -> list[tuple[str, str]]:
+    """Every tool whose schema this family records: its own tools and the terminal tools."""
+    return [*_behaviour_tools(), *sorted(SCHEMA_ONLY)]
 
 
 def _row(tool: tuple[str, str]) -> str:
