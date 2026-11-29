@@ -31,7 +31,7 @@ from gobby.runtime_grants.signed_request import (
     signed_route_operation,
 )
 from gobby.runtime_grants.signing import sign_grant, signature_matches
-from gobby.utils import local_token
+from gobby.utils import api_key_format, local_token
 from gobby.utils.break_glass import break_glass_path
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_seeds import EXECUTIONS_DIR, Principal
@@ -616,7 +616,9 @@ def _invalid(
     if form == "cookie_unknown":
         return {"Cookie": f"gobby_session={_owned(context, name, lambda: secrets.token_hex(32))}"}
     if form == "api_key_unknown":
-        return _bearer(_owned(context, name, lambda: "gobby_" + secrets.token_hex(24)))
+        # A key of the real length, alphabet and checksum that matches no stored row: a
+        # malformed one would be answered as an unparsable bearer, which is another case.
+        return _bearer(_owned(context, name, api_key_format.generate))
     if form == "front_door_forged":
         return {FRONT_DOOR_HEADER: _owned(context, name)}
     if form == "break_glass_wrong":
