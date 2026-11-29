@@ -629,6 +629,7 @@ class TestCallToolFallback:
             tool_name="failing_tool",
             error_message="Tool failed",
             project_id="test-project",
+            server_id="test-server",
         )
 
     @pytest.mark.asyncio

@@ -11,15 +11,19 @@ from __future__ import annotations
 import json
 import logging
 import traceback
+from contextlib import AsyncExitStack
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from mcp.client import Transport
 
 from gobby.mcp_proxy.lazy import CircuitState
 from gobby.mcp_proxy.manager import MCPClientManager
 from gobby.mcp_proxy.models import MCPError, MCPServerConfig, ToolProxyErrorCode
 from gobby.mcp_proxy.services.fallback import ToolFallbackResolver
 from gobby.mcp_proxy.services.tool_proxy import ToolProxyService
+from gobby.mcp_proxy.transports.base import OwnerTaskTransportConnection
 from gobby.storage.projects import GLOBAL_PROJECT_ID
 
 pytestmark = pytest.mark.unit
@@ -31,12 +35,44 @@ BREAKER_OPEN = f"Circuit breaker open for '{SERVER_NAME}'"
 CONNECT_FAILED = f"Failed to connect to '{SERVER_NAME}'"
 SENTINEL = "sentinel-credential-7f3a"
 SECRET_FAILURE = f"connect to https://operator:{SENTINEL}@mcp.internal/rpc?token={SENTINEL} refused"
-# The connect path's per-attempt diagnostics, which name each attempt's cause for
-# the operator's own daemon log, as (logger, function).
-CONNECT_DIAGNOSTICS = {
-    ("gobby.mcp.lazy", "mark_failed"),
-    ("gobby.mcp.manager", "_connect_with_retries"),
-}
+
+
+class CredentialEchoingError(Exception):
+    """A third-party transport failure whose text echoes the request URL, as httpx's do."""
+
+    def __init__(self, status_code: int | None = None) -> None:
+        super().__init__(SECRET_FAILURE)
+        if status_code is not None:
+            self.response = SimpleNamespace(status_code=status_code)
+
+
+class EchoingTransport(OwnerTaskTransportConnection):
+    """A real owner-task transport whose SDK transport fails to open.
+
+    The leaf failure is wrapped the way the SDK's task groups wrap it, and the HTTP
+    status sits on its cause.
+    """
+
+    _TRANSPORT_LABEL = "HTTP"
+
+    async def _open_transport(self, stack: AsyncExitStack) -> Transport:
+        try:
+            raise CredentialEchoingError(status_code=401)
+        except CredentialEchoingError as status_error:
+            leaf = CredentialEchoingError()
+            leaf.__cause__ = status_error
+            raise ExceptionGroup("unhandled errors in a TaskGroup", [leaf]) from None
+
+
+def assert_no_record_names_the_secret(caplog: pytest.LogCaptureFixture) -> None:
+    """Every captured record, formatted with its traceback, is free of the secret."""
+    formatter = logging.Formatter("%(name)s %(funcName)s %(message)s")
+    leaked = [
+        (record.name, record.funcName)
+        for record in caplog.records
+        if SENTINEL in formatter.format(record)
+    ]
+    assert not leaked, leaked
 
 
 class RefusingStart:
@@ -46,8 +82,9 @@ class RefusingStart:
     definition that was started.
     """
 
-    def __init__(self, failure: str = START_FAILURE) -> None:
+    def __init__(self, failure: str = START_FAILURE, error: type[Exception] = MCPError) -> None:
         self.failure = failure
+        self.error = error
         self.attempts = 0
         self.attempts_by_project: dict[str | None, int] = {}
 
@@ -56,7 +93,7 @@ class RefusingStart:
         self.attempts_by_project[config.project_id] = (
             self.attempts_by_project.get(config.project_id, 0) + 1
         )
-        raise MCPError(f"{self.failure} ({config.project_id})")
+        raise self.error(f"{self.failure} ({config.project_id})")
 
 
 class RecordedCalls:
@@ -74,6 +111,7 @@ def make_proxy(
     *,
     max_connection_retries: int,
     start_failure: str = START_FAILURE,
+    start_error: type[Exception] = MCPError,
     metrics_manager: RecordedCalls | None = None,
     manager_project: str = "test-project",
 ) -> tuple[ToolProxyService, MCPClientManager, MCPServerConfig, RefusingStart]:
@@ -92,10 +130,42 @@ def make_proxy(
     )
     # Retries keep their count; only the backoff sleep between them is removed.
     monkeypatch.setattr(manager._lazy_connector.retry_config, "initial_delay", 0.0)
-    start = RefusingStart(start_failure)
+    start = RefusingStart(start_failure, start_error)
     monkeypatch.setattr(manager, "_connect_server", start)
     proxy = ToolProxyService(mcp_manager=manager, validate_arguments=True)
     return proxy, manager, config, start
+
+
+def make_transport_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[ToolProxyService, MCPClientManager, MCPServerConfig]:
+    """A proxy whose manager starts the server through the shipped connect path.
+
+    Only the transport factory is replaced, by one that builds an
+    ``EchoingTransport``; ``connect_server``, the retries, the lazy connector and
+    the transport's owner task all run as shipped.
+    """
+    config = MCPServerConfig(
+        name=SERVER_NAME,
+        project_id="test-project",
+        transport="http",
+        url="https://mcp.internal/rpc",
+        connect_timeout=10.0,
+    )
+    manager = MCPClientManager(
+        server_configs=[config],
+        project_id="test-project",
+        max_connection_retries=1,
+        preconnect_servers=[SERVER_NAME],
+    )
+    monkeypatch.setattr(manager._lazy_connector.retry_config, "initial_delay", 0.0)
+
+    def build(resolved: MCPServerConfig, **_kwargs: Any) -> EchoingTransport:
+        return EchoingTransport(resolved)
+
+    monkeypatch.setattr("gobby.mcp_proxy.manager.create_transport_connection", build)
+    proxy = ToolProxyService(mcp_manager=manager, validate_arguments=True)
+    return proxy, manager, config
 
 
 def breaker_of(manager: MCPClientManager, config: MCPServerConfig) -> tuple[CircuitState, int]:
@@ -238,8 +308,12 @@ class RecordingFallback:
 async def test_a_connect_failure_keeps_the_transport_error_out_of_every_answer(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    proxy, _manager, _config, _start = make_proxy(
-        monkeypatch, max_connection_retries=3, start_failure=SECRET_FAILURE
+    # A third-party failure whose text echoes a credential-bearing URL.
+    proxy, manager, _config, _start = make_proxy(
+        monkeypatch,
+        max_connection_retries=3,
+        start_failure=SECRET_FAILURE,
+        start_error=RuntimeError,
     )
     fallback = RecordingFallback()
     proxy._fallback_resolver = cast("ToolFallbackResolver", fallback)
@@ -255,13 +329,33 @@ async def test_a_connect_failure_keeps_the_transport_error_out_of_every_answer(
         assert SENTINEL not in json.dumps(answer), answer
     assert fallback.searches, "the failed call asked the fallback for no alternatives"
     assert all(SENTINEL not in json.dumps(search) for search in fallback.searches)
-    leaked = [
-        (record.name, record.funcName)
-        for record in caplog.records
-        if SENTINEL in record.getMessage()
-        and (record.name, record.funcName) not in CONNECT_DIAGNOSTICS
-    ]
-    assert not leaked, leaked
+    assert_no_record_names_the_secret(caplog)
+    assert SENTINEL not in json.dumps(manager.get_lazy_connection_states(), default=str)
+
+
+@pytest.mark.asyncio
+async def test_a_transport_failure_keeps_its_text_out_of_the_connect_diagnostics_and_state(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    proxy, manager, config = make_transport_proxy(monkeypatch)
+    caplog.set_level(logging.DEBUG)
+
+    answer = await proxy.call_tool(SERVER_NAME, TOOL_NAME, {"text": "hello"})
+    try:
+        startup = await manager.connect_all([config])
+    finally:
+        await manager.disconnect_all()
+
+    assert answer["error"] == f"{CONNECT_FAILED} after 2 attempts", answer["error"]
+    assert startup == {config.id: False}
+    assert SENTINEL not in json.dumps(answer), answer
+    assert_no_record_names_the_secret(caplog)
+    states = manager.get_lazy_connection_states()
+    assert SENTINEL not in json.dumps(states, default=str), states
+    # What stays is the failure's category: its type and the HTTP status on its cause.
+    reason = "HTTP connection failed: CredentialEchoingError (HTTP 401)"
+    assert manager.health[config.id].last_error == reason
+    assert states[config.id]["last_error"] == reason
 
 
 @pytest.mark.asyncio

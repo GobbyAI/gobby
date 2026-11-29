@@ -1965,7 +1965,7 @@ class TestMCPClientManagerHealthCheck:
 
     @pytest.mark.asyncio
     async def test_health_check_all_formats_raised_failure(self) -> None:
-        """Unexpected probe exceptions retain their type and normalized message."""
+        """Unexpected probe exceptions retain their type, never their text."""
         config = MCPServerConfig(
             name="test-server",
             project_id="test-project",
@@ -1985,10 +1985,7 @@ class TestMCPClientManagerHealthCheck:
         result = await manager.health_check_all()
 
         assert result[config.id] is False
-        assert (
-            manager.health[_id(manager, "test-server")].last_error
-            == "RuntimeError: probe failed hard"
-        )
+        assert manager.health[_id(manager, "test-server")].last_error == "RuntimeError"
 
 
 class TestMCPClientManagerReconnect:

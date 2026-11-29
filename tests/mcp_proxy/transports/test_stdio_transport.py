@@ -10,6 +10,7 @@ tested against real os.environ. Real subprocess teardown lives in
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import sys
 from pathlib import Path
@@ -500,9 +501,13 @@ class TestStdioConnectTransportFailure:
             _make_config(), stdio_errlog_path=str(tmp_path / "mcp-client.log")
         )
         harness = _ClientHarness()
-        harness.transport_enter_error = OSError("spawn failed")
+        harness.transport_enter_error = OSError(errno.ENOENT, "spawn failed")
         stdio_patch, client_patch = harness.patches()
-        with stdio_patch, client_patch, pytest.raises(MCPError, match="spawn failed"):
+        with (
+            stdio_patch,
+            client_patch,
+            pytest.raises(MCPError, match=r"connection failed: OSError \(ENOENT\)$"),
+        ):
             await conn.connect()
 
         assert conn.state == ConnectionState.FAILED
@@ -520,7 +525,11 @@ class TestStdioConnectHandshakeFailure:
     ) -> None:
         harness = _ClientHarness(handshake_error=RuntimeError("handshake boom"))
         stdio_patch, client_patch = harness.patches()
-        with stdio_patch, client_patch, pytest.raises(MCPError, match="handshake boom"):
+        with (
+            stdio_patch,
+            client_patch,
+            pytest.raises(MCPError, match=r"connection failed: RuntimeError$"),
+        ):
             await conn.connect()
 
         assert conn.state == ConnectionState.FAILED
