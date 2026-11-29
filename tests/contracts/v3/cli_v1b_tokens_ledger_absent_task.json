@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_tokens_ledger_absent_task",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby tokens ledger",
+  "invocation": {
+    "argv": [
+      "tokens",
+      "ledger",
+      "--task",
+      "b1b00000-0000-4000-8000-0000000002ff"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Task '@uuid:1@' not found\nError: Task not found: @uuid:1@\n"
+  },
+  "mask": []
+}

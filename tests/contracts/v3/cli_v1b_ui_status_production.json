@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_status_production",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby ui status",
+  "invocation": {
+    "argv": [
+      "ui",
+      "status"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_production.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Web UI: Enabled (mode: production)\n  URL: http://localhost:@port:daemon@/\n  Status: Served by daemon (check 'gobby status')\nWeb UI exposure: off\nMCP exposure: off\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_auth_help",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby auth",
+  "invocation": {
+    "argv": [
+      "auth",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby auth [OPTIONS] COMMAND [ARGS]...\n\n  Manage web credentials, node enrollment, and API keys.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  credentials  Reset the installed user's web UI password.\n  key          Inspect and manage this node's API keys.\n  login        Enroll this node with its hub and store the minted API key.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

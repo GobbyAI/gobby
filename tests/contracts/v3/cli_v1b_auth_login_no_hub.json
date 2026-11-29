@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_auth_login_no_hub",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby auth login",
+  "invocation": {
+    "argv": [
+      "auth",
+      "login",
+      "--email",
+      "cli-v1b@example.invalid",
+      "--label",
+      "cli-v1b"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: `gobby auth login` enrolls a node, but this bootstrap is datastore_mode: local. Set the node up first; see docs/guides/shared-stack.md (Client setup).\n"
+  },
+  "mask": []
+}

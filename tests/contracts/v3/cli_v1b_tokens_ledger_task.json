@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_tokens_ledger_task",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby tokens ledger",
+  "invocation": {
+    "argv": [
+      "tokens",
+      "ledger",
+      "--task",
+      "b1b00000-0000-4000-8000-000000000201"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_task.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "totals: in=0 out=0 cache_write=0 cache_read=0\ndurations: active_span_ms=n/a claimed_ms=0\nattribution_since: n/a\nnext_cursor: n/a\n",
+    "stderr": ""
+  },
+  "mask": []
+}

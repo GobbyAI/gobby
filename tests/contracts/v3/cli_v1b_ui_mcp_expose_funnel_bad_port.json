@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_mcp_expose_funnel_bad_port",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby ui mcp-expose",
+  "invocation": {
+    "argv": [
+      "ui",
+      "mcp-expose",
+      "--funnel",
+      "--port",
+      "8000"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_reset.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: 1 validation error for McpExposureConfig\n  Value error, mcp_exposure.port 8000 cannot be published with Funnel; use 443, 8443 or 10000 [type=value_error, input_value={'mode': 'funnel', 'port': 8000}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.12/v/value_error\n"
+  },
+  "mask": []
+}

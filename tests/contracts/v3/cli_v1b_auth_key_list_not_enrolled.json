@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_auth_key_list_not_enrolled",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby auth key list",
+  "invocation": {
+    "argv": [
+      "auth",
+      "key",
+      "list"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: no API key is enrolled; run `gobby auth login` first.\n"
+  },
+  "mask": []
+}

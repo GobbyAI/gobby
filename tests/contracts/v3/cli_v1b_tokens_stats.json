@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_tokens_stats",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby tokens stats",
+  "invocation": {
+    "argv": [
+      "tokens",
+      "stats"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "rows=0\ntotals: in=0 out=0 cache_write=0 cache_read=0\nsessions=0\n",
+    "stderr": ""
+  },
+  "mask": []
+}

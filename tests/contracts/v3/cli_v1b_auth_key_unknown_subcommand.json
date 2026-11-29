@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_auth_key_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby auth key",
+  "invocation": {
+    "argv": [
+      "auth",
+      "key",
+      "no-such-verb"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby auth key [OPTIONS] [COMMAND] [ARGS]...\nTry 'gobby auth key --help' for help.\n\nError: No such command 'no-such-verb'.\n"
+  },
+  "mask": []
+}

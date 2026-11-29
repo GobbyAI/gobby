@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_sync_unknown_type",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby sync",
+  "invocation": {
+    "argv": [
+      "sync",
+      "--type",
+      "no-such-type"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby sync [OPTIONS]\nTry 'gobby sync --help' for help.\n\nError: Invalid value for '--type': 'no-such-type' is not one of 'agents', 'prompts', 'rules', 'skills', 'workflows'.\n"
+  },
+  "mask": []
+}

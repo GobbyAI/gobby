@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_uninstall_git_hooks",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby uninstall",
+  "invocation": {
+    "argv": [
+      "uninstall",
+      "git-hooks",
+      "--yes"
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "============================================================\n  Summary\n============================================================\n\nUninstallation completed successfully!\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_tokens_help",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby tokens",
+  "invocation": {
+    "argv": [
+      "tokens",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby tokens [OPTIONS] COMMAND [ARGS]...\n\n  Inspect and repair token usage ledgers.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  audit   Audit transcript-derived token usage against token_events and...\n  ledger  Show the token ledger for one session or task.\n  quota   Show provider capacity from the running daemon.\n  stats   Show token event ledger statistics.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

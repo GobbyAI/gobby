@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_sign_in_link_unknown_option",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby ui sign-in-link",
+  "invocation": {
+    "argv": [
+      "ui",
+      "sign-in-link",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby ui sign-in-link [OPTIONS]\nTry 'gobby ui sign-in-link --help' for help.\n\nError: No such option '--no-such-option'.\n"
+  },
+  "mask": []
+}

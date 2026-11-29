@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_help",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby ui",
+  "invocation": {
+    "argv": [
+      "ui",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby ui [OPTIONS] COMMAND [ARGS]...\n\n  Web UI management and development commands.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  build         Build the web UI for production.\n  dev           Start the web UI development server with hot-reload...\n  expose        Expose the web UI to this machine's Tailscale network and...\n  install-deps  Install web UI dependencies.\n  mcp-expose    Expose only the /mcp route on this node, optionally over...\n  mcp-unexpose  Remove Gobby's recorded /mcp Tailscale handler.\n  restart       Restart the web UI server.\n  sign-in-link  Print a one-time loopback browser sign-in URL (valid for...\n  start         Start the web UI server.\n  status        Show web UI server status.\n  stop          Stop the web UI server.\n  unexpose      Remove Gobby's recorded Web UI Tailscale handler.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

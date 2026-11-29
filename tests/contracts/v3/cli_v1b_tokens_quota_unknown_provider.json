@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_tokens_quota_unknown_provider",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:05f8a68d9f4a28619d4049af1f560bfb2b2a0803"
+  ],
+  "ledger_key": "CLI gobby tokens quota",
+  "invocation": {
+    "argv": [
+      "tokens",
+      "quota",
+      "cli-v1b-provider"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "cli-v1b-provider: state=unknown supported=false reason=no cli-v1b-provider quota observation\n",
+    "stderr": ""
+  },
+  "mask": []
+}
