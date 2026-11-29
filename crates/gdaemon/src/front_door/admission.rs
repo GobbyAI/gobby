@@ -229,8 +229,8 @@ impl LegFence {
 
     /// Whether the admitted generation's worker is still the one at the target.
     pub(crate) fn holds(&self) -> bool {
-        let _ = self.handle.snapshot();
-        true
+        let now = self.handle.snapshot();
+        now.generation == self.generation && now.state != AdmissionState::Unbound
     }
 }
 

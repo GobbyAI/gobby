@@ -94,6 +94,7 @@ impl ProxyClient {
             Some((generation, client)) if *generation == fence.generation() => {
                 return Some(client.clone());
             }
+            Some((generation, _)) if *generation > fence.generation() => return None,
             _ => {}
         }
         let generation = fence.generation();
