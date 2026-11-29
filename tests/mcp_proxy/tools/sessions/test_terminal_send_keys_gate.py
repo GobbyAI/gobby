@@ -278,6 +278,39 @@ async def test_refuses_a_target_that_cannot_take_keys(
     assert "gobby-agents:send_message" in refusal.message
 
 
+COMPOSER_REFUSALS = [case for case in REFUSALS if case.values[1] == "send_keys_composer_not_idle"]
+TARGET_REFUSALS = [case for case in REFUSALS if case.values[1] != "send_keys_composer_not_idle"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "code"), COMPOSER_REFUSALS)
+async def test_without_the_composer_gate_an_occupied_or_busy_composer_takes_keys(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any], code: str
+) -> None:
+    manager = _scene(monkeypatch, **overrides)
+
+    refusal = await gate.send_keys_target_refusal(
+        SESSION_ID, manager, object(), terminal_context=None, composer_gate=False
+    )
+
+    assert refusal is None, code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "code"), TARGET_REFUSALS)
+async def test_without_the_composer_gate_an_unsafe_target_is_still_refused(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any], code: str
+) -> None:
+    manager = _scene(monkeypatch, **overrides)
+
+    refusal = await gate.send_keys_target_refusal(
+        SESSION_ID, manager, object(), terminal_context=None, composer_gate=False
+    )
+
+    assert isinstance(refusal, gate.SendKeysRefusal)
+    assert refusal.code == code
+
+
 @pytest.mark.asyncio
 async def test_admits_a_target_showing_an_idle_agent_composer(
     monkeypatch: pytest.MonkeyPatch,
@@ -488,22 +521,6 @@ async def test_a_busy_rule_timeout_over_a_hook_denial_refuses(
     assert refusal.code == "send_keys_composer_not_idle"
 
 
-@pytest.mark.asyncio
-async def test_public_send_keys_refuses_a_busy_rule_timeout_without_writing(
-    monkeypatch: pytest.MonkeyPatch,
-    public_send_keys: tuple[Callable[..., Any], AsyncMock, str],
-    busy_rule_times_out: None,
-) -> None:
-    register, writer, target_id = public_send_keys
-    handler = register(_scene(monkeypatch, snapshot=HOOK_DENIAL_OVER_LIVE_TURN))
-
-    result = await handler(session_id=target_id, keys="resume\n")
-
-    assert result["success"] is False
-    assert result["error_code"] == "send_keys_composer_not_idle"
-    writer.assert_not_awaited()
-
-
 @pytest.fixture
 def public_send_keys(
     monkeypatch: pytest.MonkeyPatch,
@@ -549,7 +566,27 @@ def public_send_keys(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("overrides", "code"), REFUSALS)
+@pytest.mark.parametrize(("overrides", "code"), COMPOSER_REFUSALS)
+async def test_public_send_keys_writes_to_an_occupied_or_busy_composer(
+    monkeypatch: pytest.MonkeyPatch,
+    public_send_keys: tuple[Callable[..., Any], AsyncMock, str],
+    overrides: dict[str, Any],
+    code: str,
+) -> None:
+    register, writer, target_id = public_send_keys
+    handler = register(_scene(monkeypatch, **overrides))
+
+    result = await handler(session_id=target_id, keys="ctrl_c", literal=False)
+
+    assert result["success"] is True, code
+    writer.assert_awaited_once()
+    write = writer.await_args
+    assert write is not None
+    assert (write.args[0].kind, write.args[0].payload) == ("key", "ctrl_c")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "code"), TARGET_REFUSALS)
 async def test_public_send_keys_refusal_never_writes(
     monkeypatch: pytest.MonkeyPatch,
     public_send_keys: tuple[Callable[..., Any], AsyncMock, str],
@@ -614,19 +651,18 @@ async def test_public_send_keys_applies_the_composer_gate_to_the_operator(
     ],
 )
 async def test_occupied_composer_refusal_names_a_recovery_route(
-    monkeypatch: pytest.MonkeyPatch,
-    public_send_keys: tuple[Callable[..., Any], AsyncMock, str],
-    composer: str,
-    route: str,
+    monkeypatch: pytest.MonkeyPatch, composer: str, route: str
 ) -> None:
-    register, writer, target_id = public_send_keys
-    handler = register(_scene(monkeypatch, composer=composer))
+    manager = _scene(monkeypatch, composer=composer)
 
-    result = await handler(session_id=target_id, keys="resume\n")
+    refusal = await gate.send_keys_target_refusal(
+        SESSION_ID, manager, object(), terminal_context=None
+    )
 
-    assert result["error_code"] == "send_keys_composer_not_idle"
-    assert route in result["recovery"]
-    writer.assert_not_awaited()
+    assert isinstance(refusal, gate.SendKeysRefusal)
+    assert refusal.code == "send_keys_composer_not_idle"
+    assert refusal.recovery is not None
+    assert route in refusal.recovery
 
 
 @pytest.fixture
@@ -746,7 +782,7 @@ async def test_a_visible_draft_refuses_an_idle_agent_composer(
     [("ctrl_u\n", True), ("/compact", True), ("enter", False), ("escape", False)],
     ids=["clear-with-enter", "text", "enter", "escape"],
 )
-async def test_only_a_pure_clear_key_may_touch_a_held_composer(
+async def test_only_a_pure_clear_key_drains_a_held_composer(
     monkeypatch: pytest.MonkeyPatch,
     public_send_keys: tuple[Callable[..., Any], AsyncMock, str],
     held_compact: ComposerLedger,
@@ -759,14 +795,15 @@ async def test_only_a_pure_clear_key_may_touch_a_held_composer(
 
     result = await handler(session_id=target_id, keys=keys, literal=literal)
 
-    assert result["error_code"] == "send_keys_composer_not_idle"
+    # Any other key goes out as an ordinary write: no drain runs and nothing reports a clear.
+    assert result["success"] is True
+    assert "cleared" not in result
     assert pane.keys == []
-    writer.assert_not_awaited()
-    assert read_composer(TERMINAL_ID).state == "held"
+    writer.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_clear_key_on_an_operator_draft_still_refuses(
+async def test_a_clear_key_reaches_an_operator_draft_as_an_ordinary_write(
     monkeypatch: pytest.MonkeyPatch,
     public_send_keys: tuple[Callable[..., Any], AsyncMock, str],
 ) -> None:
@@ -776,10 +813,12 @@ async def test_clear_key_on_an_operator_draft_still_refuses(
 
     result = await handler(session_id=target_id, keys="ctrl_u", literal=False)
 
-    assert result["error_code"] == "send_keys_composer_not_idle"
-    assert "gobby-sessions:release_composer" in result["recovery"]
+    assert result["success"] is True
     assert pane.keys == []
-    writer.assert_not_awaited()
+    writer.assert_awaited_once()
+    write = writer.await_args
+    assert write is not None
+    assert (write.args[0].kind, write.args[0].payload) == ("key", "ctrl_u")
 
 
 # An SRT-sandboxed provider runs under Gobby's Node runner. The runner leads the pane's

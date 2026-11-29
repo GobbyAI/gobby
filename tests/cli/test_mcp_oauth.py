@@ -1,5 +1,7 @@
 """CLI OAuth command scope, success, and failure behavior."""
 
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -119,3 +121,15 @@ def test_auth_failure_does_not_enable_oauth_or_expose_error_body(
     assert "private-token-response" not in result.output
     assert message in result.output
     api.assert_not_called()
+
+
+def test_loading_the_proxy_commands_does_not_import_the_oauth_client() -> None:
+    probe = (
+        "import sys; import gobby.cli.mcp_proxy; "
+        "print(sorted(name for name in ('gobby.mcp_proxy.oauth', 'mcp.client.auth') "
+        "if name in sys.modules))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=240
+    )
+    assert result.stdout.strip() == "[]", "the proxy command group imports the OAuth client"

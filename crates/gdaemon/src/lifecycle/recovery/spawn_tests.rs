@@ -14,24 +14,33 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use anyhow::{Context, Result, ensure};
 use axum::Router;
 use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::{ActivationEntry, HookError, SpawnKind};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::{
     DrainFields, NativeRecoveryStep, Reached, RecoveryProgress, RecoveryRegistry, RecoverySlot,
     Registration, StepInput, StepOutput, StepTiming,
 };
 use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_test_support::database::start_run_database;
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_postgres::NoTls;
 
 use super::RECOVERY_ORDER;
 use super::driver::RecoveryDriver;
-use super::tests::capturing;
+use super::tests::{Completions, capturing};
 use crate::front_door::FrontDoorState;
-use crate::lifecycle::backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit};
+use crate::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
+use crate::lifecycle::backend::{
+    BackendConfig, BackendStatus, BackendSupervisor, LeaseScoped, SupervisorExit,
+};
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::progress::shared;
@@ -619,6 +628,7 @@ fn empty_drain() -> DrainFields {
 struct FailedPreSpawn {
     home: tempfile::TempDir,
     ctx: FamilyContext,
+    statuses: Statuses,
     /// Whether spawn 1 called its readiness op.
     reached: bool,
     /// The row's `restart_recovery_pending` after the order.
@@ -630,18 +640,21 @@ struct FailedPreSpawn {
 async fn run_with_failing_pre_spawn(step: Arc<dyn NativeRecoveryStep>) -> FailedPreSpawn {
     let mut rig = Rig::with(json!({}), pre_spawn_step(step), Vec::new());
     let home = rig.home.path().to_path_buf();
+    let (statuses, collector) = Statuses::collect(&rig.supervisor);
     let (reached, pending) = supervise(&mut rig.supervisor, async {
         let reached = wait_until(SPAWN_WAIT, || op_call(&home, 1, READY).is_some()).await;
         if reached {
-            wait_until(Duration::from_secs(3), || op_pids(&home).len() > 1).await;
+            wait_until(Duration::from_secs(3), || statuses.starts() > 1).await;
         }
         (reached, recovery_pending())
     })
     .await;
+    collector.abort();
     // The temporary home moves out of the rig, so the records stay readable.
     FailedPreSpawn {
         home: rig.home,
         ctx: rig.ctx.clone(),
+        statuses,
         reached,
         pending,
     }
@@ -1009,6 +1022,102 @@ async fn a_dead_worker_reports_recovery_pending_during_its_backoff() {
     );
 }
 
+struct PausesAtEnd {
+    ending: Arc<Notify>,
+    proceed: Arc<Notify>,
+}
+
+impl LeaseScoped for PausesAtEnd {
+    fn admit(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn end(&mut self, _: Option<SupervisorExit>) -> impl Future<Output = ()> + Send {
+        let (ending, proceed) = (Arc::clone(&self.ending), Arc::clone(&self.proceed));
+        async move {
+            ending.notify_one();
+            proceed.notified().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = start_run_database(&guard)?;
+    let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
+    let connection = tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE TABLE deployment_runtime \
+             (deployment_token text PRIMARY KEY, fencing_epoch bigint NOT NULL, \
+             grant_signing_secret text NOT NULL, epoch_updated_at timestamptz NOT NULL)",
+        )
+        .await?;
+    connection.abort();
+
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-recovery-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?);
+    let mut lease = ActiveDaemonLease::new(pool, "recovery-test", "test", LeaseMode::Hub)?;
+    ensure!(lease.try_acquire().await?, "fixture must hold the lease");
+    let loss = lease.loss();
+    let lease = Arc::new(NamedLock::new(lease));
+
+    let home = tempfile::tempdir()?;
+    let config = fixture_config(home.path(), &json!({}));
+    let claim =
+        claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?.context("PID claim")?;
+    let driver = driver(
+        &FamilyContext::unconfigured(),
+        &RecoveryProgress::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut supervisor =
+        BackendSupervisor::with_runner(Some(lease), claim, config, RunnerMode::Rust)
+            .with_recovery(Arc::new(driver));
+    let (ending, proceed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut scoped = PausesAtEnd {
+        ending: Arc::clone(&ending),
+        proceed: Arc::clone(&proceed),
+    };
+    let (_stop, stop_rx) = watch::channel(false);
+    let observe = async {
+        ensure!(
+            wait_until(SPAWN_WAIT, || {
+                op_call(home.path(), 1, READY).is_some() && !recovery_pending()
+            })
+            .await,
+            "the worker's recovery order must mark the row ready"
+        );
+        loss.publish();
+        timeout(Duration::from_secs(30), ending.notified())
+            .await
+            .context("the lifetime never reached lease-scoped teardown")?;
+        assert!(
+            recovery_pending(),
+            "the startup row still reports ready while lease-scoped teardown is held"
+        );
+        proceed.notify_one();
+        Ok(())
+    };
+    let (exit, ()) = tokio::try_join!(supervisor.run_ending(stop_rx, &mut scoped), observe)?;
+    assert_eq!(exit, SupervisorExit::LeaseLost);
+    assert!(recovery_pending(), "the row stays pending after teardown");
+    Ok(())
+}
+
 /// The pre-spawn step runs once before each of three spawns, each time with no worker alive
 /// and before the supervisor reports the new child starting.
 #[tokio::test]
@@ -1294,6 +1403,12 @@ async fn a_failed_pre_spawn_step_keeps_readiness_closed() {
         "the ordinary failure degrades the family"
     );
     assert_eq!(
+        run.statuses.starts(),
+        1,
+        "the supervisor reports one worker start: {:?}",
+        run.statuses.list()
+    );
+    assert_eq!(
         op_pids(home).len(),
         1,
         "an ordinary failure does not respawn the worker"
@@ -1514,5 +1629,187 @@ async fn a_job_gated_on_an_unpublished_slot_does_not_start() {
     assert!(
         warnings.contains(&logged),
         "the job logs its line at warn: {warnings:?}"
+    );
+}
+
+// Once-per-process steps and recovery completion over real workers.
+
+/// Each completed attempt's progress, in the order the attempts completed.
+#[derive(Clone, Default)]
+struct CompletedAttempts(Arc<Mutex<Vec<Reached>>>);
+
+impl CompletedAttempts {
+    fn collect(progress: &RecoveryProgress) -> (Self, JoinHandle<()>) {
+        let attempts = Self::default();
+        let sink = attempts.clone();
+        let mut reached = progress.subscribe();
+        let collector = tokio::spawn(async move {
+            loop {
+                let current = reached.borrow_and_update().clone();
+                if current.complete {
+                    let mut taken = lock(&sink.0);
+                    if !matches!(taken.last(), Some(last) if last.spawn == current.spawn) {
+                        taken.push(current);
+                    }
+                }
+                if reached.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        (attempts, collector)
+    }
+
+    fn list(&self) -> Vec<Reached> {
+        lock(&self.0).clone()
+    }
+}
+
+/// The registrations with `step` as the one once-per-process step, in `slot`.
+fn once_step(slot: RecoverySlot, step: Arc<dyn NativeRecoveryStep>) -> Vec<Registration> {
+    let registry = RecoveryRegistry::default();
+    registry
+        .register(FAMILY, slot, StepTiming::OncePerProcess, step)
+        .expect("the slot takes a once-per-process registration");
+    registry.freeze()
+}
+
+/// A once-per-process step whose first output is the wrong variant fails its slot, runs again on
+/// the next spawn, and once it succeeded is skipped, counting as succeeded. Each of the first
+/// two workers exits after its readiness op; the slot is outside the barrier, so the failure
+/// does not replace the worker.
+#[tokio::test]
+async fn a_wrong_output_once_per_process_step_runs_again_then_is_remembered() {
+    for slot in [
+        RecoverySlot::PendingInteractionExpire,
+        RecoverySlot::SandboxReaping,
+    ] {
+        let step = Scripted::new(|call| {
+            if call == 0 {
+                Ok(StepOutput::Drain(empty_drain()))
+            } else {
+                Ok(StepOutput::Done)
+            }
+        });
+        let mut rig = Rig::with(
+            json!({"by_spawn": {"1": {"exit_after": READY}, "2": {"exit_after": READY}}}),
+            once_step(slot, step.clone()),
+            Vec::new(),
+        );
+        let home = rig.home.path().to_path_buf();
+        let (attempts, collector) = CompletedAttempts::collect(&rig.progress);
+        let three = supervise(
+            &mut rig.supervisor,
+            wait_until(SPAWN_WAIT, || attempts.list().len() >= 3),
+        )
+        .await;
+        collector.abort();
+        assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+        assert!(three, "three attempts completed with the step in {slot:?}");
+        let list = attempts.list();
+        let held = |at: usize| {
+            list.get(at).map(|reached| {
+                (
+                    reached.failed.contains(&slot),
+                    reached.succeeded.contains(&slot),
+                )
+            })
+        };
+        assert_eq!(
+            held(0),
+            Some((true, false)),
+            "spawn 1's wrong output failed the {slot:?} slot"
+        );
+        assert_eq!(
+            failed_steps(&home, 1),
+            Some(json!([slot.name()])),
+            "spawn 1's readiness names the {slot:?} slot"
+        );
+        assert_eq!(
+            held(1),
+            Some((false, true)),
+            "spawn 2's run of the {slot:?} step succeeded"
+        );
+        assert_eq!(failed_steps(&home, 2), Some(json!([])));
+        assert_eq!(
+            held(2),
+            Some((false, true)),
+            "spawn 3's skipped {slot:?} step counts as succeeded"
+        );
+        assert_eq!(
+            step.calls(),
+            2,
+            "the {slot:?} step ran on spawns 1 and 2 and was remembered after its success"
+        );
+    }
+}
+
+/// A first order whose barrier is incomplete sends no recovery completion; its replacement's
+/// complete order sends it once, and a third clean order in the same lease lifetime sends none.
+#[tokio::test]
+async fn an_incomplete_first_order_then_a_complete_one_sends_recovery_complete_once() {
+    let lookup_failed = json!({
+        "settled": false,
+        "session_recovery_safe": false,
+        "excluded_session_ids": [],
+        "queued_run_ids": [],
+        "queued_session_ids": [],
+    });
+    let (completions, entries) = Completions::entry();
+    let mut rig = Rig::with(
+        json!({"by_spawn": {
+            "1": {(CLASSIFY): {"reply": lookup_failed}},
+            "2": {"exit_after": READY},
+        }}),
+        Vec::new(),
+        entries,
+    );
+    completions.bind(&rig.progress);
+    let home = rig.home.path().to_path_buf();
+    let (statuses, status_collector) = Statuses::collect(&rig.supervisor);
+    let (attempts, collector) = CompletedAttempts::collect(&rig.progress);
+    let (three, extra) = supervise(&mut rig.supervisor, async {
+        let three = wait_until(SPAWN_WAIT, || attempts.list().len() >= 3).await;
+        // Spawn 3's order may still be running: watch for a completion it must not send.
+        let extra = three && wait_until(NO_START_WATCH, || completions.spawns().len() > 1).await;
+        (three, extra)
+    })
+    .await;
+    collector.abort();
+    status_collector.abort();
+    assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    assert!(three, "three attempts completed");
+    assert_eq!(
+        failed_steps(&home, 1),
+        Some(json!(["hook_barrier_classification"])),
+        "spawn 1's barrier is incomplete"
+    );
+    let first = spawn_pid(&home, 1).expect("spawn 1 recorded its pid");
+    let second = spawn_pid(&home, 2).expect("a replacement worker ran");
+    assert!(
+        statuses.backoff_between(first, second),
+        "the supervisor replaced spawn 1 after its order: {:?}",
+        statuses.list()
+    );
+    assert_eq!(failed_steps(&home, 2), Some(json!([])));
+    assert_eq!(failed_steps(&home, 3), Some(json!([])));
+    let spawns: Vec<u64> = attempts
+        .list()
+        .iter()
+        .map(|reached| reached.spawn)
+        .collect();
+    let sent = completions.spawns();
+    assert!(
+        spawns.first().is_some_and(|first| !sent.contains(first)),
+        "spawn 1's incomplete order sent no completion: attempts {spawns:?}, sent {sent:?}"
+    );
+    assert_eq!(
+        sent,
+        spawns.get(1).copied().into_iter().collect::<Vec<u64>>(),
+        "only spawn 2's complete order sent the completion: attempts {spawns:?}"
+    );
+    assert!(
+        !extra,
+        "spawn 3's clean order sent no completion: sent {sent:?}"
     );
 }

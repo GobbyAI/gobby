@@ -152,6 +152,142 @@ fn a_once_per_process_registration_of_a_barrier_slot_is_refused() {
 }
 
 #[test]
+fn a_once_per_process_registration_of_a_hold_slot_is_refused() {
+    let registry = RecoveryRegistry::default();
+    let hold_slots = [
+        RecoverySlot::DeadHandoffResume,
+        RecoverySlot::WakeReplayOpen,
+        RecoverySlot::CompletionSubscriberRecovery,
+        RecoverySlot::PipelineRecovery,
+    ];
+    for slot in hold_slots {
+        assert_eq!(
+            registry.register("family_one", slot, StepTiming::OncePerProcess, idle()),
+            Err(RecoveryRefused::HoldSlotOncePerProcess { slot }),
+            "a once-per-process registration of {slot:?} must be refused"
+        );
+    }
+    for slot in hold_slots {
+        assert_eq!(
+            registry.register("family_two", slot, StepTiming::EveryStart, idle()),
+            Ok(()),
+            "{slot:?} must be accepted with every-start timing"
+        );
+    }
+    assert_eq!(
+        registry.register(
+            "family_two",
+            RecoverySlot::CronScheduler,
+            StepTiming::OncePerProcess,
+            idle()
+        ),
+        Ok(())
+    );
+
+    assert_eq!(
+        held(&registry.freeze()),
+        [
+            (
+                "family_two",
+                RecoverySlot::DeadHandoffResume,
+                StepTiming::EveryStart
+            ),
+            (
+                "family_two",
+                RecoverySlot::WakeReplayOpen,
+                StepTiming::EveryStart
+            ),
+            (
+                "family_two",
+                RecoverySlot::CompletionSubscriberRecovery,
+                StepTiming::EveryStart
+            ),
+            (
+                "family_two",
+                RecoverySlot::CronScheduler,
+                StepTiming::OncePerProcess
+            ),
+            (
+                "family_two",
+                RecoverySlot::PipelineRecovery,
+                StepTiming::EveryStart
+            ),
+        ],
+        "freeze must contain only the accepted registrations"
+    );
+}
+
+#[test]
+fn only_slots_with_a_queued_session_hold_install_a_hold() {
+    for (slot, installs_hold) in [
+        (RecoverySlot::PendingInteractionExpire, false),
+        (RecoverySlot::FeedbackOrphanMark, false),
+        (RecoverySlot::MemoryDreamReconcile, false),
+        (RecoverySlot::WorktreeDeleteRecovery, false),
+        (RecoverySlot::CommunicationsStart, false),
+        (RecoverySlot::HookInboxDrain, false),
+        (RecoverySlot::HookBarrierClassification, false),
+        (RecoverySlot::RestartSessionReconciliation, false),
+        (RecoverySlot::DeadHandoffResume, true),
+        (RecoverySlot::WakeReplayOpen, true),
+        (RecoverySlot::AgentRunReconciliation, false),
+        (RecoverySlot::SandboxReaping, false),
+        (RecoverySlot::CompletionSubscriberRecovery, true),
+        (RecoverySlot::CoreServices, false),
+        (RecoverySlot::NodeMachineLocalLifecycle, false),
+        (RecoverySlot::AgentLifecycleMonitor, false),
+        (RecoverySlot::CronScheduler, false),
+        (RecoverySlot::PipelineRecovery, true),
+        (RecoverySlot::SystemAutomationStart, false),
+        (RecoverySlot::RecoveryReady, false),
+    ] {
+        assert_eq!(slot.installs_hold(), installs_hold, "{slot:?}");
+    }
+}
+
+#[test]
+fn a_native_registration_of_the_worker_owned_slot_is_refused() {
+    let slot = RecoverySlot::RecoveryReady;
+    for timing in [StepTiming::EveryStart, StepTiming::OncePerProcess] {
+        let registry = RecoveryRegistry::default();
+        assert_eq!(
+            registry.register("family_one", slot, timing, idle()),
+            Err(RecoveryRefused::WorkerOwnedSlot { slot }),
+            "{slot:?} with {timing:?} must be refused"
+        );
+        assert!(registry.freeze().is_empty());
+    }
+}
+
+#[test]
+fn only_recovery_ready_is_worker_owned() {
+    for (slot, worker_owned) in [
+        (RecoverySlot::PendingInteractionExpire, false),
+        (RecoverySlot::FeedbackOrphanMark, false),
+        (RecoverySlot::MemoryDreamReconcile, false),
+        (RecoverySlot::WorktreeDeleteRecovery, false),
+        (RecoverySlot::CommunicationsStart, false),
+        (RecoverySlot::HookInboxDrain, false),
+        (RecoverySlot::HookBarrierClassification, false),
+        (RecoverySlot::RestartSessionReconciliation, false),
+        (RecoverySlot::DeadHandoffResume, false),
+        (RecoverySlot::WakeReplayOpen, false),
+        (RecoverySlot::AgentRunReconciliation, false),
+        (RecoverySlot::SandboxReaping, false),
+        (RecoverySlot::CompletionSubscriberRecovery, false),
+        (RecoverySlot::CoreServices, false),
+        (RecoverySlot::NodeMachineLocalLifecycle, false),
+        (RecoverySlot::AgentLifecycleMonitor, false),
+        (RecoverySlot::CronScheduler, false),
+        (RecoverySlot::PipelineRecovery, false),
+        (RecoverySlot::SystemAutomationStart, false),
+        (RecoverySlot::RecoveryReady, true),
+    ] {
+        assert_eq!(slot.worker_owned(), worker_owned, "{slot:?}");
+    }
+}
+
+#[test]
 fn a_register_after_freeze_is_refused() {
     let registry = RecoveryRegistry::default();
     let frozen = registry.freeze();

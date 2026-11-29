@@ -427,6 +427,76 @@ classification the outcome is the fail-closed one: unsafe, nothing excluded and 
   the hold, binds the wake replay coordinator to the worker's running loop and opens it. With
   no coordinator it returns after the hold.
 
+- Barrier predicate. The driver computes one completeness value after the classification slot.
+  The barrier is complete when the classification returned and its `session_recovery_safe` is
+  true. The barrier-dependent params take that value as their completeness input: the session
+  op's `recovery_safe`, the agent-run op's `run_ids`, the `barrier_complete` of the monitor,
+  handoff and pipeline ops, and the handoff and pipeline holds. None reads `settled`, and none reads
+  the provenance alone. The wake and completion ops take no completeness input: the driver withholds
+  both slots after an incomplete barrier. A returned classification whose `session_recovery_safe` is
+  false fails the classification slot.
+  A queued run leaves the barrier complete. Its run is left out of the agent-run op, and its
+  child session is the only session that the holds keep from turn-end idling.
+
+The agent, sandbox, subscriber, monitor and pipeline ops run in declaration order after the
+barrier slots. The driver builds their params as described above.
+
+| Op | Params | Result |
+|---|---|---|
+| `recovery.agent_run_reconciliation` | `{run_ids: StrArray or null, excluded_run_ids: StrArray}` | int, the runs reconciled |
+| `recovery.sandbox_reaping` | `{}` | int, the orphaned sandbox runners reaped |
+| `recovery.completion_subscriber_recovery` | `{held_session_ids: StrArray}` | int, the subscriber notifications recovered |
+| `recovery.agent_lifecycle_monitor` | `{barrier_complete: Bool}` | `{completed, errors}` |
+| `recovery.pipeline_recovery` | `{barrier_complete: Bool, held_session_ids: StrArray}` | `{completed, errors}` |
+
+- Agent-run reconciliation. The driver sends `run_ids` as null only after a complete barrier.
+  The op then runs the startup pass over every active run except the runs in
+  `excluded_run_ids`, which are the queued runs, and that pass includes the managed-credential
+  half. After an incomplete barrier the driver sends `run_ids: []` and `excluded_run_ids: []`.
+  The op then reconciles no run and runs no credential half. With a non-empty list of ids, which only
+  the reclassification iteration below sends, the op reconciles those fenced runs and clears the
+  reconciliation fence of each run it resolved. An empty list reconciles nothing. The op returns
+  0 when the runner has no agent runner.
+- Sandbox reaping. The op reaps the orphaned sandbox runner processes. A failure is logged and
+  the op returns 0.
+- Completion subscribers. The driver invokes this op only after a complete barrier. With held
+  sessions, the op first holds their turn-end idle, then recovers the agent completion
+  subscribers and returns the count. A failure is logged and the op returns 0. The completion
+  and pipeline ops set the same hold on the same dispatcher as the handoff and wake ops above.
+- Lifecycle monitor. After a complete barrier the op runs the monitor's startup half only: the
+  stale pending cleanup, then the termination reconcile, each under its own guard. No loop task
+  starts. A cleanup failure is returned in `errors`, and a reconcile failure is logged only. With
+  no monitor, the op returns empty records. After an incomplete barrier it runs neither half and
+  returns `{"completed": [], "errors": [["Agent lifecycle monitor", "skipped: the hook replay barrier is incomplete"]]}`.
+  The driver logs that text and records the monitor step as failed on the startup row.
+- Pipeline recovery. After an incomplete barrier the op calls nothing and returns the skip
+  record `["Pipeline recovery", "skipped: the hook replay barrier is incomplete"]`. Resuming and
+  interrupting pipeline executions form one pass. A resumed pipeline can adopt an agent run that
+  is still fenced, so the pass waits for the next worker's complete barrier. After a complete
+  barrier the op holds the listed sessions first, then runs the pipeline recovery with a fresh
+  tracker and returns that tracker's completed names and errors.
+
+The construction-step ops take no barrier input. They run before the drain, in declaration
+order. Each stands for a step that construction runs in the full runner.
+
+| Op | Params | Result |
+|---|---|---|
+| `recovery.feedback_orphan_mark` | `{}` | int, the orphaned feedback runs marked interrupted |
+| `recovery.memory_dream_reconcile` | `{}` | `[str]`, the interrupted memory dream run ids |
+| `recovery.worktree_delete_recovery` | `{}` | `null` |
+
+- Feedback orphan mark. The op returns 0 without doing anything when the runner has no feedback
+  service or no cron executor, because construction already did the step or could not. Otherwise
+  it calls the helper that construction also uses. The orphaned-run mark and the feedback cron
+  registration run in one try, so a failed mark skips the registration. Any failure marks the
+  feedback review cron degraded, logs it and returns 0.
+- Memory dream reconcile. The op returns `[]` when the runner has no memory manager. Otherwise
+  it interrupts the memory dream runs that a dead daemon left running and returns their ids. A
+  failure marks the memory dream reconciliation degraded and returns `[]`.
+- Worktree delete recovery. The op starts the worktree delete recovery as its own task and
+  returns at once. The task recovers the worktree deletes that were left in progress, after a
+  short delay, beside the rest of the order.
+
 - Failed calls. An `op_failed` reply, or another error reply from the invoke set, fails that
   slot, and the order goes on. A lost reply, a protocol violation (an undecodable reply
   included), an oversized request or a missing credential ends the worker's start, and the
@@ -438,6 +508,22 @@ classification the outcome is the fail-closed one: unsafe, nothing excluded and 
   of Transport and framing applies to every other `invoke`. The wait ends when the reply
   arrives, when the channel is lost (an unknown outcome, so the worker is replaced), on
   shutdown or on lease loss. Each reply stays under the 16 MiB invoke reply limit.
+- Reclassification iteration. The periodic pass over fenced runs is `reclassify_fenced_runs` in
+  `crates/gdaemon/src/lifecycle/recovery/driver.rs`. It runs outside the order and makes these
+  calls in sequence:
+  1. `recovery.fenced_run_ids` with `{}`, which lists the machine's fenced agent run ids. An
+     empty list returns 0 before any drain.
+  2. `recovery.hook_inbox_drain`, with the restart horizon of the running spawn.
+  3. `recovery.hook_barrier_classification`, with the drain's seven fields.
+  4. If the outcome is not `settled`, the iteration returns 0. A queued run makes the outcome
+     unsettled, so the iteration returns 0 while one exists.
+  5. `recovery.agent_run_reconciliation`, with the fenced ids as `run_ids` and `excluded_run_ids`
+     empty. The iteration returns the count that op reports.
+
+  The gate is `settled` alone, as in Python. A settled outcome with `session_recovery_safe`
+  false still reaches the agent-run op. The iteration sends no wake op, so it neither sets nor
+  releases a turn-end hold and it changes no degraded mark. An error from any call is returned
+  to the caller, and it fails no slot. No production caller schedules the iteration at this head.
 
 ## Caller-ownership facts
 

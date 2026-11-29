@@ -166,6 +166,56 @@ fn cases() -> Vec<Value> {
         .clone()
 }
 
+/// The environment variable that narrows a run to named cases.
+const CASE_FILTER: &str = "RECOVERY_CRASH_POINT_CASES";
+
+/// The cases a run covers. `RECOVERY_CRASH_POINT_CASES` holds a comma-separated list of case
+/// names; whitespace around each name is trimmed and empty entries are ignored. When the variable
+/// is unset, or names no case, every case is selected. When it names a case the corpus does not
+/// hold, the helper panics with the unknown names and every valid name. A run of one case:
+///
+/// ```text
+/// RECOVERY_CRASH_POINT_CASES=session-step-raises-later-slots-run \
+///   cargo nextest run --profile ci -p gobby-daemon --test suite --test-threads 1 \
+///   -E 'test(=recovery_crash_points::rust_leg_isolates_a_raising_step)'
+/// ```
+///
+/// A full run leaves the variable unset. `every_filled_slot_has_empty_needs_kill_cases` reads the
+/// whole corpus through `cases` and ignores the selection.
+fn selected_cases() -> Vec<Value> {
+    let all = cases();
+    let Ok(filter) = std::env::var(CASE_FILTER) else {
+        return all;
+    };
+    let wanted: Vec<&str> = filter
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return all;
+    }
+    let valid: Vec<&str> = all.iter().map(name).collect();
+    let unknown: Vec<&str> = wanted
+        .iter()
+        .copied()
+        .filter(|entry| !valid.contains(entry))
+        .collect();
+    if !unknown.is_empty() {
+        let unknown = unknown.join(", ");
+        let valid = valid.join(", ");
+        panic!("{CASE_FILTER} names no case in the corpus: {unknown}. Valid names: {valid}");
+    }
+    let selected: Vec<Value> = all
+        .into_iter()
+        .filter(|case| wanted.contains(&name(case)))
+        .collect();
+    let names: Vec<&str> = selected.iter().map(name).collect();
+    let names = names.join(", ");
+    eprintln!("{CASE_FILTER} selects {} case(s): {names}", selected.len());
+    selected
+}
+
 fn name(case: &Value) -> &str {
     case["name"].as_str().unwrap_or("<unnamed>")
 }
@@ -346,6 +396,15 @@ fn boots(home: &Path) -> usize {
     json_lines(home, BOOTS).len()
 }
 
+/// How many workers booted for how many launches, for a failure that waited in vain: a count
+/// above the launches means gdaemon replaced a worker during the wait.
+fn boots_note(home: &Path, launches: usize) -> String {
+    format!(
+        "; {BOOTS} holds {} worker boot(s) for {launches} launch(es)",
+        boots(home)
+    )
+}
+
 /// A list in a fixed order, so lists compare as multisets.
 fn sorted(mut values: Vec<Value>) -> Value {
     values.sort_by_key(Value::to_string);
@@ -479,12 +538,13 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         });
         if !seen || ran_past {
             return Err(format!(
-                "the {kind} at {step} happened: no {signal} within {RECOVERY_WAIT:?}{}",
+                "the {kind} at {step} happened: no {signal} within {RECOVERY_WAIT:?}{}{}",
                 if ran_past {
                     " (the order reached readiness without it)"
                 } else {
                     ""
-                }
+                },
+                boots_note(&home, launches)
             ));
         }
     }
@@ -510,7 +570,9 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     if repeats && (rust_only(case) || leg == Leg::Rust) {
         if !wait_until(RECOVERY_WAIT, || home.join(READY).exists()) {
             return Err(format!(
-                "the order ended after the {kind} at {step}: no {READY} within {RECOVERY_WAIT:?}"
+                "the order ended after the {kind} at {step}: no {READY} within \
+                 {RECOVERY_WAIT:?}{}",
+                boots_note(&home, launches)
             ));
         }
         let ready: Value = std::fs::read_to_string(home.join(READY))
@@ -533,7 +595,8 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     if !row_stays_pending && !wait_until(RECOVERY_WAIT, || row_pending(&daemon) == Some(false)) {
         failures.push(format!(
             "the order ended: the row did not report restart_recovery_pending false within \
-             {RECOVERY_WAIT:?}"
+             {RECOVERY_WAIT:?}{}",
+            boots_note(&home, launches)
         ));
     }
     // Step 5: settle.
@@ -741,7 +804,7 @@ fn replay_expect(case: &Value) -> Vec<String> {
 #[test]
 fn python_leg_matches_the_recorded_end_state() {
     let Some(_url) = test_hub() else { return };
-    let failures: Vec<String> = cases()
+    let failures: Vec<String> = selected_cases()
         .iter()
         .filter(|case| has_leg(case, Leg::Python))
         .flat_map(|case| replay_recorded(case, Leg::Python))
@@ -758,7 +821,7 @@ fn python_leg_matches_the_recorded_end_state() {
 #[test]
 fn rust_leg_matches_the_recorded_end_state() {
     let Some(_url) = test_hub() else { return };
-    let failures: Vec<String> = cases()
+    let failures: Vec<String> = selected_cases()
         .iter()
         .filter(|case| has_leg(case, Leg::Python) && has_leg(case, Leg::Rust))
         .filter(|case| needs_nothing(case))
@@ -777,7 +840,7 @@ fn rust_leg_matches_the_recorded_end_state() {
 #[test]
 fn rust_leg_isolates_a_raising_step() {
     let Some(_url) = test_hub() else { return };
-    let failures: Vec<String> = cases()
+    let failures: Vec<String> = selected_cases()
         .iter()
         .filter(|case| rust_only(case))
         .flat_map(replay_expect)
@@ -798,12 +861,16 @@ fn rust_leg_isolates_a_raising_step() {
 fn record_recovery_crash_points() {
     // test-quality: allow UNCONDITIONAL_SKIP -- the recorder rewrites the corpus file, so it runs only when asked for
     let Some(_url) = test_hub() else { return };
+    let selected: Vec<String> = selected_cases()
+        .iter()
+        .map(|case| name(case).to_owned())
+        .collect();
     let mut corpus = read_json(CORPUS);
     let cases = corpus["cases"]
         .as_array_mut()
         .expect("the corpus lists its cases");
     for case in cases.iter_mut() {
-        if !has_leg(case, Leg::Python) {
+        if !has_leg(case, Leg::Python) || !selected.iter().any(|picked| picked == name(case)) {
             continue;
         }
         let label = name(case).to_owned();
