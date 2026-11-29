@@ -86,6 +86,8 @@ pub mod graph_analytics;
 #[cfg(feature = "route-family")]
 pub mod family;
 #[cfg(feature = "route-family")]
+pub mod recovery_step;
+#[cfg(feature = "route-family")]
 pub mod route_family;
 
 #[cfg(test)]

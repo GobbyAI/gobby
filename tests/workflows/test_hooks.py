@@ -2347,6 +2347,78 @@ class TestLedgerDirtyState:
         assert variables["session_dirty_files"] == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("other_status_fails", [False, True])
+    async def test_reconcile_releases_clean_paths_recorded_in_another_checkout(
+        self,
+        tmp_path: Path,
+        session_var_manager: SessionVariableManager,
+        monkeypatch: pytest.MonkeyPatch,
+        other_status_fails: bool,
+    ) -> None:
+        """A session's git command reconciles the paths it recorded in every checkout."""
+        cwd_root, other_root = tmp_path / "cwd", tmp_path / "other"
+        for root in (cwd_root, other_root):
+            root.mkdir()
+            subprocess.run(["git", "-C", str(root), "init"], check=True, capture_output=True)
+        (other_root / "x.py").write_text("value = 1\n")
+        subprocess.run(["git", "-C", str(other_root), "add", "x.py"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(other_root),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "committed",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        session_var_manager.select_task_claim(SESSION_ID, "task-1", "#1")
+        session_var_manager.record_edited_files(SESSION_ID, ["x.py"], checkout_root=str(other_root))
+
+        async def local_status(
+            cwd: str,
+            paths: Collection[str] = (),
+            *,
+            timeout: float = 10.0,
+            env: dict[str, str] | None = None,
+        ) -> GitOk | GitTimeout:
+            del env
+            if other_status_fails and cwd == str(other_root):
+                return GitTimeout(status="timeout", argv=("git", "status"), timeout=timeout)
+            output = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", cwd, "status", "--porcelain=v1", "-z", "--", *paths],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return GitOk(
+                status="ok", argv=("git", "status"), stdout=output.stdout, stderr=output.stderr
+            )
+
+        monkeypatch.setattr(daemon_git, "status", local_status)
+        variables = session_var_manager.get_variables(SESSION_ID)
+        await reconcile_edit_ledgers(
+            variables, SESSION_ID, variable_manager=session_var_manager, project_path=str(cwd_root)
+        )
+
+        stored = session_var_manager.get_variables(SESSION_ID)
+        if other_status_fails:
+            assert stored["session_dirty_files"] == ["x.py"]
+            assert stored["session_dirty_file_checkouts"] == {str(other_root): ["x.py"]}
+        else:
+            assert stored["session_dirty_files"] == []
+            assert str(other_root) not in stored["session_dirty_file_checkouts"]
+        assert variables["session_dirty_files"] == stored["session_dirty_files"]
+        assert stored["task_edited_files"] == {"task-1": ["x.py"]}
+
+    @pytest.mark.asyncio
     async def test_git_timeout_keeps_ledgers_and_warns_once(
         self,
         handler: WorkflowHookHandler,
@@ -2379,7 +2451,7 @@ class TestLedgerDirtyState:
         assert len(warnings) == 1
 
     @pytest.mark.asyncio
-    async def test_git_in_another_checkout_never_releases_edits_made_elsewhere(
+    async def test_git_in_another_checkout_reconciles_edits_with_their_own_checkouts_git(
         self,
         handler: WorkflowHookHandler,
         session_var_manager: SessionVariableManager,
@@ -2395,12 +2467,13 @@ class TestLedgerDirtyState:
         # The session's git runs in /tmp; its edits live in another checkout.
         response = await handler._evaluate_rules(self._make_shell_event("git status"))
 
-        # Nothing edited in /tmp is verifiable there, so git is not even asked
-        # and both ledgers keep the other checkout's dirt.
+        # Nothing edited in /tmp is verifiable there, so only the edit's own
+        # checkout is asked; it reports the path clean, so the dirty ledger
+        # releases it and task history keeps it.
         assert response.decision == "allow"
-        assert status_calls == []
+        assert status_calls == [(str(tmp_path), {"a.py"})]
         variables = session_var_manager.get_variables(SESSION_ID)
-        assert variables["session_dirty_files"] == ["a.py"]
+        assert variables["session_dirty_files"] == []
         assert variables["task_edited_files"] == {"task-1": ["a.py"]}
 
     @pytest.mark.asyncio

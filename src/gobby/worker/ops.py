@@ -1,7 +1,7 @@
 """Allow-listed domain-invocation op table.
 
-The table started empty. Each served op is registered by one ``DomainOp(...)`` line in
-``_REGISTRATIONS``.
+Each served op has one ``DomainOp(...)`` entry in ``_REGISTRATIONS``, among them the
+recovery ops of ``gobby.worker.recovery``.
 
 Caller ownership. The facade binds no caller and no daemon-owned
 execution for an op. Unless the op binds a caller itself, ``require_machine_owned``
@@ -25,7 +25,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import JsonObject, Spec
+from gobby.worker.decode import Bool, Int, JsonObject, Optional, Spec, StrArray
 
 
 class OpRegistrationError(Exception):
@@ -53,7 +53,96 @@ def _build(ops: tuple[DomainOp, ...]) -> Mapping[str, DomainOp]:
 _REGISTRATIONS: tuple[DomainOp, ...] = (
     # One DomainOp(name=..., func="module:qualname", params={...}) line per op.
     DomainOp(
-        "mcp_tool_policy", "gobby.worker.mcp_policy:mcp_tool_policy", {"request": JsonObject()}
+        name="mcp_tool_policy",
+        func="gobby.worker.mcp_policy:mcp_tool_policy",
+        params={"request": JsonObject()},
+    ),
+    DomainOp(
+        name="recovery.hook_inbox_drain",
+        func="gobby.worker.recovery:hook_inbox_drain",
+        params={"restart_horizon_ms": Int()},
+    ),
+    DomainOp(
+        name="recovery.hook_barrier_classification",
+        func="gobby.worker.recovery:hook_barrier_classification",
+        params={
+            "replayed": Int(),
+            "timed_out": Bool(),
+            "unresolved_run_ids": StrArray(),
+            "unresolved_session_ids": StrArray(),
+            "residue_hook_count": Int(),
+            "live_hook_count": Int(),
+            "receipt_count": Int(),
+        },
+    ),
+    DomainOp(
+        name="recovery.restart_recovery_ready",
+        func="gobby.worker.recovery:restart_recovery_ready",
+        params={"failed_steps": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.restart_session_reconciliation",
+        func="gobby.worker.recovery:restart_session_reconciliation",
+        params={
+            "restart_horizon_ms": Int(),
+            "excluded_session_ids": StrArray(),
+            "recovery_safe": Bool(),
+        },
+    ),
+    DomainOp(
+        name="recovery.dead_handoff_resume",
+        func="gobby.worker.recovery:dead_handoff_resume",
+        params={"barrier_complete": Bool(), "held_session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.wake_replay_open",
+        func="gobby.worker.recovery:wake_replay_open",
+        params={"held_session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.feedback_orphan_mark",
+        func="gobby.worker.recovery:feedback_orphan_mark",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.memory_dream_reconcile",
+        func="gobby.worker.recovery:memory_dream_reconcile",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.worktree_delete_recovery",
+        func="gobby.worker.recovery:worktree_delete_recovery",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.agent_run_reconciliation",
+        func="gobby.worker.recovery:agent_run_reconciliation",
+        params={"run_ids": Optional(StrArray()), "excluded_run_ids": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.fenced_run_ids",
+        func="gobby.worker.recovery:fenced_run_ids",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.sandbox_reaping",
+        func="gobby.worker.recovery:sandbox_reaping",
+        params={},
+    ),
+    DomainOp(
+        name="recovery.completion_subscriber_recovery",
+        func="gobby.worker.recovery:completion_subscriber_recovery",
+        params={"held_session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="recovery.agent_lifecycle_monitor",
+        func="gobby.worker.recovery:agent_lifecycle_monitor",
+        params={"barrier_complete": Bool()},
+    ),
+    DomainOp(
+        name="recovery.pipeline_recovery",
+        func="gobby.worker.recovery:pipeline_recovery",
+        params={"barrier_complete": Bool(), "held_session_ids": StrArray()},
     ),
 )
 
@@ -74,7 +163,7 @@ def _resolve_path(path: str, declared: frozenset[str]) -> Callable[..., object]:
         found: object = importlib.import_module(module_name)
     except Exception as exc:
         # A module that fails on import is a registration fault of any class, not only a
-        # missing module (R53). The text names the module and the failure.
+        # missing module. The text names the module and the failure.
         raise OpRegistrationError(f"op module does not import: {module_name}: {exc}") from exc
     for part in qualname.split("."):
         found = getattr(found, part, None)
