@@ -209,6 +209,10 @@ impl BackendSupervisor {
             budget,
             stop_id,
         } = stop;
+        // The lease's native groups outlive a crashed worker, so a Stop cuts them here too.
+        if request.intent == StopIntent::Stop {
+            self.begin_periodic_cut(&budget);
+        }
         let mut pending = false;
         if let Some(spec) = &request.marker {
             let late = self
