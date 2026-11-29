@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -93,66 +92,49 @@ async def reconcile_edit_ledgers(
     variable_manager: SessionVariableManager,
     project_path: str,
 ) -> list[str]:
-    """Release session dirty paths that git reports clean where they were edited.
+    """Release session dirty paths that git reports clean in ``project_path``.
 
-    ``project_path`` reconciles the paths it can verify; every other checkout
-    the ledger records reconciles its own paths with its own git, so an edit
-    made in another worktree does not stay held after it is committed there.
-    Runs one status per checkout over the ledger paths only. A failed or
-    timed-out status leaves that checkout's entries unchanged, so they stay
-    dirty until a later reconcile succeeds; nothing here raises. Task
-    attribution is close evidence: a clean path, even one another task
-    committed, stays attributed.
+    Runs one status over the ledger paths only. A failed or timed-out status
+    leaves every ledger unchanged, so the session stays dirty until a later
+    reconcile succeeds; nothing here raises. Task attribution is close
+    evidence: a clean path, even one another task committed, stays attributed.
     """
-    checkouts = {project_path: session_dirty_file_set_for_checkout(variables, project_path)}
-    raw_checkouts = variables.get(SESSION_DIRTY_FILE_CHECKOUTS_VARIABLE)
-    own_root = normalize_task_checkout_root(project_path)
-    for checkout, paths in (raw_checkouts if isinstance(raw_checkouts, dict) else {}).items():
-        if str(checkout) != own_root and isinstance(paths, list) and os.path.isdir(checkout):
-            checkouts[str(checkout)] = {
-                path for value in paths if (path := normalize_task_edited_path(value)) is not None
-            }
-    released: set[str] = set()
-    for checkout, candidates in checkouts.items():
-        clean = await _clean_paths(candidates, checkout, session_id)
-        if clean:
-            await asyncio.to_thread(
-                variable_manager.release_session_dirty_files,
-                session_id,
-                sorted(clean),
-                checkout_root=checkout,
-            )
-            released |= clean
-    if not released:
+    candidates = session_dirty_file_set_for_checkout(variables, project_path)
+    if not candidates:
         return []
 
-    refreshed = await asyncio.to_thread(variable_manager.get_variables, session_id)
-    variables[SESSION_DIRTY_FILES_VARIABLE] = refreshed.get(SESSION_DIRTY_FILES_VARIABLE, [])
-    variables[SESSION_DIRTY_FILE_CHECKOUTS_VARIABLE] = refreshed.get(
-        SESSION_DIRTY_FILE_CHECKOUTS_VARIABLE, {}
-    )
-    return sorted(released)
-
-
-async def _clean_paths(candidates: set[str], checkout: str, session_id: str) -> set[str]:
-    """Return the candidates git reports clean in ``checkout``; none when git cannot say."""
-    if not candidates:
-        return set()
-    dirty = await task_dirty_paths_async(candidates, checkout)
+    dirty = await task_dirty_paths_async(candidates, project_path)
     if dirty is None:
         logger.warning(
             "Session %s: edit ledger reconcile skipped; git status unavailable for "
             "%d path(s) in %s",
             session_id,
             len(candidates),
-            checkout,
+            project_path,
         )
-        return set()
+        return []
     normalized_dirty = {
         path for value in dirty if (path := normalize_task_edited_path(value)) is not None
     }
-    return {
+    clean = {
         candidate
         for candidate in candidates
         if not any(task_edit_path_covers(candidate, path) for path in normalized_dirty)
     }
+    if not clean:
+        return []
+
+    released = sorted(clean)
+    await asyncio.to_thread(
+        variable_manager.release_session_dirty_files,
+        session_id,
+        released,
+        checkout_root=project_path,
+    )
+
+    refreshed = await asyncio.to_thread(variable_manager.get_variables, session_id)
+    variables[SESSION_DIRTY_FILES_VARIABLE] = refreshed.get(SESSION_DIRTY_FILES_VARIABLE, [])
+    variables[SESSION_DIRTY_FILE_CHECKOUTS_VARIABLE] = refreshed.get(
+        SESSION_DIRTY_FILE_CHECKOUTS_VARIABLE, {}
+    )
+    return released
