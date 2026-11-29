@@ -61,6 +61,29 @@ def test_a_seed_naming_a_terminal_context_puts_its_case_on_its_own_daemon(
     )
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        {
+            "family": FAMILY,
+            "name": "pilot_probe_grouped_hook",
+            "group": "configured",
+            "seed": [{"http": {"body": {"terminal_context": {}}}}],
+        },
+        {"family": FAMILY, "name": "pilot_probe_grouped_own", "group": "configured", "daemon": "own"},
+    ],
+)
+def test_a_case_on_its_own_daemon_that_names_a_group_is_refused(case: dict[str, Any]) -> None:
+    from tests.contracts.recorder_v3_startup import StartupError
+
+    with pytest.raises(StartupError) as raised:
+        pilot_replay.group_key(case, _shared_manifest())
+    message = str(raised.value)
+    assert case["name"] in message and "configured" in message, (
+        f"the refusal does not name the case and its group: {message}"
+    )
+
+
 def _seed_texts(template: dict[str, Any]) -> list[str]:
     texts = []
     for step in template.get("seed") or []:
