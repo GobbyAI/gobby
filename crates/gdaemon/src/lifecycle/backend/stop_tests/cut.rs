@@ -869,4 +869,178 @@ mod detach {
         };
         held_case(Hold::BlockDrop, setup, assert_sigterm_error_detached).await
     }
+
+    /// R4's bound for a drain with no stop budget.
+    const DRAIN_BOUND: Duration = Duration::from_secs(35);
+    /// R4's bound for a lost lease's abort.
+    const LOSS_BOUND: Duration = Duration::from_secs(5);
+    /// How long a lease session's death takes to fail the 1 s heartbeat.
+    const LOSS_DETECTION: Duration = Duration::from_secs(2);
+    /// R4's line when the aborted tasks are still joining 250 ms past the stop bound.
+    const DETACH_LINE: &str = "aborted periodic tasks did not finish inside 250 ms; detaching them";
+
+    /// A lease end no committed stop cuts, so only the lease driver's own bound ends its work.
+    #[derive(Clone, Copy)]
+    enum Uncut {
+        /// SIGTERM with no committed stop: the drain's 35 s bound.
+        Signal,
+        /// The lease session dies and another daemon takes the lease: the loss's 5 s bound.
+        TakeOver,
+    }
+
+    /// What an uncut case saw, with the native step held on its gate throughout.
+    struct UncutRun {
+        exit: anyhow::Result<SupervisorExit>,
+        /// The signal, or the lease session's termination.
+        began: std::time::Instant,
+        /// Signal: a standby acquired the lease. TakeOver: the successor's lease still
+        /// heartbeats after the predecessor ended. Either way, while the step was still held.
+        lease_ok_while_held: bool,
+        ended: bool,
+        ended_at: std::time::Instant,
+        runs: usize,
+    }
+
+    /// Ends a childless lifetime holding a hub lease by `end` while its native step's drop
+    /// blocks, then checks the post-abort join is bounded at 250 ms past the driver's bound.
+    async fn uncut_case(end: Uncut) -> anyhow::Result<()> {
+        hub_case(async move |hub| {
+            let lines = logs();
+            let mut lease = hub.lease()?;
+            anyhow::ensure!(lease.try_acquire().await?, "the case acquires the lease");
+            let lease_name = lease.application_name().to_owned();
+            let lease = Arc::new(NamedLock::new(lease));
+            let tempdir = tempfile::tempdir()?;
+            let home = tempdir.path();
+            let probe = Probe::new(Hold::BlockDrop);
+            let _release = OpenOnDrop(Arc::clone(&probe));
+            let mut supervisor =
+                cut_supervisor(home, &probe, Some(lease), &free_script()).without_child();
+            let mut next = hub.lease()?;
+            let life = Lifetime::new();
+            let (exit, observed) = life
+                .run(&mut supervisor, async {
+                    assert!(
+                        wait_until(ADMIT_WAIT, || probe.runs() == 1).await,
+                        "the native step runs at the lease's start"
+                    );
+                    let began = std::time::Instant::now();
+                    let bound = match end {
+                        Uncut::Signal => {
+                            life.signal();
+                            DRAIN_BOUND
+                        }
+                        Uncut::TakeOver => {
+                            hub.terminate_own_lease_session(&lease_name)
+                                .await
+                                .expect("the case's lease session is terminated");
+                            LOSS_BOUND + LOSS_DETECTION
+                        }
+                    };
+                    let ceiling = began + bound + MARGIN + Duration::from_secs(5);
+                    // A join that blocks keeps the lifetime from ending, so another thread opens
+                    // the gate late; the case then fails, not hangs.
+                    let watchdog = Arc::clone(&probe);
+                    let wake = ceiling + Duration::from_secs(10);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(
+                            wake.saturating_duration_since(std::time::Instant::now()),
+                        );
+                        watchdog.gate.open();
+                    });
+                    let mut acquired = false;
+                    while !acquired && std::time::Instant::now() < ceiling {
+                        acquired = next.try_acquire().await.unwrap_or(false);
+                        if !acquired {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                    let left = ceiling.saturating_duration_since(std::time::Instant::now());
+                    let ended = wait_until(left, || life.exited()).await;
+                    let ended_at = std::time::Instant::now();
+                    let lease_ok = match end {
+                        Uncut::Signal => acquired,
+                        Uncut::TakeOver => acquired && ended && next.heartbeat().await.is_ok(),
+                    };
+                    let lease_ok_while_held = lease_ok && !probe.gate.is_open();
+                    let runs = probe.runs();
+                    probe.gate.open();
+                    (began, lease_ok_while_held, ended, ended_at, runs)
+                })
+                .await;
+            let (began, lease_ok_while_held, ended, ended_at, runs) = observed;
+            let seen = UncutRun {
+                exit,
+                began,
+                lease_ok_while_held,
+                ended,
+                ended_at,
+                runs,
+            };
+            assert_uncut_detached(end, &lines, &probe, &seen);
+            Ok(())
+        })
+        .await
+    }
+
+    fn assert_uncut_detached(end: Uncut, lines: &Lines, probe: &Probe, seen: &UncutRun) {
+        let (bound, slack, exit) = match end {
+            Uncut::Signal => (DRAIN_BOUND, TOLERANCE, SupervisorExit::Stopped),
+            Uncut::TakeOver => (
+                LOSS_BOUND,
+                LOSS_DETECTION + TOLERANCE,
+                SupervisorExit::LeaseLost,
+            ),
+        };
+        assert!(probe.gate.entered(), "the step's drop blocked on its gate");
+        let outlived = warned_at(lines, OUTLIVED);
+        assert!(
+            outlived.len() == 1
+                && outlived[0] >= seen.began + bound
+                && outlived[0] <= seen.began + bound + slack,
+            "R4's warn line is logged once, at the driver's bound: {:?} past the start",
+            outlived
+                .iter()
+                .map(|at| at.saturating_duration_since(seen.began))
+                .collect::<Vec<_>>()
+        );
+        let detached = warned_at(lines, DETACH_LINE);
+        assert!(
+            detached.len() == 1
+                && detached[0] >= outlived[0] + MARGIN
+                && detached[0] <= outlived[0] + MARGIN + TOLERANCE,
+            "the detach line is logged once, 250 ms past the bound: {:?} past the bound",
+            detached
+                .iter()
+                .map(|at| at.saturating_duration_since(outlived[0]))
+                .collect::<Vec<_>>()
+        );
+        assert!(seen.ended, "the lifetime ended: {:?}", seen.exit);
+        assert!(
+            seen.ended_at <= outlived[0] + MARGIN + TOLERANCE,
+            "the lifetime ended by 250 ms past the bound: took {:?} past it",
+            seen.ended_at.saturating_duration_since(outlived[0])
+        );
+        assert!(
+            seen.lease_ok_while_held,
+            "the lease went on to its next holder while the step was still held on its gate"
+        );
+        assert_eq!(seen.runs, 1, "no step was admitted after the end began");
+        assert_eq!(seen.exit.as_ref().ok(), Some(&exit), "{:?}", seen.exit);
+    }
+
+    /// A shutdown with no committed stop drains the lease's work under R4's 35 s bound; a
+    /// native whose abort blocks is detached 250 ms past it and T2 releases the lease.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn signal_without_a_committed_stop_detaches_a_held_native_past_the_drain_bound()
+    -> anyhow::Result<()> {
+        uncut_case(Uncut::Signal).await
+    }
+
+    /// A lease taken over by a successor aborts the old lease's work under R4's 5 s bound; a
+    /// native whose abort blocks is detached 250 ms past it, and the successor keeps its lease.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lease_taken_over_detaches_a_held_native_past_the_loss_bound() -> anyhow::Result<()> {
+        uncut_case(Uncut::TakeOver).await
+    }
 }
