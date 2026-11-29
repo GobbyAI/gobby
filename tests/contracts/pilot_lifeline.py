@@ -171,7 +171,10 @@ def _same_process(pid: int, created: float) -> psutil.Process | None:
     round-trips the float exactly. psutil reads one process start the same way in every process
     on macOS; on Linux it adds the boot time each process reads once and then caches, so the
     watchdog checks the daemon before it reports ready, milliseconds after the starter's read,
-    and every later check in the watchdog uses that same boot time.
+    and every later check in the watchdog uses that same boot time. That is why exact comparison
+    holds on Linux too, where the starter's and the watchdog's boot-time reads could only differ
+    across a wall-clock step in those milliseconds; no record says why the earlier one-second
+    tolerance existed.
     """
     try:
         process = psutil.Process(pid)

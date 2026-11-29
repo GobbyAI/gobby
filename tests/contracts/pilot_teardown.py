@@ -107,7 +107,7 @@ def _exited(process: psutil.Process) -> bool:
 
 
 def _stop_group(root: psutil.Process, *, timeout: float) -> None:
-    """Signal the root, wait for it up to ``timeout``, then kill what is left of its group.
+    """Signal the root, wait for it up to ``timeout``, then kill its group while it still runs.
 
     A denied signal skips the wait: the group kill still runs. A root still running after the
     group kill raises.
@@ -117,10 +117,14 @@ def _stop_group(root: psutil.Process, *, timeout: float) -> None:
         root.wait(timeout=timeout)
     except (psutil.NoSuchProcess, psutil.TimeoutExpired, psutil.AccessDenied, PermissionError):
         pass
-    try:
-        os.killpg(root.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+    # The group id is the root's bare pid, which nothing ties to the checked root, so the group
+    # is killed only while ``is_running()`` (a re-check of pid and create time) still finds the
+    # root: a pid reused after the root exited never has its group signalled.
+    if root.is_running():
+        try:
+            os.killpg(root.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     try:
         root.wait(timeout=REAP_SECONDS)
     except psutil.NoSuchProcess:
