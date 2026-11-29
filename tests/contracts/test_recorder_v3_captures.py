@@ -102,3 +102,27 @@ def test_a_root_that_resolves_outside_the_run_home_is_refused(tmp_path: Path) ->
     (home / "backups").symlink_to(outside, target_is_directory=True)
     with pytest.raises(RecorderError, match="outside the run home"):
         home_files_root(home, BACKUP)
+
+
+def test_a_root_that_is_a_link_inside_the_run_home_is_refused(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / "elsewhere").mkdir(parents=True)
+    (home / "files").symlink_to(home / "elsewhere", target_is_directory=True)
+    with pytest.raises(RecorderError, match="not a directory of its own"):
+        home_files_root(home, {"glob": "*"})
+
+
+def test_a_root_that_is_not_a_directory_is_refused(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "files").write_text("not a directory")
+    with pytest.raises(RecorderError, match="not a directory of its own"):
+        home_files_root(home, {"glob": "*"})
+
+
+def test_a_missing_root_is_an_empty_snapshot(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    root = home_files_root(home, {"glob": "*"})
+    assert root == (home / "files").resolve()
+    assert snapshot_files(root, "*") == {}

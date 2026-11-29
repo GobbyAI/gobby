@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::super::corpus::{Case, parse_case};
-use super::super::{Transports, observe, open_window, v3_case};
+use super::super::{PROBE_RUN_DATABASE_URL, Transports, observe, open_window, v3_case};
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
 const TARGET_URL: &str = "http://127.0.0.1:39118";
@@ -34,6 +34,7 @@ fn transports_for(gobby: PathBuf) -> Transports {
     let mut transports = Transports::recorded();
     transports.gobby = gobby;
     transports.cli_daemon_url = Some(TARGET_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     transports
 }
 
@@ -86,9 +87,9 @@ async fn an_admitted_cli_case_runs_its_argv_with_the_run_placeholders_expanded()
     );
 }
 
-/// The production wiring: the observer's roots name no run database, so a case naming
-/// `@run:database_url@` is refused in every mode before a child starts, never run with an empty
-/// argument in its place.
+/// A replay target that names no run database: the observer's roots name none, so a case naming
+/// `@run:database_url@` is refused by the policy in every mode before a child starts, never run
+/// with an empty argument in its place.
 #[tokio::test]
 async fn a_run_database_placeholder_is_refused_when_the_replay_has_no_run_database() {
     for mode in ["live", "test_hub"] {
@@ -98,11 +99,12 @@ async fn a_run_database_placeholder_is_refused_when_the_replay_has_no_run_databa
         case.invocation = Some(invocation);
         let dir = tempfile::tempdir().expect("probe dir");
         let marker = dir.path().join("ran");
-        let transports = transports_for(probe(
+        let mut transports = transports_for(probe(
             dir.path(),
             "gobby-marker-probe",
             &format!(": > '{}'\n", marker.display()),
         ));
+        transports.cli_database_url = None;
         let home = tempfile::tempdir().expect("home");
         let outcome = observe(&case, home.path(), &open_window(), &transports).await;
 

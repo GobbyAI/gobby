@@ -245,6 +245,18 @@ def test_a_project_cwd_without_a_family_project_is_refused(tmp_path: Path) -> No
 
 
 @pytest.mark.unit
+def test_a_project_cwd_whose_family_project_directory_is_missing_is_refused(
+    tmp_path: Path,
+) -> None:
+    sandbox = _sandbox(tmp_path)
+    missing = tmp_path / "daemon-project"
+    case = _case("cli_probe_project_cwd", cwd="project")
+    with pytest.raises(CliSandboxError, match="family project"):
+        recorder_v3_cli_fixtures.open_case_cwd(sandbox, case, project_dir=missing)
+    assert not missing.exists(), "refusing the missing project directory created it"
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("fixture", "marks"),
     [

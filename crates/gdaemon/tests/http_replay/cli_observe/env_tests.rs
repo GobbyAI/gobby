@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::super::corpus::parse_case;
-use super::super::{Transports, contracts_dir, observe, open_window, read_value, v3_case};
+use super::super::{
+    PROBE_RUN_DATABASE_URL, Transports, contracts_dir, observe, open_window, read_value, v3_case,
+};
 
 /// A loopback daemon URL away from the operator's ports. The probe never dials it.
 const TARGET_URL: &str = "http://127.0.0.1:39119";
@@ -56,6 +58,7 @@ async fn the_sealed_cli_child_env_is_the_shared_child_env() {
     let mut transports = Transports::recorded();
     transports.gobby = env_probe(dir.path(), &names);
     transports.cli_daemon_url = Some(TARGET_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let (value, _) = v3_case("cli_schema_help.json");
     let case = parse_case(&value).expect("the cli case loads");
     let home = tempfile::tempdir().expect("home");

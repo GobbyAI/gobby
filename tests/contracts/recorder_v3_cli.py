@@ -93,6 +93,9 @@ STUB_DIR_NAME = "stub-bin"
 # The stubs' shared capture file, under the sandbox root and outside its home.
 CAPTURE_FILE_NAME = "external-argv.jsonl"
 ARGV_STUB = Path(__file__).resolve().parent / "cli_stubs" / "argv_stub.py"
+# The keys every sealed CLI bootstrap names and the aliased value of each, which the Rust
+# replay's sealed observer reads too, so both sandboxes give the CLI the same bootstrap keys.
+SEALED_BOOTSTRAP_FILE = Path(__file__).resolve().parent / "cli_sealed_bootstrap.json"
 # Where the CLI's native binary resolver looks first, under the sandbox home.
 MANAGED_BIN_DIR = Path(".gobby") / "bin"
 # The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too:
@@ -324,6 +327,31 @@ def _write_bootstrap(path: Path, values: Mapping[str, Any]) -> None:
     _write_private(path, yaml.safe_dump(dict(values), sort_keys=False))
 
 
+def _check_sealed_bootstrap(values: Mapping[str, Any], placeholders: Mapping[str, str]) -> None:
+    """Refuse bootstrap ``values`` that do not name each key the shared sealed bootstrap file
+    pins, with its value once ``placeholders`` are expanded.
+
+    The refusal names the key and the file's aliased value, never the expanded one, so no run
+    database URL is printed.
+    """
+    shared = json.loads(SEALED_BOOTSTRAP_FILE.read_text(encoding="utf-8"))
+    if not isinstance(shared, dict) or not shared:
+        raise CliSandboxError(f"{SEALED_BOOTSTRAP_FILE.name} names no sealed bootstrap key")
+    for key, aliased in shared.items():
+        expected = str(aliased)
+        for placeholder, value in placeholders.items():
+            expected = expected.replace(placeholder, value)
+        if key not in values:
+            raise CliSandboxError(
+                f"the sealed CLI bootstrap names no {key}, which {SEALED_BOOTSTRAP_FILE.name} pins"
+            )
+        if str(values[key]) != expected:
+            raise CliSandboxError(
+                f"the sealed CLI bootstrap's {key} is not {aliased!r}, the value "
+                f"{SEALED_BOOTSTRAP_FILE.name} pins"
+            )
+
+
 def checkout_gdaemon() -> Path:
     """The gdaemon this checkout builds, the binary a CLI that opens the hub applies schema with."""
     return build_checkout_gdaemon(REPO_ROOT, os.environ, "gdaemon")
@@ -362,8 +390,10 @@ def open_cli_sandbox(
     """Seal a CLI home under ``root`` bound to ``daemon_url``, ``run`` and ``credential``.
 
     Refuses a daemon URL that is not loopback or names an operator port, a database other than
-    the run's own derived harness database, and a root at or under the account's real home. The
-    checks run before anything is written. Reopening a family's root rewrites its bootstrap.yaml
+    the run's own derived harness database, a root at or under the account's real home, and a
+    bootstrap that does not name each key ``SEALED_BOOTSTRAP_FILE`` pins with its value, the
+    file the Rust replay's sealed bootstrap is held to too. The checks run before anything is
+    written. Reopening a family's root rewrites its bootstrap.yaml
     for the daemon and database it is bound to now and its machine_id file with
     ``SANDBOX_MACHINE_ID``; the home's other files are kept. The
     websocket and UI ports are the family daemon's or free ones, never an operator default.
@@ -380,27 +410,29 @@ def open_cli_sandbox(
     home = resolved / "home"
     cwd = resolved / "cwd"
     files_home = home / "files"
+    websocket = websocket_port or e2e.find_free_port()
+    ui = e2e.find_free_port()
+    bootstrap = {
+        "datastore_mode": "local",
+        "bind_host": "127.0.0.1",
+        "daemon_port": port,
+        "websocket_port": websocket,
+        "ui_port": ui,
+        "database_url": run.url,
+        "files_home": str(files_home),
+        "api_key": credential,
+    }
+    _check_sealed_bootstrap(
+        bootstrap,
+        {"@port:daemon@": str(port), "@run:database_url@": run.url, "@root:home@": str(home)},
+    )
     for directory in (files_home, cwd):
         directory.mkdir(parents=True, exist_ok=True)
     _write_stubs(resolved)
     if gdaemon is not None:
         _install_gdaemon(home, gdaemon)
     _write_private(home / "machine_id", SANDBOX_MACHINE_ID)
-    websocket = websocket_port or e2e.find_free_port()
-    ui = e2e.find_free_port()
-    _write_bootstrap(
-        home / "bootstrap.yaml",
-        {
-            "datastore_mode": "local",
-            "bind_host": "127.0.0.1",
-            "daemon_port": port,
-            "websocket_port": websocket,
-            "ui_port": ui,
-            "database_url": run.url,
-            "files_home": str(files_home),
-            "api_key": credential,
-        },
-    )
+    _write_bootstrap(home / "bootstrap.yaml", bootstrap)
     return CliSandbox(
         root=resolved,
         home=home,
