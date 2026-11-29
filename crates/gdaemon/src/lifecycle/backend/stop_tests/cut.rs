@@ -501,6 +501,10 @@ mod detach {
         in_backoff: bool,
         /// How long past the cut's T1 bound the case waits for T2's release.
         allowance: Duration,
+        /// Runs no worker: the lifetime only holds the lease and its periodic work.
+        childless: bool,
+        /// W2's SIGTERM fails with this errno.
+        sigterm_errno: Option<i32>,
     }
 
     /// Releases the case's marker writer when the case ends, however it ends.
@@ -521,6 +525,8 @@ mod detach {
             publish: None,
             in_backoff: false,
             allowance: Duration::from_secs(5),
+            childless: false,
+            sigterm_errno: None,
         };
         held_case(hold, setup, assert_detached).await
     }
@@ -548,6 +554,12 @@ mod detach {
             if let Some(publish) = &setup.publish {
                 supervisor = supervisor.with_marker_publish(Arc::clone(publish) as _);
             }
+            if setup.childless {
+                supervisor = supervisor.without_child();
+            }
+            if let Some(errno) = setup.sigterm_errno {
+                supervisor = supervisor.with_failing_sigterm(errno);
+            }
             let control = supervisor.stop_control();
             let ops = supervisor.worker_ops();
             let mut status = supervisor.subscribe();
@@ -560,7 +572,7 @@ mod detach {
                             ready_ran(home, 1).await && backoff_entered(&mut status).await,
                             "spawn 1 crashed into the backoff"
                         );
-                    } else {
+                    } else if !setup.childless {
                         assert!(attached(&ops, home).await, "generation 1 attached");
                     }
                     assert!(
@@ -611,6 +623,18 @@ mod detach {
     }
 
     fn assert_detached(lines: &Lines, probe: &Probe, seen: &Detached) {
+        assert_cut_detached(lines, probe, seen);
+        assert_eq!(
+            seen.exit.as_ref().ok(),
+            Some(&SupervisorExit::Stopped),
+            "{:?}",
+            seen.exit
+        );
+    }
+
+    /// The cut's record, T1's detach and T2's release while the step is held, whatever the
+    /// lifetime's exit.
+    fn assert_cut_detached(lines: &Lines, probe: &Probe, seen: &Detached) {
         let cut = std_at(cut_at(seen.t0));
         assert!(probe.gate.entered(), "the step blocked on its gate");
         let outlived = warned_at(lines, OUTLIVED);
@@ -635,12 +659,6 @@ mod detach {
         assert!(
             seen.ended_at <= cut + MARGIN + TOLERANCE,
             "the lifetime ended by the cut's T1 bound"
-        );
-        assert_eq!(
-            seen.exit.as_ref().ok(),
-            Some(&SupervisorExit::Stopped),
-            "{:?}",
-            seen.exit
         );
     }
 
@@ -674,6 +692,8 @@ mod detach {
             publish: Some(TestPublish::new(Write::HoldLock)),
             in_backoff,
             allowance: Duration::from_secs(20),
+            childless: false,
+            sigterm_errno: None,
         }
     }
 
@@ -733,5 +753,78 @@ mod detach {
             assert_stalled_restart_detached,
         )
         .await
+    }
+
+    /// A cut decided after its budget's deadline still gives the aborted tasks T1 from the
+    /// decision, so a native that ends at its stop signal is not reported left behind.
+    fn assert_late_cut_joined(lines: &Lines, _: &Probe, seen: &Detached) {
+        assert!(
+            warned_at(lines, T1_LINE).is_empty(),
+            "no T1 line for a native that ended at its stop signal"
+        );
+        assert!(seen.ended, "the lifetime ended: {:?}", seen.exit);
+        assert_eq!(
+            seen.exit.as_ref().ok(),
+            Some(&SupervisorExit::Stopped),
+            "{:?}",
+            seen.exit
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_stopped_by_a_stalled_marker_at_w5_joins_a_healthy_native_inside_t1()
+    -> anyhow::Result<()> {
+        held_case(
+            Hold::Linger(Duration::ZERO),
+            stalled_restart(false),
+            assert_late_cut_joined,
+        )
+        .await
+    }
+
+    /// A childless lifetime has no worker to respawn, so a committed Restart ends it: the
+    /// lease's periodic work is cut under that stop's budget.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_in_a_childless_lifetime_cuts_and_detaches_a_held_native() -> anyhow::Result<()>
+    {
+        let setup = Setup {
+            script: free_script(),
+            request: http_restart(false),
+            publish: None,
+            in_backoff: false,
+            allowance: Duration::from_secs(5),
+            childless: true,
+            sigterm_errno: None,
+        };
+        held_case(Hold::BlockDrop, setup, assert_detached).await
+    }
+
+    /// The failed SIGTERM stays the lifetime's error through the cut.
+    fn assert_sigterm_error_detached(lines: &Lines, probe: &Probe, seen: &Detached) {
+        assert_cut_detached(lines, probe, seen);
+        let error = seen.exit.as_ref().err().map(|error| format!("{error:#}"));
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("os error 1")),
+            "the lifetime's error is the SIGTERM's EPERM: {:?}",
+            seen.exit
+        );
+    }
+
+    /// A committed Restart whose SIGTERM fails ends the lifetime with that error: the lease's
+    /// periodic work is cut under the stop's budget, and T2 releases the lease.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_whose_sigterm_fails_cuts_and_detaches_a_held_native() -> anyhow::Result<()> {
+        let setup = Setup {
+            script: free_script(),
+            request: http_restart(false),
+            publish: None,
+            in_backoff: false,
+            allowance: Duration::from_secs(5),
+            childless: false,
+            sigterm_errno: Some(libc::EPERM),
+        };
+        held_case(Hold::BlockDrop, setup, assert_sigterm_error_detached).await
     }
 }
