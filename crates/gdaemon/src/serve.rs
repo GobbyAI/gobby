@@ -1,7 +1,6 @@
 //! `gdaemon serve`: bind the public HTTP and WS ports and run the front door.
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -11,7 +10,6 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use axum::body::Body;
 use gobby_core::bootstrap::{
     DEFAULT_BIND_HOST, DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT, FrontDoorBootstrap,
     HubDatabaseBootstrap, RouteBackend, read_hub_database_bootstrap_file,
@@ -22,13 +20,7 @@ use gobby_core::family::FamilyContext;
 #[cfg(unix)]
 use gobby_core::recovery_step::{RecoveryProgress, RecoveryRegistry};
 use gobby_core::route_family::RouteFamily;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinSet;
-use tokio_rustls::TlsAcceptor;
+use tokio::net::TcpListener;
 use tokio_rustls::rustls::ServerConfig;
 
 #[cfg(unix)]
@@ -70,9 +62,9 @@ use crate::websocket::transport::NativeWs;
 #[cfg(unix)]
 use gobby_runtime::secrets::SecretStore;
 
-/// How long an accepted connection may take to send its first byte and, for
-/// TLS, finish the handshake before it is dropped.
-const PREAUTH_DEADLINE: Duration = Duration::from_secs(10);
+pub use doors::serve_doors;
+#[cfg(unix)]
+use doors::shutdown_signal;
 
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
@@ -80,9 +72,6 @@ const TARGET: &str = "gobby.daemon";
 /// How often the configuration poller reads the active configuration.
 #[cfg(unix)]
 const CONFIG_POLL: Duration = Duration::from_secs(5);
-
-/// First byte of a TLS record carrying a handshake (a ClientHello).
-const TLS_HANDSHAKE: u8 = 0x16;
 
 /// Soft `RLIMIT_NOFILE` target, matching the Python runner's `_raise_fd_limit`.
 #[cfg(unix)]
@@ -113,39 +102,6 @@ fn raise_nofile_limit(target: libc::rlim_t) -> std::io::Result<(libc::rlim_t, li
         return Err(std::io::Error::last_os_error());
     }
     Ok((before, raised))
-}
-
-/// Pause after a transient accept failure so descriptors or buffers can drain.
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
-
-/// Minimum spacing between transient accept-failure warnings.
-const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Accept failures caused by resource exhaustion or one aborted connection; the
-/// listener itself is still usable, so the loop backs off and keeps accepting.
-fn transient_accept_error(error: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS)
-    ) {
-        return true;
-    }
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::OutOfMemory
-    )
-}
-
-/// The accept half of a listener; tests substitute one that injects errors.
-trait AcceptSource: Send + 'static {
-    fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
-}
-
-impl AcceptSource for TcpListener {
-    fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send {
-        TcpListener::accept(self)
-    }
 }
 
 /// A bound public listener, the loopback backend it proxies to, and whether it
@@ -511,6 +467,7 @@ where
             ),
         };
         let mut owner_result = None;
+        let shutdown = shutdown_signal();
         let result = serve_with_runtime(
             listeners,
             &bootstrap.front_door.routes,
@@ -530,7 +487,7 @@ where
             },
             async {
                 tokio::select! {
-                    () = shutdown_signal() => {},
+                    () = shutdown => {},
                     finished = &mut lifecycle => { owner_result = Some(finished); },
                 }
             },
@@ -871,162 +828,7 @@ async fn serve_with_runtime(
     result
 }
 
-/// Serve prepared backend or node doors on their public listeners.
-pub async fn serve_doors(
-    doors: Vec<(TcpListener, FrontDoor)>,
-    tls: Option<Arc<ServerConfig>>,
-    mut heartbeat: crate::heartbeat::HeartbeatHost,
-    shutdown: impl Future<Output = ()>,
-) -> Result<()> {
-    heartbeat.start()?;
-    let acceptor = tls.map(TlsAcceptor::from);
-    let mut accept_loops = JoinSet::new();
-    for (listener, door) in doors {
-        accept_loops.spawn(accept(listener, door, acceptor.clone()));
-    }
-    let result = tokio::select! {
-        () = shutdown => Ok(()),
-        Some(finished) = accept_loops.join_next() => {
-            match finished {
-                Ok(result) => result,
-                Err(error) => Err(error).context("front door accept loop panicked"),
-            }
-        }
-    };
-    accept_loops.abort_all();
-    heartbeat.stop().await?;
-    result
-}
-
-/// Accept connections forever. The loop itself never reads: the first-byte
-/// peek and TLS handshake run in each connection's own task, under
-/// [`PREAUTH_DEADLINE`], so a stalled peer cannot hold up the listener.
-async fn accept(
-    listener: impl AcceptSource,
-    front_door: FrontDoor,
-    acceptor: Option<TlsAcceptor>,
-) -> Result<()> {
-    let mut last_warning: Option<std::time::Instant> = None;
-    let mut suppressed = 0u64;
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) if transient_accept_error(&error) => {
-                if last_warning.is_none_or(|at| at.elapsed() >= ACCEPT_WARNING_INTERVAL) {
-                    tracing::warn!(
-                        target: TARGET,
-                        "gdaemon serve: accept failed, retrying in {}ms \
-                         ({suppressed} similar failures suppressed): {error}",
-                        ACCEPT_BACKOFF.as_millis()
-                    );
-                    last_warning = Some(std::time::Instant::now());
-                    suppressed = 0;
-                } else {
-                    suppressed += 1;
-                }
-                tokio::time::sleep(ACCEPT_BACKOFF).await;
-                continue;
-            }
-            Err(error) => return Err(error).context("accept failed"),
-        };
-        let front_door = front_door.clone();
-        let acceptor = acceptor.clone();
-        // The connection's own local address, as uvicorn reports the ASGI `server`: on a
-        // wildcard bind it is the interface the peer reached, not the listener's address.
-        let local = stream.local_addr().ok();
-        tokio::spawn(async move {
-            let connection = Connection { peer, local };
-            let Some(acceptor) = acceptor else {
-                return serve_connection(stream, connection, false, front_door).await;
-            };
-            match tokio::time::timeout(PREAUTH_DEADLINE, preauth(stream, peer, &acceptor)).await {
-                Ok(Ok(Preauth::Tls(stream))) => {
-                    serve_connection(stream, connection, true, front_door).await
-                }
-                Ok(Ok(Preauth::Plain(stream))) => {
-                    serve_connection(stream, connection, false, front_door).await
-                }
-                Ok(Ok(Preauth::Refused) | Err(_)) | Err(_) => {}
-            }
-        });
-    }
-}
-
-enum Preauth {
-    Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
-    Plain(TcpStream),
-    Refused,
-}
-
-async fn preauth(
-    stream: TcpStream,
-    peer: SocketAddr,
-    acceptor: &TlsAcceptor,
-) -> std::io::Result<Preauth> {
-    let mut first = [0_u8; 1];
-    if stream.peek(&mut first).await? == 0 {
-        return Ok(Preauth::Refused);
-    }
-    if first[0] == TLS_HANDSHAKE {
-        return Ok(Preauth::Tls(Box::new(acceptor.accept(stream).await?)));
-    }
-    if plaintext_allowed(peer.ip()) {
-        Ok(Preauth::Plain(stream))
-    } else {
-        Ok(Preauth::Refused)
-    }
-}
-
-/// The two socket addresses of one accepted connection.
-#[derive(Clone, Copy)]
-struct Connection {
-    peer: SocketAddr,
-    local: Option<SocketAddr>,
-}
-
-async fn serve_connection<S>(stream: S, connection: Connection, https: bool, front_door: FrontDoor)
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let Connection { peer, local } = connection;
-    let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
-        let front_door = front_door.clone();
-        let mut request = request.map(Body::new);
-        if let Some(local) = local {
-            request
-                .extensions_mut()
-                .insert(crate::front_door::browser_testing::LocalAddress(local));
-        }
-        async move { Ok::<_, Infallible>(front_door.handle(request, peer, https).await) }
-    });
-    let _ = http1::Builder::new()
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await;
-}
-
-#[cfg(unix)]
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = terminate.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
+mod doors;
 
 #[cfg(test)]
 mod tests;
