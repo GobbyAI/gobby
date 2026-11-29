@@ -8,10 +8,12 @@ a later case's window, where every sessions db_delta records the change.
 
 from __future__ import annotations
 
+import asyncio
 import json
-import time
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -89,7 +91,8 @@ def test_no_manifest_case_with_a_terminal_context_seed_shares_a_daemon() -> None
 
 
 # The monitor sleeps one whole interval before its first check, so no poll on an isolated daemon
-# lands before spawn + one interval. A case that finishes later is refused by name.
+# lands before the monitor's logged start + one interval. A case that ends later is refused by
+# name, and so is a case whose daemon log names no readable start.
 LIVENESS_HOOK: dict[str, Any] = {
     "family": FAMILY,
     "name": "pilot_probe_hook",
@@ -97,6 +100,8 @@ LIVENESS_HOOK: dict[str, Any] = {
 }
 PLAIN: dict[str, Any] = {"family": FAMILY, "name": "pilot_probe_plain", "seed": []}
 POLL = liveness_monitor._DEFAULT_POLL_INTERVAL
+CROSSED = "liveness poll may have crossed this case window"
+STARTED = datetime(2026, 1, 2, 3, 4, 5)
 
 
 def test_the_harness_bound_is_the_monitor_first_poll_delay() -> None:
@@ -104,47 +109,114 @@ def test_the_harness_bound_is_the_monitor_first_poll_delay() -> None:
     assert bound == POLL, f"the harness bound {bound} s is not the monitor's first-poll delay"
 
 
-def test_an_isolated_case_closing_at_the_first_poll_raises_the_named_error() -> None:
+def _logged_monitor_start() -> str:
+    """The line a real monitor start writes, formatted by the daemon's own log formatter."""
+    from gobby.config.logging import LoggingSettings
+    from gobby.telemetry.logging import _formatted_log_formatter
+
+    records: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    async def start_and_stop() -> None:
+        monitor = liveness_monitor.SessionLivenessMonitor(cast("Any", object()), poll_interval=POLL)
+        await monitor.start()
+        await monitor.stop()
+
+    keep, target = _Keep(level=logging.INFO), liveness_monitor.logger
+    previous = target.level
+    target.addHandler(keep)
+    target.setLevel(logging.INFO)
+    try:
+        asyncio.run(start_and_stop())
+    finally:
+        target.removeHandler(keep)
+        target.setLevel(previous)
+    formatter = _formatted_log_formatter(LoggingSettings())
+    lines = [formatter.format(record) for record in records]
+    return "\n".join(line for line in lines if pilot_replay.LIVENESS_START_MESSAGE in line)
+
+
+def test_the_harness_reads_the_line_a_real_monitor_start_logs() -> None:
+    before = datetime.now().replace(microsecond=0)
+    line = _logged_monitor_start()
+    assert line, "a real monitor start logged no line the harness recognizes as its start"
+    started = pilot_replay.monitor_start(line, case_name="pilot_probe_hook")
+    assert before <= started <= datetime.now(), (
+        f"the harness read {started} from a monitor start logged at {before} or later"
+    )
+
+
+@pytest.mark.parametrize(
+    ("log_text", "reason"),
+    [
+        ("", "no monitor start"),
+        ("2026-01-02 03:04:05 - INFO - sessions.other - something else\n", "no monitor start"),
+        ("not-a-time - INFO - x.start - SessionLivenessMonitor started\n", "unreadable"),
+    ],
+)
+def test_a_missing_or_unreadable_monitor_start_raises_the_named_error(
+    log_text: str, reason: str
+) -> None:
     with pytest.raises(pilot_replay.LivenessWindowError) as raised:
-        pilot_replay.check_liveness_window(LIVENESS_HOOK, spawned_at=100.0, closed_at=100.0 + POLL)
-    assert "liveness poll may have crossed this case window" in str(raised.value), (
+        pilot_replay.monitor_start(log_text, case_name="pilot_probe_hook")
+    message = str(raised.value)
+    assert CROSSED in message and reason in message and "pilot_probe_hook" in message, (
+        f"the missing-start error does not name the poll, its reason and its case: {message}"
+    )
+
+
+def test_an_isolated_case_closing_at_the_first_poll_raises_the_named_error() -> None:
+    closed = STARTED + timedelta(seconds=POLL)
+    with pytest.raises(pilot_replay.LivenessWindowError) as raised:
+        pilot_replay.check_liveness_window(LIVENESS_HOOK, started_at=STARTED, closed_at=closed)
+    assert CROSSED in str(raised.value), (
         f"the harness error does not name the liveness poll: {raised.value}"
     )
 
 
 def test_an_isolated_case_closing_before_the_first_poll_returns_its_duration() -> None:
+    closed = STARTED + timedelta(seconds=POLL - 0.5)
     elapsed = pilot_replay.check_liveness_window(
-        LIVENESS_HOOK, spawned_at=100.0, closed_at=100.0 + POLL - 0.5
+        LIVENESS_HOOK, started_at=STARTED, closed_at=closed
     )
-    assert elapsed == POLL - 0.5, f"the measured spawn to close time is {elapsed}"
+    assert elapsed == POLL - 0.5, f"the measured start to close time is {elapsed}"
 
 
 def test_a_case_without_a_terminal_context_seed_is_not_bounded() -> None:
-    elapsed = pilot_replay.check_liveness_window(
-        PLAIN, spawned_at=100.0, closed_at=100.0 + 3 * POLL
-    )
+    closed = STARTED + timedelta(seconds=3 * POLL)
+    elapsed = pilot_replay.check_liveness_window(PLAIN, started_at=STARTED, closed_at=closed)
     assert elapsed is None, f"a plain case was measured against the liveness bound: {elapsed}"
 
 
-class _SpawnedDaemon:
+class _LoggedDaemon:
+    """A daemon whose home log holds one monitor start line at ``started``."""
+
     pid = 4343
 
-    def __init__(self, spawned_at: float) -> None:
-        self.spawned_at = spawned_at
+    def __init__(self, home: Path, started: datetime) -> None:
+        self.home = home
+        logs = home / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        stamp = started.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"{stamp} - INFO     - sessions.liveness_monitor.start - "
+        (logs / "daemon.log").write_text(f"{line}SessionLivenessMonitor started (interval=30s)\n")
 
     def operator_headers(self) -> dict[str, str]:
         return {}
 
 
-def _late_spawn() -> float:
-    """A spawn time more than one poll interval in the past, read from the clock, never slept."""
-    return time.monotonic() - POLL - 1.0
+def _late_start() -> datetime:
+    """A monitor start more than one interval in the past, read from the clock, never slept."""
+    return datetime.now() - timedelta(seconds=POLL + 1.0)
 
 
 def _record_probe(
-    root: Path, monkeypatch: pytest.MonkeyPatch, spawned_at: float
+    root: Path, monkeypatch: pytest.MonkeyPatch, started: datetime
 ) -> pilot_replay.FamilyRecording:
-    """Record a one-case probe corpus through the family recorder on a daemon spawned then."""
+    """Record a one-case probe corpus through the family recorder on a daemon started then."""
     from tests.contracts import recorder_v3, recorder_v3_isolation
 
     corpus = root / "corpus"
@@ -155,8 +227,8 @@ def _record_probe(
     (corpus / "manifest.json").write_text(json.dumps(manifest))
 
     @contextmanager
-    def spawned_daemon(run: object, **_: Any) -> Iterator[Any]:
-        yield _SpawnedDaemon(spawned_at)
+    def started_daemon(run: object, **_: Any) -> Iterator[Any]:
+        yield _LoggedDaemon(root / "daemon-home", started)
 
     @contextmanager
     def nothing(*_: Any, **__: Any) -> Iterator[Any]:
@@ -165,7 +237,7 @@ def _record_probe(
     def record(run: object, daemon: object, case: Any, **_: Any) -> Any:
         return dict(case)
 
-    monkeypatch.setattr(recorder_v3_isolation, "isolated_recorder_daemon", spawned_daemon)
+    monkeypatch.setattr(recorder_v3_isolation, "isolated_recorder_daemon", started_daemon)
     monkeypatch.setattr(recorder_v3_isolation, "observed_writes", nothing)
     monkeypatch.setattr(recorder_v3, "open_run_database", nothing)
     monkeypatch.setattr(recorder_v3, "record_template", record)
@@ -183,12 +255,12 @@ def _record_probe(
 def test_the_family_recorder_refuses_an_isolated_case_past_the_first_poll(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    timely = _record_probe(tmp_path / "timely", monkeypatch, time.monotonic())
+    timely = _record_probe(tmp_path / "timely", monkeypatch, datetime.now())
     assert [entry.name for entry in timely.cases] == ["pilot_probe_hook"], (
         f"a case closing before the first poll was not recorded: {timely.cases}"
     )
     with pytest.raises(pilot_replay.LivenessWindowError) as raised:
-        _record_probe(tmp_path / "late", monkeypatch, _late_spawn())
+        _record_probe(tmp_path / "late", monkeypatch, _late_start())
     assert "pilot_probe_hook" in str(raised.value), (
         f"the recorder's liveness error does not name its case: {raised.value}"
     )
@@ -204,7 +276,7 @@ def test_a_replay_group_daemon_refuses_an_isolated_case_past_the_first_poll(
 
     group = object.__new__(pilot_replay.GroupDaemon)
     group.run, group.scratch, group.edge = cast("Any", object()), tmp_path, None
-    group.daemon = cast("Any", _SpawnedDaemon(_late_spawn()))
+    group.daemon = cast("Any", _LoggedDaemon(tmp_path / "daemon-home", _late_start()))
     group.registry = SecretRegistry()
     monkeypatch.setattr(recorder_v3, "observe_template", observe)
 
