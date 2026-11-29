@@ -10,7 +10,12 @@
 //! present while its process lives. [`heal`] restores the schedule once no holder key is left,
 //! which also covers a holder whose process crashed.
 
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
 
 use crate::config::FalkorConfig;
 use crate::falkor::GraphClient;
@@ -47,39 +52,99 @@ pub trait SuspensionStore {
 
 impl SuspensionStore for GraphClient {
     fn config_get_save(&mut self) -> anyhow::Result<String> {
-        anyhow::bail!("snapshot suspension store commands are not implemented")
+        let reply: Vec<String> = redis::cmd("CONFIG")
+            .arg("GET")
+            .arg("save")
+            .query(self.redis())
+            .context("CONFIG GET save")?;
+        Ok(reply
+            .chunks(2)
+            .find(|pair| pair.first().is_some_and(|name| name == "save"))
+            .and_then(|pair| pair.get(1).cloned())
+            .unwrap_or_default())
     }
 
-    fn config_set_save(&mut self, _value: &str) -> anyhow::Result<()> {
-        anyhow::bail!("snapshot suspension store commands are not implemented")
+    fn config_set_save(&mut self, value: &str) -> anyhow::Result<()> {
+        redis::cmd("CONFIG")
+            .arg("SET")
+            .arg("save")
+            .arg(value)
+            .query::<()>(self.redis())
+            .context("CONFIG SET save")
     }
 
-    fn set_px(&mut self, _key: &str, _ms: u64) -> anyhow::Result<()> {
-        anyhow::bail!("snapshot suspension store commands are not implemented")
+    fn set_px(&mut self, key: &str, ms: u64) -> anyhow::Result<()> {
+        redis::cmd("SET")
+            .arg(key)
+            .arg("1")
+            .arg("PX")
+            .arg(ms)
+            .query::<()>(self.redis())
+            .with_context(|| format!("SET {key} PX {ms}"))
     }
 
-    fn set_nx(&mut self, _key: &str, _value: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("snapshot suspension store commands are not implemented")
+    fn set_nx(&mut self, key: &str, value: &str) -> anyhow::Result<bool> {
+        let reply: Option<String> = redis::cmd("SET")
+            .arg(key)
+            .arg(value)
+            .arg("NX")
+            .query(self.redis())
+            .with_context(|| format!("SET {key} NX"))?;
+        Ok(reply.is_some())
     }
 
-    fn get(&mut self, _key: &str) -> anyhow::Result<Option<String>> {
-        anyhow::bail!("snapshot suspension store commands are not implemented")
+    fn get(&mut self, key: &str) -> anyhow::Result<Option<String>> {
+        redis::cmd("GET")
+            .arg(key)
+            .query(self.redis())
+            .with_context(|| format!("GET {key}"))
     }
 
-    fn del(&mut self, _key: &str) -> anyhow::Result<()> {
-        anyhow::bail!("snapshot suspension store commands are not implemented")
+    fn del(&mut self, key: &str) -> anyhow::Result<()> {
+        redis::cmd("DEL")
+            .arg(key)
+            .query::<i64>(self.redis())
+            .with_context(|| format!("DEL {key}"))?;
+        Ok(())
     }
 
-    fn exists(&mut self, _key: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("snapshot suspension store commands are not implemented")
+    fn exists(&mut self, key: &str) -> anyhow::Result<bool> {
+        let count: i64 = redis::cmd("EXISTS")
+            .arg(key)
+            .query(self.redis())
+            .with_context(|| format!("EXISTS {key}"))?;
+        Ok(count > 0)
     }
 
-    fn any_matching(&mut self, _pattern: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("snapshot suspension store commands are not implemented")
+    fn any_matching(&mut self, pattern: &str) -> anyhow::Result<bool> {
+        let mut cursor: u64 = 0;
+        loop {
+            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(pattern)
+                .arg("COUNT")
+                .arg(1000)
+                .query(self.redis())
+                .with_context(|| format!("SCAN MATCH {pattern}"))?;
+            if !keys.is_empty() {
+                return Ok(true);
+            }
+            if next == 0 {
+                return Ok(false);
+            }
+            cursor = next;
+        }
     }
 
     fn bgsave_in_progress(&mut self) -> anyhow::Result<bool> {
-        anyhow::bail!("snapshot suspension store commands are not implemented")
+        let info: String = redis::cmd("INFO")
+            .arg("persistence")
+            .query(self.redis())
+            .context("INFO persistence")?;
+        Ok(info
+            .lines()
+            .any(|line| line.trim() == "rdb_bgsave_in_progress:1"))
     }
 }
 
@@ -112,6 +177,76 @@ pub struct SnapshotSuspension<S: SuspensionStore + Send + 'static = GraphClient>
     store: S,
     holder: String,
     timing: SuspensionTiming,
+    heartbeat: Option<Heartbeat>,
+}
+
+/// The thread that keeps the holder key alive between batches.
+struct Heartbeat {
+    stop: Sender<()>,
+    handle: JoinHandle<()>,
+    /// The last refresh error, cleared by the next successful refresh.
+    failure: Arc<Mutex<Option<String>>>,
+}
+
+impl Heartbeat {
+    fn start<S: SuspensionStore + Send + 'static>(
+        mut store: S,
+        holder: String,
+        timing: SuspensionTiming,
+    ) -> anyhow::Result<Self> {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let failure = Arc::new(Mutex::new(None));
+        let thread_failure = Arc::clone(&failure);
+        let ttl_ms = duration_ms(timing.holder_ttl);
+        let handle = thread::Builder::new()
+            .name("snapshot-suspension-heartbeat".to_string())
+            .spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(timing.heartbeat_interval)
+                {
+                    let outcome = store.set_px(&holder, ttl_ms);
+                    let mut slot = thread_failure
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match outcome {
+                        Ok(()) => *slot = None,
+                        Err(error) => {
+                            log::warn!(
+                                "snapshot suspension heartbeat could not refresh {holder}: {error:#}"
+                            );
+                            *slot = Some(format!("{error:#}"));
+                        }
+                    }
+                }
+            })
+            .context("start the snapshot suspension heartbeat thread")?;
+        Ok(Self {
+            stop,
+            handle,
+            failure,
+        })
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Stop the thread and wait for it, so no refresh can follow the holder's DEL.
+    fn stop(self) {
+        let _ = self.stop.send(());
+        if self.handle.join().is_err() {
+            log::warn!("snapshot suspension heartbeat thread panicked");
+        }
+    }
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
 }
 
 impl SnapshotSuspension<GraphClient> {
@@ -132,12 +267,23 @@ impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
         heartbeat_store: S,
         timing: SuspensionTiming,
     ) -> anyhow::Result<Self> {
-        drop(heartbeat_store);
-        Ok(Self {
+        let holder = format!("{HOLDER_KEY_PREFIX}{}", uuid::Uuid::new_v4());
+        let mut store = store;
+        store.set_px(&holder, duration_ms(timing.holder_ttl))?;
+        // From here on Drop releases the holder key, also when the first ensure fails.
+        let mut suspension = Self {
             store,
-            holder: format!("{HOLDER_KEY_PREFIX}{}", uuid::Uuid::new_v4()),
+            holder,
             timing,
-        })
+            heartbeat: None,
+        };
+        suspension.heartbeat = Some(Heartbeat::start(
+            heartbeat_store,
+            suspension.holder.clone(),
+            timing,
+        )?);
+        suspension.ensure(None)?;
+        Ok(suspension)
     }
 
     /// The holder key this suspension owns.
@@ -148,15 +294,63 @@ impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
     /// Re-assert the suspension before a batch: turn `save` off again if it came back, and wait
     /// out an in-progress `BGSAVE` until `deadline` (or the timing's maximum wait).
     pub fn ensure(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
-        let _ = (&mut self.store, &self.timing, deadline);
+        if let Some(failure) = self.heartbeat.as_ref().and_then(Heartbeat::failure) {
+            anyhow::bail!("snapshot suspension heartbeat failed: {failure}");
+        }
+        let ttl_ms = duration_ms(self.timing.holder_ttl);
+        self.store.set_px(&self.holder, ttl_ms)?;
+        let save = self.store.config_get_save()?;
+        if !save.is_empty() {
+            // NX: a schedule recorded earlier (before a store restart) stays the one restored.
+            self.store.set_nx(SAVED_KEY, &save)?;
+            self.store.config_set_save("")?;
+        }
+        let started = Instant::now();
+        let give_up_at = deadline.unwrap_or(started + self.timing.bgsave_max_wait);
+        while self.store.bgsave_in_progress()? {
+            let now = Instant::now();
+            if now >= give_up_at {
+                anyhow::bail!(
+                    "a FalkorDB BGSAVE was still in progress after {:?}; refusing to write during the fork",
+                    now.duration_since(started)
+                );
+            }
+            thread::sleep(self.timing.bgsave_poll.min(give_up_at - now));
+            self.store.set_px(&self.holder, ttl_ms)?;
+        }
         Ok(())
+    }
+}
+
+impl<S: SuspensionStore + Send + 'static> Drop for SnapshotSuspension<S> {
+    fn drop(&mut self) {
+        if let Some(heartbeat) = self.heartbeat.take() {
+            heartbeat.stop();
+        }
+        if let Err(error) = self.store.del(&self.holder) {
+            log::warn!(
+                "snapshot suspension could not delete holder {}: {error:#}",
+                self.holder
+            );
+        }
+        if let Err(error) = heal(&mut self.store) {
+            log::warn!("snapshot suspension could not restore the save schedule: {error:#}");
+        }
     }
 }
 
 /// Restore the recorded `save` schedule when no holder key is left.
 pub fn heal(store: &mut impl SuspensionStore) -> anyhow::Result<()> {
-    let _ = store;
-    Ok(())
+    if !store.exists(SAVED_KEY)? {
+        return Ok(());
+    }
+    if store.any_matching(HOLDER_KEY_PATTERN)? {
+        return Ok(());
+    }
+    if let Some(save) = store.get(SAVED_KEY)? {
+        store.config_set_save(&save)?;
+    }
+    store.del(SAVED_KEY)
 }
 
 #[cfg(test)]

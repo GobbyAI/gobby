@@ -103,6 +103,11 @@ impl GraphClient {
         parse_compact_response(response)
     }
 
+    /// The underlying Redis connection, for store commands outside `GRAPH.QUERY`.
+    pub(crate) fn redis(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+
     /// Drop this client's whole graph with `GRAPH.DELETE`. Live tests use it to remove the
     /// uniquely named graph they created.
     pub fn delete_graph(&mut self) -> anyhow::Result<()> {

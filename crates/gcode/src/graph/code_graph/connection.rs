@@ -21,7 +21,10 @@ pub(super) fn with_required_core_graph<T>(
         Some(&connection_config),
         &config.graph_name,
         None,
-        |client| f(client).map(Some),
+        |client| {
+            heal_snapshot_schedule(client);
+            f(client).map(Some)
+        },
     ) {
         Ok((Some(value), ServiceState::Available)) => Ok(value),
         Ok((_, ServiceState::NotConfigured)) => Err(GraphReadError::NotConfigured.into()),
@@ -36,6 +39,15 @@ pub(super) fn with_required_core_graph<T>(
             message: format!("{error:#}"),
         }
         .into()),
+    }
+}
+
+/// Restore a snapshot schedule left suspended by a holder that is gone (one `EXISTS` round trip
+/// when nothing is suspended). A graph session never fails or waits on it: errors are logged at
+/// debug and swallowed.
+fn heal_snapshot_schedule(client: &mut GraphClient) {
+    if let Err(error) = gobby_core::falkor::suspension::heal(client) {
+        log::debug!("snapshot suspension heal skipped: {error:#}");
     }
 }
 
