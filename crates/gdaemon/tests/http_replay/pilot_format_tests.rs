@@ -780,7 +780,11 @@ fn r8_changed_only_form() {
 
 #[test]
 fn r9_pilot_vector_file_replays() {
-    assert_eq!(replay_vectors(""), 9, "the pilot vector file has 9 vectors");
+    assert_eq!(
+        replay_vectors(""),
+        12,
+        "the pilot vector file has 12 vectors"
+    );
 }
 
 /// A CORS preflight answer with allowlisted, access-control-* and other headers.

@@ -458,9 +458,10 @@ keeps the Telegram channel in webhook mode, so it never polls. Record it with
   static key set in `../comms/edge/teams.json`, and the recorder issues the RS256 bearer (audience
   the channel's app id, the Bot Framework issuer, and the body's `serviceUrl`) just before the
   seed leaves. The key and the token stay in memory; the case holds only the credential name. The
-  inbound's `serviceUrl` is `https://api.botframework.com/corpus/`, a Teams edge host, so the
-  OAuth token request, the key-set fetch and the activities POST all reach the loopback edge; the
-  case records the activities POST. The Rust self-replay sends no seed, so it reads the
+  inbound's `serviceUrl` is `https://api.botframework.com/corpus/`, a Teams edge host. The
+  daemon's proxy environment routes its provider requests to the loopback edge. The case
+  captures only the activities POST, so the OAuth token request and the key-set fetch are not
+  recorded evidence. The Rust self-replay sends no seed, so it reads the
   credential name only, as a known credential kind.
 - The retention job runs on a 24-hour clock, so it is recorded as in-process vectors in
   `../comms/retention_vectors.json`, not as cases.

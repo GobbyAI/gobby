@@ -615,6 +615,20 @@ def test_interaction_ping_reaches_a_startup_discord_channel_through_an_ed25519_s
     assert secrets, f"{FAMILY_POLICY.name} declares no Ed25519 signer on {route}"
     declared = set(startup.get("secrets", []) or [])
     assert set(secrets) <= declared, f"Ed25519 signer secrets the startup never seeds: {secrets}"
+    sql = "\n".join(
+        (pilot_family.V3_DIR / "seeds" / str(name)).read_text(encoding="utf-8")
+        for name in startup.get("sql", []) or []
+    )
+    pointed = {
+        match.group(2): match.group(1)
+        for match in re.finditer(
+            r"SET\s+webhook_secret\s*=\s*'\$secret:([^']+)'\s+WHERE\s+id\s*=\s*'([^']+)'", sql
+        )
+    }
+    unpointed = [
+        name for name in targets if pointed.get(str(channels[name]["id"])) not in set(secrets)
+    ]
+    assert not unpointed, f"Discord channels whose webhook secret is not the signer: {unpointed}"
 
 
 PROACTIVE_CASE = "comms_ext_mcp_send_proactive_message_ok"
@@ -666,8 +680,10 @@ def test_the_teams_inbound_bearer_is_issued_for_the_seeded_channel_on_edge_hosts
         if isinstance(effect, Mapping) and effect.get("channel") == "provider_edge"
         for request in effect.get("recorded") or []
     }
+    # The capture holds only requests that reached the edge: this checks the recorded
+    # activities POST, and a request routed elsewhere would be absent, not reported.
     if not captured or not captured <= edge_hosts:
-        problems.append("the proactive send reached no Teams edge host or another host")
+        problems.append("the captured proactive requests are not all on Teams edge hosts")
     assert not problems, f"{PROACTIVE_CASE}: {problems}"
 
 
