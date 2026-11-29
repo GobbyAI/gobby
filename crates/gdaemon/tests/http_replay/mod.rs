@@ -150,6 +150,9 @@ pub struct Transports {
     pub gobby: PathBuf,
     /// The daemon a CLI case runs against. With none, a self-replay answers it from its recording.
     pub cli_daemon_url: Option<String>,
+    /// The replay target's run database, which a CLI case's sealed bootstrap names. With none, a
+    /// CLI case run against a named daemon is refused before its child starts.
+    pub cli_database_url: Option<String>,
     /// The text frames the WS stub sends in place of the recording's reply, when set.
     pub ws_reply: Option<Vec<String>>,
     /// A relay between the front door and the WS stub, when set.
@@ -170,6 +173,7 @@ impl Transports {
         Self {
             gobby: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.venv/bin/gobby"),
             cli_daemon_url: None,
+            cli_database_url: None,
             ws_reply: None,
             ws_hop: None,
             ws_after_reply: Vec::new(),
@@ -721,6 +725,11 @@ fn expand_token(text: &str, window: &Window, sequence: &mut u64) -> String {
         None => text.to_owned(),
     }
 }
+
+/// A per-run harness database on the isolated test hub that a probe's sealed run names. No probe
+/// dials it.
+const PROBE_RUN_DATABASE_URL: &str =
+    "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_harness_4242_0123456789ab";
 
 fn contracts_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts")

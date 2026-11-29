@@ -325,13 +325,17 @@ def build_plan_fixture(directory: Path, variant: str) -> Path:
 def open_case_cwd(
     sandbox: CliSandbox, case: Mapping[str, Any], *, project_dir: Path | None
 ) -> Path:
-    """The cwd ``case`` runs in: its ``invocation.cwd`` fixture, opened fresh for this run."""
+    """The cwd ``case`` runs in: its ``invocation.cwd`` fixture, opened fresh for this run.
+
+    A ``project`` fixture is refused when no family project is open or its directory does not
+    exist, so the CLI never starts in a missing cwd.
+    """
     name = str(case.get("name", "<unnamed>"))
     fixture = (case.get("invocation") or {}).get(CWD_KEY, DEFAULT_CWD)
     if fixture == DEFAULT_CWD:
         return sandbox.cwd
     if fixture == "project":
-        if project_dir is None:
+        if project_dir is None or not project_dir.is_dir():
             raise CliSandboxError(
                 f"cli case {name!r} names the project cwd fixture, but no family project is open"
             )

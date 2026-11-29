@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::super::DriverError;
-use super::super::cli_observe::run_sealed;
+use super::super::PROBE_RUN_DATABASE_URL;
+use super::super::cli_observe::run_sealed_with_database;
 use super::super::corpus::{Case, parse_case};
 use super::super::{contracts_dir, read_value, v3_case};
 use super::{
@@ -69,7 +70,13 @@ fn every_stubbed_tool_resolves_to_its_argv_capturing_stub_first_on_the_path() {
     );
     let dir = tempfile::tempdir().expect("probe dir");
     let case = case_with(json!({"argv": ["schema", "--help"]}));
-    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+    let run = run_sealed_with_database(
+        &case,
+        &probe(dir.path(), &body),
+        TARGET_URL,
+        Some(PROBE_RUN_DATABASE_URL),
+    )
+    .expect("the probe runs");
 
     assert_eq!(
         run.response["stdout"],
@@ -89,7 +96,8 @@ fn a_hung_child_is_killed_at_its_case_timeout_and_reported_as_timed_out() {
     let hung = probe(dir.path(), "sleep 30\n");
     let case = case_with(json!({"argv": ["schema", "--help"], "timeout_s": 0.5}));
     let started = Instant::now();
-    let run = run_sealed(&case, &hung, TARGET_URL).expect("a timed-out run is a result");
+    let run = run_sealed_with_database(&case, &hung, TARGET_URL, Some(PROBE_RUN_DATABASE_URL))
+        .expect("a timed-out run is a result");
 
     assert!(
         started.elapsed() < Duration::from_secs(10),
@@ -127,7 +135,13 @@ fn the_sealed_home_holds_the_checkout_gdaemon_where_the_cli_resolves_it() {
     );
     let dir = tempfile::tempdir().expect("probe dir");
     let case = case_with(json!({"argv": ["schema", "--help"]}));
-    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+    let run = run_sealed_with_database(
+        &case,
+        &probe(dir.path(), &body),
+        TARGET_URL,
+        Some(PROBE_RUN_DATABASE_URL),
+    )
+    .expect("the probe runs");
 
     assert_eq!(
         run.response["stdout"],
@@ -161,7 +175,13 @@ fn every_sealed_case_home_shares_one_gdaemon_file_instead_of_its_own_copy() {
                 "/bin/ls -li \"$HOME/.gobby/bin/gdaemon\" > '{}'\n",
                 out.to_string_lossy()
             );
-            run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+            run_sealed_with_database(
+                &case,
+                &probe(dir.path(), &body),
+                TARGET_URL,
+                Some(PROBE_RUN_DATABASE_URL),
+            )
+            .expect("the probe runs");
             gdaemon_link(&out)
         })
         .collect();
@@ -206,7 +226,13 @@ fn the_sealed_cli_resolves_the_machine_its_isolated_daemon_runs_as() {
     );
     let dir = tempfile::tempdir().expect("probe dir");
     let case = case_with(json!({"argv": ["schema", "--help"]}));
-    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+    let run = run_sealed_with_database(
+        &case,
+        &probe(dir.path(), &body),
+        TARGET_URL,
+        Some(PROBE_RUN_DATABASE_URL),
+    )
+    .expect("the probe runs");
 
     assert_eq!(
         run.response["stdout"],
@@ -273,8 +299,13 @@ fn checkout_venv_and_interpreter_paths_are_aliased_in_cli_output() -> Result<(),
     );
     let dir = tempfile::tempdir().expect("probe dir");
     let case = case_with(json!({"argv": ["schema", "--help"]}));
-    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL)
-        .map_err(|error| error.to_string())?;
+    let run = run_sealed_with_database(
+        &case,
+        &probe(dir.path(), &body),
+        TARGET_URL,
+        Some(PROBE_RUN_DATABASE_URL),
+    )
+    .map_err(|error| error.to_string())?;
 
     assert_eq!(
         run.response,
@@ -311,7 +342,13 @@ fn the_stub_argv_a_run_captures_names_its_roots_and_account_uid_as_its_response_
          printf 'cwd=%s\\n' \"$PWD\"\n"
     );
     let case = case_with(json!({"argv": ["schema", "--help"], "cwd": "archive"}));
-    let run = run_sealed(&case, &probe(dir.path(), &body), TARGET_URL).expect("the probe runs");
+    let run = run_sealed_with_database(
+        &case,
+        &probe(dir.path(), &body),
+        TARGET_URL,
+        Some(PROBE_RUN_DATABASE_URL),
+    )
+    .expect("the probe runs");
 
     assert_eq!(
         run.response["stdout"],

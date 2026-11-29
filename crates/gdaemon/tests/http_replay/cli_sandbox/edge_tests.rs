@@ -19,7 +19,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::super::DriverError;
-use super::super::cli_observe::{run_sealed, run_sealed_through};
+use super::super::PROBE_RUN_DATABASE_URL;
+use super::super::cli_observe::{run_sealed_through, run_sealed_with_database};
 use super::super::corpus::{Case, parse_case};
 use super::super::v3_case;
 use super::{CliEdge, edge_env};
@@ -215,7 +216,13 @@ fn a_sealed_child_reaches_a_provider_through_the_edge_and_its_daemon_directly() 
     let edge = CliEdge::new(edge_listener.address, ca.clone(), Arc::default());
     let url = format!("http://{}", daemon.address);
     let probe = edge_probe(dir.path(), &ca, PROVIDER_HOST, true);
-    let run = run_sealed_through(&named_case("cli_probe_routed"), &probe, &url, &edge);
+    let run = run_sealed_through(
+        &named_case("cli_probe_routed"),
+        &probe,
+        &url,
+        Some(PROBE_RUN_DATABASE_URL),
+        &edge,
+    );
     let (edge_lines, daemon_lines) = (edge_listener.finish(), daemon.finish());
     let run = run.expect("the routed probe runs");
 
@@ -254,7 +261,12 @@ fn a_sealed_child_that_reaches_a_provider_with_no_scripted_reply_fails_closed_na
         UNSCRIPTED_HOST,
         false,
     );
-    let result = run_sealed(&named_case(name), &probe, TARGET_URL);
+    let result = run_sealed_with_database(
+        &named_case(name),
+        &probe,
+        TARGET_URL,
+        Some(PROBE_RUN_DATABASE_URL),
+    );
     let refused = match &result {
         Err(DriverError::Shape(detail)) => {
             detail.contains(name) && detail.contains(UNSCRIPTED_HOST)
@@ -275,7 +287,13 @@ fn a_sealed_child_with_a_caller_edge_fails_closed_on_an_unscripted_host() {
     let name = "cli_probe_caller_edge";
     let probe = edge_probe(dir.path(), &edge.edge().ca_file, UNSCRIPTED_HOST, false);
 
-    let result = run_sealed_through(&named_case(name), &probe, TARGET_URL, edge.edge());
+    let result = run_sealed_through(
+        &named_case(name),
+        &probe,
+        TARGET_URL,
+        Some(PROBE_RUN_DATABASE_URL),
+        edge.edge(),
+    );
 
     assert!(
         matches!(&result, Err(DriverError::Shape(detail))
@@ -288,6 +306,7 @@ fn a_sealed_child_with_a_caller_edge_fails_closed_on_an_unscripted_host() {
         &named_case("cli_probe_reuse_caller_edge"),
         &probe,
         TARGET_URL,
+        Some(PROBE_RUN_DATABASE_URL),
         edge.edge(),
     )
     .expect("an earlier hit does not fail a later case");

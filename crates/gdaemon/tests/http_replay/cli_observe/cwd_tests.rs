@@ -17,7 +17,7 @@ use super::super::cli_send_policy::{
     ARCHIVE_KEY, PLAN_KEY, POLICY_PATH, SendRoots, check_cli_send, load_cli_policy,
 };
 use super::super::corpus::{Case, parse_case};
-use super::super::{Transports, observe, open_window, v3_case};
+use super::super::{PROBE_RUN_DATABASE_URL, Transports, observe, open_window, v3_case};
 use super::cwd::{CWD_FIXTURES_PATH, archive_fixture, case_cwd, git_fixture, plan_fixture};
 
 /// A loopback daemon URL away from the operator's ports. The probes never dial it.
@@ -40,6 +40,7 @@ fn transports_for(gobby: PathBuf) -> Transports {
     let mut transports = Transports::recorded();
     transports.gobby = gobby;
     transports.cli_daemon_url = Some(TARGET_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     transports
 }
 
@@ -63,7 +64,8 @@ fn a_declared_transcript_archive_has_the_shared_gzip_bytes() {
         "transcript-probe",
         "exec /usr/bin/od -An -v -tx1 \"$GOBBY_HOME/session_transcripts/cli-fixture-transcript.jsonl.gz\"",
     );
-    let result = super::run_sealed(&case, &binary, TARGET_URL);
+    let result =
+        super::run_sealed_with_database(&case, &binary, TARGET_URL, Some(PROBE_RUN_DATABASE_URL));
     assert!(
         result.is_ok(),
         "the transcript fixture was refused: {result:?}"
@@ -96,7 +98,12 @@ fn invalid_transcript_archive_variants_are_refused() {
         json!(null),
     ] {
         case.invocation.as_mut().expect("CLI invocation")["transcript_archive"] = variant;
-        let result = super::run_sealed(&case, &binary, TARGET_URL);
+        let result = super::run_sealed_with_database(
+            &case,
+            &binary,
+            TARGET_URL,
+            Some(PROBE_RUN_DATABASE_URL),
+        );
         let error = result.expect_err("an undeclared variant must be refused");
         let detail = error.to_string();
         assert!(
@@ -171,7 +178,8 @@ file = folder / "build.txt"
 print(file.stat().st_mtime_ns, folder.stat().st_mtime_ns)
 print(file.read_text(), end="")'"#,
     );
-    let result = super::run_sealed(&case, &binary, TARGET_URL);
+    let result =
+        super::run_sealed_with_database(&case, &binary, TARGET_URL, Some(PROBE_RUN_DATABASE_URL));
     assert!(result.is_ok(), "the build fixture was refused: {result:?}");
     let response = result.expect("sealed replay").response;
     assert_eq!(response["exit"], 0, "{response}");
