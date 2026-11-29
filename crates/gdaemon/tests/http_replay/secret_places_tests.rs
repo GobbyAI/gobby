@@ -325,12 +325,12 @@ fn dsn_vectors() -> Vec<(String, String, Option<String>)> {
 }
 
 #[test]
-fn a_dsn_is_read_in_uri_form_only_behind_a_postgresql_scheme() {
+fn a_dsn_password_is_captured_behind_any_leading_scheme() {
     for (id, dsn, password) in dsn_vectors() {
         assert_eq!(
             dsn_password(&dsn),
             password,
-            "{id}: the DSN password is not read as libpq reads it"
+            "{id}: the DSN password is not captured"
         );
     }
 }

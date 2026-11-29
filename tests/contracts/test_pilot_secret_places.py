@@ -194,12 +194,12 @@ def _filled(template: str, tokens: dict[str, str]) -> str:
 
 
 @pytest.mark.parametrize("vector", DSN_VECTORS["vectors"], ids=lambda vector: vector["id"])
-def test_a_dsn_is_read_in_uri_form_only_behind_a_postgresql_scheme(vector: dict[str, Any]) -> None:
+def test_a_dsn_password_is_captured_behind_any_leading_scheme(vector: dict[str, Any]) -> None:
     tokens = {name: secrets.token_hex(16) for name in "abc"}
     dsn = _filled(vector["dsn"], tokens)
     expected = None if vector["password"] is None else _filled(vector["password"], tokens)
     assert recorder_v3_redact.dsn_password(dsn) == expected, (
-        f"{vector['id']}: the DSN password is not read as libpq reads it"
+        f"{vector['id']}: the DSN password is not captured"
     )
 
 
