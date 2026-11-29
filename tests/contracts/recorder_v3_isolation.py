@@ -739,13 +739,22 @@ def check_role_issuers(
 
 
 def grant_kinds(case: Mapping[str, Any]) -> set[str]:
-    """The grant credential kinds ``case`` and its http seed steps send."""
+    """The grant credential kinds ``case`` and its http seed steps send.
+
+    An invalid grant form counts as ``grant``: its recipe first mints the operator's grant.
+    """
+    from tests.contracts.pilot_policy import INVALID_GRANT_FORMS
+
     credentials = [case.get("credential")]
     for step in case.get("seed", []) or []:
         http = step.get("http") if isinstance(step, Mapping) else None
         if isinstance(http, Mapping):
             credentials.append(http.get("credential"))
-    kinds = {str(c).partition(":")[0] for c in credentials if isinstance(c, str)}
+    kinds = {
+        "grant" if c in INVALID_GRANT_FORMS else c.partition(":")[0]
+        for c in credentials
+        if isinstance(c, str)
+    }
     return kinds & GRANT_CREDENTIAL_KINDS
 
 

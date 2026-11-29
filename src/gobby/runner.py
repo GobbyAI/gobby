@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from gobby.memory.vectorstore import VectorStore
     from gobby.runner_pid_file import PidOwnershipResolution
     from gobby.runtime_grants.lease_view import RuntimeLeaseView
+    from gobby.scheduler.executor import CronExecutor
     from gobby.scheduler.scheduler import CronScheduler
     from gobby.servers.http import HTTPServer
     from gobby.servers.websocket.server import WebSocketServer
@@ -251,6 +252,11 @@ class GobbyRunner:
     cron_scheduler: CronScheduler | None
     system_automation_loop: Any | None
     feedback_review_service: FeedbackReviewService | None
+    # Worker form: read once in create. Construction then leaves the dream reconcile and
+    # the feedback mark and registration to the worker's recovery ops, and keeps the cron
+    # executor those ops register with.
+    worker_form: bool
+    feedback_cron_executor: CronExecutor | None
     communications_manager: Any | None
 
     # Phase 4: servers (init_servers)
@@ -282,8 +288,10 @@ class GobbyRunner:
                 init_startup_content,
                 open_storage_and_config,
             )
-            from gobby.worker.gate import phase_scope
+            from gobby.worker.gate import phase_scope, worker_gate_active
             from gobby.worker.phase_ids import InitPhase
+
+            self.worker_form = worker_gate_active()
 
             async with phase_scope(InitPhase.STORAGE_AND_CONFIG, self):
                 await _run_blocking_startup_phase(
@@ -328,6 +336,8 @@ class GobbyRunner:
     def _prepare_base_state(self) -> None:
         self.started_at: datetime
         self.degraded_services = set()
+        self.worker_form = False
+        self.feedback_cron_executor = None
         self.code_index_bm25_verification = None
         # Captured by run_daemon once the daemon's long-lived loop is running;
         # dispatch uses it to keep fire-and-forget work off short-lived loops.
