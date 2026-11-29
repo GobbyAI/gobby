@@ -680,6 +680,9 @@ class MemoryManagerFacadeMethods:
     async def clear_knowledge_graph(self, project_id: str | None = None) -> dict[str, Any]:
         return await self._kg_rebuild_service.clear_knowledge_graph(project_id=project_id)
 
+    async def clear_graph_projection(self, project_id: str | None = None) -> dict[str, Any] | None:
+        return await self._kg_rebuild_service.clear_graph_projection(project_id=project_id)
+
     async def get_knowledge_graph_counts(
         self,
         project_id: str | None = None,

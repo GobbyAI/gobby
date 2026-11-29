@@ -157,6 +157,23 @@ class KnowledgeGraphRebuildService:
         kg_service = self._kg_service_provider()
         if not kg_service:
             return {"success": False, "error": "KnowledgeGraphService not initialized"}
+        cleared, pending = await self._clear_under_exclusion(kg_service, project_id)
+        return {"success": True, "memories_marked_pending": pending, **cleared}
+
+    async def clear_graph_projection(self, project_id: str | None = None) -> dict[str, Any] | None:
+        """Clear and requeue as ``clear_knowledge_graph`` does; return the graph clear's counts.
+
+        The index wipe reports these counts. None when no graph service is initialized.
+        """
+        kg_service = self._kg_service_provider()
+        if not kg_service:
+            return None
+        cleared, _pending = await self._clear_under_exclusion(kg_service, project_id)
+        return cleared
+
+    async def _clear_under_exclusion(
+        self, kg_service: KnowledgeGraphService, project_id: str | None
+    ) -> tuple[dict[str, Any], int]:
         # A clear excludes rebuilds and the background job's extractions like a
         # rebuild does, so no extraction in flight marks a memory processed over
         # the requeue. The clear and the requeue run as one shielded unit: a
@@ -166,13 +183,13 @@ class KnowledgeGraphRebuildService:
 
     async def _clear_and_requeue(
         self, kg_service: KnowledgeGraphService, project_id: str | None
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], int]:
         cleared = await kg_service.clear_graph(project_id=project_id)
         # The project clear deletes Memory nodes by their owning project_id, so the
         # requeue uses the owner scope rather than the project's visible memories.
         scope = ALL_MEMORIES if project_id is None else MemoryScope.owner(project_id)
         pending = await self._run_db(self.storage.mark_pending_graphs, scope)
-        return {"success": True, "memories_marked_pending": pending, **cleared}
+        return cleared, pending
 
     async def get_knowledge_graph_counts(
         self,
