@@ -1264,6 +1264,28 @@ def test_registry_seeded_from_run_home_before_first_case(tmp_path: Path) -> None
     assert unchanged, "the capability signing key changed"
 
 
+def test_registry_seeding_registers_a_falkordb_password_override_and_not_the_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.contracts.recorder_v3_stores import (
+        FALKOR_PASSWORD_VARIABLES,
+        FALKOR_TEST_PASSWORD_DEFAULT,
+    )
+
+    home = tmp_path / ".gobby-home"
+    home.mkdir()
+    for variable in FALKOR_PASSWORD_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+    default = SecretRegistry()
+    recorder_v3_redact.seed_from_run_home(default, run_home=home, database_url=_run_url())
+    assert FALKOR_TEST_PASSWORD_DEFAULT not in _values(default), "the public default is a secret"
+    override = secrets.token_urlsafe(24)
+    monkeypatch.setenv(FALKOR_PASSWORD_VARIABLES[0], override)
+    registry = SecretRegistry()
+    recorder_v3_redact.seed_from_run_home(registry, run_home=home, database_url=_run_url())
+    assert override in _values(registry), "the FalkorDB password override is not registered"
+
+
 def test_realdata_rules_admit_no_text_as_typed_and_name_their_provenance(tmp_path: Path) -> None:
     table = secret_dispositions.load_dispositions()
     selected = [entry for entry in table.entries if entry.realdata in SELECTING_RULES]
