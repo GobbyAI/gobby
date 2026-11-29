@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_get_missing_numeric",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}",
+  "tags": ["intent_review:TASK-404-400"],
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/9",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "e1137760-ae32-52b8-8a6d-37d7e2c9aa0b"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "mask": []
+}

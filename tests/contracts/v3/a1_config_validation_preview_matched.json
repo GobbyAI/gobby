@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_validation_preview_matched",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP POST /api/config/validation-detection/preview",
+  "request": {
+    "method": "POST",
+    "path": "/api/config/validation-detection/preview",
+    "query": {},
+    "headers": {},
+    "body": {
+      "command": "uv run pytest tests/x.py"
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "matched": true,
+      "matcher_id": "python-tests",
+      "label": "Python tests",
+      "categories": [
+        "test"
+      ],
+      "languages": [
+        "python"
+      ]
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

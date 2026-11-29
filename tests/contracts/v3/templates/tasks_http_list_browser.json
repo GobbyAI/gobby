@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_browser",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {"project_id": "0a2ce890-56d0-53b9-bffc-be40203fd783"},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller"}},
+    {"sql": "tasks_http_list_browser.sql"}
+  ],
+  "mask": []
+}

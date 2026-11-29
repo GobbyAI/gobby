@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_de_escalate_preflight",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/tasks/{task_id}/de-escalate",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6d33/de-escalate",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST",
+      "X-Gobby-Project-Id": "f529b859-0afb-5d89-98e0-c08bbea19f78"
+    },
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "cors_headers": true,
+  "mask": []
+}

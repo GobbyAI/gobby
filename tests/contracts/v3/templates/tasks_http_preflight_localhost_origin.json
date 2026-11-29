@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_preflight_localhost_origin",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "group": "configured_origins",
+  "ledger_key": "HTTP OPTIONS /api/tasks",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks",
+    "query": {"project_id": "4998cdec-cb37-5d65-99f1-e0aac5e9bb16"},
+    "headers": {"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "cors_headers": true,
+  "mask": []
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_suggest_next_task_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "ledger_key": "MCP gobby-tasks:suggest_next_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "suggest_next_task",
+    "arguments": {}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "reader", "agent": "synthetic-plain"}},
+    {"sql": "tasks_mcp_suggest_next_task_ok.sql"}
+  ],
+  "mask": []
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_get_embeddings_doctor_agent_run_done",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "agent_run:done",
+  "ledger_key": "HTTP GET /api/embeddings/doctor",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/doctor",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "done",
+        "agent": "synthetic-caller",
+        "status": "completed"
+      }
+    }
+  ],
+  "mask": []
+}

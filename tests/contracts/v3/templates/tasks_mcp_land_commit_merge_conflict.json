@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_land_commit_merge_conflict",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:lander",
+  "ledger_key": "MCP gobby-tasks-ops:land_commit",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "land_commit",
+    "arguments": {"task_id": "#1", "commit_sha": "260befe4a6d593e8469544b51b78f3a147277ab7"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "lander", "agent": "synthetic-lander-in"}},
+    {
+      "git": "conflict",
+      "worktrees": [{"dir": "worktrees/tasks_mcp_land_commit_merge_conflict", "branch": "synthetic-candidate"}]
+    },
+    {"sql": "tasks_mcp_land_commit_merge_conflict.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "commits", "is_escalated", "escalation_reason", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

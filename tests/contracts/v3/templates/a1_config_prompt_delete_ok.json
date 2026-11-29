@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_prompt_delete_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/config/prompts/{path:path}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/config/prompts/synthetic/corpus",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": [],
+  "daemon": "own"
+}

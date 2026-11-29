@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependencies_list_cookie",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000000401/dependencies",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "6dacad40-48c1-5f35-953d-26435bbad869"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_dependencies_list_cookie.sql"}
+  ],
+  "mask": []
+}

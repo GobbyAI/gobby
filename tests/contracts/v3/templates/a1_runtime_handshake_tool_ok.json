@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_handshake_tool_ok",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "tool:seat",
+  "ledger_key": "HTTP POST /api/runtime/handshake",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake",
+    "query": {},
+    "headers": {},
+    "body": {
+      "machine_id": "21000000-0000-4000-8000-000000000002",
+      "project_id": "f55b8513-9d56-5b14-b12f-792450d7d20b"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "tool",
+        "label": "seat",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "gobby_agent_auth.principal_bindings",
+      "key": [
+        "managed_execution_id",
+        "credential_generation"
+      ],
+      "columns": [
+        "managed_execution_id",
+        "role_name",
+        "owner_kind",
+        "credential_generation"
+      ],
+      "normalizers": {
+        "managed_execution_id": "uuid_ordinal",
+        "role_name": "alias"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/response/body/grant/capabilities/postgres/valid_until",
+    "/response/body/grant/issued_at",
+    "/response/body/grant/expires_at"
+  ],
+  "normalizers": {
+    "/response/body/grant/principal/execution_id": "uuid_ordinal",
+    "/response/body/grant/principal/session_id": "uuid_ordinal",
+    "/response/body/grant/capabilities/postgres/role_name": "alias",
+    "/response/body/grant/capabilities/postgres/dsn": {
+      "name": "pattern",
+      "pattern": "gobby_(?:agent|mnt|ix)_[0-9a-f_]+|gobby_harness_[0-9]+_[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+      "sample": "gobby_harness_0_0"
+    }
+  }
+}

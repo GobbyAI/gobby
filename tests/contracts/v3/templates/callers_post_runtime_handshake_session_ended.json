@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_runtime_handshake_session_ended",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "ledger_key": "HTTP POST /api/runtime/handshake",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake",
+    "query": {},
+    "headers": {},
+    "body": {
+      "machine_id": "21000000-0000-4000-8000-000000000002",
+      "project_id": "1e1ee6a2-fe1b-5a2e-aa87-8b068638d408"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired"
+      }
+    }
+  ],
+  "mask": []
+}

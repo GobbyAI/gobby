@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_get_missing_seq",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:baf137d181747f279f6b5f997ca86dff4f47e6d0",
+    "intent_review:TASK-404-400"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/%239",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "6ddae86f-eee7-56ae-8f83-54b99f5cdbf5"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Task #9 not found in project"
+    }
+  },
+  "mask": []
+}

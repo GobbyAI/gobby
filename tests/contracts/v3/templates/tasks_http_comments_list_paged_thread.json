@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comments_list_paged_thread",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e1601/comments",
+    "query": {"limit": "2", "offset": "1"},
+    "headers": {"X-Gobby-Project-Id": "30d28cc9-aab0-50a4-95f5-f29e1a981353"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_comments_list_paged_thread.sql"}
+  ],
+  "mask": []
+}

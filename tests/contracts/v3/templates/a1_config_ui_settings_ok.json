@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_ui_settings_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/config/ui-settings",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/ui-settings",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

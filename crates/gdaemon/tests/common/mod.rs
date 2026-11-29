@@ -23,6 +23,108 @@ use tokio_rustls::rustls::pki_types::ServerName;
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
+// Loopback socket hygiene. The side of a TCP connection that closes first holds its TIME_WAIT,
+// and on macOS that keeps the port out of the ephemeral range for twice the MSL (30 s). Every
+// listener a test binds to port 0 and every client connection takes a port from that range, so
+// the tests that open connections in bulk close each one with a reset once its peer has closed:
+// the peer has nothing left to send, so the reset loses no data, and it also ends the peer's
+// half-closed socket, which leaves neither end in TIME_WAIT. macOS refuses `SO_LINGER` with
+// EINVAL once a socket is shut down in both directions, so the linger is set before the local
+// write side is shut down, and a failure to set it is returned, never dropped.
+
+/// Closes a client connection whose answer was read to the peer's end of stream.
+pub fn close_read_client(stream: &TcpStream) -> std::io::Result<()> {
+    match stream.set_zero_linger() {
+        // The peer reset the connection after its end of stream, so the socket is already
+        // disconnected (macOS then refuses the option with EINVAL) and holds no TIME_WAIT.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::InvalidInput && stream.peer_addr().is_err() =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Serves one accepted connection with hyper's HTTP/1 server, then closes it. When the peer
+/// closed first (a keep-alive client such as the front door's proxy pool hung up), the close is
+/// a reset. When the server closes first (it answered `Connection: close`), the close is a
+/// normal FIN, so the answer is delivered whole; a client that then resets
+/// ([`close_read_client`]) leaves no TIME_WAIT either.
+pub async fn serve_http1<S, B>(mut stream: TcpStream, service: S) -> std::io::Result<()>
+where
+    S: hyper::service::Service<
+            hyper::Request<hyper::body::Incoming>,
+            Response = hyper::Response<B>,
+        >,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    B: hyper::body::Body + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    // The connection's own error is the peer's business; only the close is checked here.
+    let _ = hyper::server::conn::http1::Builder::new()
+        .serve_connection(
+            hyper_util::rt::TokioIo::new(KeepWriteOpen(&mut stream)),
+            service,
+        )
+        .await;
+    let mut probe = [0_u8; 1];
+    match stream.try_read(&mut probe) {
+        // The peer closed first, exactly the case `close_read_client` handles for a client.
+        Ok(0) => close_read_client(&stream),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            match stream.shutdown().await {
+                Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(()),
+                result => result,
+            }
+        }
+        // Unread bytes: the kernel resets the close itself.
+        Ok(_) => Ok(()),
+        // The peer reset the connection, so nothing of it is left to close.
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// A stream whose write-side shutdown is left to [`serve_http1`], which needs the write side
+/// open to set the linger it closes with.
+struct KeepWriteOpen<'a>(&'a mut TcpStream);
+
+impl AsyncRead for KeepWriteOpen<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for KeepWriteOpen<'_> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut *self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // Flush what is written; the shutdown itself happens in `serve_http1`.
+        std::pin::Pin::new(&mut *self.0).poll_flush(cx)
+    }
+}
+
 /// Start a front door on an ephemeral port that proxies to `backend`.
 pub async fn start_front_door(backend: SocketAddr) -> SocketAddr {
     let listener = bind_loopback(0).await.expect("bind front door");
@@ -221,19 +323,18 @@ pub async fn assert_never_dialed(count: &AtomicUsize, window: Duration) {
     }
 }
 
-/// The quiet window a WS backend waits for, after its reply, before it reports the client leg.
-const CLIENT_QUIET: Duration = Duration::from_millis(200);
-
 /// What a raw WS backend saw: its upgrade request head, then every client byte after the head
-/// through the end of the client leg or its quiet window.
+/// through the end of the client leg.
 pub struct WsCapture {
     pub request_head: String,
     pub received: Vec<u8>,
 }
 
 /// A raw WebSocket backend for one connection. It answers the upgrade with 101 and
-/// `permessage-deflate`, reads `expect_len` bytes, writes `reply`, then reads on until the client
-/// leg ends, goes quiet for [`CLIENT_QUIET`], or [`TIMEOUT`] passes, and reports every byte it read.
+/// `permessage-deflate`, reads `expect_len` bytes, writes `reply` and its end of stream, then reads
+/// on until the client leg ends and reports every byte it read. The client ends its leg by closing
+/// its side, so a caller closes its client before it awaits the capture. A leg still open after
+/// [`TIMEOUT`] is reported as nothing: the capture's sender is dropped, never sent a partial leg.
 pub async fn ws_backend(
     expect_len: usize,
     reply: Vec<u8>,
@@ -259,20 +360,20 @@ pub async fn ws_backend(
         }
         stream.write_all(&reply).await.expect("write reply");
         // The stub's end of stream goes out with its reply. Client bytes that still arrive after
-        // it are part of the client leg. A timeout, an end of stream or a read error ends the leg;
-        // the bytes read so far are still reported.
+        // it are part of the client leg, however late they come. The client's end of stream or a
+        // read error ends the leg; a leg still open at the deadline sends no capture.
         let _ = stream.shutdown().await;
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
+        let read_leg = async {
             let mut chunk = [0_u8; 4096];
-            match tokio::time::timeout(CLIENT_QUIET.min(remaining), stream.read(&mut chunk)).await {
-                Ok(Ok(read)) if read > 0 => received.extend_from_slice(&chunk[..read]),
-                _ => break,
+            while let Ok(read) = stream.read(&mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                received.extend_from_slice(&chunk[..read]);
             }
+        };
+        if tokio::time::timeout(TIMEOUT, read_leg).await.is_err() {
+            return;
         }
         let _ = done.send(WsCapture {
             request_head,

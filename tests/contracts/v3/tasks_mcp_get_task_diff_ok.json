@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_get_task_diff_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:worker",
+  "tags": [
+    "head:519cea2818d88846e22d89d4692a8ae8b5df1b9b"
+  ],
+  "ledger_key": "MCP gobby-tasks:get_task_diff",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "get_task_diff",
+    "arguments": {
+      "task_id": "#1",
+      "manifest_limit": 0
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "worker",
+        "agent": "synthetic-worker"
+      }
+    },
+    {
+      "git": "candidate"
+    },
+    {
+      "sql": "tasks_mcp_get_task_diff_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "content": {
+        "encoding": "utf-8",
+        "text": "diff --git a/synthetic/change.txt b/synthetic/change.txt\nnew file mode 100644\nindex 000000000000..fc23b7eb8b85\n--- /dev/null\n+++ b/synthetic/change.txt\n@@ -0,0 +1 @@\n+Synthetic candidate change.\n"
+      },
+      "byte_start": 0,
+      "byte_end": 195,
+      "total_bytes": 195,
+      "complete": true,
+      "commits": {
+        "items": [
+          "427e27558468e475b080b5455c10a46e38c1733b"
+        ],
+        "cursor_offset": 0,
+        "cursor_limit": 100,
+        "cursor_end": 1,
+        "total": 1,
+        "complete": true
+      },
+      "manifest": {
+        "items": [],
+        "cursor_offset": 0,
+        "cursor_limit": 0,
+        "cursor_end": 0,
+        "total": 1,
+        "complete": false
+      },
+      "snapshot_hash": "6969692108c77bc55f6d43b3a96d465b1d9ca015d52a1bd43c4232eb15d16467",
+      "view_hash": "accd8c728913295eff685b372e6fc51815145e98adf4b99050ea0f9b1fbf1dad"
+    }
+  },
+  "mask": []
+}

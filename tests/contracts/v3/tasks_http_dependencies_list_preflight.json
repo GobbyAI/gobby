@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependencies_list_preflight",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:e1532cfef08919492eb701318d275c98b70de649"
+  ],
+  "ledger_key": "HTTP OPTIONS /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6d07/dependencies",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "GET",
+      "X-Gobby-Project-Id": "6c3439b7-ea4a-5441-938b-00b1733fce7f"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "access-control-allow-credentials": "true",
+      "access-control-allow-methods": "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY",
+      "access-control-allow-origin": "http://localhost:5173",
+      "access-control-max-age": "600"
+    },
+    "body": "OK"
+  },
+  "cors_headers": true,
+  "mask": []
+}

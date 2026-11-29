@@ -1,0 +1,81 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_de_escalate_task_not_escalated",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "tags": [
+    "head:fd9e807404293dbaa27bcacca62e09f57176c837"
+  ],
+  "ledger_key": "MCP gobby-tasks:de_escalate_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "de_escalate_task",
+    "arguments": {
+      "task_id": "#1",
+      "reason": "Synthetic decision recorded"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "writer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_de_escalate_task_not_escalated.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "status": "error",
+    "error": "Task #1 is not escalated (current state: open)",
+    "error_code": "TASK_INVALID_STATUS"
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "is_escalated",
+        "description"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

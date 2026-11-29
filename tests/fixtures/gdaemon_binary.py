@@ -22,6 +22,8 @@ import subprocess
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
+from tests.fixtures.build_timeout import outside_test_timeout
+
 CARGO_PACKAGE = "gobby-daemon"
 CARGO_BUILD_TIMEOUT_SECONDS = 1800
 STABLE_COPY_DIR = ".test-gdaemon"
@@ -112,15 +114,16 @@ def _cargo_build_gdaemon(repo_root: Path, env: Mapping[str, str], binary_name: s
         "--message-format=json-render-diagnostics",
     ]
     try:
-        result = subprocess.run(
-            command,
-            cwd=repo_root,
-            env=dict(env),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=CARGO_BUILD_TIMEOUT_SECONDS,
-        )
+        with outside_test_timeout():
+            result = subprocess.run(
+                command,
+                cwd=repo_root,
+                env=dict(env),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=CARGO_BUILD_TIMEOUT_SECONDS,
+            )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CheckoutBinaryError(f"could not run `{shlex.join(command)}`: {exc}") from exc
     if result.returncode != 0:

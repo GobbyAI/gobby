@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_get_dotted",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/1.2",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "56c57bce-572e-5802-86c0-43d5519bb6f9"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_get_dotted.sql"}
+  ],
+  "mask": []
+}

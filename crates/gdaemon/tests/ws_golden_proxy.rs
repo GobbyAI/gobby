@@ -53,6 +53,8 @@ async fn corpus_replays_byte_equal_through_proxy() {
     )
     .await
     .expect("corpus echo timed out");
+    // Closing the client ends the client leg, which is what the backend's capture waits for.
+    drop(stream);
     let capture = tokio::time::timeout(TIMEOUT, captured)
         .await
         .expect("backend capture timed out")

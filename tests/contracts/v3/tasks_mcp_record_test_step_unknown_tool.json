@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_record_test_step_unknown_tool",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP gobby-tasks:record_test_step",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "record_test_step",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Tool 'record_test_step' not found on 'gobby-tasks'. Available: create_task, get_task, update_task, list_tasks, close_task, repair_closed_candidate, reopen_task, delete_task, add_label, remove_label, claim_task, escalate_task, de_escalate_task, release_task_claim, hand_off_task_claim, delegate_task, link_task_to_session, get_session_tasks, get_task_sessions, team_progress, get_team, search_tasks, add_dependency, remove_dependency, get_dependency_tree, check_dependency_cycles, list_ready_tasks, list_blocked_tasks, suggest_next_task, update_observed_files, backup_tasks, link_commit, unlink_commit, auto_link_commits, get_task_diff, record_attestation, list_attestations",
+    "error_code": "TOOL_NOT_FOUND",
+    "server_name": "gobby-tasks",
+    "tool_name": "record_test_step",
+    "fallback_suggestions": []
+  },
+  "mask": []
+}

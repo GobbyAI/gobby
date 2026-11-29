@@ -1,0 +1,110 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_repair_closed_candidate_reason_too_short",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:worker",
+  "tags": [
+    "head:347346f1f41097eed14e5e22f3a793d8aeb87968"
+  ],
+  "ledger_key": "MCP gobby-tasks:repair_closed_candidate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "repair_closed_candidate",
+    "arguments": {
+      "task_id": "#1",
+      "review_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b8c21",
+      "expected_closed_commit_sha": "370f771a3f7ab6bab858639c83ba753c408b9a05",
+      "reason": "Too short",
+      "preview": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "worker",
+        "agent": "synthetic-worker"
+      }
+    },
+    {
+      "git": "candidate"
+    },
+    {
+      "sql": "tasks_mcp_repair_closed_candidate_reason_too_short.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "closed_candidate_repair_refused",
+    "message": "Repair requires an audit reason and a full reviewed candidate SHA."
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "commits",
+        "closed_commit_sha",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_lifecycle_events",
+      "key": [
+        "task_id",
+        "from_state",
+        "to_state"
+      ],
+      "columns": [
+        "task_id",
+        "from_state",
+        "to_state",
+        "reason",
+        "by_actor"
+      ],
+      "normalizers": {
+        "by_actor": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

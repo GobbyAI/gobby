@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from tests.contracts.http_corpus import (
@@ -23,20 +23,81 @@ from tests.contracts.http_corpus import (
     PARITY_VALUES,
     SCHEMA_VERSIONS,
     CorpusError,
+    is_known_credential,
 )
+from tests.contracts.normalizers_v3 import NormalizationError, pattern_of
+from tests.contracts.recorder_v3_seeds import SEED_KINDS
 
 V2_DIR = CORPUS_DIR
 V3_DIR = Path(__file__).resolve().parent / "v3"
 # JSON vectors kept beside the schema 3 cases. Tests read them; the loader never replays them.
-V3_NON_CASE_FILES = frozenset({"grant_encoding.json"})
+V3_NON_CASE_FILES = frozenset({"grant_encoding.json", "landing_freeze_vector.json"})
 KINDS = frozenset({"http", "mcp", "ws", "cli"})
 CHANNELS = frozenset({"pg_notify", "ws_publish", "files_home_write", "provider_edge"})
-FIELD_NORMALIZERS = frozenset({"uuid_ordinal", "monotonic", "timestamp", "bytes", "none"})
+# The run home directories a files_home_write capture may snapshot; a match without a root names
+# the first.
+HOME_CAPTURE_ROOTS = ("files", "backups", "runtime")
+FIELD_NORMALIZERS = frozenset(
+    {
+        "uuid_ordinal",
+        "monotonic",
+        "timestamp",
+        "bytes",
+        "none",
+        "ts_rank",
+        "seq_rank",
+        "alias",
+        "run_home",
+    }
+)
+AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 ORDER_MODES = frozenset({"set", "as_recorded"})
 UNORDERED = "unordered"
+# The field normalizer that replaces each match of its declared regex inside a string value.
+PATTERN = "pattern"
+# The case kinds on whose response a pattern rule may stand: the only strings the Rust
+# self-replay writes a pattern rule's sample back into.
+PATTERN_KINDS = frozenset({"http", "mcp"})
+PATTERN_PLACEMENT = "a pattern rule belongs on a response string of an http or mcp case"
 MCP_TRANSPORTS = frozenset({"http", "stdio", "rest"})
+TARGETS = frozenset({"front_door", "backend"})
+GIT_STEP_KEYS = frozenset({"git", "worktrees", "dirty"})
+# The REST tool route, the one path on which an http seed step may expect a tool failure.
+REST_TOOL_SEED_PREFIX = "/api/mcp/"
+# The ledger's method for a route served under every method: its key admits any request method.
+ANY_METHOD = "*"
+# A placeholder an http seed step's capture_header binds a response header to.
+_CAPTURE_PLACEHOLDER = re.compile(r"@[a-z][a-z0-9_]*@")
+TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded", "debt", "scope"})
+# The one backend case with no front-door twin: a loopback request posing as a remote peer.
+SIMULATED_PEER_TAG = "scope:simulated-peer"
+_HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
+_OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
-STARTUP_KEYS = frozenset({"config", "channels", "secrets"})
+# The first three are applied as landed, the next five are the pilot keys the startup applier owns,
+# and the last sets a variable in the daemon's environment.
+STARTUP_KEYS = frozenset(
+    {
+        "config",
+        "channels",
+        "secrets",
+        "definitions",
+        "mcp_servers",
+        "break_glass",
+        "git_histories",
+        "sql",
+        "keep_cors_origins",
+    }
+)
+# One startup MCP server: the keys it may name, each passed to the server manager's upsert.
+STARTUP_MCP_KEYS = frozenset(
+    {"name", "transport", "command", "args", "enabled", "description", "connect_timeout"}
+)
+GIT_HISTORY_KEYS = frozenset({"commits", "expected_shas"})
+GIT_COMMIT_KEYS = frozenset({"branch", "message", "files"})
+_SHA_TEXT = re.compile(r"[0-9a-f]{40}")
+# The definition kinds of a pilot startup entry; each item names itself and carries its body.
+DEFINITION_KINDS = ("rules", "agents", "pipelines")
 STARTUP_CHANNEL_KEYS = frozenset({"id", "channel_type", "name", "enabled", "config"})
 SECRET_REFERENCE = "$secret:"
 _SECRET_NAME = re.compile(r"[a-z][a-z0-9_]*")
@@ -50,6 +111,10 @@ V3_KEY_ORDER = (
     "family",
     "backend",
     "credential",
+    "target",
+    "daemon",
+    "group",
+    "tags",
     "ledger_key",
     "request",
     "invocation",
@@ -57,6 +122,7 @@ V3_KEY_ORDER = (
     "response",
     "db_delta",
     "side_effects",
+    "cors_headers",
     "normalizers",
     "mask",
     "waiver",
@@ -77,7 +143,7 @@ V3_REQUIRED_KEYS = frozenset(
     }
 )
 _KEY_PATTERNS = {
-    "http": re.compile(r"HTTP (?P<method>[A-Z]+) (?P<template>/\S*)"),
+    "http": re.compile(r"HTTP (?P<method>[A-Z]+|\*) (?P<template>/\S*)"),
     "mcp": re.compile(r"MCP (?:(?P<transport>HTTP|stdio) )?(?P<server>[^\s:]+):(?P<tool>\S+)"),
     "ws": re.compile(r"WS message (?P<type>\S+)"),
     "cli": re.compile(r"CLI gobby (?P<verb>\S+)"),
@@ -108,6 +174,17 @@ def load_manifest(corpus_dir: Path) -> dict[str, Any]:
         ):
             raise CorpusError(f"family {name!r} needs a parity and an origin")
     label = f"{corpus_dir.name}/{MANIFEST_NAME}"
+    shared = manifest.get("shared_families", [])
+    if not isinstance(shared, list) or not all(name in families for name in shared):
+        raise CorpusError(f"{label}: shared_families must name manifest families")
+    groups = manifest.get("groups", {})
+    if not isinstance(groups, dict) or not all(
+        family in families and isinstance(declared, dict) for family, declared in groups.items()
+    ):
+        raise CorpusError(f"{label}: groups must map manifest families to named groups")
+    for family, declared in groups.items():
+        for group, additions in declared.items():
+            _check_startup_entry(additions, f"{family}/{group}", label)
     if "startup" in manifest:
         if version != 3:
             raise CorpusError(f"{label}: startup is valid only in schema 3")
@@ -130,7 +207,10 @@ def load_cases(corpus_dir: Path) -> list[dict[str, Any]]:
     for file_name in manifest["cases"]:
         case = _read_object(corpus_dir / file_name)
         _validate_case(case, file_name=file_name, version=version, families=families)
+        if version == 3:
+            _check_pilot_keys(case, file_name, manifest.get("groups", {}))
         cases.append(case)
+    _check_backend_twins(cases)
     return cases
 
 
@@ -179,7 +259,12 @@ def _validate_case(
         raise CorpusError(
             f"{file_name}: backend {case.get('backend')!r} is neither 'up' nor 'down'"
         )
-    if case.get("credential") not in CREDENTIALS:
+    known = (
+        case.get("credential") in CREDENTIALS
+        if version == 2
+        else is_known_credential(case.get("credential"))
+    )
+    if not known:
         raise CorpusError(f"{file_name}: credential {case.get('credential')!r} is unknown")
     if version == 2:
         _validate_schema_2(case, file_name)
@@ -269,17 +354,130 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
         if not isinstance(value, str):
             raise CorpusError(f"{file_name}: waiver must be a waiver id")
     elif name == "normalizers":
-        _check_normalizers(value, file_name, allow_unordered=True)
+        _check_normalizers(
+            value,
+            file_name,
+            allow_unordered=True,
+            allow_pattern=case.get("kind") in PATTERN_KINDS,
+        )
         _check_pointer_keys(value, file_name)
     elif name == "seed":
         if not isinstance(value, list) or not all(_is_seed_step(step) for step in value):
             raise CorpusError(f"{file_name}: each seed step is one http or sql object")
+        bound: set[str] = set()
+        for step in value:
+            _check_seed_expect(step, file_name)
+            _check_seed_capture(step, file_name, bound)
     elif not isinstance(value, list):
         raise CorpusError(f"{file_name}: {name} must be a list")
 
 
 def _is_seed_step(step: Any) -> bool:
-    return isinstance(step, dict) and len(step) == 1 and next(iter(step)) in {"http", "sql"}
+    if not isinstance(step, dict):
+        return False
+    if "git" in step:
+        return set(step) <= GIT_STEP_KEYS
+    return len(step) == 1 and next(iter(step)) in SEED_KINDS
+
+
+def _check_seed_expect(step: Mapping[str, Any], file_name: str) -> None:
+    """An http seed step's ``expect`` is ``tool_failure``, and only on the REST tool route."""
+    http = step.get("http")
+    if not isinstance(http, Mapping) or "expect" not in http:
+        return
+    if http["expect"] != "tool_failure":
+        raise CorpusError(f"{file_name}: a seed step's expect must be 'tool_failure'")
+    if not str(http.get("path", "")).startswith(REST_TOOL_SEED_PREFIX):
+        raise CorpusError(
+            f"{file_name}: a seed step's expect applies only under {REST_TOOL_SEED_PREFIX}"
+        )
+
+
+def _check_seed_capture(step: Mapping[str, Any], file_name: str, bound: set[str]) -> None:
+    """An http seed step's ``capture_header`` maps header names to distinct placeholders.
+
+    ``bound`` holds the placeholders the earlier steps of the seed captured into. A placeholder is
+    bound once in the whole seed, and this step's placeholders are added to it.
+    """
+    http = step.get("http")
+    if not isinstance(http, Mapping) or "capture_header" not in http:
+        return
+    capture = http["capture_header"]
+    valid = (
+        isinstance(capture, Mapping)
+        and bool(capture)
+        and all(isinstance(name, str) and name.strip() == name and name for name in capture)
+        and all(
+            isinstance(value, str) and _CAPTURE_PLACEHOLDER.fullmatch(value)
+            for value in capture.values()
+        )
+        and len(set(capture.values())) == len(capture)
+    )
+    if not valid:
+        raise CorpusError(
+            f"{file_name}: a seed step's capture_header maps header names to distinct "
+            "@placeholder@ names"
+        )
+    rebound = sorted(bound.intersection(capture.values()))
+    if rebound:
+        raise CorpusError(
+            f"{file_name}: a seed step's capture_header captures into {', '.join(rebound)}, "
+            "which an earlier seed step bound"
+        )
+    bound.update(capture.values())
+
+
+def _check_pilot_keys(case: Mapping[str, Any], file_name: str, groups: Mapping[str, Any]) -> None:
+    """The recording keys of a pilot case: its target, daemon, group, tags and cors_headers."""
+    if "cors_headers" in case and (case["cors_headers"] is not True or case["kind"] != "http"):
+        raise CorpusError(f"{file_name}: cors_headers, when present, is true on an http case")
+    if case.get("target", "front_door") not in TARGETS:
+        raise CorpusError(f"{file_name}: target {case.get('target')!r} is unknown")
+    if "daemon" in case and case["daemon"] != "own":
+        raise CorpusError(f"{file_name}: daemon must be 'own'")
+    if "group" in case:
+        if "daemon" in case:
+            raise CorpusError(f"{file_name}: a case names a daemon or a group, not both")
+        declared = groups.get(str(case.get("family")), {})
+        if not isinstance(declared, Mapping) or case["group"] not in declared:
+            raise CorpusError(f"{file_name}: group {case['group']!r} is not declared")
+    if "tags" in case:
+        _check_tags(case["tags"], file_name)
+
+
+def _check_tags(tags: Any, file_name: str) -> None:
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise CorpusError(f"{file_name}: tags must be a list of strings")
+    heads = [tag for tag in tags if tag.startswith("head:")]
+    if len(heads) != 1 or _HEAD_TAG.fullmatch(heads[0]) is None:
+        raise CorpusError(f"{file_name}: tags need exactly one head:<40 hex> tag")
+    for tag in tags:
+        if tag in heads:
+            continue
+        if _OBSERVED_TAG.fullmatch(tag) is not None:
+            continue
+        prefix, separator, rest = tag.partition(":")
+        if not separator or prefix not in TAG_PREFIXES or not rest:
+            raise CorpusError(f"{file_name}: tag {tag!r} is not in the tag vocabulary")
+
+
+def _check_backend_twins(cases: list[dict[str, Any]]) -> None:
+    """Every backend-target case has a front-door twin with its ledger key and request.
+
+    A case tagged as a simulated peer has none by construction: the front door overwrites the
+    forwarding header it sends.
+    """
+    front = [
+        (case.get("ledger_key"), json.dumps(case.get("request"), sort_keys=True))
+        for case in cases
+        if case.get("target", "front_door") != "backend"
+    ]
+    for case in cases:
+        if case.get("target") != "backend" or SIMULATED_PEER_TAG in case.get("tags", []):
+            continue
+        pair = (case.get("ledger_key"), json.dumps(case.get("request"), sort_keys=True))
+        if pair not in front:
+            raise CorpusError(f"{case['name']}.json: a backend case has no front-door twin")
 
 
 def _check_request(case: Mapping[str, Any], file_name: str) -> None:
@@ -350,7 +548,7 @@ def _check_ledger_key(case: Mapping[str, Any], kind: str, file_name: str) -> dic
         raise CorpusError(f"{file_name}: ledger_key {key!r} is not a {kind} key")
     if kind == "http":
         method = case["request"]["method"]
-        if match["method"] != method:
+        if match["method"] != ANY_METHOD and match["method"] != method:
             raise CorpusError(
                 f"{file_name}: ledger_key method {match['method']!r} differs from "
                 f"request method {method!r}"
@@ -367,12 +565,13 @@ def _check_ledger_key(case: Mapping[str, Any], kind: str, file_name: str) -> dic
 
 
 def _path_matches_template(path: str, template: str) -> bool:
-    """A request path matches a route template segment by segment.
+    """Match a ledger route with one segment per parameter and a span for ``{name:path}``."""
+    pattern = template.split("/")
+    if any(part.endswith(":path}") and _ROUTE_PARAMETER.fullmatch(part) for part in pattern):
+        from tests.contracts.pilot_policy import route_matches
 
-    A literal segment must be equal, and a ``{parameter}`` segment matches exactly one non-empty
-    path segment, so a request to another route of the same method gets no coverage credit.
-    """
-    segments, pattern = path.split("/"), template.split("/")
+        return route_matches(template, path)
+    segments = path.split("/")
     if len(segments) != len(pattern):
         return False
     for segment, expected in zip(segments, pattern, strict=True):
@@ -447,17 +646,25 @@ def _frame_type(frame: str, file_name: str) -> Any:
 
 
 def _check_normalizers(
-    normalizers: Any, file_name: str, *, allow_after: bool = False, allow_unordered: bool = False
+    normalizers: Any,
+    file_name: str,
+    *,
+    allow_after: bool = False,
+    allow_unordered: bool = False,
+    allow_pattern: bool = False,
 ) -> None:
     """Validate a normalizer map: each value is a name, or ``{"name", "after"}`` for timestamp.
 
     ``after`` names a sibling column and is legal only where ``allow_after`` says so (db_delta).
     A case's own normalizers (``allow_unordered``) may also declare a response collection
     ``{"name": "unordered", "key": "<field>"}``, which normalizers_v3 sorts by that field.
+    A pattern rule stands only where ``allow_pattern`` says so: the case-level map of an http
+    or mcp case, under a pointer that is /response or starts with /response/, never a db_delta
+    column or a side-effect pointer.
     """
     if not isinstance(normalizers, dict):
         raise CorpusError(f"{file_name}: normalizers must be an object")
-    for spec in normalizers.values():
+    for pointer, spec in normalizers.items():
         if allow_unordered and isinstance(spec, dict) and spec.get("name") == UNORDERED:
             key = spec.get("key")
             if set(spec) != {"name", "key"} or not isinstance(key, str) or not key:
@@ -465,12 +672,18 @@ def _check_normalizers(
                     f"{file_name}: normalizer {spec!r} needs exactly a name and a key field"
                 )
             continue
-        _, after = _normalizer_spec(spec, file_name)
+        name, after = _normalizer_spec(spec, file_name)
+        under_response = pointer == "/response" or pointer.startswith("/response/")
+        if name == PATTERN and not (allow_pattern and under_response):
+            raise CorpusError(f"{file_name}: {PATTERN_PLACEMENT}")
         if after is not None and not allow_after:
             raise CorpusError(f"{file_name}: 'after' is declared only on db_delta normalizers")
 
 
 def _normalizer_spec(spec: Any, file_name: str) -> tuple[str, str | None]:
+    if isinstance(spec, dict) and spec.get("name") == PATTERN:
+        _check_pattern_spec(spec, file_name)
+        return PATTERN, None
     if isinstance(spec, str):
         name, after = spec, None
     elif isinstance(spec, dict) and set(spec) <= {"name", "after"} and "name" in spec:
@@ -481,9 +694,24 @@ def _normalizer_spec(spec: Any, file_name: str) -> tuple[str, str | None]:
         raise CorpusError(f"{file_name}: normalizer {spec!r} is not a field normalizer")
     if not isinstance(name, str) or name not in FIELD_NORMALIZERS:
         raise CorpusError(f"{file_name}: normalizer {name!r} is not a field normalizer")
-    if after is not None and name != "timestamp":
-        raise CorpusError(f"{file_name}: only the timestamp normalizer takes 'after'")
+    if after is not None and name not in AFTER_NORMALIZERS:
+        raise CorpusError(
+            f"{file_name}: only the timestamp normalizer takes 'after' (and its rank form ts_rank)"
+        )
     return name, after
+
+
+def _check_pattern_spec(spec: Mapping[str, Any], file_name: str) -> None:
+    """A pattern normalizer is exactly ``{"name": "pattern", "pattern": "<regex>", "sample": ...}``.
+
+    The checks are the normalizer's own (``normalizers_v3.pattern_of``): the regex compiles,
+    matches its sample in full and matches the empty string nowhere, so every match it replaces
+    holds at least one character.
+    """
+    try:
+        pattern_of(spec)
+    except NormalizationError as error:
+        raise CorpusError(f"{file_name}: {error}") from error
 
 
 def _check_pointer_keys(normalizers: Mapping[str, Any], file_name: str) -> None:
@@ -538,6 +766,13 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         named = isinstance(hosts, list) and all(isinstance(host, str) and host for host in hosts)
         if not named or not hosts:
             raise CorpusError(f"{file_name}: a provider_edge side effect needs a hosts list")
+    if effect["channel"] == "files_home_write":
+        root = effect["match"].get("root", HOME_CAPTURE_ROOTS[0])
+        if root not in HOME_CAPTURE_ROOTS:
+            raise CorpusError(f"{file_name}: a files_home_write capture names an unknown root")
+        glob = effect["match"].get("glob")
+        if not isinstance(glob, str) or not glob:
+            raise CorpusError(f"{file_name}: a files_home_write capture needs a glob")
 
 
 def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> None:
@@ -552,6 +787,13 @@ def _check_startup(startup: Any, families: Mapping[str, Any], label: str) -> Non
         _check_startup_entry(entry, family, label)
 
 
+def _is_config_value(value: Any) -> bool:
+    """A startup config value: a scalar, or a list whose members are all strings."""
+    if isinstance(value, list):
+        return all(isinstance(item, str) for item in value)
+    return isinstance(value, str | int | float | bool)
+
+
 def _check_startup_entry(entry: Any, family: str, label: str) -> None:
     if not isinstance(entry, dict):
         raise CorpusError(f"{label}: startup {family!r} must be an object")
@@ -560,10 +802,11 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
         raise CorpusError(f"{label}: startup {family!r} has unknown key {unknown[0]!r}")
     config = entry.get("config", {})
     if not isinstance(config, dict) or not all(
-        isinstance(key, str) and isinstance(value, str | int | float | bool)
-        for key, value in config.items()
+        isinstance(key, str) and _is_config_value(value) for key, value in config.items()
     ):
-        raise CorpusError(f"{label}: startup {family!r} config maps keys to scalar values only")
+        raise CorpusError(
+            f"{label}: startup {family!r} config maps keys to scalar values or lists of strings"
+        )
     secrets = entry.get("secrets", [])
     if not isinstance(secrets, list):
         raise CorpusError(f"{label}: startup {family!r} secrets must be a list of names")
@@ -577,6 +820,109 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
         raise CorpusError(f"{label}: startup {family!r} channels must be a list")
     for row in channels:
         _check_startup_channel(row, set(secrets), label)
+    _check_startup_definitions(entry.get("definitions", {}), family, label)
+    if not isinstance(entry.get("break_glass", True), bool):
+        raise CorpusError(f"{label}: startup {family!r} break_glass must be true or false")
+    if "keep_cors_origins" in entry and entry["keep_cors_origins"] is not True:
+        raise CorpusError(f"{label}: startup {family!r} keep_cors_origins, when present, is true")
+    _check_startup_mcp_servers(entry.get("mcp_servers", []), family, label)
+    _check_startup_git_histories(entry.get("git_histories", {}), family, label)
+    sql = entry.get("sql", [])
+    if not isinstance(sql, list) or not all(_relative_file(name, ".sql") for name in sql):
+        raise CorpusError(
+            f"{label}: startup {family!r} sql must list relative .sql seed file names"
+        )
+
+
+def _relative_file(name: Any, suffix: str = "") -> bool:
+    """A non-empty relative path that stays below its base directory."""
+    if not isinstance(name, str) or not name or not name.endswith(suffix):
+        return False
+    path = PurePosixPath(name)
+    return not path.is_absolute() and ".." not in path.parts and "\\" not in name
+
+
+def _git_commit_shaped(commit: Any) -> bool:
+    """One history commit: exactly a branch, a message and relative file paths mapped to text."""
+    if not isinstance(commit, dict) or set(commit) != GIT_COMMIT_KEYS:
+        return False
+    named = all(isinstance(commit[key], str) and commit[key] for key in ("branch", "message"))
+    files = commit["files"]
+    return (
+        named
+        and isinstance(files, dict)
+        and all(_relative_file(path) and isinstance(text, str) for path, text in files.items())
+    )
+
+
+def _check_startup_mcp_servers(servers: Any, family: str, label: str) -> None:
+    """Startup MCP servers: named rows with a transport and only the listed keys."""
+    if not isinstance(servers, list):
+        raise CorpusError(f"{label}: startup {family!r} mcp_servers must be a list")
+    for row in servers:
+        if not isinstance(row, dict) or not set(row) <= STARTUP_MCP_KEYS:
+            raise CorpusError(
+                f"{label}: startup {family!r} mcp_servers rows take only {sorted(STARTUP_MCP_KEYS)}"
+            )
+        named = all(isinstance(row.get(key), str) and row[key] for key in ("name", "transport"))
+        args = row.get("args", [])
+        typed = (
+            isinstance(row.get("command", ""), str)
+            and isinstance(args, list)
+            and all(isinstance(arg, str) for arg in args)
+            and isinstance(row.get("enabled", True), bool)
+            and isinstance(row.get("description", ""), str)
+            and isinstance(row.get("connect_timeout", 0), int | float)
+        )
+        if not (named and typed):
+            raise CorpusError(
+                f"{label}: startup {family!r} mcp_servers rows need a name, a transport "
+                "and typed values"
+            )
+
+
+def _check_startup_git_histories(histories: Any, family: str, label: str) -> None:
+    """Startup git histories: named commit lists with the SHAs each history must produce."""
+    if not isinstance(histories, dict):
+        raise CorpusError(f"{label}: startup {family!r} git_histories must be an object")
+    for name, history in histories.items():
+        where = f"{label}: startup {family!r} git_histories {name!r}"
+        if not isinstance(history, dict) or set(history) != GIT_HISTORY_KEYS:
+            raise CorpusError(f"{where} needs exactly {sorted(GIT_HISTORY_KEYS)}")
+        commits, shas = history["commits"], history["expected_shas"]
+        if not isinstance(commits, list) or not commits:
+            raise CorpusError(f"{where} needs a non-empty commits list")
+        if not all(_git_commit_shaped(commit) for commit in commits):
+            raise CorpusError(
+                f"{where} commits need a branch, a message and relative files mapped to text"
+            )
+        if (
+            not isinstance(shas, list)
+            or not shas
+            or not all(isinstance(sha, str) and _SHA_TEXT.fullmatch(sha) for sha in shas)
+        ):
+            raise CorpusError(f"{where} expected_shas must list 40-hex commit SHAs")
+
+
+def _check_startup_definitions(definitions: Any, family: str, label: str) -> None:
+    """A startup's definitions: known kinds, each item a named object with an object body."""
+    if not isinstance(definitions, dict):
+        raise CorpusError(f"{label}: startup {family!r} definitions must be an object")
+    for kind, items in definitions.items():
+        if kind not in DEFINITION_KINDS:
+            raise CorpusError(f"{label}: startup {family!r} has unknown definition kind {kind!r}")
+        if not isinstance(items, list):
+            raise CorpusError(f"{label}: startup {family!r} {kind} must be a list")
+        for item in items:
+            if not (
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and item["name"]
+                and isinstance(item.get("definition"), dict)
+            ):
+                raise CorpusError(
+                    f"{label}: startup {family!r} {kind} items need a name and a definition object"
+                )
 
 
 def _check_startup_channel(row: Any, declared: set[str], label: str) -> None:

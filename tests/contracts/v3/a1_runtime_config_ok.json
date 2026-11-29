@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_config_ok",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "grant",
+  "tags": [
+    "head:9f3a34471dd9ee4d4b2d3ff2bbe26fd7c571479d"
+  ],
+  "ledger_key": "HTTP GET /api/runtime/config",
+  "request": {
+    "method": "GET",
+    "path": "/api/runtime/config",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "body": {
+      "config_revision": 1,
+      "settings": {
+        "ai.embeddings.dim": "1024",
+        "ai.embeddings.model": "qwen3-embedding:0.6b-q8_0",
+        "ai.embeddings.routing": "daemon",
+        "databases.falkordb.host": "127.0.0.1",
+        "databases.falkordb.port": "16379",
+        "indexing.respect_gitignore": "true"
+      }
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

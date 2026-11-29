@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_agent_run_rejected",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "ledger_key": "HTTP * /mcp",
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "query": {},
+    "headers": {
+      "Accept": "application/json, text/event-stream"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "tools/call",
+      "params": {
+        "name": "call_tool",
+        "arguments": {
+          "server_name": "gobby-tasks",
+          "tool_name": "get_task",
+          "arguments": {
+            "task_id": "#1"
+          }
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_auto_link_commits",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "auto_link_commits",
+      "project_id": "fa198d05-0082-56d3-8cff-de1c9382255f"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"auto_link_commits\",\n    \"description\": \"Auto-detect and link commits that mention task IDs in their messages. Supports patterns: [gt-xxxxx], gt-xxxxx:, Implements/Fixes/Closes gt-xxxxx.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Filter to specific task (#N, N, path, or UUID). Optional.\",\n          \"default\": null\n        },\n        \"since\": {\n          \"type\": \"string\",\n          \"description\": \"Git --since parameter (e.g., '1 week ago', '2024-01-01')\",\n          \"default\": null\n        },\n        \"project_path\": {\n          \"type\": \"string\",\n          \"description\": \"Repository path to scan. Optional; defaults to the current task project repository.\",\n          \"default\": null\n        }\n      }\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "auto_link_commits",
+          "description": "Auto-detect and link commits that mention task IDs in their messages. Supports patterns: [gt-xxxxx], gt-xxxxx:, Implements/Fixes/Closes gt-xxxxx.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Filter to specific task (#N, N, path, or UUID). Optional.",
+                "default": null
+              },
+              "since": {
+                "type": "string",
+                "description": "Git --since parameter (e.g., '1 week ago', '2024-01-01')",
+                "default": null
+              },
+              "project_path": {
+                "type": "string",
+                "description": "Repository path to scan. Optional; defaults to the current task project repository.",
+                "default": null
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

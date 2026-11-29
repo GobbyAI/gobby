@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_preflight_localhost_origin",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "group": "configured_origins",
+  "tags": [
+    "head:29451839f3460ea1d6e8742007a07de7798f698d"
+  ],
+  "ledger_key": "HTTP OPTIONS /api/tasks",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "4998cdec-cb37-5d65-99f1-e0aac5e9bb16"
+    },
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "GET"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "access-control-allow-credentials": "true",
+      "access-control-allow-methods": "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY",
+      "access-control-allow-origin": "http://localhost:5173",
+      "access-control-max-age": "600"
+    },
+    "body": "OK"
+  },
+  "cors_headers": true,
+  "mask": []
+}

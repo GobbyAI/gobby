@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_missing_parent_500",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks",
+  "tags": ["intent_review:F-6", "known_bad_candidate:tasks-create-missing-parent-500"],
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "b66f51af-9d56-52ca-8f61-43ff32c99620"},
+    "body": {
+      "title": "Synthetic child of a missing parent",
+      "parent_task_id": "f7a4c8e0-5d3b-4e9f-a0b2-4d6e8f0aff09",
+      "project_id": "b66f51af-9d56-52ca-8f61-43ff32c99620"
+    }
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

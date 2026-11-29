@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_get_no_session",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "HTTP * /mcp",
+  "request": {
+    "method": "GET",
+    "path": "/mcp",
+    "query": {},
+    "headers": {
+      "Accept": "text/event-stream"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": null,
+      "error": {
+        "code": -32600,
+        "message": "Bad Request: Missing session ID"
+      }
+    }
+  },
+  "mask": []
+}

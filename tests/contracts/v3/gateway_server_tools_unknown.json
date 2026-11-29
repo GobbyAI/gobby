@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "gateway_server_tools_unknown",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/{server_name}/tools",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/corpus-unknown/tools",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "success": false,
+        "error": "Unknown MCP server: 'corpus-unknown'"
+      }
+    }
+  },
+  "mask": []
+}

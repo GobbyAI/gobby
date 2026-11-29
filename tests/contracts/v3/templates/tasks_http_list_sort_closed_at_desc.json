@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_sort_closed_at_desc",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "fee148e1-2687-553c-9fe5-bcc72d571574",
+      "sort_by": "closed_at",
+      "sort_order": "desc"
+    },
+    "headers": {"X-Gobby-Project-Id": "fee148e1-2687-553c-9fe5-bcc72d571574"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_list_sort_closed_at_desc.sql"}
+  ],
+  "mask": []
+}

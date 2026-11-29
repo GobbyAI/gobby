@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "closure_nodefault_sessionless_close",
+  "kind": "http",
+  "family": "closure_nodefault",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/close",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/c1050a01-1d2e-4b6a-8c90-5e1f2a3b0013/close",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "b88a922b-8960-5ce9-bff0-2ccf0f94b6c3"},
+    "body": {"reason": "done"}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "closure_nodefault_sessionless_close.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket", "closed_reason"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank",
+        "/task/closed_at": "ts_rank",
+        "/task/state/closed_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank",
+    "/response/body/closed_at": "ts_rank",
+    "/response/body/state/closed_at": "ts_rank"
+  },
+  "mask": []
+}

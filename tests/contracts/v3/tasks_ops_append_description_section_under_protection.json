@@ -1,0 +1,101 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_append_description_section_under_protection",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:guarded",
+  "tags": [
+    "head:816bd73e88209d2937962466c3efc580fa8ef59e"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:append_description_section",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "append_description_section",
+    "arguments": {
+      "task_id": "#1",
+      "heading": "Synthetic audit",
+      "body": "Synthetic audit body."
+    }
+  },
+  "seed": [
+    {
+      "project": {
+        "policy": {
+          "foreign_claims": true,
+          "labels": [
+            "synthetic-protected-label"
+          ],
+          "subtree_roots": [
+            "#1"
+          ]
+        }
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "guarded",
+        "agent": "synthetic-protected"
+      }
+    },
+    {
+      "sql": "tasks_ops_append_description_section_under_protection.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "ok": true,
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bd501",
+      "appended": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "description"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bd501"
+            },
+            "column": "description",
+            "before": "Synthetic description.",
+            "after": "Synthetic description.\n\n## Synthetic audit\nSynthetic audit body.\n"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

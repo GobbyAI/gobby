@@ -1,0 +1,105 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_create_task_targets_not_found",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:plain",
+  "tags": [
+    "head:5810b3335fb31b0ce76f09a0ea95b34a2385e62a"
+  ],
+  "ledger_key": "MCP gobby-tasks:create_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "create_task",
+    "arguments": {
+      "title": "Synthetic targeted task",
+      "category": "code",
+      "affected_files": [
+        "synthetic/missing.txt"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "plain",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "git": "base"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "id": "@uuid:1@",
+      "seq_num": 1,
+      "ref": "#1",
+      "targets_not_found": [
+        "synthetic/missing.txt"
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "task_type",
+        "category",
+        "priority"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "01447393-6b9a-5ff3-a8c0-eae20317d8ae",
+            "seq_num": 1,
+            "title": "Synthetic targeted task",
+            "task_type": "task",
+            "category": "code",
+            "priority": 2
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/result/id": "uuid_ordinal"
+  },
+  "mask": []
+}

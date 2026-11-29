@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_get_browser_cross_project",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000003201",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "27a9ecc6-0790-5318-bd3f-c0f528490f25"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"project": {"as": "peer"}},
+    {"principal": {"kind": "session", "label": "caller"}},
+    {"sql": "tasks_http_get_browser_cross_project.sql"}
+  ],
+  "mask": []
+}

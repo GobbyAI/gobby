@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_get_missing_seq",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}",
+  "tags": ["intent_review:TASK-404-400"],
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/%239",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "6ddae86f-eee7-56ae-8f83-54b99f5cdbf5"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "mask": []
+}

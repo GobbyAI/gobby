@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_update_cookie_foreign_origin",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP PATCH /api/tasks/{task_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000005301",
+    "query": {},
+    "headers": {
+      "Origin": "http://foreign.corpus.test",
+      "X-Gobby-Project-Id": "971ede4a-1154-5d19-bed5-0aa2ac53fe71"
+    },
+    "body": {"title": "Synthetic foreign origin retitled task"}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_update_cookie_foreign_origin.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}
