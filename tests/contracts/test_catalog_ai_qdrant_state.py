@@ -19,6 +19,7 @@ from tests.contracts.catalog import daemon_cases
 from tests.contracts.catalog.daemon_cases import CatalogRecorderDaemon
 from tests.contracts.catalog.fakes.provider_http import LoopbackProvider, ScriptedReply
 from tests.contracts.catalog.fakes.qdrant import DOCKER, Hold, HoldableProxy
+from tests.contracts.catalog.harness_startup import harness_startup_problem
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 
@@ -279,6 +280,14 @@ def test_loader_refuses_an_unknown_qdrant_state_match_key(tmp_path: Path) -> Non
         _load(tmp_path, side_effects=[{**STATE, "match": {"surprise": True}}])
 
 
+def test_family_policy_records_qdrant_fixture_replay_debt() -> None:
+    policy = Path(__file__).parent / "catalog" / FAMILY / "family-policy.md"
+    assert (
+        "Rust replay must create the declared Qdrant startup collections and aliases "
+        "in the disposable container before starting the daemon."
+    ) in policy.read_text(encoding="utf-8")
+
+
 def _docker(*args: str) -> str:
     return subprocess.run(
         [str(DOCKER), *args], capture_output=True, text=True, timeout=60, check=True
@@ -308,6 +317,47 @@ def _track_container(harness: daemon_cases.StartedHarness, tracked: list[str]) -
     assert proxy.host == "127.0.0.1"
     assert proxy.port not in FORBIDDEN_PORTS | {0, harness.qdrant_container.port}
     return proxy
+
+
+@pytest.mark.parametrize(
+    ("fixture", "problem"),
+    [
+        ({"unknown": []}, "unknown"),
+        ({"collections": {"points": True}}, "dimension"),
+        ({"collections": {"a/b": 4}}, "name"),
+        ({"aliases": {"active": "missing"}}, "missing"),
+        ({"collections": {"points": 4}, "aliases": {"points": "points"}}, "alias"),
+    ],
+)
+def test_qdrant_startup_rejects_malformed_fixtures(fixture: object, problem: str) -> None:
+    error = harness_startup_problem({"qdrant": fixture})
+    assert error is not None and problem in error
+
+
+def test_qdrant_startup_seeds_collections_then_aliases(
+    tmp_path: Path, tracked_containers: list[str]
+) -> None:
+    startup = {
+        "qdrant": {
+            "collections": {"vectors@synthetic": 4, "retired": 2},
+            "aliases": {"vectors": "vectors@synthetic"},
+        }
+    }
+    with daemon_cases.harness_startup(startup, tmp_path) as (_, started):
+        proxy = _track_container(started, tracked_containers)
+        with httpx.Client(base_url=proxy.base_url, trust_env=False, timeout=10) as client:
+            config = client.get("/collections/vectors").raise_for_status().json()
+        assert config["result"]["config"]["params"]["vectors"]["size"] == 4
+        assert daemon_cases.qdrant_state_capture(_daemon(tmp_path, proxy=proxy)).drain() == [
+            {
+                "aliases": [{"alias_name": "vectors", "collection_name": "vectors@synthetic"}],
+                "collections": [
+                    {"name": "retired", "points_count": 0},
+                    {"name": "vectors@synthetic", "points_count": 0},
+                ],
+            }
+        ]
+    assert not _container_present(tracked_containers[0])
 
 
 def test_qdrant_state_records_sorted_aliases_and_counts_after_the_answer(
