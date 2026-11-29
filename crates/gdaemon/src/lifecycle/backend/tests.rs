@@ -553,10 +553,17 @@ async fn a_python_mode_drain_keeps_the_whole_grace_after_its_runner_exits() -> R
         // test-quality: allow SLEEP_IN_TEST -- the probe point halfway through the real grace
         () = tokio::time::sleep(grace / 2) => {}
     }
-    assert!(alive(descendant), "the descendant was killed inside the grace");
+    assert!(
+        alive(descendant),
+        "the descendant was killed inside the grace"
+    );
     let drained = timeout(Duration::from_secs(10), drain).await??;
     assert!(started.elapsed() >= grace);
-    assert_eq!(drained.status.code(), Some(0), "the runner exited on its own");
+    assert_eq!(
+        drained.status.code(),
+        Some(0),
+        "the runner exited on its own"
+    );
     assert!(!drained.leader_killed);
     let killed_by = std::time::Instant::now() + Duration::from_secs(5);
     while alive(descendant) && std::time::Instant::now() < killed_by {
