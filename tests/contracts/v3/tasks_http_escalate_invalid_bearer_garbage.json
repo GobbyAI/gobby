@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_escalate_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/escalate",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5d28/escalate",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "7dc80770-bf92-5ac4-b62f-c2649fe6930b"
+    },
+    "body": {
+      "reason": "synthetic escalation"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required",
+      "code": "missing_auth"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

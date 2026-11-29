@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_close_skips_mcp_claim_gate",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/close",
+  "tags": ["intent_review:HTTP-CLOSE-GATES"],
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e9004/close",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "8e885094-9e5f-5448-9223-728fcd3c7a75"},
+    "body": {"reason": "done", "session_id": "#1"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "closer", "agent": "synthetic-closer-own"}},
+    {"sql": "tasks_http_close_skips_mcp_claim_gate.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "claimed_by_session_id", "updated_at", "state_bucket", "closed_reason"],
+      "normalizers": {"updated_at": "ts_rank"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank",
+        "/task/closed_at": "ts_rank",
+        "/task/state/closed_at": "ts_rank",
+        "/task/closed_in_session_id": "uuid_ordinal",
+        "/task/state/closed_in_session_id": "uuid_ordinal"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank",
+    "/response/body/closed_at": "ts_rank",
+    "/response/body/state/closed_at": "ts_rank",
+    "/response/body/closed_in_session_id": "uuid_ordinal",
+    "/response/body/state/closed_in_session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

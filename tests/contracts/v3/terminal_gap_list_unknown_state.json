@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_list_unknown_state",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "HTTP GET /api/terminals",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals",
+    "query": {
+      "project_id": "973b10f8-989a-51c1-b73f-23ac14c93051",
+      "states": "synthetic-state"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "terminal_gap_list_unknown_state.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "items": [],
+      "next_cursor": null,
+      "snapshot": {
+        "daemon_epoch": "@uuid:1@",
+        "seq": 0
+      }
+    }
+  },
+  "normalizers": {
+    "/response/body/snapshot/daemon_epoch": "uuid_ordinal"
+  },
+  "mask": []
+}

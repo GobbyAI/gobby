@@ -1,0 +1,92 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_projects_list",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/projects",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/projects",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": [
+      {
+        "id": "00000000-0000-0000-0000-000000000e2e",
+        "name": "E2E Test Project",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "display_name": "E2E Test Project",
+        "session_count": 0,
+        "open_task_count": 0,
+        "last_activity_at": null,
+        "checkout": {
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "root_path": "@run@"
+        },
+        "approval_rules": [],
+        "validation_detection": null
+      },
+      {
+        "id": "7797392d-11c1-54eb-a89c-8e541a6ebf6f",
+        "name": "files_hub_projects_list",
+        "created_at": "@ts:1@",
+        "updated_at": "@ts:1@",
+        "display_name": "files_hub_projects_list",
+        "session_count": 0,
+        "open_task_count": 0,
+        "last_activity_at": null,
+        "checkout": {
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "root_path": "@checkout@"
+        },
+        "approval_rules": [],
+        "validation_detection": null
+      },
+      {
+        "id": "00000000-0000-0000-0000-000000060887",
+        "name": "_personal",
+        "created_at": "@mask@",
+        "updated_at": "@mask@",
+        "display_name": "Personal",
+        "session_count": 1,
+        "open_task_count": 0,
+        "last_activity_at": "@mask@",
+        "checkout": null,
+        "approval_rules": [],
+        "validation_detection": null
+      }
+    ]
+  },
+  "normalizers": {
+    "/response/body/1/created_at": "ts_rank",
+    "/response/body/1/updated_at": "ts_rank"
+  },
+  "mask": [
+    "/response/body/0/created_at",
+    "/response/body/0/updated_at",
+    "/response/body/2/created_at",
+    "/response/body/2/updated_at",
+    "/response/body/2/last_activity_at"
+  ]
+}

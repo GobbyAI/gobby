@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_get_exited",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/terminals/{terminal_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals/13d2837c-ea11-51d5-9915-351113f68287",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "terminal_gap_get_exited.sql"
+    }
+  ],
+  "mask": []
+}

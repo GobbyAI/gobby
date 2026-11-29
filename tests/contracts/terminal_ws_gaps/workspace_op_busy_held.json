@@ -1,0 +1,48 @@
+{
+  "name": "workspace_op_busy_held",
+  "ledger_key": "WS message workspace_op",
+  "frames": [
+    {
+      "type": "workspace_op",
+      "op": "pane.close",
+      "request_id": "r1",
+      "pane": "p"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"busy\",\"reason\":\"Pane p has a spawn in flight; retry\",\"request_id\":\"r1\",\"type\":\"workspace_error\"}\n"
+    ]
+  ],
+  "peer_replies": [
+    [],
+    [
+      "{\"op\":\"pane.split\",\"request_id\":\"r1\",\"result\":null,\"type\":\"workspace_op\"}\n"
+    ]
+  ],
+  "op_calls": [
+    [
+      "pane_split",
+      {
+        "args": [
+          "operator"
+        ],
+        "kwargs": {
+          "pane": "p",
+          "axis": "horizontal"
+        }
+      }
+    ],
+    [
+      "pane_close",
+      {
+        "args": [
+          "operator"
+        ],
+        "kwargs": {
+          "pane": "p"
+        }
+      }
+    ]
+  ]
+}

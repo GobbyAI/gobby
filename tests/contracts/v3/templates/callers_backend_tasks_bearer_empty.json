@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_tasks_bearer_empty",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "invalid:bearer_empty",
+  "target": "backend",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

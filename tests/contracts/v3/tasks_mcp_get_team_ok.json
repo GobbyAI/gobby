@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_get_team_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:9e29a23875013b33ec38e0f4ce81663a9930453c"
+  ],
+  "ledger_key": "MCP gobby-tasks:get_team",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "get_team",
+    "arguments": {
+      "team_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bfa31"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_get_team_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "team_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bfa31",
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bfa32",
+      "project_id": "5cacad22-2215-5735-9257-2624d7663651",
+      "branch": "synthetic-team",
+      "base_branch": "trunk",
+      "worktree_id": null,
+      "worktree_path": null,
+      "reviewers": [],
+      "mode": "single",
+      "tab_title": null,
+      "parent_team_id": null
+    }
+  },
+  "mask": []
+}

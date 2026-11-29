@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_cleanup_old_metrics",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "MCP gobby-metrics:cleanup_old_metrics",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "cleanup_old_metrics",
+    "arguments": {
+      "retention_days": 7
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_mcp_metrics_cleanup_old_metrics.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tool_metrics",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "server_name",
+        "tool_name",
+        "call_count"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    },
+    {
+      "table": "tool_metrics_daily",
+      "key": [
+        "server_name",
+        "tool_name",
+        "date"
+      ],
+      "columns": [
+        "server_name",
+        "tool_name",
+        "date",
+        "call_count",
+        "success_count",
+        "failure_count"
+      ],
+      "normalizers": {},
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

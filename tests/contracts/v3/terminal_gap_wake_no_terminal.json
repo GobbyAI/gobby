@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_wake_no_terminal",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-sessions:send_wake",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "send_wake",
+    "arguments": {
+      "session_id": "@session_id:target@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-terminal-caller"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "target",
+        "agent": "synthetic-terminal-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "send_keys refused: the target has no live terminal. Use gobby-agents:send_message for cross-session communication.",
+    "error_code": "send_keys_no_live_terminal",
+    "recovery": null,
+    "idempotency_key": "@mask@"
+  },
+  "mask": [
+    "/response/idempotency_key"
+  ]
+}

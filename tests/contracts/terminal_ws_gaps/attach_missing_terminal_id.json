@@ -1,0 +1,16 @@
+{
+  "name": "attach_missing_terminal_id",
+  "ledger_key": "WS message terminal_attach",
+  "frames": [
+    {
+      "type": "terminal_attach",
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"terminal_gone\",\"reason\":\"terminal row is unavailable\",\"request_id\":\"r1\",\"success\":false,\"terminal_id\":null,\"type\":\"terminal_attach_result\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

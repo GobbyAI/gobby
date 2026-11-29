@@ -1,0 +1,102 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_browser_confinement_agent_run_selector",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:34fc1ad5c62d29fff2e2a0374fc284d7e32c0529",
+    "intent_review:DNP-3"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "0ec3be5c-6191-51b7-8d2d-2037410752fa"
+    },
+    "headers": {
+      "X-Gobby-Agent-Run-Id": "c0c0e514-4a1b-4c2d-8e3f-000000005201"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    },
+    {
+      "sql": "tasks_http_browser_confinement_agent_run_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "tasks": [
+        {
+          "ref": "#1",
+          "title": "Synthetic browser selector task",
+          "state": {
+            "name": "open",
+            "hold_state": null,
+            "follow_up_at": null,
+            "owner_session_id": null,
+            "is_claimed": false,
+            "is_closed": false,
+            "is_escalated": false,
+            "is_blocked": false,
+            "closed_at": null,
+            "closed_reason": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null
+          },
+          "priority": 2,
+          "task_type": "task",
+          "parent_task_id": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "seq_num": 1,
+          "path_cache": "1",
+          "claimed_by_session_id": null,
+          "category": "code",
+          "closed_at": null,
+          "closed_in_session_id": null,
+          "review_fail_count": 0,
+          "review_epoch": 1,
+          "merge_in_progress": false,
+          "blocked_by_merge": false,
+          "escalated_at": null,
+          "is_escalated": false,
+          "start_date": null,
+          "due_date": null,
+          "assigned_agent": null,
+          "implementation_domain": null,
+          "additional_skills": null,
+          "id": "c0c0e512-4a1b-4c2d-8e3f-000000005201",
+          "owner_session_ref": null
+        }
+      ],
+      "total": 1,
+      "stats": {
+        "open": 1
+      },
+      "limit": 50,
+      "offset": 0
+    }
+  },
+  "mask": []
+}

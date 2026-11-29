@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_grant_presented_ok",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "grant",
+  "ledger_key": "HTTP GET /api/embeddings/doctor",
+  "request": {
+    "method": "GET",
+    "path": "/api/embeddings/doctor",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

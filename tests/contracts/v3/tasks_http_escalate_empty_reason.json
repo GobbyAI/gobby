@@ -1,0 +1,258 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_escalate_empty_reason",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:add139af5b81194af33d04ea62d0c63801fef026",
+    "intent_review:F-17"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/escalate",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0914/escalate",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "cc7fbc60-0bff-56f3-b8f3-7e060a160918"
+    },
+    "body": {
+      "reason": ""
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_escalate_empty_reason.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "ref": "#1",
+      "project_id": "cc7fbc60-0bff-56f3-b8f3-7e060a160918",
+      "title": "Synthetic unexplained task",
+      "state": {
+        "name": "escalated",
+        "hold_state": null,
+        "follow_up_at": null,
+        "owner_session_id": null,
+        "is_claimed": false,
+        "is_closed": false,
+        "is_escalated": true,
+        "is_blocked": false,
+        "closed_at": null,
+        "closed_reason": null,
+        "closed_in_session_id": null,
+        "closed_commit_sha": null,
+        "escalated_at": "@ts:1@",
+        "escalation_reason": "",
+        "assigned_agent": null,
+        "implementation_domain": null,
+        "additional_skills": null
+      },
+      "priority": 2,
+      "task_type": "task",
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "@ts:1@",
+      "description": null,
+      "parent_task_id": null,
+      "created_in_session_id": null,
+      "claimed_by_session_id": null,
+      "delegated_to_session_id": null,
+      "delegated_by_session_id": null,
+      "delegation_reason": null,
+      "delegated_at": null,
+      "closed_in_session_id": null,
+      "closed_commit_sha": null,
+      "closed_at": null,
+      "labels": [],
+      "closed_reason": null,
+      "review_status": "pending",
+      "review_feedback": null,
+      "category": "code",
+      "validation_criteria": null,
+      "review_fail_count": 0,
+      "review_epoch": 1,
+      "validation_override_reason": null,
+      "merge_in_progress": false,
+      "blocked_by_merge": false,
+      "commits": null,
+      "escalated_at": "@ts:1@",
+      "escalation_reason": "",
+      "is_escalated": true,
+      "seq_num": 1,
+      "path_cache": "1",
+      "start_date": null,
+      "due_date": null,
+      "assigned_agent": null,
+      "implementation_domain": null,
+      "additional_skills": null,
+      "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0914",
+      "owner_session_ref": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "updated_at",
+        "state_bucket",
+        "is_escalated",
+        "escalation_reason"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0914"
+            },
+            "column": "escalation_reason",
+            "before": null,
+            "after": ""
+          },
+          {
+            "key": {
+              "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0914"
+            },
+            "column": "is_escalated",
+            "before": false,
+            "after": true
+          },
+          {
+            "key": {
+              "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0914"
+            },
+            "column": "state_bucket",
+            "before": "open",
+            "after": "escalated"
+          },
+          {
+            "key": {
+              "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0914"
+            },
+            "column": "updated_at",
+            "before": "@ts:1@",
+            "after": "@ts:2@"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank",
+        "/task/escalated_at": "ts_rank",
+        "/task/state/escalated_at": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_escalated",
+          "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0914",
+          "timestamp": "@ts:2@",
+          "task": {
+            "ref": "#1",
+            "project_id": "cc7fbc60-0bff-56f3-b8f3-7e060a160918",
+            "title": "Synthetic unexplained task",
+            "state": {
+              "name": "escalated",
+              "hold_state": null,
+              "follow_up_at": null,
+              "owner_session_id": null,
+              "is_claimed": false,
+              "is_closed": false,
+              "is_escalated": true,
+              "is_blocked": false,
+              "closed_at": null,
+              "closed_reason": null,
+              "closed_in_session_id": null,
+              "closed_commit_sha": null,
+              "escalated_at": "@ts:1@",
+              "escalation_reason": "",
+              "assigned_agent": null,
+              "implementation_domain": null,
+              "additional_skills": null
+            },
+            "priority": 2,
+            "task_type": "task",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "@ts:1@",
+            "description": null,
+            "parent_task_id": null,
+            "created_in_session_id": null,
+            "claimed_by_session_id": null,
+            "delegated_to_session_id": null,
+            "delegated_by_session_id": null,
+            "delegation_reason": null,
+            "delegated_at": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "closed_at": null,
+            "labels": [],
+            "closed_reason": null,
+            "review_status": "pending",
+            "review_feedback": null,
+            "category": "code",
+            "validation_criteria": null,
+            "review_fail_count": 0,
+            "review_epoch": 1,
+            "validation_override_reason": null,
+            "merge_in_progress": false,
+            "blocked_by_merge": false,
+            "commits": null,
+            "escalated_at": "@ts:1@",
+            "escalation_reason": "",
+            "is_escalated": true,
+            "seq_num": 1,
+            "path_cache": "1",
+            "start_date": null,
+            "due_date": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null,
+            "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0914",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank",
+    "/response/body/escalated_at": "ts_rank",
+    "/response/body/state/escalated_at": "ts_rank"
+  },
+  "mask": []
+}

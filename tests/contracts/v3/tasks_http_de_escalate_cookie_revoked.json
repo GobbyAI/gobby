@@ -1,0 +1,82 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_de_escalate_cookie_revoked",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "tags": [
+    "head:0934b371a6ad1068ae33e8d727636122e49817ed"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/de-escalate",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000003101/de-escalate",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "d5e2b04d-0610-53ca-8b3d-a0f3c4b1eb10"
+    },
+    "body": {
+      "decision_context": "Synthetic revoked cookie decision context."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_de_escalate_cookie_revoked.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "session_invalid"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "description",
+        "state_bucket",
+        "is_escalated",
+        "escalated_at",
+        "escalation_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

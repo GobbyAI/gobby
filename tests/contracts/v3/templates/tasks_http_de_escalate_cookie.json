@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_de_escalate_cookie",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/de-escalate",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000003001/de-escalate",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "a9ecd285-715f-515f-b19f-a669a58f4d5d"},
+    "body": {"decision_context": "Synthetic cookie decision context."}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_de_escalate_cookie.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "description", "updated_at", "state_bucket", "is_escalated", "escalated_at", "escalation_reason"],
+      "normalizers": {"updated_at": "ts_rank"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

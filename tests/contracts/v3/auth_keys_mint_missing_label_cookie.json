@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_mint_missing_label_cookie",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP POST /api/auth/keys",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/keys",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "88"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "missing",
+          "loc": [
+            "body",
+            "label"
+          ],
+          "msg": "Field required",
+          "input": {}
+        }
+      ]
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

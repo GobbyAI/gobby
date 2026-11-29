@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "obs_traces_list",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "group": "traces",
+  "ledger_key": "HTTP GET /api/traces",
+  "request": {
+    "method": "GET",
+    "path": "/api/traces",
+    "query": {
+      "limit": "10"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_traces_spans.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/traces/0/timestamp",
+    "/response/body/traces/1/timestamp",
+    "/response/body/traces/2/timestamp"
+  ]
+}

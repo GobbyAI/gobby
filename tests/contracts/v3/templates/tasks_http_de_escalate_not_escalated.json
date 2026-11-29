@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_de_escalate_not_escalated",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/de-escalate",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/3c8e5a21-6d4f-4b7a-9e02-1f3a5c7e9011/de-escalate",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "576ecce4-8a8c-5525-9f3b-8e88e222d394"},
+    "body": {"decision_context": "Synthetic decision context."}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_de_escalate_not_escalated.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "description", "updated_at", "state_bucket", "is_escalated", "escalation_reason"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

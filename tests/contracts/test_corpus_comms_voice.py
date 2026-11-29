@@ -25,7 +25,7 @@ import httpx
 import pytest
 
 from scripts.parity_waivers import DIFF, PASSED
-from tests.contracts import corpus_v3, recorder_v3
+from tests.contracts import corpus_v3, recorder_v3, v3_pins
 from tests.contracts.comms import fake_edge
 from tests.contracts.comms.fake_edge import (
     DECODE_ERROR_KEY,
@@ -38,7 +38,7 @@ from tests.contracts.normalizers_v3 import Window, normalize_captures
 from tests.contracts.recorder_daemon_v3 import (
     CORPUS_SLACK_CHANNEL_ID,
     RecorderDaemon,
-    recorder_daemon,
+    own_run_daemon,
 )
 from tests.contracts.recorder_v3_support import ProviderEdgeCapture
 
@@ -48,7 +48,6 @@ STATUS_DIR = REPO_ROOT / "docs" / "contracts" / "parity-ledger-status.d"
 STATUS_FILES = ("comms-cron-hub-nodes.json", "websocket-chat-voice-ui.json")
 COMMS_VOICE_FAMILIES = frozenset({"communications", "voice"})
 COMMS_VOICE_CASE_COUNT = 36
-TOTAL_V3_CASE_COUNT = 41
 COMMS_VOICE_LEDGER_KEY_COUNT = 34
 GOBBY_CHAT_CHANNEL_ID = "00000000-0000-4000-8000-00000000c0c0"
 CORPUS_SLACK_CHANNEL_NAME = "corpus-slack"
@@ -299,12 +298,7 @@ def test_comms_routes_answer_once_communications_is_enabled_at_start(tmp_path: P
     assert startup is not None, "the v3 manifest declares no communications startup block"
     with _started_edge(tmp_path) as edge:
         assert edge.address[1] != 0, "the provider edge bound no port"
-        with (
-            recorder_v3.open_run_database() as run,
-            recorder_daemon(
-                base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
-            ) as daemon,
-        ):
+        with own_run_daemon(startup=startup, edge=edge) as (_run, daemon):
             response = httpx.get(
                 f"{daemon.http_url}/api/comms/channels",
                 headers=daemon.operator_headers(),
@@ -322,12 +316,7 @@ def test_corpus_slack_channel_is_live_at_the_first_request(tmp_path: Path) -> No
     assert startup is not None, "the v3 manifest declares no communications startup block"
     with _started_edge(tmp_path) as edge:
         assert edge.address[1] != 0, "the provider edge bound no port"
-        with (
-            recorder_v3.open_run_database() as run,
-            recorder_daemon(
-                base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
-            ) as daemon,
-        ):
+        with own_run_daemon(startup=startup, edge=edge) as (_run, daemon):
             status = _wait_for_active(daemon, CORPUS_SLACK_CHANNEL_ID, timeout_seconds=60.0)
         assert status.get("active") is True, f"the startup Slack channel is not active: {status}"
         assert status.get("init_error") is None, (
@@ -464,8 +453,9 @@ def test_every_provider_reaching_case_declares_a_provider_edge_side_effect() -> 
 @pytest.mark.unit
 def test_no_committed_case_holds_a_generated_secret_value() -> None:
     manifest = corpus_v3.load_manifest(V3_DIR)
-    assert len(manifest["cases"]) == TOTAL_V3_CASE_COUNT, (
-        f"expected {TOTAL_V3_CASE_COUNT} schema 3 cases, found {len(manifest['cases'])}"
+    # The pins name every manifest case, the landed ones and each pilot family's, in order.
+    assert list(manifest["cases"]) == list(v3_pins.ALL), (
+        f"expected the {len(v3_pins.ALL)} pinned schema 3 cases, found {len(manifest['cases'])}"
     )
     leaking = [
         name

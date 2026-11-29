@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_none",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {"project_id": "a89b4c37-e408-5161-a6a0-4ec838c834f5"},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "mask": []
+}

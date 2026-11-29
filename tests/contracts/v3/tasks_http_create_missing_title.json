@@ -1,0 +1,88 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_missing_title",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:66721ab86af9e18d6ab663e179397e33021225e4"
+  ],
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "7dac4478-282f-5687-ab39-6051ba16e493"
+    },
+    "body": {
+      "description": "Synthetic body without a title",
+      "project_id": "7dac4478-282f-5687-ab39-6051ba16e493"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "missing",
+          "loc": [
+            "body",
+            "title"
+          ],
+          "msg": "Field required",
+          "input": {
+            "description": "Synthetic body without a title",
+            "project_id": "7dac4478-282f-5687-ab39-6051ba16e493"
+          }
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

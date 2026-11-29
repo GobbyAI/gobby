@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_no_session_context_claim",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:0382b0114a27cf72e67bf7156c34f92cd655f109"
+  ],
+  "ledger_key": "MCP gobby-tasks:claim_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "claim_task",
+    "arguments": {
+      "task_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3bf601"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_mcp_authority_no_session_context_claim.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "status": "error",
+    "error": "No session context available. Ensure session_id is set.",
+    "error_code": "SESSION_REQUIRED"
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "claimed_by_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

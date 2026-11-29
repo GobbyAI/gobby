@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_de_escalate_task_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "ledger_key": "MCP gobby-tasks:de_escalate_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "de_escalate_task",
+    "arguments": {"task_id": "#1", "reason": "Synthetic decision recorded"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "writer", "agent": "synthetic-plain"}},
+    {"sql": "tasks_mcp_de_escalate_task_ok.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket", "is_escalated", "escalation_reason", "description"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "session_tasks",
+      "key": ["session_id", "task_id", "action"],
+      "columns": ["session_id", "task_id", "action"],
+      "normalizers": {"session_id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_content_uuid_urn",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/chat/attachments/{attachment_id}/content",
+  "request": {
+    "method": "GET",
+    "path": "/api/chat/attachments/urn:uuid:d5388d2b-4c2d-5671-a02b-33e3c14cc2c3/content",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "files_hub_content_uuid_urn.sql"
+    },
+    {
+      "files": {
+        "root": "files_home",
+        "entries": [
+          {
+            "path": "_personal/attachments/583e5de5-2c7b-5329-a4be-a89c5e1b7b83/d5/d5388d2b-4c2d-5671-a02b-33e3c14cc2c3/notes.txt",
+            "base64": "dXJuCg=="
+          }
+        ]
+      }
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "72"
+    },
+    "body": {
+      "status": "error",
+      "message": "Internal server error",
+      "error_logged": true
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

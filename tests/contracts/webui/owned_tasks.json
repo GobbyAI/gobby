@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "owned_tasks",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/tasks/missing"
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "22"
+    },
+    "body": {
+      "detail": "Not Found"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

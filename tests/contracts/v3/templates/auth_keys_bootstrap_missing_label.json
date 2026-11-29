@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_bootstrap_missing_label",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/auth/keys/bootstrap",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/keys/bootstrap",
+    "query": {},
+    "headers": {},
+    "body": {
+      "email": "test-user@gobby.local",
+      "password": "wrong-password",
+      "machine_id": "6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b02"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

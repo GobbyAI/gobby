@@ -10,6 +10,7 @@
 //! each leg come from the caller (`Extras`), because their observers need a database or a
 //! listener that only the full-daemon leg has. No native family writes yet.
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
@@ -25,24 +26,30 @@ use gobby_test_support::corpus_v2::{RESPONSE_HEADER_ALLOWLIST, is_json, request_
 use gobby_test_support::listeners::{bind_loopback, local_addr};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
-use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::common::{close_read_client, serve_http1};
+
 use super::backend::{
-    Backends, NO_NATIVE_BACKEND, native_family, start_listener, stub_target_task,
+    Backends, Leg, NO_NATIVE_BACKEND, native_family, start_listener_task, stub_target_task,
 };
 use super::compare::{first_difference, normalized_document};
 use super::corpus::{Case, Kind};
+use super::corpus_pilot::{MULTIPART_KEY, multipart_body};
 use super::normalize::{NormalizeError, Window};
 
 /// The longest a leg may take to answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The response header prefix a case keeps when it sets `cors_headers` (Python
+/// `http_corpus.CORS_HEADER_PREFIX`).
+const CORS_HEADER_PREFIX: &str = "access-control-";
 
 /// The file every verdict line is appended to, under the home.
 pub const DIFFERENTIAL_FILE: &str = "differential.jsonl";
@@ -171,10 +178,10 @@ pub async fn run_leg(
         .as_ref()
         .ok_or_else(|| shape(format!("{} has no request", case.name)))?;
     let backends = Backends::new([(case.family.as_str(), backend)]);
-    let addr = start_listener(families, &backends, target, home).await;
-    let (status, headers, body) = send_request(addr, request).await?;
+    let (addr, listener) = start_listener_task(families, &backends, target, home).await;
+    let _listener = Leg(vec![listener]);
     Ok(Observation {
-        response: json!({"status": status, "headers": headers, "body": body}),
+        response: super::platform_http::send_case(addr, request, case).await?,
         db_delta: extras.db_delta,
         side_effects: extras.side_effects,
     })
@@ -233,21 +240,117 @@ pub fn record_line(case: &Case, verdict: &Verdict) -> Value {
     })
 }
 
-/// A stub backend that answers every request with the status, content type and body of
-/// `recorded`, a v2 or v3 `response` object. This is test scaffolding, not the behaviour under
-/// test, so it is real.
-pub async fn recorded_target(recorded: &Value) -> SocketAddr {
-    recorded_target_task(recorded).await.0
+/// A served stub target: its address, the task that accepts its connections, and the accept and
+/// serve results. Dropping it stops accepting; [`RecordedTarget::stop`] also waits for every
+/// connection to close and reports the first accept or serve error.
+pub struct RecordedTarget {
+    pub addr: SocketAddr,
+    accept: JoinHandle<()>,
+    /// The accept task sends the error that ends it, and each connection task sends its serve
+    /// error. The channel closes once the accept task and every connection task it spawned are
+    /// gone.
+    errors: mpsc::UnboundedReceiver<std::io::Error>,
 }
 
-/// As [`recorded_target`], and also returns the task that accepts connections, so a caller
-/// that starts many targets can stop each one.
-pub async fn recorded_target_task(recorded: &Value) -> (SocketAddr, JoinHandle<()>) {
+impl RecordedTarget {
+    /// Stop accepting, wait for every connection to close, and return the first accept or serve
+    /// error. A connection still open after [`TIMEOUT`] is an error too.
+    pub async fn stop(mut self) -> std::io::Result<()> {
+        self.accept.abort();
+        match tokio::time::timeout(TIMEOUT, self.errors.recv()).await {
+            Ok(None) => Ok(()),
+            Ok(Some(error)) => Err(error),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the recorded target's connections did not close in time",
+            )),
+        }
+    }
+}
+
+impl Drop for RecordedTarget {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+/// What a recorded target accepts its connections from: a bound listener, or in a test one
+/// whose accept fails.
+trait Accept: Send + 'static {
+    fn addr(&self) -> std::io::Result<SocketAddr>;
+    fn accept(&mut self) -> impl Future<Output = std::io::Result<TcpStream>> + Send;
+}
+
+impl Accept for tokio::net::TcpListener {
+    fn addr(&self) -> std::io::Result<SocketAddr> {
+        local_addr(self)
+    }
+
+    async fn accept(&mut self) -> std::io::Result<TcpStream> {
+        tokio::net::TcpListener::accept(self)
+            .await
+            .map(|(stream, _)| stream)
+    }
+}
+
+/// Accept connections on `listener` and serve each with `serve` in its own task. An accept
+/// error ends accepting and each serve error ends its connection; both are sent to the target's
+/// channel instead of being lost in a task nobody awaits.
+fn spawn_target<L, F, Fut>(mut listener: L, serve: F) -> RecordedTarget
+where
+    L: Accept,
+    F: Fn(TcpStream) -> Fut + Send + 'static,
+    Fut: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    let addr = listener.addr().expect("recorded target addr");
+    let (sender, errors) = mpsc::unbounded_channel();
+    let accept = tokio::spawn(async move {
+        loop {
+            let stream = match listener.accept().await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    let _ = sender.send(error);
+                    break;
+                }
+            };
+            let sender = sender.clone();
+            let served = serve(stream);
+            tokio::spawn(async move {
+                if let Err(error) = served.await {
+                    let _ = sender.send(error);
+                }
+            });
+        }
+    });
+    RecordedTarget {
+        addr,
+        accept,
+        errors,
+    }
+}
+
+/// A stub backend that answers every request with the status, content type and body of
+/// `recorded`, a v2 or v3 `response` object. This is test scaffolding, not the behaviour under
+/// test, so it is real. The caller stops it, so a caller that starts many targets can stop each
+/// one, and a connection that fails to serve or close fails the caller's leg.
+pub async fn recorded_target_task(recorded: &Value) -> RecordedTarget {
+    let content_type = recorded["headers"]["content-type"].as_str();
+    let body: Vec<u8> = match &recorded["body"] {
+        Value::Null => Vec::new(),
+        Value::String(text) if !is_json(content_type) => text.clone().into_bytes(),
+        body => serde_json::to_vec(body).expect("serialize recorded body"),
+    };
+    serve_recorded(recorded, Vec::new(), body).await
+}
+
+/// Serve `body` with the status and headers of `recorded`, plus `extra` headers after them.
+pub(super) async fn serve_recorded(
+    recorded: &Value,
+    extra: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> RecordedTarget {
     let status = u16::try_from(recorded["status"].as_u64().expect("recorded status"))
         .expect("status fits u16");
-    let content_type = recorded["headers"]["content-type"]
-        .as_str()
-        .map(str::to_owned);
     let headers: Vec<(String, String)> = recorded["headers"]
         .as_object()
         .into_iter()
@@ -259,42 +362,30 @@ pub async fn recorded_target_task(recorded: &Value) -> (SocketAddr, JoinHandle<(
             )
         })
         .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+        .chain(extra)
         .collect();
-    let body: Vec<u8> = match &recorded["body"] {
-        Value::Null => Vec::new(),
-        Value::String(text) if !is_json(content_type.as_deref()) => text.clone().into_bytes(),
-        body => serde_json::to_vec(body).expect("serialize recorded body"),
-    };
     let listener = bind_loopback(0).await.expect("bind recorded target");
-    let addr = local_addr(&listener).expect("recorded target addr");
-    let task = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+    spawn_target(listener, move |stream| {
+        let headers = headers.clone();
+        let body = body.clone();
+        let service = service_fn(move |request: Request<Incoming>| {
             let headers = headers.clone();
             let body = body.clone();
-            tokio::spawn(async move {
-                let service = service_fn(move |request: Request<Incoming>| {
-                    let headers = headers.clone();
-                    let body = body.clone();
-                    async move {
-                        let _ = request.into_body().collect().await;
-                        let mut response = Response::builder().status(status);
-                        for (name, value) in &headers {
-                            response = response.header(name.as_str(), value.as_str());
-                        }
-                        Ok::<_, Infallible>(
-                            response
-                                .body(Full::new(Bytes::from(body)))
-                                .expect("recorded response"),
-                        )
-                    }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
-        }
-    });
-    (addr, task)
+            async move {
+                let _ = request.into_body().collect().await;
+                let mut response = Response::builder().status(status);
+                for (name, value) in &headers {
+                    response = response.header(name.as_str(), value.as_str());
+                }
+                Ok::<_, Infallible>(
+                    response
+                        .body(Full::new(Bytes::from(body)))
+                        .expect("recorded response"),
+                )
+            }
+        });
+        serve_http1(stream, service)
+    })
 }
 
 fn shape(detail: impl Into<String>) -> DifferentialError {
@@ -313,11 +404,21 @@ fn append_line(home: &Path, line: &Value) -> Result<(), DifferentialError> {
 }
 
 /// Send one case request over a fresh connection and read the whole answer. The response is
-/// `(status, body)`: a JSON body when its content type is JSON, otherwise its text.
+/// `(status, headers, body)`: a JSON body when its content type is JSON, otherwise its text, and
+/// the headers [`parse_response_for_case`] keeps for `cors_headers`.
 pub(super) async fn send_request(
     addr: SocketAddr,
     request: &Value,
+    cors_headers: bool,
 ) -> Result<(u16, Map<String, Value>, Value), DifferentialError> {
+    parse_response_for_case(&exchange(addr, request).await?, cors_headers)
+}
+
+/// Send one case request over a fresh connection and return the whole raw answer.
+pub(super) async fn exchange(
+    addr: SocketAddr,
+    request: &Value,
+) -> Result<Vec<u8>, DifferentialError> {
     let method = request["method"]
         .as_str()
         .ok_or_else(|| shape("request has no method"))?;
@@ -332,6 +433,14 @@ pub(super) async fn send_request(
         ));
     }
     let body = match &request["body"] {
+        Value::Null if request.get(MULTIPART_KEY).is_some_and(Value::is_array) => {
+            let parts = request[MULTIPART_KEY]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let (content_type, body) = multipart_body(parts);
+            head.push_str(&format!("content-type: {content_type}\r\n"));
+            body
+        }
         Value::Null => Vec::new(),
         body => {
             head.push_str("content-type: application/json\r\n");
@@ -346,22 +455,28 @@ pub(super) async fn send_request(
         stream.write_all(&body).await?;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await?;
+        close_read_client(&stream)?;
         Ok::<Vec<u8>, std::io::Error>(raw)
     };
-    let raw = tokio::time::timeout(TIMEOUT, exchange)
+    tokio::time::timeout(TIMEOUT, exchange)
         .await
         .map_err(|_| shape("the leg did not answer in time"))?
-        .map_err(DifferentialError::Io)?;
-    parse_response(&raw)
+        .map_err(DifferentialError::Io)
 }
 
+#[cfg(test)]
 fn parse_response(raw: &[u8]) -> Result<(u16, Map<String, Value>, Value), DifferentialError> {
-    let split = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| shape("the response has no header end"))?;
-    let head =
-        std::str::from_utf8(&raw[..split]).map_err(|_| shape("the response head is not UTF-8"))?;
+    parse_response_for_case(raw, false)
+}
+
+/// Parse one raw answer into `(status, headers, body)`: the allowlisted headers, and for a case
+/// whose `cors_headers` key is true also every `access-control-` header after them, by name
+/// (Python `http_corpus.normalize_response`).
+pub(super) fn parse_response_for_case(
+    raw: &[u8],
+    cors_headers: bool,
+) -> Result<(u16, Map<String, Value>, Value), DifferentialError> {
+    let (head, body) = answer_parts(raw)?;
     let status = head
         .split_whitespace()
         .nth(1)
@@ -382,13 +497,6 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Map<String, Value>, Value), Differ
         (!values.is_empty()).then(|| values.join(", "))
     };
     let content_type = header("content-type");
-    let raw_body = &raw[split + 4..];
-    let body =
-        if header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked")) {
-            dechunk(raw_body)?
-        } else {
-            raw_body.to_vec()
-        };
     let value = if body.is_empty() {
         Value::Null
     } else if is_json(content_type.as_deref()) {
@@ -397,11 +505,54 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Map<String, Value>, Value), Differ
     } else {
         Value::String(String::from_utf8_lossy(&body).into_owned())
     };
-    let headers: Map<String, Value> = RESPONSE_HEADER_ALLOWLIST
+    let mut headers: Map<String, Value> = RESPONSE_HEADER_ALLOWLIST
         .iter()
         .filter_map(|name| Some(((*name).to_owned(), Value::String(header(name)?))))
         .collect();
+    if cors_headers {
+        let names: BTreeSet<String> = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| Some(line.split_once(':')?.0.trim().to_ascii_lowercase()))
+            .filter(|name| name.starts_with(CORS_HEADER_PREFIX))
+            .collect();
+        for name in names {
+            if let Some(value) = header(&name) {
+                headers.insert(name, Value::String(value));
+            }
+        }
+    }
     Ok((status, headers, value))
+}
+
+/// Split one raw answer into its head (status line and header lines) and its body bytes, with a
+/// `chunked` body decoded.
+pub(super) fn answer_parts(raw: &[u8]) -> Result<(&str, Vec<u8>), DifferentialError> {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| shape("the response has no header end"))?;
+    let head =
+        std::str::from_utf8(&raw[..split]).map_err(|_| shape("the response head is not UTF-8"))?;
+    // A repeated header is one field whose values join with ", ", as httpx reports it.
+    let coding: Vec<&str> = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("transfer-encoding")
+                .then(|| value.trim())
+        })
+        .collect();
+    let chunked = coding.join(", ").eq_ignore_ascii_case("chunked");
+    let raw_body = &raw[split + 4..];
+    let body = if chunked {
+        dechunk(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((head, body))
 }
 
 /// Decode a `chunked` transfer-coding body.
@@ -465,6 +616,7 @@ mod tests {
             schema_version: 3,
             kind: Kind::Http,
             family: family.to_owned(),
+            target: "front_door".to_owned(),
             backend: backend.to_owned(),
             ledger_key: Some(format!("HTTP GET {path}")),
             request: Some(
@@ -474,6 +626,8 @@ mod tests {
             response: None,
             db_delta: Vec::new(),
             side_effects: Vec::new(),
+            cors_headers: false,
+            platform_http: false,
             normalizers: Map::new(),
             mask: json!([]),
             waiver: None,
@@ -489,6 +643,7 @@ mod tests {
             schema_version: 2,
             kind: Kind::Http,
             family: document["family"].as_str().expect("family").to_owned(),
+            target: "front_door".to_owned(),
             backend: document["backend"].as_str().expect("backend").to_owned(),
             ledger_key: None,
             request: Some(document["request"].clone()),
@@ -496,6 +651,8 @@ mod tests {
             response: Some(document["response"].clone()),
             db_delta: Vec::new(),
             side_effects: Vec::new(),
+            cors_headers: false,
+            platform_http: false,
             normalizers: Map::new(),
             mask: document["mask"].clone(),
             waiver: None,
@@ -622,7 +779,8 @@ mod tests {
     async fn health_native_leg_falls_through_when_the_backend_is_up() {
         let case = v2_case("health_ok.json");
         let recorded = case.response.clone().expect("recorded response");
-        let target = recorded_target(&recorded).await;
+        let recorded_target = recorded_target_task(&recorded).await;
+        let target = recorded_target.addr;
         let home = tempfile::tempdir().expect("home");
         let proxy = run_leg(
             &case,
@@ -656,6 +814,68 @@ mod tests {
             verdict_lines(home.path())[0]["outcome"],
             "native-fallthrough"
         );
+        recorded_target
+            .stop()
+            .await
+            .expect("the recorded target closes its connections");
+    }
+
+    #[tokio::test]
+    async fn a_serve_error_in_the_recorded_target_fails_its_leg() {
+        let listener = bind_loopback(0).await.expect("bind the target");
+        let target = spawn_target(listener, |stream| async move {
+            drop(stream);
+            Err(std::io::Error::other("injected serve error"))
+        });
+        let mut stream = TcpStream::connect(target.addr).await.expect("connect");
+        let mut raw = Vec::new();
+        // The end of stream shows the connection was accepted and served.
+        tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut raw))
+            .await
+            .expect("the target closes in time")
+            .expect("read to the end");
+        let error = Leg(Vec::new())
+            .stop(Some(target))
+            .await
+            .expect_err("a serve error fails the leg");
+        assert_eq!(error.to_string(), "injected serve error");
+    }
+
+    /// A listener whose accept fails once, as an exhausted descriptor table would.
+    struct FailingAccept(Option<std::io::Error>);
+
+    impl Accept for FailingAccept {
+        fn addr(&self) -> std::io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+        }
+
+        async fn accept(&mut self) -> std::io::Result<TcpStream> {
+            match self.0.take() {
+                Some(error) => Err(error),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accept_error_in_the_recorded_target_fails_its_leg() {
+        let target = spawn_target(
+            FailingAccept(Some(std::io::Error::other("injected accept error"))),
+            |_stream| async { Ok(()) },
+        );
+        // The accept task ends once its accept has failed; stop must still report why.
+        tokio::time::timeout(TIMEOUT, async {
+            while !target.accept.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failing accept ends the accept task in time");
+        let error = Leg(Vec::new())
+            .stop(Some(target))
+            .await
+            .expect_err("an accept error fails the leg");
+        assert_eq!(error.to_string(), "injected accept error");
     }
 
     #[tokio::test]

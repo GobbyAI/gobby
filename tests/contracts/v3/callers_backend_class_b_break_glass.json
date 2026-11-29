@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_class_b_break_glass",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "break_glass",
+  "target": "backend",
+  "tags": [
+    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "tasks": [],
+      "total": 0,
+      "stats": {},
+      "limit": 50,
+      "offset": 0
+    }
+  },
+  "mask": []
+}

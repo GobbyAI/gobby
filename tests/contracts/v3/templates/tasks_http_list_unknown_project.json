@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_unknown_project",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {"project_id": "d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8eff01"},
+    "headers": {"X-Gobby-Project-Id": "549c48e3-f25f-583e-9e9b-0e4b5e18ba35"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "mask": []
+}

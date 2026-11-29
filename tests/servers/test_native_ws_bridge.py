@@ -765,7 +765,7 @@ def test_confined_welcome_hides_conversations_and_pending_plans(
 
 
 @pytest.mark.parametrize("confined", [True, False])
-def test_bridge_ready_marks_only_browser_testing_decisions(
+def test_bridge_ready_marks_only_confined_cookie_decisions(
     temp_db: HubDatabase,
     bridge_auth: AuthService,
     db_executor: DatabaseExecutor,

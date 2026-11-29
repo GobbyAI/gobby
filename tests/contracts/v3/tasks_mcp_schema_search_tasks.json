@@ -1,0 +1,95 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_search_tasks",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "search_tasks",
+      "project_id": "8c587899-a825-5914-a561-5746679bc7c3"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"search_tasks\",\n    \"description\": \"Search tasks using keyword search. Returns tasks ranked by relevance to the query.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"query\": {\n          \"type\": \"string\",\n          \"description\": \"Search query text. Natural language query to find matching tasks.\"\n        },\n        \"task_type\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by task type (task, bug, feature, epic)\",\n          \"default\": null\n        },\n        \"priority\": {\n          \"type\": \"integer\",\n          \"description\": \"Filter by priority (1=High, 2=Medium, 3=Low)\",\n          \"default\": null\n        },\n        \"parent_task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by parent task ID (UUID, #N, or N format)\",\n          \"default\": null\n        },\n        \"category\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by task category\",\n          \"default\": null\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"description\": \"Maximum number of results to return\",\n          \"default\": 20\n        },\n        \"min_score\": {\n          \"type\": \"number\",\n          \"description\": \"Minimum similarity score threshold (0.0-1.0)\",\n          \"default\": 0.0\n        },\n        \"all_projects\": {\n          \"type\": \"boolean\",\n          \"description\": \"If true, search all projects instead of just the current project\",\n          \"default\": false\n        },\n        \"project\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by project name or UUID (e.g., '_personal')\",\n          \"default\": null\n        }\n      },\n      \"required\": [\n        \"query\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "search_tasks",
+          "description": "Search tasks using keyword search. Returns tasks ranked by relevance to the query.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string",
+                "description": "Search query text. Natural language query to find matching tasks."
+              },
+              "task_type": {
+                "type": "string",
+                "description": "Filter by task type (task, bug, feature, epic)",
+                "default": null
+              },
+              "priority": {
+                "type": "integer",
+                "description": "Filter by priority (1=High, 2=Medium, 3=Low)",
+                "default": null
+              },
+              "parent_task_id": {
+                "type": "string",
+                "description": "Filter by parent task ID (UUID, #N, or N format)",
+                "default": null
+              },
+              "category": {
+                "type": "string",
+                "description": "Filter by task category",
+                "default": null
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Maximum number of results to return",
+                "default": 20
+              },
+              "min_score": {
+                "type": "number",
+                "description": "Minimum similarity score threshold (0.0-1.0)",
+                "default": 0.0
+              },
+              "all_projects": {
+                "type": "boolean",
+                "description": "If true, search all projects instead of just the current project",
+                "default": false
+              },
+              "project": {
+                "type": "string",
+                "description": "Filter by project name or UUID (e.g., '_personal')",
+                "default": null
+              }
+            },
+            "required": [
+              "query"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

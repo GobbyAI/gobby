@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_template_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP GET /api/config/template",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/template",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "revision": 1,
+      "content": "bin_freshness:\n  enabled: false\ncode_index:\n  enabled: false\ngobby-tasks:\n  expansion:\n    enabled: false\n  validation:\n    enabled: false\nmemory:\n  dream:\n    enabled: false\nprovider_capabilities:\n  refresh_enabled: false\nsession_lifecycle:\n  expire_check_interval_minutes: 1440\nterminal_host:\n  health_interval_seconds: 86400.0\n  socket_dir: @pattern@\ntest_mode: true\n"
+    }
+  },
+  "db_delta": [],
+  "normalizers": {
+    "/response/body/content": {
+      "name": "pattern",
+      "pattern": "(?m)/(?:[A-Za-z0-9_.-]+/)*g[0-9a-f]{3}$",
+      "sample": "/tmp/g012"
+    }
+  },
+  "mask": []
+}

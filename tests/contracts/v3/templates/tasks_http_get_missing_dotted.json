@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_get_missing_dotted",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/tasks/{task_id}",
+  "tags": ["intent_review:TASK-404-400"],
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/9.9",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "ed0103f2-84c6-5139-b39c-006855cf06fe"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "mask": []
+}

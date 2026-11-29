@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_authority_label_non_holder_label_remove",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:bystander",
+  "tags": [
+    "head:0382b0114a27cf72e67bf7156c34f92cd655f109"
+  ],
+  "ledger_key": "MCP gobby-tasks:remove_label",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "remove_label",
+    "arguments": {
+      "task_id": "#1",
+      "label": "security-review"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "bystander",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_authority_label_non_holder_label_remove.sql"
+    }
+  ],
+  "response": {
+    "error": "Removing security-review requires the operator or authorized policy owner.",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "labels"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

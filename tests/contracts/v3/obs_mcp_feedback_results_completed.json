@@ -1,0 +1,97 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_results_completed",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "group": "feedback",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "HTTP GET /api/feedback/review/{run_id}/results",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/review/0b5f0000-0000-4000-8000-000000000fa1/results",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_mcp_feedback_runs.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "run_id": "0b5f0000-0000-4000-8000-000000000fa1",
+      "status": "completed",
+      "error": null,
+      "clusters": [
+        {
+          "cited_paths": [],
+          "classification": "defect",
+          "digest_note": "Synthetic digest note.",
+          "implementation_paths": [],
+          "observation_ids": [
+            "0b5f0000-0000-4000-8000-000000000f13"
+          ],
+          "proposed_task": {
+            "description": "Synthetic description.",
+            "title": "Synthetic filed fix",
+            "verification_evidence": "Synthetic verification."
+          },
+          "theme": "synthetic theme f13"
+        },
+        {
+          "cited_paths": [],
+          "classification": "noise",
+          "digest_note": "Synthetic digest note.",
+          "implementation_paths": [],
+          "observation_ids": [
+            "0b5f0000-0000-4000-8000-000000000f11"
+          ],
+          "proposed_task": null,
+          "theme": "synthetic theme f11"
+        }
+      ],
+      "outcomes": {
+        "filed": [
+          {
+            "observation_ids": [
+              "0b5f0000-0000-4000-8000-000000000f13"
+            ],
+            "task_ref": "#90001",
+            "title": "Synthetic filed fix"
+          }
+        ],
+        "suppressed": [
+          {
+            "observation_ids": [
+              "0b5f0000-0000-4000-8000-000000000f11"
+            ],
+            "reason": "synthetic noise"
+          }
+        ],
+        "deferred": [],
+        "failed": [],
+        "retained": []
+      },
+      "review_attempts": [
+        {
+          "completed_at": "2026-08-01T13:01:00+00:00",
+          "phase": "validation",
+          "started_at": "2026-08-01T13:00:00+00:00",
+          "status": "completed"
+        }
+      ],
+      "total": 2,
+      "next_offset": null
+    }
+  },
+  "mask": []
+}
