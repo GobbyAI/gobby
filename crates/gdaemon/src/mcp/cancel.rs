@@ -4,9 +4,11 @@
 //! A namespace is the caller's verified bound session, which only an agent bearer carries.
 //! A call with no namespace, as every `/mcp` call is, is never registered and never
 //! refused. Within a namespace, a call id is admitted once:
-//! - a cancel naming an id the namespace does not know leaves a tombstone and answers
-//!   `{cancelled: false}`, and a call that later meets it answers the ordinary failure
-//!   payload with `CANCELLED` and reaches no backend;
+//! - a cancel naming an id the namespace does not know leaves a tombstone in that namespace
+//!   only and answers `{cancelled: true}`, and a call that later meets it answers the
+//!   ordinary failure payload with `CANCELLED` and reaches no backend. No lookup crosses
+//!   namespaces, so a cancel from another session never touches a call running elsewhere,
+//!   which completes, and tombstones the id in the canceller's own namespace;
 //! - an admitted id is Running until its call ends by any path, and Completed after;
 //! - a second admission of a Running or Completed id answers `DUPLICATE_CALL_ID`;
 //! - a cancel naming a Running or Completed id changes nothing and answers
@@ -107,11 +109,17 @@ impl Registry {
         Ok(Running { _registration: () })
     }
 
-    /// Cancels `call_id` in `scope`: whether a running call was interrupted, which an
-    /// admitted call never is, so every cancel here answers false. An id the namespace does
-    /// not know is tombstoned; a Running or Completed id is left as it is.
+    /// Cancels `call_id` in `scope`, and answers whether the call will never run there. An
+    /// id the namespace does not know is tombstoned in that namespace only, and answers
+    /// true. A Running id is never interrupted and a Completed id leaves no tombstone; both
+    /// answer false and are left as they are.
     pub fn cancel(&self, _scope: &Scope, _call_id: &str) -> bool {
         false
+    }
+
+    /// How many live tombstones and Completed markers `scope` holds.
+    pub fn held(&self, _scope: &Scope) -> usize {
+        0
     }
 
     /// How many namespaces hold any entry.

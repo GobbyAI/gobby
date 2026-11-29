@@ -1946,8 +1946,9 @@ fn a_cancel_from_a_class_a_cookie_answers_409_session_required() {
 
 /// No class admitted on `/mcp` carries a bound session, so an `/mcp` call has no cancel
 /// namespace: a tombstone for its call id in the namespace of the very session it resolves
-/// to leaves it dispatched, a reused call id is dispatched again, and the tombstone stays
-/// live in its own namespace.
+/// to, left by a cancel that answers true because the id is unknown there, leaves it
+/// dispatched, a reused call id is dispatched again, and the tombstone stays live in its own
+/// namespace.
 #[tokio::test]
 async fn an_mcp_call_has_no_cancel_namespace() {
     let gateway = Gateway::new().await;
@@ -1974,7 +1975,7 @@ async fn an_mcp_call_has_no_cancel_namespace() {
     assert_eq!(
         (tombstoned, answers, effects, still_live),
         (
-            Some(false),
+            Some(true),
             (native(2, ECHO_TEXT, false), native(3, ECHO_TEXT, false)),
             Effects {
                 probes: 2,

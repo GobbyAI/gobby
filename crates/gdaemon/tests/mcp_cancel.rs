@@ -2,11 +2,13 @@
 //!
 //! A cancel namespace is the caller's verified bound session, which only an agent bearer
 //! carries. Within one, an id the namespace does not know is tombstoned by a cancel, which
-//! answers `{cancelled: false}`, and a call that meets the tombstone answers `CANCELLED`
-//! without reaching any backend. An admitted call is never interrupted: a cancel while it
-//! runs answers `{cancelled: false}` and changes nothing, and the call finishes. Its id is
-//! then Completed, so it is never admitted twice. Tombstones and Completed markers live
-//! 600 seconds and share a bound of 4,096 per namespace.
+//! answers `{cancelled: true}`, and a call that meets the tombstone answers `CANCELLED`
+//! without reaching any backend. No lookup crosses namespaces: another session's cancel of
+//! a running call answers for its own namespace and tombstones only there. An admitted call
+//! is never interrupted: a cancel while it runs answers `{cancelled: false}` and changes
+//! nothing, and the call finishes. Its id is then Completed, so it is never admitted twice.
+//! Tombstones and Completed markers live 600 seconds and share a bound of 4,096 per
+//! namespace.
 //!
 //! The orderings run through the call entry on every backend a call reaches: a Native
 //! fixture tool, and a Proxy and a Compare tool, both sent through a counting upstream.
@@ -418,7 +420,7 @@ async fn a_tombstone_refuses_its_id_for_600_seconds_in_its_own_namespace() {
     let at_expiry = admit(&session_a(), "late");
     assert_eq!(
         (answers, other_namespace, before_expiry, at_expiry),
-        ((false, false), Ok(()), Err(Refused::Cancelled), Ok(()))
+        ((true, true), Ok(()), Err(Refused::Cancelled), Ok(()))
     );
 }
 
@@ -449,6 +451,62 @@ fn a_namespace_keeps_4096_entries_and_evicts_the_oldest_first() {
             (Err(Refused::Cancelled), Err(Refused::Cancelled), Ok(())),
             Err(Refused::DuplicateCallId),
             (Err(Refused::Cancelled), Ok(())),
+        )
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_id_cancels_past_the_bound_keep_4096_and_expire_at_600_seconds() {
+    const PAST: usize = 64;
+    let registry = Arc::new(Registry::new());
+    let sweeper = tokio::spawn(Arc::clone(&registry).sweeper());
+    let admit = |n: usize| {
+        registry
+            .admit(Some(&session_a()), Some(&format!("u{n}")))
+            .map(drop)
+    };
+    let answers: Vec<bool> = (0..PER_SCOPE + PAST)
+        .map(|n| registry.cancel(&session_a(), &format!("u{n}")))
+        .collect();
+    let every_answer_true = answers.iter().all(|answer| *answer);
+    let held = (
+        registry.held(&session_a()),
+        registry.held(&session_b()),
+        registry.buckets(),
+    );
+    // The survivors first: an admitted evicted id leaves a Completed marker, which would
+    // evict the oldest survivor.
+    let kept = (admit(PAST), admit(PER_SCOPE + PAST - 1));
+    let evicted = (admit(PAST - 1), admit(0));
+    tokio::time::advance(RETENTION - Duration::from_secs(1)).await;
+    let before_expiry = admit(PER_SCOPE + PAST - 2);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let at_expiry = registry.held(&session_a());
+    tokio::time::advance(SWEEP_EVERY).await;
+    // Lets the sweeper run the ticks that came due.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let reaped = registry.buckets();
+    sweeper.abort();
+    assert_eq!(
+        (
+            every_answer_true,
+            held,
+            kept,
+            evicted,
+            before_expiry,
+            at_expiry,
+            reaped
+        ),
+        (
+            true,
+            (PER_SCOPE, 0, 1),
+            (Err(Refused::Cancelled), Err(Refused::Cancelled)),
+            (Ok(()), Ok(())),
+            Err(Refused::Cancelled),
+            0,
+            0,
         )
     );
 }
@@ -528,7 +586,7 @@ fn a_call_with_no_namespace_or_no_id_is_admitted_unregistered() {
     let scoped = registry.admit(Some(&session_a()), Some("call-1")).map(drop);
     assert_eq!(
         (tombstoned, unscoped, scoped),
-        (false, [Ok(()); 4], Err(Refused::Cancelled))
+        (true, [Ok(()); 4], Err(Refused::Cancelled))
     );
 }
 
@@ -541,7 +599,7 @@ async fn a_cancel_before_the_call_answers_cancelled_and_reaches_no_backend() {
         let answer = fixture.registry.cancel(&session_a(), "call-1");
         let result = fixture.call(&session_a(), "call-1", tool).await;
         observed.push((tool, answer, result, fixture.downstream()));
-        expected.push((tool, false, Some(cancelled(tool)), 0));
+        expected.push((tool, true, Some(cancelled(tool)), 0));
     }
     assert_eq!(observed, expected);
 }
@@ -559,7 +617,7 @@ async fn a_cancel_while_the_context_resolves_answers_cancelled_and_reaches_no_ba
         fixture.shared.resolve.open();
         let result = call.await.ok().flatten();
         observed.push((tool, resolving, answer, result, fixture.downstream()));
-        expected.push((tool, true, false, Some(cancelled(tool)), 0));
+        expected.push((tool, true, true, Some(cancelled(tool)), 0));
     }
     assert_eq!(observed, expected);
 }
@@ -620,13 +678,24 @@ async fn another_sessions_cancel_leaves_the_call_running_and_tombstones_its_own_
         let other = fixture.registry.cancel(&session_b(), "call-1");
         park.open();
         let result = call.await.ok().flatten();
+        // The id is Completed in its own namespace, not tombstoned there.
+        let in_own = fixture.admit(&session_a(), "call-1");
         let in_other = fixture.call(&session_b(), "call-1", tool).await;
-        observed.push((tool, running, other, result, in_other, fixture.downstream()));
+        observed.push((
+            tool,
+            running,
+            other,
+            result,
+            in_own,
+            in_other,
+            fixture.downstream(),
+        ));
         expected.push((
             tool,
             true,
-            false,
+            true,
             Some(success(tool)),
+            Err(Refused::DuplicateCallId),
             Some(cancelled(tool)),
             1,
         ));
