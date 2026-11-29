@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_mint_cookie",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP POST /api/auth/keys",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/keys",
+    "query": {},
+    "headers": {},
+    "body": {"label": "Synthetic minted key"}
+  },
+  "platform_http": true,
+  "normalizers": {
+    "/response/body/key_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/hint"
+  ]
+}

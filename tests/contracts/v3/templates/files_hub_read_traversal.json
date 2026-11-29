@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_traversal",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "4d96a74a-0796-57d3-a3ad-6396d6b3ecd5",
+      "path": "../../bootstrap.yaml"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

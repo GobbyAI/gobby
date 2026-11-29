@@ -22,7 +22,8 @@ from scripts.port.record_startup_progress import (
 PROGRESS: dict[str, Any] = json.loads(PROGRESS_PATH.read_text(encoding="utf-8"))
 CONTENT: dict[str, Any] = json.loads(CONTENT_PATH.read_text(encoding="utf-8"))
 PYTHON_CASES = [case for case in PROGRESS["cases"] if case["source"] == "python"]
-# The hub step and the five initialize phase ids: the only names the native row serializes.
+# The hub step and the five initialize phase ids: the public names the recorded Python cases
+# use. The native row also serializes the two recovery record names, which no case records.
 PUBLIC_STEP_NAMES = {
     "PostgreSQL hub initialized",
     "storage_and_config",

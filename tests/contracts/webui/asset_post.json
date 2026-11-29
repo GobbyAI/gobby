@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "asset_post",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /assets/{path:path}",
+  "request": {
+    "method": "POST",
+    "path": "/assets/app.js"
+  },
+  "response": {
+    "status": 405,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "31",
+      "allow": "GET, HEAD"
+    },
+    "body": {
+      "detail": "Method Not Allowed"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

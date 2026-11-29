@@ -56,7 +56,14 @@ BODY_TOOL_ROUTES = frozenset({"/api/mcp/tools/call", "/api/mcp/tools/schema"})
 SERVER_LISTING_ROUTE = "/api/mcp/{server_name}/tools"
 # Kinds a recipe builds to be refused; every other kind is an admitting credential.
 REFUSING_KINDS = frozenset(
-    {"none", "invalid", "session_unbound", "agent_run_unbound", "cookie_revoked"}
+    {
+        "none",
+        "invalid",
+        "session_unbound",
+        "agent_run_unbound",
+        "agent_run_expired",
+        "cookie_revoked",
+    }
 )
 SESSION_KINDS = frozenset({"session"})
 # Kinds that carry no grant header. A grant route refuses them, so a refusal-only row sends them.
@@ -67,6 +74,19 @@ GRANT_FORMS = frozenset({"grant", "grant_for", "grant_only"})
 # The header an invalid form's recipe builds as its credential: only a case declaring that form
 # may send it.
 FORM_HEADERS = {"invalid:front_door_forged": "x-gobby-front-door"}
+# The invalid forms whose recipe presents the operator bearer with a grant the daemon refuses:
+# each is sent only as the grant class. Every other invalid form never presents the operator.
+INVALID_GRANT_FORMS = frozenset(
+    {
+        "invalid:grant_tampered",
+        "invalid:grant_wrong_deployment",
+        "invalid:grant_wrong_schema",
+        "invalid:grant_wrong_api_contract",
+        "invalid:grant_stale_epoch",
+        "invalid:grant_expired",
+        "invalid:grant_revoked",
+    }
+)
 # The effective class each declared kind's recipe produces on the wire.
 DECLARED_CLASS = {
     "none": "none",
@@ -85,6 +105,7 @@ DECLARED_CLASS = {
     "managed": "agent_session",
     "agent_run": "agent_run",
     "agent_run_unbound": "agent_run",
+    "agent_run_expired": "agent_run",
     "signed": "signed",
     "grant_for": "grant_for",
 }
@@ -690,6 +711,12 @@ def _check_headers(
 def _check_credential(declared: str, effective: str, case: Mapping[str, Any]) -> None:
     kind = _declared_kind(declared)
     if kind == "invalid":
+        if declared in INVALID_GRANT_FORMS:
+            if effective != "grant":
+                raise _refuse(
+                    case, f"the headers present {effective}, the case declares {declared}"
+                )
+            return
         if effective in ("operator", "grant"):
             raise _refuse(case, "an invalid form presents the operator key")
         return

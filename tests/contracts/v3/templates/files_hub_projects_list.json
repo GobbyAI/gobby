@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_projects_list",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "HTTP GET /api/files/projects",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/projects",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "normalizers": {
+    "/response/body/1/created_at": "ts_rank",
+    "/response/body/1/updated_at": "ts_rank"
+  },
+  "mask": [
+    "/response/body/0/created_at",
+    "/response/body/0/updated_at",
+    "/response/body/2/created_at",
+    "/response/body/2/updated_at",
+    "/response/body/2/last_activity_at"
+  ]
+}

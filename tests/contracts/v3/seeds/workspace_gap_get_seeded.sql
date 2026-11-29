@@ -1,0 +1,13 @@
+-- Synthetic rows of one case, with fixed ids.
+INSERT INTO workspaces (id, machine_id, ref, name, created_at, updated_at)
+VALUES ('53ac32ae-25b9-597d-a409-2266bed10fda', '21000000-0000-4000-8000-000000000002', 1002, 'gap-1002', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, locator, locator_key, host_epoch, title, rows, cols, project_id, attempt_started_at, created_at, updated_at)
+VALUES ('02e303fa-64d6-5abc-b108-9ade0748bac9', 'native', 'gobby', 'live', 'synthetic-spawn-02e303fa-64d6-5abc-b108-9ade0748bac9', '21000000-0000-4000-8000-000000000002', '{"host_terminal_id": "synthetic-host-02e303fa-64d6-5abc-b108-9ade0748bac9"}', 'synthetic-host-02e303fa-64d6-5abc-b108-9ade0748bac9', 'synthetic-stale-epoch', NULL, 24, 80, 'afc122db-99a1-5cf5-8acb-93f7950c2337', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, locator, locator_key, host_epoch, title, rows, cols, project_id, attempt_started_at, created_at, updated_at)
+VALUES ('562cf96c-6111-5837-9d02-7fd24d4c6bbf', 'native', 'gobby', 'live', 'synthetic-spawn-562cf96c-6111-5837-9d02-7fd24d4c6bbf', '21000000-0000-4000-8000-000000000002', '{"host_terminal_id": "synthetic-host-562cf96c-6111-5837-9d02-7fd24d4c6bbf"}', 'synthetic-host-562cf96c-6111-5837-9d02-7fd24d4c6bbf', 'synthetic-stale-epoch', NULL, 24, 80, 'afc122db-99a1-5cf5-8acb-93f7950c2337', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO workspace_tabs (id, workspace_id, ref, title, project_id, position, layout, created_at, updated_at)
+VALUES ('2ff6a64e-a7c8-53eb-ac48-cc706398cecf', '53ac32ae-25b9-597d-a409-2266bed10fda', 0, 'tab-0', 'afc122db-99a1-5cf5-8acb-93f7950c2337', 0, '{"kind": "split", "axis": "horizontal", "ratio": 0.5, "children": [{"kind": "pane", "pane_id": "ed94ff11-f2a3-5d6b-889d-ebe5e4ef840d"}, {"kind": "pane", "pane_id": "a679ff6c-728d-529a-bbe1-73d74dfa68e7"}]}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO workspace_panes (id, tab_id, ref, terminal_id, owns_terminal, label, created_at, updated_at)
+VALUES ('ed94ff11-f2a3-5d6b-889d-ebe5e4ef840d', '2ff6a64e-a7c8-53eb-ac48-cc706398cecf', 0, '02e303fa-64d6-5abc-b108-9ade0748bac9', false, 'p0', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO workspace_panes (id, tab_id, ref, terminal_id, owns_terminal, label, created_at, updated_at)
+VALUES ('a679ff6c-728d-529a-bbe1-73d74dfa68e7', '2ff6a64e-a7c8-53eb-ac48-cc706398cecf', 1, '562cf96c-6111-5837-9d02-7fd24d4c6bbf', false, 'p1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');

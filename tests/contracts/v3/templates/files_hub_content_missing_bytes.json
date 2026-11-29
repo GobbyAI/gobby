@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_content_missing_bytes",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/chat/attachments/{attachment_id}/content",
+  "request": {
+    "method": "GET",
+    "path": "/api/chat/attachments/b03ea037-07aa-5653-ae5b-b35317280aac/content",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "files_hub_content_missing_bytes.sql"
+    }
+  ],
+  "platform_http": true,
+  "mask": []
+}

@@ -234,8 +234,10 @@ whose frame after Enter is unreadable, shows other text, or still shows the comm
 once the Enter retries run out stays pending the boundary rather than failing: that
 evidence is the screen's, not the provider's. The ledger keeps the typed command
 meanwhile, so a retry presses Enter alone and never types it twice; that Enter also
-submits whatever text survived the wipe. Other composer writers (`send_keys`, wakes,
-the continuation pull) keep refusing operator drafts.
+submits whatever text survived the wipe. Wakes and the continuation pull keep
+refusing operator drafts in code. `send_keys` text and Enter over an occupied or
+unconfirmed composer are refused by a bundled rule that a definition's capability
+can lift; its clear and interrupt keys pass.
 A session whose recorded CLI process no longer owns its terminal gets no keys.
 Ownership is re-read immediately before every compact key and text write,
 so a CLI that exits during a settle wait, an interrupt

@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_json",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "2972c2d9-c63c-57fc-9863-37edcc4a56ee",
+      "path": "notes.json"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

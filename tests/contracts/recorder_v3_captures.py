@@ -6,13 +6,15 @@ quiet period, or at the cap. A ``files_home_write`` capture snapshots one root u
 home: ``files`` by default, or ``backups``, where ``backup_tasks`` writes
 ``<project-uuid>/tasks.jsonl``; a backup capture keeps path and presence only, and each path must
 hold the case's project id. The ``runtime`` root holds the files the daemon writes for managed
-executions, such as ``grant.json``; it is captured as path and presence, never content.
+executions, such as ``grant.json``; it is captured as path and presence, never content, with each
+minted execution id in a path replaced by an ordinal token.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import threading
 import time
@@ -26,6 +28,7 @@ from psycopg import sql
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
 
+from tests.contracts.corpus_v3 import HOME_CAPTURE_ROOTS
 from tests.contracts.recorder_v3_delta import files_captures
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
@@ -36,10 +39,11 @@ from tests.contracts.recorder_v3_support import (
 if TYPE_CHECKING:
     from tests.contracts.recorder_v3 import RunDatabase
 
-FILES_ROOT = "files"
-BACKUP_ROOT = "backups"
-RUNTIME_ROOT = "runtime"
-HOME_ROOTS = frozenset({FILES_ROOT, BACKUP_ROOT, RUNTIME_ROOT})
+# The loader's root list is the one definition; unpacking fails loudly when it changes.
+FILES_ROOT, BACKUP_ROOT, RUNTIME_ROOT = HOME_CAPTURE_ROOTS
+HOME_ROOTS = frozenset(HOME_CAPTURE_ROOTS)
+_UUID_SEGMENT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_SEGMENT_MASK = "@uuid@"
 
 
 def home_files_root(home: Path, match: Mapping[str, Any]) -> Path:
@@ -64,13 +68,34 @@ def home_captures(delta: Mapping[str, list[str]], match: Mapping[str, Any]) -> l
     """The captures of one ``files_home_write`` effect, from the delta of its root.
 
     A ``files`` or ``backups`` root keeps each changed path with its change. The ``runtime`` root
-    holds files with minted material, so each changed path is kept with its presence only.
+    holds files with minted material, so each changed path is kept with its presence only, and
+    each path segment that is a whole UUID (the daemon mints a managed execution's directory name)
+    becomes ``@uuid:N@``. Captures sort by masked path, presence, then raw path. N numbers the
+    minted ids by first appearance in that order.
     """
     if match.get("root", FILES_ROOT) != RUNTIME_ROOT:
         return files_captures(delta)
     removed = set(delta["removed"])
-    changed = sorted({path for paths in delta.values() for path in paths})
-    return [{"path": path, "present": path not in removed} for path in changed]
+    changed = sorted(
+        ((path, path not in removed) for path in {p for paths in delta.values() for p in paths}),
+        key=lambda item: (_masked(item[0]), item[1], item[0]),
+    )
+    ordinals: dict[str, int] = {}
+
+    def canonical(path: str) -> str:
+        segments = path.split("/")
+        for index, segment in enumerate(segments):
+            if _UUID_SEGMENT.fullmatch(segment):
+                number = ordinals.setdefault(segment, len(ordinals) + 1)
+                segments[index] = f"@uuid:{number}@"
+        return "/".join(segments)
+
+    return [{"path": canonical(path), "present": present} for path, present in changed]
+
+
+def _masked(path: str) -> str:
+    segments = path.split("/")
+    return "/".join(_SEGMENT_MASK if _UUID_SEGMENT.fullmatch(s) else s for s in segments)
 
 
 def check_home_captures(

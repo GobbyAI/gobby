@@ -1,0 +1,19 @@
+{
+  "name": "workspace_op_not_configured",
+  "ledger_key": "WS message workspace_op",
+  "frames": [
+    {
+      "type": "workspace_op",
+      "op": "pane.split",
+      "request_id": "r1",
+      "pane": "p",
+      "axis": "horizontal"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"terminal_failed\",\"reason\":\"Workspace ops are not configured\",\"request_id\":\"r1\",\"type\":\"workspace_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

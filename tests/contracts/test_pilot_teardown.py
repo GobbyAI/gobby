@@ -495,3 +495,49 @@ def test_a_last_drain_past_the_deadline_that_empties_the_directory_returns(
     monkeypatch.setattr(e2e, "_drain_terminal_host", drain)
     pilot_teardown.stop_run_hosts(socket_dir, run_root, timeout=HOST_STOP_TIMEOUT)
     assert drained == [socket_dir.resolve()], f"the stop drained {drained}"
+
+
+class _ReplacedRoot:
+    """A checked root whose pid another process took after the check, on a host hiding children.
+
+    psutil's identity check makes every call on the checked object see the root as gone, while
+    a bare-pid ``os.killpg`` would reach the group of whatever process now holds the pid.
+    """
+
+    def __init__(self) -> None:
+        self.pid = UNREAL_PID
+
+    def children(self, recursive: bool = False) -> list[psutil.Process]:
+        raise psutil.AccessDenied(self.pid)
+
+    def send_signal(self, sig: int) -> None:
+        raise psutil.NoSuchProcess(self.pid)
+
+    def wait(self, timeout: float | None = None) -> None:
+        raise psutil.NoSuchProcess(self.pid)
+
+    def is_running(self) -> bool:
+        return False
+
+
+def test_the_group_of_a_replaced_root_is_not_killed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A root whose pid was reused after its check never has that pid's group signalled.
+
+    The group id is the root's pid, and no call ties a process group to a checked
+    ``psutil.Process`` more tightly than this: the stop signals the group only right after
+    ``is_running()`` re-checks the root's pid and create time, so a pid reused in the short gap
+    between that check and the group kill is the one case left open.
+    """
+    killed: list[tuple[int, int]] = []
+
+    def killpg(pgid: int, sig: int) -> None:
+        killed.append((pgid, sig))
+
+    def process(_pid: int) -> _ReplacedRoot:
+        return root
+
+    root = _ReplacedRoot()
+    monkeypatch.setattr(psutil, "Process", process)
+    monkeypatch.setattr(os, "killpg", killpg)
+    pilot_teardown.stop_daemon_tree(UNREAL_PID, timeout=0.1)
+    assert killed == [], f"the stop killed the group of a replaced root: {killed}"

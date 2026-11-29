@@ -8,13 +8,17 @@ so production startup runs exactly the statements it ran before the gate existed
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import TracebackType
+from typing import Any
 
 from gobby.worker.phase_ids import InitPhase
 
 _ACTIVE: ContextVar[PhaseGate | None] = ContextVar("gobby_worker_phase_gate", default=None)
+_OWNER: ContextVar[object | None] = ContextVar("gobby_worker_owner", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,3 +102,21 @@ def current_content_steps() -> ContentSteps:
 def worker_gate_active() -> bool:
     """Whether a worker phase gate is active in the current context."""
     return _ACTIVE.get() is not None
+
+
+@contextmanager
+def owner_scope(owner: object) -> Iterator[object]:
+    """Bind ``owner`` as the worker owner for the enclosed op call and its await."""
+    token = _OWNER.set(owner)
+    try:
+        yield owner
+    finally:
+        _OWNER.reset(token)
+
+
+def current_owner() -> Any:
+    """The worker owner the enclosing op call runs for. Raises outside an owner scope."""
+    owner = _OWNER.get()
+    if owner is None:
+        raise RuntimeError("no worker owner")
+    return owner

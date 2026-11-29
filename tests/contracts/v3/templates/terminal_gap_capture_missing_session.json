@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_capture_missing_session",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:capture_output",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "capture_output",
+    "arguments": {
+      "lines": 5
+    }
+  },
+  "mask": []
+}

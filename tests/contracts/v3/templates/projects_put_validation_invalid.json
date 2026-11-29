@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "projects_put_validation_invalid",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/projects/{project_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/projects/251ca470-b0dd-59fb-af47-bbd0b75ce925",
+    "query": {},
+    "headers": {},
+    "body": {
+      "validation_detection": {
+        "synthetic_unknown_field": 1
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

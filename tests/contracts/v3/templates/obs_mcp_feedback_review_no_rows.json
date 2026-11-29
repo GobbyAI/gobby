@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_review_no_rows",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/feedback/review",
+  "request": {
+    "method": "POST",
+    "path": "/api/feedback/review",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "mask": []
+}

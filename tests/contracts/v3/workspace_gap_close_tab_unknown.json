@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_close_tab_unknown",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:close_tab",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "close_tab",
+    "arguments": {
+      "tab": "0b5f0000-0000-4000-8000-00000000e404"
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "No workspace, tab, or pane has id 0b5f0000-0000-4000-8000-00000000e404",
+    "code": "not_found"
+  },
+  "mask": []
+}

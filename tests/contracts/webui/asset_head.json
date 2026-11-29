@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "asset_head",
+  "kind": "http",
+  "family": "webui",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP HEAD /assets/{path:path}",
+  "request": {
+    "method": "HEAD",
+    "path": "/assets/app.js"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/javascript; charset=utf-8",
+      "content-length": "24",
+      "accept-ranges": "bytes",
+      "etag": "\"190a5d6fb89104ae39b4c36a3a1c66ac\"",
+      "last-modified": "Thu, 01 Jan 2026 00:00:00 GMT"
+    },
+    "body": null
+  },
+  "platform_http": true,
+  "mask": []
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "auth_login_unknown_email",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/auth/login",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/login",
+    "query": {},
+    "headers": {},
+    "body": {"email": "nobody@corpus.invalid", "password": "wrong-password", "remember_me": false}
+  },
+  "platform_http": true,
+  "mask": []
+}
