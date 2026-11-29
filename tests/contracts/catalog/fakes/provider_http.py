@@ -60,8 +60,9 @@ class ScriptedReply:
 
     A ``hold`` reply is kept back from its request until the case boundary releases it
     (``release_held``) or the fake stops; the request itself is logged when it arrives.
-    A ``delay_ms`` reply paces its answer: it is written no sooner than that many milliseconds
-    after its request arrived.
+    ``delay_ms`` names how long a reply is to be paced: no sooner than that many milliseconds
+    after its request arrived. The handler does not read it yet, so every reply is still
+    written at once.
     """
 
     method: str

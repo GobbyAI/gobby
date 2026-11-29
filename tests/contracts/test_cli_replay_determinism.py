@@ -80,17 +80,20 @@ def test_the_python_loader_gives_each_fake_reply_pacing_vector_its_shared_outcom
     assert observed == expected, "the Python loader's pacing outcomes differ from the vectors"
 
 
-def _post(fake: LoopbackProvider) -> None:
-    with httpx.Client(trust_env=False, timeout=OBSERVE_CAP_SECONDS) as client:
-        client.post(f"{fake.base_url}{PACED_PATH}", json={"prompt": "synthetic"})
+def _client() -> httpx.Client:
+    """A client built before any timed window opens, so its setup never counts as pace."""
+    return httpx.Client(trust_env=False, timeout=OBSERVE_CAP_SECONDS)
+
+
+def _post(client: httpx.Client, fake: LoopbackProvider) -> httpx.Response:
+    return client.post(f"{fake.base_url}{PACED_PATH}", json={"prompt": "synthetic"})
 
 
 def test_a_paced_fake_reply_is_written_no_sooner_than_its_delay() -> None:
     reply = ScriptedReply(method="POST", path=PACED_PATH, body={"ok": True}, delay_ms=PACE_MS)
-    with LoopbackProvider("paced", [reply]) as fake:
-        began = time.monotonic()
-        _post(fake)
-        elapsed_ms = (time.monotonic() - began) * 1000
+    with LoopbackProvider("paced", [reply]) as fake, _client() as client:
+        # The request's own round trip, from send to the last byte read, and nothing else.
+        elapsed_ms = _post(client, fake).elapsed.total_seconds() * 1000
         logged = [entry["path"] for entry in fake.requests()]
 
     assert logged == [PACED_PATH], "the paced request was not logged"
@@ -106,13 +109,14 @@ def _observe(offset_s: float) -> list[int]:
     state: dict[str, Any] = {"checkpoint": None, "terminal": False}
     lock = threading.Lock()
     reply = ScriptedReply(method="POST", path=PACED_PATH, body={"ok": True}, delay_ms=PACE_MS)
-    with LoopbackProvider("paced", [reply]) as fake:
+    with LoopbackProvider("paced", [reply]) as fake, _client() as client:
 
         def daemon() -> None:
             time.sleep(offset_s)
             with lock:
                 state["checkpoint"] = {"batch": 0}
-            _post(fake)
+            # Only the paced request holds checkpoint 0: the client already exists.
+            _post(client, fake)
             with lock:
                 state["checkpoint"] = {"batch": 1}
                 state["terminal"] = True
