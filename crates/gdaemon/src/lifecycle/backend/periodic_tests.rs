@@ -39,6 +39,8 @@ use crate::lifecycle::worker_exchange::{ExchangeError, LendFuture, Request, Reti
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, RunnerMode, WORKER_PROTOCOL_VERSION, WorkerCallError, WorkerSession,
 };
+use super::t1_join_end;
+use crate::lifecycle::stop::budget::{StopBudget, T2_LEASE, T3_GUARD, T4_SERVICES};
 use crate::lifecycle::worker_ops::OpError;
 use crate::periodic::{
     AdmissionDeps, Cadence, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop,
@@ -624,6 +626,40 @@ fn prerequisite_probes(failing: RecoverySlot) -> Vec<Registration> {
             .expect("each slot takes one registration");
     }
     registry.freeze()
+}
+
+// T1's join end (J18).
+
+#[test]
+fn t1_join_ends_250_ms_past_a_cut_deadline_still_ahead() {
+    let t0 = Instant::now();
+    let budget = StopBudget::starting(t0);
+    let deadline = t0 + Duration::from_millis(5250);
+    let end = t1_join_end(&budget, deadline, t0 + Duration::from_secs(1));
+    assert_eq!(end, t0 + Duration::from_millis(5500));
+}
+
+#[test]
+fn t1_join_of_a_late_cut_ends_250_ms_past_the_call() {
+    let t0 = Instant::now();
+    let budget = StopBudget::starting(t0);
+    let deadline = t0 + Duration::from_millis(5250);
+    let end = t1_join_end(&budget, deadline, t0 + Duration::from_secs(20));
+    assert_eq!(end, t0 + Duration::from_millis(20_250));
+}
+
+#[test]
+fn t1_join_of_a_cut_near_the_teardown_is_capped_so_t2_to_t4_keep_their_time() {
+    let t0 = Instant::now();
+    let budget = StopBudget::starting(t0);
+    let deadline = t0 + Duration::from_millis(5250);
+    let end = t1_join_end(&budget, deadline, t0 + Duration::from_millis(29_100));
+    assert_eq!(
+        end,
+        t0 + Duration::from_millis(29_250),
+        "the join ends by teardown less T2, T3 and T4: t0 + 29.25 s"
+    );
+    assert_eq!(end, budget.teardown - (T2_LEASE + T3_GUARD + T4_SERVICES));
 }
 
 // The lease work's own calls.

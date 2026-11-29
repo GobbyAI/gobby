@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout_at};
 
 use super::{BackendSupervisor, SupervisorExit};
-use crate::lifecycle::stop::budget::StopBudget;
+use crate::lifecycle::stop::budget::{StopBudget, T1_JOBS};
 use crate::lifecycle::worker_channel::WorkerAttachment;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeDriver, Retire, retire_applies};
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -31,8 +31,11 @@ const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
 /// before the reap's latest end.
 const CUT_MARGIN: Duration = Duration::from_millis(250);
 
-/// T1: how long past the cut the lifetime's end waits for the aborted tasks to join.
-const T1_JOBS: Duration = Duration::from_millis(250);
+/// T1's end for a stop's periodic cut whose cancellation deadline is `deadline`, read at `now`
+/// (J18): 250 ms past the deadline, or past `now` when the cut came later.
+fn t1_join_end(_budget: &StopBudget, deadline: Instant, now: Instant) -> Instant {
+    deadline.max(now) + T1_JOBS
+}
 
 type BuildRegistry = Arc<dyn Fn() -> Arc<Registry> + Send + Sync>;
 
@@ -66,8 +69,8 @@ pub(super) struct LeaseWork {
     pub(super) retires: tokio::sync::Mutex<mpsc::UnboundedReceiver<Retire>>,
     /// This lease's periodic driver, in Rust mode between the lease work's start and end.
     driver: Mutex<Option<DriverHandle>>,
-    /// A stop's periodic cut: the driver's drain task, and when the cut took effect (its
-    /// deadline, or the call itself when that came later).
+    /// A stop's periodic cut: the driver's drain task, and T1's end for its join
+    /// ([`t1_join_end`]).
     cut: Mutex<Option<(JoinHandle<()>, Instant)>>,
     /// The attached generation's exchange driver.
     attached: Mutex<Option<ExchangeDriver>>,
@@ -286,7 +289,8 @@ impl BackendSupervisor {
         let deadline = (budget.t0 + NATIVE_STOP_BOUND + CUT_MARGIN)
             .min(budget.reap_end(budget.sigterm_cap) - CUT_MARGIN);
         let handle = tokio::spawn(driver.drain_by(deadline));
-        *lock(&self.lease_work.cut) = Some((handle, deadline.max(Instant::now())));
+        let join_end = t1_join_end(budget, deadline, Instant::now());
+        *lock(&self.lease_work.cut) = Some((handle, join_end));
     }
 
     /// The lifetime's exit while a committed stop's generation is unfinished (a Restart that
@@ -319,7 +323,7 @@ impl BackendSupervisor {
         self.lease_work.ops.send_replace(None);
         // A stop already cut the periodic work: wait for it until T1, then go on. A task whose
         // abort blocks its thread is left behind.
-        if let Some((handle, deadline)) = cut {
+        if let Some((handle, join_end)) = cut {
             tokio::join!(
                 async {
                     if let Some(exchange) = exchange {
@@ -327,7 +331,7 @@ impl BackendSupervisor {
                     }
                 },
                 async {
-                    if timeout_at(deadline + T1_JOBS, handle).await.is_err() {
+                    if timeout_at(join_end, handle).await.is_err() {
                         tracing::warn!(
                             target: "gobby.lifecycle",
                             "periodic tasks did not finish aborting inside T1; exiting without them"
