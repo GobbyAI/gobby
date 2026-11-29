@@ -17,6 +17,7 @@ use crate::startup::family::row_backend;
 
 pub mod admission;
 pub mod bodies;
+pub mod handlers;
 pub mod ports;
 
 pub const RESTART_PATH: &str = "/api/admin/restart";
@@ -95,10 +96,13 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
             }
             let (parts, body) = request.into_parts();
             admission::admit(state, &ports, &parts, peer, body).await?;
-            Err(bodies::not_implemented())
+            Err(match parts.uri.path() {
+                RESTART_PATH => handlers::restart(),
+                _ => bodies::not_implemented(),
+            })
         })
     }
 }
 
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;

@@ -18,7 +18,7 @@ use crate::lifecycle::worker_handshake::RunnerMode;
 // The integration suite also uses these fixtures for admission and contract replay.
 #[allow(dead_code)]
 #[path = "../../tests/admin_lifecycle/support.rs"]
-mod support;
+pub(crate) mod support;
 use support::{Script, context, native_door, peer, ports, request, state};
 
 const FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[&AdminLifecycleFamily];
@@ -122,4 +122,41 @@ async fn python_mode_still_proxies_admin_lifecycle_requests() {
             .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
     }
+}
+
+#[tokio::test]
+async fn restart_answers_worker_pid() {
+    use axum::http::header::AUTHORIZATION;
+    use gobby_core::family::BackendStatus;
+    use support::{context_with_backend, key};
+    use tokio::sync::watch;
+
+    let home = tempfile::tempdir().unwrap();
+    let (stop, mut requests) = StopControl::new();
+    let (_status_tx, status) = watch::channel(BackendStatus::Starting { pid: 2718 });
+    let mut state = state(
+        peer(),
+        context_with_backend(
+            home.path(),
+            RunnerMode::Rust,
+            Some(ports(Arc::new(Script::default()), stop)),
+            Some(status),
+        ),
+    );
+    state.admission = Some(admission(AdmissionState::Open));
+    let response = native_door(state, FAMILIES)
+        .handle(
+            request(RESTART_PATH)
+                .header(AUTHORIZATION, format!("Bearer {}", key()))
+                .body(Body::empty())
+                .unwrap(),
+            peer(),
+            false,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["backend_pid"], 2718);
+    assert!(requests.try_recv().is_some());
 }

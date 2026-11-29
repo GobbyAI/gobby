@@ -7,6 +7,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::admission::Caller;
+use super::handlers::RestartGate;
 use crate::lifecycle::stop::control::StopControl;
 
 pub struct AdminLifecyclePorts {
@@ -18,6 +19,7 @@ pub struct AdminLifecyclePorts {
     pub blockers: Arc<dyn BlockerCounts>,
     pub handoff: Arc<dyn HandoffGuardPort>,
     pub stop: StopControl,
+    pub restart_gate: RestartGate,
     pub machine_id: String,
 }
 
@@ -88,8 +90,33 @@ pub trait BlockerCounts: Send + Sync {
     fn counts(&self, machine_id: &str) -> BoxFuture<'_, Result<Blockers, PortUnavailable>>;
 }
 
-#[derive(Debug)]
-pub struct HandoffGuard(());
+/// Ownership of a held lease. Dropping it without release must roll it back.
+pub trait HeldLease: Send {
+    fn release(
+        self: Box<Self>,
+        deadline: Instant,
+    ) -> BoxFuture<'static, Result<(), PortUnavailable>>;
+}
+
+pub struct HandoffGuard(Box<dyn HeldLease>);
+
+impl HandoffGuard {
+    pub fn new(lease: Box<dyn HeldLease>) -> Self {
+        Self(lease)
+    }
+
+    pub async fn release(self, deadline: Instant) -> Result<(), PortUnavailable> {
+        self.0.release(deadline).await
+    }
+}
+
+impl std::fmt::Debug for HandoffGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HandoffGuard")
+            .finish_non_exhaustive()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuardRefusal {

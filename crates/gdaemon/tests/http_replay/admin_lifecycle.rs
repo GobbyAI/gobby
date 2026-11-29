@@ -17,6 +17,8 @@ use super::{corpus, read_value, v3_manifest};
 use crate::admin_lifecycle::support::{Script, context, key, native_door, peer, ports, state};
 use crate::admin_lifecycle::{AGENT, browser_cookie, read_break_glass, response_json};
 
+mod restart;
+
 fn replay_request(case: &corpus::Case, recipe: &str, home: &std::path::Path) -> Request<Body> {
     let request = case.request.as_ref().unwrap();
     let path_and_query = gobby_test_support::corpus_v2::request_target(request);
@@ -28,8 +30,10 @@ fn replay_request(case: &corpus::Case, recipe: &str, home: &std::path::Path) -> 
     }
     builder = match recipe {
         "none" => builder,
-        "agent_bearer" => builder.header(AUTHORIZATION, format!("Bearer {AGENT}")),
-        "api_key" => builder.header(AUTHORIZATION, format!("Bearer {}", key())),
+        "agent_bearer" | "holder_bearer" => {
+            builder.header(AUTHORIZATION, format!("Bearer {AGENT}"))
+        }
+        "api_key" | "operator" => builder.header(AUTHORIZATION, format!("Bearer {}", key())),
         "break_glass" => builder.header(break_glass::HEADER, read_break_glass(home)),
         "break_glass_wrong" => {
             read_break_glass(home);
@@ -38,6 +42,17 @@ fn replay_request(case: &corpus::Case, recipe: &str, home: &std::path::Path) -> 
         "browser_cookie_live" => builder.header(COOKIE, browser_cookie("live")),
         "cookie_expired" => builder.header(COOKIE, "gobby_session=expired"),
         "cookie_live" => builder.header(COOKIE, "gobby_session=live"),
+        "signed_restart" => {
+            if builder
+                .headers_ref()
+                .is_some_and(|headers| !headers.contains_key("x-gobby-signed-mac"))
+            {
+                builder = builder.header("x-gobby-signed-mac", "mac");
+            }
+            builder
+                .header("x-gobby-signed-nonce", "nonce")
+                .header("x-gobby-signed-payload", "payload")
+        }
         _ => panic!("unsupported credential recipe {recipe}"),
     };
     let body = if request["body"].is_null() {

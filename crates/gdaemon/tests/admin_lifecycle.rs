@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use gobby_daemon as daemon;
 mod admission_fixes;
+mod restart;
 pub(crate) mod support;
 use support::{Failure, Script, context, key, peer, ports, request, state};
 
@@ -234,6 +235,7 @@ async fn assert_managed(path: &str, scheme: &str) {
 #[tokio::test]
 async fn holder_bearer_restart_admitted_through_port() {
     assert_managed("/api/admin/restart?force=1&opaque=%2B", "Bearer").await;
+    restart::assert_holder_bearer_stop().await;
 }
 
 #[tokio::test]

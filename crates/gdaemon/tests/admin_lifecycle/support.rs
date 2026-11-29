@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::daemon::admin_lifecycle::admission::Caller;
+use super::daemon::admin_lifecycle::handlers::RestartGate;
 use super::daemon::admin_lifecycle::ports::*;
 use super::daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use super::daemon::front_door::health::BackendState;
@@ -32,6 +33,9 @@ pub(crate) enum Failure {
 pub(crate) struct Script {
     pub managed: Result<ManagedVerdict, Failure>,
     pub cookie: Result<bool, Failure>,
+    pub protected: Result<Vec<Value>, Failure>,
+    pub proof: Result<Option<String>, Failure>,
+    pub blocked_handoff: Option<String>,
     pub managed_requests: Mutex<Vec<ManagedRequest>>,
     pub cookies: Mutex<Vec<String>>,
 }
@@ -41,6 +45,9 @@ impl Default for Script {
         Self {
             managed: Ok(ManagedVerdict::Admitted),
             cookie: Ok(true),
+            protected: Ok(Vec::new()),
+            proof: Ok(None),
+            blocked_handoff: None,
             managed_requests: Mutex::default(),
             cookies: Mutex::default(),
         }
@@ -80,13 +87,13 @@ impl ProtectedRunsPort for Script {
         &self,
         _caller: &Caller,
     ) -> BoxFuture<'_, Result<Vec<Value>, PortUnavailable>> {
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(answer(self.protected.clone()))
     }
 }
 
 impl StartProofPort for Script {
     fn refusal(&self) -> BoxFuture<'_, Result<Option<String>, PortUnavailable>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(answer(self.proof.clone()))
     }
 }
 
@@ -104,7 +111,23 @@ impl BlockerCounts for Script {
 
 impl HandoffGuardPort for Script {
     fn try_guard(&self, _machine_id: &str) -> BoxFuture<'_, Result<HandoffGuard, GuardRefusal>> {
-        Box::pin(async { Err(GuardRefusal::Unavailable) })
+        Box::pin(async {
+            match &self.blocked_handoff {
+                Some(message) => Err(GuardRefusal::Blocked(message.clone())),
+                None => Ok(HandoffGuard::new(Box::new(ScriptLease))),
+            }
+        })
+    }
+}
+
+struct ScriptLease;
+
+impl HeldLease for ScriptLease {
+    fn release(
+        self: Box<Self>,
+        _deadline: Instant,
+    ) -> BoxFuture<'static, Result<(), PortUnavailable>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -118,6 +141,7 @@ pub(crate) fn ports(script: Arc<Script>, stop: StopControl) -> AdminLifecyclePor
         blockers: script.clone(),
         handoff: script,
         stop,
+        restart_gate: RestartGate::default(),
         machine_id: "admin-lifecycle-test-machine".into(),
     }
 }
@@ -127,6 +151,15 @@ pub(crate) fn context(
     mode: RunnerMode,
     ports: Option<AdminLifecyclePorts>,
 ) -> Arc<FamilyContext> {
+    context_with_backend(home, mode, ports, None)
+}
+
+pub(crate) fn context_with_backend(
+    home: &Path,
+    mode: RunnerMode,
+    ports: Option<AdminLifecyclePorts>,
+    backend: Option<tokio::sync::watch::Receiver<gobby_core::family::BackendStatus>>,
+) -> Arc<FamilyContext> {
     let mut extensions = Extensions::new();
     extensions.insert(mode);
     if let Some(ports) = ports {
@@ -135,7 +168,7 @@ pub(crate) fn context(
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Arc::new(FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
-        backend: None,
+        backend,
         lease: None,
         budget: None,
         serve_pool: None,
@@ -195,4 +228,35 @@ pub(crate) fn peer() -> SocketAddr {
 
 pub(crate) fn request(path: &str) -> axum::http::request::Builder {
     Request::post(path)
+}
+
+pub(crate) async fn write_w1_marker(
+    home: &Path,
+    stop: &StopControl,
+    committed: super::daemon::lifecycle::stop::control::CommittedStop,
+) {
+    use super::daemon::lifecycle::shutdown_intent::{Published, open_slot, publish_intent};
+    use super::daemon::lifecycle::stop::budget::MARKER_IO;
+
+    let marker = committed.request.marker.expect("HTTP stop marker spec");
+    let slot = stop.marker_slot().clone();
+    let home = home.to_owned();
+    let stop_id = committed.stop_id;
+    open_slot(&slot, stop_id);
+    let writer = tokio::task::spawn_blocking(move || {
+        publish_intent(
+            &home,
+            &slot,
+            stop_id,
+            marker.source,
+            marker.intent,
+            Some(marker.details),
+        )
+    });
+    let published = tokio::time::timeout(MARKER_IO, writer)
+        .await
+        .expect("W1 marker deadline")
+        .expect("marker writer joined")
+        .expect("marker published");
+    assert!(matches!(published, Published::Renamed));
 }
