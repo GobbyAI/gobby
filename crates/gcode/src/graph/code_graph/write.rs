@@ -13,10 +13,6 @@ use std::collections::{BTreeSet, HashSet};
 use super::connection::with_required_core_graph;
 use crate::graph::report::hotspot_snapshot::{invalidate_after_write, invalidate_snapshots};
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "bounded batches are wired by plan commit 4 green")
-)]
 mod bulk;
 mod deletion;
 mod inheritance;
@@ -26,13 +22,17 @@ mod sync_plan;
 
 #[cfg(test)]
 pub(crate) use bulk::hold_observer;
-pub(crate) use deletion::{
-    cleanup_orphans_queries, clear_project_query, count_file_projection_nodes_query,
-    delete_content_version_queries, delete_empty_file_node_query, delete_file_graph_queries,
-    delete_file_node_query, delete_stale_file_graph_queries, project_file_path_queries,
-};
+pub(crate) use bulk::{BatchGate, LazySnapshotHold, SnapshotHold, Unsuspended};
 #[cfg(test)]
-pub(crate) use deletion::{clear_all_code_index_query, project_scopes_query};
+pub(crate) use deletion::{
+    cleanup_orphans_queries, clear_all_code_index_query, clear_project_queries,
+    project_scopes_query,
+};
+pub(crate) use deletion::{
+    count_file_projection_nodes_query, delete_content_version_queries,
+    delete_empty_file_node_query, delete_file_graph_queries, delete_file_node_query,
+    delete_stale_file_graph_queries, project_file_path_queries,
+};
 pub(in crate::graph::code_graph) use mutation::{import_graph_items, partition_call_graph_items};
 
 use deletion::delete_bare_file_node_query;
@@ -115,7 +115,7 @@ impl<'a> CodeGraph<'a> {
         // (potentially unbounded) symbol-id list is needed.
         self.delete_stale_file_graph(file_path, content_hash, &sync_token)?;
         if cleanup_orphans {
-            self.cleanup_orphans()?;
+            self.cleanup_orphans_in_batches(&mut Unsuspended, None)?;
         }
         Ok(relationship_count)
     }
@@ -314,16 +314,12 @@ impl<'a> CodeGraph<'a> {
         Ok(())
     }
 
-    pub fn cleanup_orphans(&mut self) -> anyhow::Result<()> {
-        for query in cleanup_orphans_queries(self.project_id)? {
-            execute_write_query(self.client, query)?;
-        }
-        Ok(())
-    }
-
-    pub fn cleanup_deleted_files(
+    /// Delete the graph of every file the hub no longer indexes, then the project's orphans in
+    /// bounded batches; `gate` is re-asserted before each file's deletes and each batch.
+    pub(crate) fn cleanup_deleted_files(
         &mut self,
         indexed_file_paths: &HashSet<String>,
+        gate: &mut impl BatchGate,
     ) -> anyhow::Result<GraphOrphanCleanup> {
         let graph_file_paths = self.project_file_paths()?;
         let stale_file_paths = graph_file_paths
@@ -333,12 +329,13 @@ impl<'a> CodeGraph<'a> {
         let mut graph_nodes_deleted = 0;
 
         for file_path in &stale_file_paths {
+            gate.ensure(None)?;
             graph_nodes_deleted += self.count_file_projection_nodes(file_path)?;
             self.delete_file_graph(file_path, &[])?;
             self.delete_file_node(file_path)?;
         }
 
-        self.cleanup_orphans()?;
+        self.cleanup_orphans_in_batches(gate, None)?;
         Ok(GraphOrphanCleanup {
             stale_files_deleted: stale_file_paths.len(),
             graph_nodes_deleted,
@@ -366,10 +363,6 @@ impl<'a> CodeGraph<'a> {
             .iter()
             .map(|row| row.get("nodes").and_then(value_to_usize).unwrap_or(0))
             .sum())
-    }
-
-    pub fn clear_project(&mut self) -> anyhow::Result<()> {
-        execute_write_query(self.client, clear_project_query(self.project_id)?)
     }
 }
 
@@ -439,20 +432,38 @@ pub(crate) fn delete_content_version(
     })
 }
 
+/// The project's orphan sweep in bounded batches, with no snapshot suspension: the sweep that
+/// follows an index run's graph sync.
 pub fn cleanup_orphans(ctx: &Context) -> anyhow::Result<()> {
-    with_code_graph(ctx, |graph| graph.cleanup_orphans())
+    cleanup_orphans_gated(ctx, &mut Unsuspended)
 }
 
-pub fn cleanup_deleted_files(
+/// The project's orphan sweep in bounded batches, `gate` re-asserted before each batch.
+pub(crate) fn cleanup_orphans_gated(
+    ctx: &Context,
+    gate: &mut impl BatchGate,
+) -> anyhow::Result<()> {
+    with_code_graph(ctx, |graph| {
+        graph.cleanup_orphans_in_batches(gate, None).map(drop)
+    })
+}
+
+pub(crate) fn cleanup_deleted_files(
     ctx: &Context,
     indexed_file_paths: &HashSet<String>,
+    gate: &mut impl BatchGate,
 ) -> anyhow::Result<GraphOrphanCleanup> {
-    with_code_graph(ctx, |graph| graph.cleanup_deleted_files(indexed_file_paths))
+    with_code_graph(ctx, |graph| {
+        graph.cleanup_deleted_files(indexed_file_paths, gate)
+    })
 }
 
-pub fn clear_project(ctx: &Context) -> anyhow::Result<()> {
+/// Clear the project's namespace in bounded batches, `gate` re-asserted before each batch.
+pub(crate) fn clear_project(ctx: &Context, gate: &mut impl BatchGate) -> anyhow::Result<()> {
     with_required_core_graph(ctx, |client| {
-        let result = CodeGraph::new(&ctx.project_id, client).clear_project();
+        let result = CodeGraph::new(&ctx.project_id, client)
+            .clear_project_in_batches(gate, None)
+            .map(drop);
         invalidate_after_write(&ctx.project_id, result, |project| {
             invalidate_snapshots(client, project)
         })

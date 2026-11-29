@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -7,7 +8,7 @@ use postgres::Client;
 
 use crate::config::{Context, ServiceConfigSelection};
 use crate::db;
-use crate::graph::code_graph;
+use crate::graph::code_graph::{self, LazySnapshotHold};
 use crate::index::indexer::effective_excludes;
 use crate::index::walker::HistoryPathEligibility;
 use crate::index_lock::{IndexLockPolicy, lease_project_lock};
@@ -217,6 +218,9 @@ pub(super) fn prune_content_versions(
     candidates: &[ContentGcCandidate],
     deadline: Option<Instant>,
 ) -> anyhow::Result<ContentGcTotals> {
+    // Taken before the first graph delete and held to the end of the orphan sweeps, so a run
+    // that deletes nothing from the graph suspends nothing.
+    let hold = RefCell::new(LazySnapshotHold::default());
     prune_content_versions_with(
         services,
         candidates,
@@ -228,9 +232,19 @@ pub(super) fn prune_content_versions(
                 ServiceConfigSelection::projection_cleanup(),
             )
         },
-        delete_candidate_projections,
-        code_graph::cleanup_orphans,
+        |ctx, candidate| {
+            if deletes_graph_version(ctx, candidate) {
+                hold.borrow_mut().ensure(ctx, deadline)?;
+            }
+            delete_candidate_projections(ctx, candidate)
+        },
+        |ctx| code_graph::cleanup_orphans_gated(ctx, hold.borrow_mut().ensure(ctx, deadline)?),
     )
+}
+
+/// Whether deleting `candidate`'s projections deletes from the graph store.
+fn deletes_graph_version(ctx: &Context, candidate: &ContentGcCandidate) -> bool {
+    candidate.has_graph_facts && ctx.falkordb.is_some()
 }
 
 fn prune_content_versions_with(
@@ -348,7 +362,7 @@ pub(super) fn delete_candidate_projections(
     ctx: &Context,
     candidate: &ContentGcCandidate,
 ) -> anyhow::Result<()> {
-    if candidate.has_graph_facts && ctx.falkordb.is_some() {
+    if deletes_graph_version(ctx, candidate) {
         code_graph::delete_content_version(ctx, &candidate.file_path, &candidate.content_hash)
             .with_context(|| {
                 format!(

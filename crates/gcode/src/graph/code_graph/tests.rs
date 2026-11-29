@@ -676,20 +676,23 @@ fn retirement_shell_delete_requires_no_incident_relationships() {
 
 #[test]
 fn clear_project_is_project_scoped() {
-    let query = clear_project_query("project-1").expect("query");
-
-    assert!(query.cypher.contains("MATCH (n {project: $project})"));
-    assert!(query.cypher.contains("n:CodeFile"));
-    assert!(query.cypher.contains("n:CodeSymbol"));
-    assert_eq!(
-        query.params.get("project").map(String::as_str),
-        Some("'project-1'")
-    );
+    for query in clear_project_queries("project-1").expect("queries") {
+        assert!(
+            query.cypher.contains(" {project:$project})"),
+            "{}",
+            query.cypher
+        );
+        assert_eq!(
+            query.params.get("project").map(String::as_str),
+            Some("'project-1'")
+        );
+    }
 }
 
 #[test]
 fn clear_project_targets_only_code_index_labels() {
-    let query = clear_project_query("project-1").expect("query");
+    let queries = clear_project_queries("project-1").expect("queries");
+    let cypher = combined_cypher(&queries);
 
     for code_label in [
         "n:CodeFile",
@@ -698,8 +701,9 @@ fn clear_project_targets_only_code_index_labels() {
         "n:UnresolvedCallee",
         "n:ExternalSymbol",
     ] {
-        assert!(query.cypher.contains(code_label), "missing {code_label}");
+        assert!(cypher.contains(code_label), "missing {code_label}");
     }
+    let query = TypedQuery::new(cypher);
 
     for memory_label in [
         "Memory",

@@ -21,12 +21,15 @@ pub use read::{
 };
 #[cfg(test)]
 pub(crate) use read::{MAX_GRAPH_LIMIT, collect_paged_graph_results};
-pub(crate) use write::delete_content_version;
 #[cfg(test)]
 pub(crate) use write::hold_observer;
 pub use write::{
-    CodeGraph, GraphOrphanCleanup, cleanup_deleted_files, cleanup_orphans, clear_project,
-    sync_file_graph, sync_no_fact_file, with_code_graph,
+    CodeGraph, GraphOrphanCleanup, cleanup_orphans, sync_file_graph, sync_no_fact_file,
+    with_code_graph,
+};
+pub(crate) use write::{
+    LazySnapshotHold, SnapshotHold, cleanup_deleted_files, cleanup_orphans_gated, clear_project,
+    delete_content_version,
 };
 
 pub(crate) use lifecycle::extract_summary_text;
@@ -54,7 +57,7 @@ use read::{
 #[cfg(test)]
 use write::{
     PROJECT_INDEXED_PROPERTIES, cleanup_orphans_queries, clear_all_code_index_query,
-    clear_project_query, count_file_projection_nodes_query, delete_content_version_queries,
+    clear_project_queries, count_file_projection_nodes_query, delete_content_version_queries,
     delete_empty_file_node_query, delete_file_graph_queries, delete_file_node_query,
     delete_stale_file_graph_queries, import_graph_items, partition_call_graph_items,
     project_file_path_queries, project_scopes_query,

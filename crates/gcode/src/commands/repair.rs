@@ -6,7 +6,9 @@ use serde::Serialize;
 use crate::commands::index::{self, IndexSyncProjectionsOutput, RunIndexLockedOutput};
 use crate::config::Context;
 use crate::db;
-use crate::graph::code_graph::{GraphFileHashRead, GraphFileHashes, read_project_file_hashes};
+use crate::graph::code_graph::{
+    GraphFileHashRead, GraphFileHashes, SnapshotHold, read_project_file_hashes,
+};
 use crate::index::api::{self, GraphSyncedFile};
 use crate::index::indexer::{
     IndexRequest, LocalImportRepair, resolve_project_local_import_calls,
@@ -103,6 +105,13 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
 
     if needs_full_reindex(previous_version.as_deref(), current_version) {
         drop(conn);
+        // The full re-projection rewrites the whole namespace: snapshots stay suspended for the
+        // run (its heartbeat keeps the hold alive), released when this branch returns or fails.
+        let _hold = ctx
+            .falkordb
+            .is_some()
+            .then(|| SnapshotHold::acquire(ctx))
+            .transpose()?;
         let full_reindex = match index::run_index_locked(
             ctx,
             IndexRequest {

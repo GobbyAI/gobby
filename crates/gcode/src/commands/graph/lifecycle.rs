@@ -1,6 +1,6 @@
 use crate::config::Context;
 use crate::db;
-use crate::graph::code_graph::{self, GraphLifecycleAction, GraphLifecycleOutput};
+use crate::graph::code_graph::{self, GraphLifecycleAction, GraphLifecycleOutput, SnapshotHold};
 use crate::index_lock::{self, IndexLockPolicy, ProjectFileLockSet};
 use crate::output::{self, Format};
 use crate::projection::{
@@ -343,9 +343,11 @@ fn sync_file_graph(
 
 fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
     code_graph::require_graph_reads(ctx)?;
+    // Held for the whole clear, so no store snapshot forks under its delete batches.
+    let mut hold = SnapshotHold::acquire(ctx)?;
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
     let files_marked_pending = db::reset_graph_sync_for_project(&mut conn, &ctx.project_id)?;
-    code_graph::clear_project(ctx)?;
+    code_graph::clear_project(ctx, &mut hold)?;
     let report = ProjectionSyncReport::ok(0, 0);
     Ok(lifecycle_output(
         GraphLifecycleAction::Clear,
@@ -368,6 +370,8 @@ fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
 
 fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
     code_graph::require_graph_reads(ctx)?;
+    // Held across the file re-sync and the orphan sweep; its heartbeat keeps it alive between.
+    let mut hold = SnapshotHold::acquire(ctx)?;
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
     let file_paths = db::list_indexed_file_paths(&mut conn, &ctx.project_id, &ctx.machine_id)?;
 
@@ -452,7 +456,7 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
     })?;
     if errors.is_empty()
         && files_synced > 0
-        && let Err(err) = code_graph::cleanup_orphans(ctx)
+        && let Err(err) = code_graph::cleanup_orphans_gated(ctx, &mut hold)
     {
         error_kind.get_or_insert_with(|| "sync_failed".to_string());
         errors.push(format!("cleanup_orphans: {err}"));
@@ -552,12 +556,13 @@ pub fn cleanup_orphans(ctx: &Context, format: Format) -> anyhow::Result<()> {
 pub(crate) fn cleanup_deleted_project_graph(
     ctx: &Context,
 ) -> anyhow::Result<code_graph::GraphOrphanCleanup> {
+    let mut hold = SnapshotHold::acquire(ctx)?;
     let mut conn = db::connect_readonly(&ctx.database_url)?;
     // The graph projection is shared; keep every path any machine references.
     let indexed_file_paths = db::list_all_machine_indexed_file_paths(&mut conn, &ctx.project_id)?
         .into_iter()
         .collect::<HashSet<_>>();
-    code_graph::cleanup_deleted_files(ctx, &indexed_file_paths)
+    code_graph::cleanup_deleted_files(ctx, &indexed_file_paths, &mut hold)
 }
 
 pub fn sync_file(

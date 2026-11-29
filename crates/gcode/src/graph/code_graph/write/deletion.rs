@@ -2,6 +2,7 @@ use crate::graph::typed_query::{TypedQuery, TypedValue};
 
 use super::support::{sync_token_param, typed_query};
 
+#[cfg(test)]
 const PROJECT_NODE_PREDICATE: &str =
     "n:CodeFile OR n:CodeSymbol OR n:CodeModule OR n:UnresolvedCallee OR n:ExternalSymbol";
 
@@ -446,13 +447,13 @@ fn cleanup_orphans_cypher_segments() -> [&'static str; 3] {
     [
         "MATCH (m:CodeModule {project: $project})
              WHERE NOT (:CodeFile {project: $project})-[:IMPORTS]->(m)
-             DETACH DELETE m",
+             WITH m LIMIT $limit DETACH DELETE m RETURN count(*) AS deleted",
         "MATCH (n {project: $project})
              WHERE (n:UnresolvedCallee OR n:ExternalSymbol)
                AND NOT ({project: $project})-[:CALLS]->(n)
                AND NOT ({project: $project})-[:INHERITS|EXTENDS|IMPLEMENTS]->(n)
                AND NOT (n)-[:INHERITS|EXTENDS|IMPLEMENTS]->({project: $project})
-             DETACH DELETE n",
+             WITH n LIMIT $limit DETACH DELETE n RETURN count(*) AS deleted",
         "MATCH (s:CodeSymbol {project: $project})
              WHERE s.file_path IS NULL
                AND NOT (:CodeFile {project: $project})-[:DEFINES]->(s)
@@ -460,32 +461,52 @@ fn cleanup_orphans_cypher_segments() -> [&'static str; 3] {
                AND NOT (s)-[:CALLS]->({project: $project})
                AND NOT ({project: $project})-[:INHERITS|EXTENDS|IMPLEMENTS]->(s)
                AND NOT (s)-[:INHERITS|EXTENDS|IMPLEMENTS]->({project: $project})
-             DETACH DELETE s",
+             WITH s LIMIT $limit DETACH DELETE s RETURN count(*) AS deleted",
     ]
 }
 
-pub(crate) fn clear_project_query(project_id: &str) -> anyhow::Result<TypedQuery> {
-    typed_query(
-        format!(
-            "MATCH (n {{project: $project}})
-             WHERE {PROJECT_NODE_PREDICATE}
-             DETACH DELETE n"
-        ),
-        [("project", TypedValue::String(project_id.to_string()))],
-    )
-}
+/// Labels whose outgoing relationships a project clear deletes before any node.
+const RELATIONSHIP_LABELS: [&str; 4] = [
+    "CodeSymbol",
+    "CodeFile",
+    "ExternalSymbol",
+    "UnresolvedCallee",
+];
+
+/// Every code-index node label, symbols (the largest) first.
+pub(super) const NODE_LABELS: [&str; 5] = [
+    "CodeSymbol",
+    "CodeFile",
+    "CodeModule",
+    "UnresolvedCallee",
+    "ExternalSymbol",
+];
 
 /// The bounded-batch clear of one project namespace, each query taking `$limit`: label-anchored
 /// relationship deletes first, so no batch is sized by a hub node's degree, then node deletes.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the batched clear is wired by plan commit 4 green"
-    )
-)]
+/// Every query is anchored on a label's `project` index, never on an unlabeled scan.
 pub(crate) fn clear_project_queries(project_id: &str) -> anyhow::Result<Vec<TypedQuery>> {
-    Ok(vec![clear_project_query(project_id)?])
+    let relationships = RELATIONSHIP_LABELS.iter().map(|label| {
+        format!(
+            "MATCH (:{label} {{project:$project}})-[r]->()
+             WITH r LIMIT $limit DELETE r RETURN count(*) AS deleted"
+        )
+    });
+    let nodes = NODE_LABELS.iter().map(|label| {
+        format!(
+            "MATCH (n:{label} {{project:$project}})
+             WITH n LIMIT $limit DETACH DELETE n RETURN count(*) AS deleted"
+        )
+    });
+    relationships
+        .chain(nodes)
+        .map(|cypher| {
+            typed_query(
+                cypher,
+                [("project", TypedValue::String(project_id.to_string()))],
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

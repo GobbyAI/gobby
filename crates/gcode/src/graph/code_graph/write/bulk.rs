@@ -6,15 +6,26 @@
 
 use std::time::Instant;
 
+use anyhow::Context as _;
 use gobby_core::falkor::GraphClient;
+use gobby_core::falkor::suspension::SnapshotSuspension;
+use serde_json::Value;
 
 use super::CodeGraph;
-use crate::graph::typed_query::TypedQuery;
+use super::deletion::{cleanup_orphans_queries, clear_project_queries};
+use crate::config::Context;
+use crate::graph::code_graph::GraphReadError;
+use crate::graph::typed_query::{TypedQuery, TypedValue};
 
 /// Relationships deleted per batch.
 pub(crate) const REL_BATCH: i64 = 5_000;
+/// Nodes deleted per batch.
+pub(crate) const NODE_BATCH: i64 = 5_000;
 /// The smallest batch a server timeout halves down to; a timeout at this size is an error.
 pub(crate) const MIN_BATCH: i64 = 100;
+
+/// The FalkorDB server error for a query that hit its timeout; the write was rolled back.
+const SERVER_TIMEOUT: &str = "Query timed out";
 
 /// How a batched delete ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +36,14 @@ pub(crate) enum BatchOutcome {
     Deferred(u64),
 }
 
+impl BatchOutcome {
+    fn deleted(self) -> u64 {
+        match self {
+            Self::Done(deleted) | Self::Deferred(deleted) => deleted,
+        }
+    }
+}
+
 /// Runs one delete batch and reports the query's `deleted` count.
 pub(crate) trait BatchExecutor {
     fn run_batch(&mut self, query: &TypedQuery) -> anyhow::Result<u64>;
@@ -32,14 +51,29 @@ pub(crate) trait BatchExecutor {
 
 impl BatchExecutor for GraphClient {
     fn run_batch(&mut self, query: &TypedQuery) -> anyhow::Result<u64> {
-        let _ = query;
-        anyhow::bail!("bounded graph delete batches land in plan commit 4 green")
+        let rows = self.query(&query.cypher, Some(query.params.clone()))?;
+        let deleted = rows
+            .first()
+            .and_then(|row| row.get("deleted"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("graph delete batch returned no `deleted` count"))?;
+        Ok(deleted)
     }
 }
 
 /// Re-asserted before every batch: the snapshot suspension in production.
 pub(crate) trait BatchGate {
     fn ensure(&mut self, deadline: Option<Instant>) -> anyhow::Result<()>;
+}
+
+/// The gate of a path that takes no suspension (per-file and index-time sweeps): batches stay
+/// bounded but neither suspend snapshots nor wait out a `BGSAVE`.
+pub(crate) struct Unsuspended;
+
+impl BatchGate for Unsuspended {
+    fn ensure(&mut self, _deadline: Option<Instant>) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// Run `query` in batches of at most `limit` rows (bound to `$limit`) until a batch deletes fewer
@@ -52,11 +86,46 @@ pub(crate) fn execute_batched(
     limit: i64,
     deadline: Option<Instant>,
 ) -> anyhow::Result<BatchOutcome> {
-    // Red stub (plan commit 4 green replaces it): one unbound, ungated-first pass, no loop.
-    let _ = limit;
-    let deleted = executor.run_batch(&query)?;
-    gate.ensure(deadline)?;
-    Ok(BatchOutcome::Done(deleted))
+    let mut limit = limit.max(MIN_BATCH);
+    let mut query = query;
+    let mut total = 0_u64;
+    loop {
+        gate.ensure(deadline)?;
+        query.insert_param("limit", TypedValue::Integer(limit))?;
+        let deleted = match executor.run_batch(&query) {
+            Ok(deleted) => deleted,
+            Err(error) if limit > MIN_BATCH && format!("{error:#}").contains(SERVER_TIMEOUT) => {
+                limit = (limit / 2).max(MIN_BATCH);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        total += deleted;
+        if deleted < u64::try_from(limit)? {
+            return Ok(BatchOutcome::Done(total));
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(BatchOutcome::Deferred(total));
+        }
+    }
+}
+
+/// Run each query to completion in order, summing the deletes; stops at the first deferral.
+fn execute_all_batched(
+    client: &mut GraphClient,
+    gate: &mut impl BatchGate,
+    queries: impl IntoIterator<Item = (TypedQuery, i64)>,
+    deadline: Option<Instant>,
+) -> anyhow::Result<BatchOutcome> {
+    let mut total = 0_u64;
+    for (query, limit) in queries {
+        let outcome = execute_batched(client, gate, query, limit, deadline)?;
+        total += outcome.deleted();
+        if let BatchOutcome::Deferred(_) = outcome {
+            return Ok(BatchOutcome::Deferred(total));
+        }
+    }
+    Ok(BatchOutcome::Done(total))
 }
 
 impl CodeGraph<'_> {
@@ -66,8 +135,116 @@ impl CodeGraph<'_> {
         gate: &mut impl BatchGate,
         deadline: Option<Instant>,
     ) -> anyhow::Result<BatchOutcome> {
-        let _ = (gate, deadline);
-        Ok(BatchOutcome::Done(0))
+        let queries = clear_project_queries(self.project_id)?;
+        let relationship_queries = queries
+            .len()
+            .saturating_sub(super::deletion::NODE_LABELS.len());
+        let limited = queries.into_iter().enumerate().map(|(index, query)| {
+            let limit = if index < relationship_queries {
+                REL_BATCH
+            } else {
+                NODE_BATCH
+            };
+            (query, limit)
+        });
+        execute_all_batched(self.client, gate, limited, deadline)
+    }
+
+    /// Delete this project's orphan placeholders in bounded batches.
+    pub(crate) fn cleanup_orphans_in_batches(
+        &mut self,
+        gate: &mut impl BatchGate,
+        deadline: Option<Instant>,
+    ) -> anyhow::Result<BatchOutcome> {
+        let queries = cleanup_orphans_queries(self.project_id)?
+            .into_iter()
+            .map(|query| (query, NODE_BATCH));
+        execute_all_batched(self.client, gate, queries, deadline)
+    }
+}
+
+/// One bulk operation's hold on the store's snapshot schedule, released when it is dropped
+/// (errors and unwinding included).
+pub(crate) struct SnapshotHold {
+    /// `None` only while a test observer stands in for the store.
+    suspension: Option<SnapshotSuspension>,
+    /// The store (`host`, `port`) this hold suspends.
+    store: (String, u16),
+}
+
+impl SnapshotHold {
+    /// Suspend snapshots on the graph store `ctx` names; refuses when none is configured or the
+    /// store refuses the suspension.
+    pub(crate) fn acquire(ctx: &Context) -> anyhow::Result<Self> {
+        let config = ctx.falkordb.as_ref().ok_or(GraphReadError::NotConfigured)?;
+        let store = (config.host.clone(), config.port);
+        #[cfg(test)]
+        if hold_observer::record(hold_observer::HoldEvent::Acquired) {
+            return Ok(Self {
+                suspension: None,
+                store,
+            });
+        }
+        let suspension = SnapshotSuspension::acquire(&config.connection_config())
+            .context("suspend FalkorDB snapshots for a bulk graph delete")?;
+        Ok(Self {
+            suspension: Some(suspension),
+            store,
+        })
+    }
+
+    fn suspends(&self, ctx: &Context) -> bool {
+        ctx.falkordb.as_ref().is_some_and(|config| {
+            (config.host.as_str(), config.port) == (self.store.0.as_str(), self.store.1)
+        })
+    }
+}
+
+impl BatchGate for SnapshotHold {
+    fn ensure(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
+        match self.suspension.as_mut() {
+            Some(suspension) => suspension.ensure(deadline),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for SnapshotHold {
+    fn drop(&mut self) {
+        if self.suspension.is_none() {
+            hold_observer::record(hold_observer::HoldEvent::Released);
+        }
+    }
+}
+
+/// A hold taken only when a run first deletes from the graph, so a run that deletes nothing
+/// suspends nothing. It follows the store of the context it is asked for.
+#[derive(Default)]
+pub(crate) struct LazySnapshotHold {
+    hold: Option<SnapshotHold>,
+}
+
+impl LazySnapshotHold {
+    /// The hold on `ctx`'s store, acquired now if this run holds none for it yet, otherwise
+    /// re-asserted (saves off, no `BGSAVE` running, waiting no later than `deadline`) before the
+    /// caller's next graph delete. A failed re-assert keeps the hold for the next attempt.
+    pub(crate) fn ensure(
+        &mut self,
+        ctx: &Context,
+        deadline: Option<Instant>,
+    ) -> anyhow::Result<&mut SnapshotHold> {
+        match &mut self.hold {
+            Some(hold) if hold.suspends(ctx) => hold.ensure(deadline)?,
+            slot => {
+                // Another store's hold (or none): release it before suspending this one.
+                *slot = None;
+                *slot = Some(SnapshotHold::acquire(ctx)?);
+            }
+        }
+        self.hold
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("snapshot hold missing after acquire"))
     }
 }
 
@@ -75,6 +252,8 @@ impl CodeGraph<'_> {
 /// and release, with no store contacted while an observer runs.
 #[cfg(test)]
 pub(crate) mod hold_observer {
+    use std::cell::RefCell;
+
     /// One snapshot-hold transition seen by [`observe_holds`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum HoldEvent {
@@ -82,9 +261,29 @@ pub(crate) mod hold_observer {
         Released,
     }
 
+    thread_local! {
+        static EVENTS: RefCell<Option<Vec<HoldEvent>>> = const { RefCell::new(None) };
+    }
+
     /// Run `f` with holds observed on this thread, returning its value and the holds' events.
     pub(crate) fn observe_holds<T>(f: impl FnOnce() -> T) -> (T, Vec<HoldEvent>) {
-        (f(), Vec::new())
+        let previous = EVENTS.with(|events| events.replace(Some(Vec::new())));
+        let value = f();
+        let events = EVENTS
+            .with(|events| events.replace(previous))
+            .unwrap_or_default();
+        (value, events)
+    }
+
+    /// Record `event` when an observer runs on this thread; `false` when none does.
+    pub(super) fn record(event: HoldEvent) -> bool {
+        EVENTS.with(|events| {
+            events
+                .borrow_mut()
+                .as_mut()
+                .map(|events| events.push(event))
+                .is_some()
+        })
     }
 }
 
