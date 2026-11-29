@@ -136,6 +136,26 @@ def test_seed_step_returns_and_registers_the_value_the_edge_received() -> None:
 
 
 @pytest.mark.unit
+def test_seed_step_with_a_declared_status_still_captures_the_edge_value() -> None:
+    value = uuid4().hex
+    registry = SecretRegistry()
+    edge = _MintingEdge(value)
+
+    def accepted(request: httpx.Request) -> httpx.Response:
+        edge.mint()
+        return httpx.Response(202)
+
+    client = httpx.Client(base_url="http://testserver", transport=httpx.MockTransport(accepted))
+    captured = recorder_v3.send_seed_http(
+        client, {**MINT_STEP, "status": 202}, operator={}, registry=registry, edge=edge
+    )
+    assert captured == {PLACEHOLDER: value}, f"a seed declaring status 202 captured {captured!r}"
+    assert registry.redact(f"seen {value}") != f"seen {value}", (
+        "the edge value a status-declaring seed captured is not registered as a run value"
+    )
+
+
+@pytest.mark.unit
 def test_seed_step_refuses_an_edge_that_never_receives_the_declared_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
