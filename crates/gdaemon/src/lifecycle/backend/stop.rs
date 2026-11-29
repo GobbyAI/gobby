@@ -137,6 +137,9 @@ impl BackendSupervisor {
             budget,
             stop_id,
         } = stop;
+        // Before any phase that can fail: a stop that does not respawn ends the lifetime, whose
+        // exit cuts the periodic work under this budget.
+        self.note_committed_stop(budget);
         // W0: `begin` fenced the generation; its exchange driver drains through W2 and W3.
         let exchange = self.take_for_stop();
         let generation = exchange.as_ref().map(ExchangeDriver::generation);
@@ -185,15 +188,17 @@ impl BackendSupervisor {
             };
             if !finished {
                 tracing::warn!(target: "gobby.daemon", "stop marker still pending; not respawning");
-                // The lifetime ends here, so a Restart's periodic work is cut under its budget.
-                self.begin_periodic_cut(&budget);
                 return Ok(StopEnd::Exit(SupervisorExit::Stopped));
             }
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         let read = pulse.through(None, markers.after_exit(now)).await?;
         phase("marker_read");
-        Ok(stop_end(&request, read, requests))
+        let end = stop_end(&request, read, requests);
+        if matches!(end, StopEnd::Respawn) {
+            self.clear_committed_stop();
+        }
+        Ok(end)
     }
 
     /// A committed stop with no worker alive (a crash backoff, a childless lifetime): W1's
@@ -211,6 +216,7 @@ impl BackendSupervisor {
             budget,
             stop_id,
         } = stop;
+        self.note_committed_stop(budget);
         // The lease's native groups outlive a crashed worker, so a Stop cuts them here too.
         if request.intent == StopIntent::Stop {
             self.begin_periodic_cut(&budget);
@@ -232,10 +238,6 @@ impl BackendSupervisor {
             if pending {
                 tracing::warn!(target: "gobby.daemon", "stop marker pending: file system stalled");
             }
-        }
-        // A pending marker ends a Restart's lifetime, so its periodic work is cut here.
-        if pending && request.intent == StopIntent::Restart {
-            self.begin_periodic_cut(&budget);
         }
         match request.intent {
             StopIntent::Restart if !pending => None,

@@ -396,12 +396,15 @@ impl BackendSupervisor {
         } else {
             let mut pulse = Pulse::new(self);
             let result = self.supervise(&mut shutdown, &mut pulse).await;
+            let exit = result.as_ref().ok().copied();
+            // A committed stop that did not respawn cuts the periodic work under its budget,
+            // before any teardown is awaited.
+            self.cut_on_exit(exit);
             // Clear the worker's readiness before awaiting lease-scoped teardown.
             if let Some(driver) = self.recovery_driver() {
                 driver.note_child_exited(&**shared());
             }
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
-            let exit = result.as_ref().ok().copied();
             pulse.through(exit, scoped.end(exit)).await;
             pulse.through(exit, self.end_lease_work(exit)).await;
             // No heartbeat is left in flight past this point, on any exit.

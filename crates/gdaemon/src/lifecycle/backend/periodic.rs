@@ -66,8 +66,12 @@ pub(super) struct LeaseWork {
     pub(super) retires: tokio::sync::Mutex<mpsc::UnboundedReceiver<Retire>>,
     /// This lease's periodic driver, in Rust mode between the lease work's start and end.
     driver: Mutex<Option<DriverHandle>>,
-    /// A stop's periodic cut, from its W0: the driver's drain task and the cut's deadline.
+    /// A stop's periodic cut: the driver's drain task, and when the cut took effect (its
+    /// deadline, or the call itself when that came later).
     cut: Mutex<Option<(JoinHandle<()>, Instant)>>,
+    /// The budget of the stop this lifetime committed, until a restart reopens admission. The
+    /// lifetime's exit cuts the periodic work under it.
+    committed: Mutex<Option<StopBudget>>,
     /// The attached generation's exchange driver.
     attached: Mutex<Option<ExchangeDriver>>,
 }
@@ -83,6 +87,7 @@ impl LeaseWork {
             retires: tokio::sync::Mutex::new(retires),
             driver: Mutex::new(None),
             cut: Mutex::new(None),
+            committed: Mutex::new(None),
             attached: Mutex::new(None),
         }
     }
@@ -260,9 +265,9 @@ impl BackendSupervisor {
 
     /// A Stop's W0 (J7, J13d): fences the lease's periodic work and starts its drain, cut at
     /// `min(t0 + NATIVE_STOP_BOUND + 250 ms, reap_end(sigterm_cap) - 250 ms)`. The lifetime's
-    /// end awaits it under T1. A restart keeps the work, which serves the next generation; a
-    /// Restart that a pending marker turns into Stopped cuts it when that exit is decided. Once
-    /// cut, a further call does nothing.
+    /// end awaits it under T1, counted from the cut or from this call when it came later. A
+    /// restart keeps the work, which serves the next generation. Once cut, a further call does
+    /// nothing.
     pub(super) fn begin_periodic_cut(&self, budget: &StopBudget) {
         let Some(driver) = lock(&self.lease_work.driver).take() else {
             return;
@@ -270,7 +275,32 @@ impl BackendSupervisor {
         let deadline = (budget.t0 + NATIVE_STOP_BOUND + CUT_MARGIN)
             .min(budget.reap_end(budget.sigterm_cap) - CUT_MARGIN);
         let handle = tokio::spawn(driver.drain_by(deadline));
-        *lock(&self.lease_work.cut) = Some((handle, deadline));
+        *lock(&self.lease_work.cut) = Some((handle, deadline.max(Instant::now())));
+    }
+
+    /// A committed stop's entry: its budget bounds the periodic cut if the lifetime ends before
+    /// a restart reopens admission.
+    pub(super) fn note_committed_stop(&self, budget: StopBudget) {
+        *lock(&self.lease_work.committed) = Some(budget);
+    }
+
+    /// A committed restart reopened admission for the next generation, whose periodic work
+    /// goes on.
+    pub(super) fn clear_committed_stop(&self) {
+        lock(&self.lease_work.committed).take();
+    }
+
+    /// The lifetime's exit after a committed stop that did not respawn (a Restart that ended
+    /// the lifetime, or a stop phase's error): cuts the periodic work under that stop's
+    /// budget, before any lease-scoped teardown is awaited. A lost lease aborts the work in
+    /// `end_lease_work` instead.
+    pub(super) fn cut_on_exit(&self, exit: Option<SupervisorExit>) {
+        let committed = lock(&self.lease_work.committed).take();
+        if let Some(budget) = committed
+            && exit != Some(SupervisorExit::LeaseLost)
+        {
+            self.begin_periodic_cut(&budget);
+        }
     }
 
     /// Ends this lease's work while the lease is still held (`exit` is None for an error). On
@@ -287,8 +317,8 @@ impl BackendSupervisor {
         let cut = lock(&self.lease_work.cut).take();
         self.lease_work.exchange.send_replace(None);
         self.lease_work.ops.send_replace(None);
-        // A stop's W0 already cut the periodic work: wait for it until T1, then go on. A task
-        // whose abort blocks its thread is left behind.
+        // A stop already cut the periodic work: wait for it until T1, then go on. A task whose
+        // abort blocks its thread is left behind.
         if let Some((handle, deadline)) = cut {
             tokio::join!(
                 async {
