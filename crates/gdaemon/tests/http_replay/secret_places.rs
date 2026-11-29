@@ -26,10 +26,8 @@ use super::corpus::Case;
 
 /// The pointer field selector that names a DSN's password component.
 const PASSWORD_COMPONENT: &str = "password";
-/// libpq reads a conninfo string as a URI only when it starts with one of these, case-sensitive
-/// (Python `DSN_URI_PREFIXES`); any other string, `://` inside a value included, is a keyword
-/// string.
-const DSN_URI_PREFIXES: [&str; 2] = ["postgresql://", "postgres://"];
+/// The ASCII whitespace a DSN may start with before its URI scheme (Python `DSN_LEADING_SPACE`).
+const DSN_LEADING_SPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0b', '\x0c'];
 /// The route of a field that applies to every response.
 const ANY_ROUTE: &str = "*";
 
@@ -188,13 +186,25 @@ pub fn dsn_password(dsn: &str) -> Option<String> {
     dsn_password_span(dsn).map(|(_, password)| password)
 }
 
+/// What follows the `scheme://` a DSN starts with after leading space, or None (Python
+/// `_dsn_uri_rest`). Any RFC 3986 scheme in any case counts, whether libpq would accept it or
+/// not, so a recorded case that writes an invalid DSN still has its password captured and every
+/// echo redacted. A keyword conninfo string starts with `key=`, so `://` inside a keyword value
+/// never reads as a URI.
+fn dsn_uri_rest(dsn: &str) -> Option<&str> {
+    let (scheme, rest) = dsn
+        .trim_start_matches(DSN_LEADING_SPACE)
+        .split_once("://")?;
+    let mut chars = scheme.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+    valid.then_some(rest)
+}
+
 /// The text of a DSN's password as it is written in the DSN, with the password it reads as. The
 /// written text is the URL userinfo password, or the keyword value without its quotes.
 fn dsn_password_span(dsn: &str) -> Option<(String, String)> {
-    if let Some(rest) = DSN_URI_PREFIXES
-        .iter()
-        .find_map(|prefix| dsn.strip_prefix(prefix))
-    {
+    if let Some(rest) = dsn_uri_rest(dsn) {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let (userinfo, _) = authority.rsplit_once('@')?;
         let (_, password) = userinfo.split_once(':')?;
