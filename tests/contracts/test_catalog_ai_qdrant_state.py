@@ -1,0 +1,315 @@
+"""Exercise the Qdrant hold seed and post-answer capture without a Gobby daemon."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from tests.contracts import corpus_v3, recorder_v3
+from tests.contracts.catalog import daemon_cases
+from tests.contracts.catalog.daemon_cases import CatalogRecorderDaemon
+from tests.contracts.catalog.fakes.provider_http import LoopbackProvider, ScriptedReply
+from tests.contracts.catalog.fakes.qdrant import DOCKER, Hold, HoldableProxy
+from tests.contracts.http_corpus import CorpusError
+
+pytestmark = pytest.mark.unit
+
+CASE = "synthetic_qdrant_state"
+FAMILY = "catalog_ai"
+HOLD = {"method": "GET", "path_prefix": "/work", "nth": 2}
+STATE = {"channel": "qdrant_state", "match": {}}
+FORBIDDEN_PORTS = {6333, 6334, 26333, 60891, 60892}
+
+
+@pytest.fixture(autouse=True)
+def _no_daemon_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(recorder_v3, "_send", lambda *_args, **_kwargs: {"status": 200})
+    monkeypatch.setattr(recorder_v3, "check_after_activation", lambda *_args: None)
+
+
+def _case(**extra: Any) -> dict[str, Any]:
+    return {
+        "schema_version": 3,
+        "name": CASE,
+        "kind": "http",
+        "family": FAMILY,
+        "backend": "up",
+        "credential": "none",
+        "ledger_key": "HTTP GET /case",
+        "request": {"method": "GET", "path": "/case", "query": {}, "headers": {}, "body": None},
+        "response": {"status": 200, "headers": {"content-type": "application/json"}, "body": {}},
+        "mask": [],
+        **extra,
+    }
+
+
+def _run(
+    daemon: CatalogRecorderDaemon,
+    *,
+    seed: Sequence[Mapping[str, Any]] = (),
+    effects: Sequence[Mapping[str, Any]] = (),
+) -> recorder_v3.Observation:
+    observed, _ = recorder_v3._run_case(
+        recorder_v3.RunDatabase("synthetic", "unused", "unused"),
+        daemon,
+        _case(seed=seed, side_effects=effects),
+        operator={},
+        scratch=daemon.project_dir,
+    )
+    return observed
+
+
+def _daemon(
+    root: Path, *, proxy: HoldableProxy | None = None, fake: LoopbackProvider | None = None
+) -> CatalogRecorderDaemon:
+    return CatalogRecorderDaemon(
+        "http://127.0.0.1:1",
+        0,
+        root / "home",
+        root,
+        0,
+        loopback_fakes={} if fake is None else {fake.name: fake},
+        qdrant_proxy=proxy,
+    )
+
+
+def test_hold_seed_pins_the_second_matching_request_until_case_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies = [
+        ScriptedReply("GET", "/other"),
+        ScriptedReply("POST", "/work"),
+        ScriptedReply("GET", "/work"),
+    ]
+    with (
+        LoopbackProvider("synthetic-upstream", replies) as upstream,
+        ThreadPoolExecutor(max_workers=1) as pool,
+        HoldableProxy(upstream.base_url) as proxy,
+        httpx.Client(base_url=proxy.base_url, trust_env=False, timeout=10) as client,
+    ):
+        assert proxy.host == "127.0.0.1"
+        assert proxy.port not in FORBIDDEN_PORTS | {0, upstream.port}
+        holds: list[Hold] = []
+        pending: list[Future[int | None]] = []
+        original_hold = proxy.hold
+
+        def arm(method: str, path_prefix: str, *, nth: int = 1) -> Hold:
+            hold = original_hold(method, path_prefix, nth=nth)
+            holds.append(hold)
+            return hold
+
+        def held_request() -> int | None:
+            try:
+                return client.get("/work").status_code
+            except httpx.RemoteProtocolError:
+                return None
+
+        def send_seed(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+            assert client.get("/other").status_code == 200
+            assert client.post("/work").status_code == 200
+            assert client.get("/work").status_code == 200
+            pending.append(pool.submit(held_request))
+            assert len(holds) == 1
+            assert holds[0].wait_arrived(timeout=5), "the second matching request was not held"
+            assert not pending[0].done()
+            assert len(proxy.forwarded()) == 3
+            return {}
+
+        monkeypatch.setattr(proxy, "hold", arm)
+        monkeypatch.setattr(recorder_v3, "send_seed_http", send_seed)
+        try:
+            _run(_daemon(tmp_path, proxy=proxy), seed=[{"hold_qdrant": HOLD}, {"http": {}}])
+        except recorder_v3.RecorderError as error:
+            pytest.fail(f"the hold seed was not dispatched: {error}")
+        assert pending[0].result(timeout=5) in (None, 200)
+        assert not proxy._holds, "the completed case retained its hold"
+
+
+def test_failed_seed_after_an_armed_hold_clears_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy = HoldableProxy("http://127.0.0.1:1")
+    primary = RuntimeError("synthetic later seed failure")
+
+    def send_seed(_client: Any, step: Mapping[str, Any], **_kwargs: Any) -> dict[str, str]:
+        if step["path"] == "/arm":
+            proxy.hold("GET", "/work")
+            return {}
+        raise primary
+
+    monkeypatch.setattr(recorder_v3, "send_seed_http", send_seed)
+    with pytest.raises(RuntimeError, match="synthetic later seed failure") as caught:
+        _run(
+            _daemon(tmp_path, proxy=proxy),
+            seed=[{"http": {"path": "/arm"}}, {"http": {"path": "/fail"}}],
+        )
+    assert caught.value is primary
+    assert proxy._pinning("GET", "/work") is None, "the failed case left a hold for the next case"
+
+
+def test_release_failure_preserves_the_primary_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = LoopbackProvider("synthetic-release", [])
+    primary = RuntimeError("synthetic seed failure")
+    releases: list[None] = []
+
+    def fail_send(*_args: Any, **_kwargs: Any) -> None:
+        raise primary
+
+    def fail_release() -> None:
+        releases.append(None)
+        raise RuntimeError("synthetic release failure")
+
+    monkeypatch.setattr(recorder_v3, "send_seed_http", fail_send)
+    monkeypatch.setattr(fake, "release_held", fail_release)
+    with pytest.raises(RuntimeError, match="synthetic seed failure") as caught:
+        _run(_daemon(tmp_path, fake=fake), seed=[{"http": {}}])
+    assert caught.value is primary
+    assert len(releases) == 1, "the recorder skipped case cleanup after a failed seed"
+
+
+def _load(tmp_path: Path, **extra: Any) -> list[dict[str, Any]]:
+    case_file = f"{CASE}.json"
+    manifest = {
+        "schema_version": 3,
+        "cases": [case_file],
+        "families": {FAMILY: {"parity": "proxy", "origin": "python"}},
+        "shared_families": [FAMILY],
+        "startup": {FAMILY: {"qdrant": {}}},
+    }
+    case = _case(**extra)
+    ordered_case = {key: case[key] for key in corpus_v3.V3_KEY_ORDER if key in case}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / case_file).write_text(json.dumps(ordered_case), encoding="utf-8")
+    return corpus_v3.load_cases(tmp_path)
+
+
+def test_loader_accepts_the_hold_seed_and_state_capture(tmp_path: Path) -> None:
+    extra = {"seed": [{"hold_qdrant": HOLD}], "side_effects": [STATE]}
+    try:
+        loaded = _load(tmp_path, **extra)
+    except CorpusError as error:
+        pytest.fail(f"the loader refused the case: {error}")
+    assert loaded == [_case(**extra)]
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        (None, "object"),
+        ({**HOLD, "nth": 0}, "nth"),
+        ({**HOLD, "path_prefix": "work"}, "path_prefix"),
+    ],
+)
+def test_loader_names_the_case_and_invalid_hold_value(
+    tmp_path: Path, payload: Any, reason: str
+) -> None:
+    with pytest.raises(CorpusError, match=rf"{CASE}.*hold_qdrant.*{reason}"):
+        _load(tmp_path, seed=[{"hold_qdrant": payload}])
+
+
+def test_loader_refuses_an_unknown_qdrant_state_match_key(tmp_path: Path) -> None:
+    with pytest.raises(CorpusError, match=rf"{CASE}.*qdrant_state.*surprise"):
+        _load(tmp_path, side_effects=[{**STATE, "match": {"surprise": True}}])
+
+
+def _docker(*args: str) -> str:
+    return subprocess.run(
+        [str(DOCKER), *args], capture_output=True, text=True, timeout=60, check=True
+    ).stdout.strip()
+
+
+def _container_present(container_id: str) -> bool:
+    return bool(_docker("ps", "-a", "--filter", f"id={container_id}", "--format", "{{.ID}}"))
+
+
+@pytest.fixture
+def tracked_containers() -> Iterator[list[str]]:
+    tracked: list[str] = []
+    yield tracked
+    for container_id in tracked:
+        if _container_present(container_id):
+            _docker("rm", "-f", container_id)
+
+
+def _track_container(harness: daemon_cases.StartedHarness, tracked: list[str]) -> HoldableProxy:
+    assert harness.qdrant_container is not None and harness.qdrant_proxy is not None
+    container_id = _docker("inspect", "--format", "{{.Id}}", harness.qdrant_container.name)
+    assert len(container_id) == 64 and _container_present(container_id)
+    tracked.append(container_id)
+    assert harness.qdrant_container.port not in FORBIDDEN_PORTS | {0}
+    proxy = harness.qdrant_proxy
+    assert proxy.host == "127.0.0.1"
+    assert proxy.port not in FORBIDDEN_PORTS | {0, harness.qdrant_container.port}
+    return proxy
+
+
+def test_qdrant_state_records_sorted_aliases_and_counts_after_the_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracked_containers: list[str]
+) -> None:
+    with daemon_cases.harness_startup({"qdrant": {}}, tmp_path) as (_, started):
+        proxy = _track_container(started, tracked_containers)
+
+        def send(*_args: Any, **_kwargs: Any) -> dict[str, int]:
+            with httpx.Client(base_url=proxy.base_url, trust_env=False, timeout=10) as client:
+                for name in ("zeta", "alpha"):
+                    client.put(
+                        f"/collections/{name}", json={"vectors": {"size": 2, "distance": "Cosine"}}
+                    ).raise_for_status()
+                client.post(
+                    "/collections/aliases",
+                    json={
+                        "actions": [
+                            {"create_alias": {"alias_name": "z-link", "collection_name": "alpha"}},
+                            {"create_alias": {"alias_name": "a-link", "collection_name": "zeta"}},
+                        ]
+                    },
+                ).raise_for_status()
+                client.put(
+                    "/collections/zeta/points?wait=true",
+                    json={"points": [{"id": 7, "vector": [1, 0]}]},
+                ).raise_for_status()
+            return {"status": 200}
+
+        monkeypatch.setattr(recorder_v3, "_send", send)
+        try:
+            observed = _run(_daemon(tmp_path, proxy=proxy), effects=[STATE])
+        except (KeyError, recorder_v3.RecorderError) as error:
+            pytest.fail(f"the recorder did not drain the qdrant_state capture: {error!r}")
+        assert observed.side_effects == [
+            [
+                {
+                    "aliases": [
+                        {"alias_name": "a-link", "collection_name": "zeta"},
+                        {"alias_name": "z-link", "collection_name": "alpha"},
+                    ],
+                    "collections": [
+                        {"name": "alpha", "points_count": 0},
+                        {"name": "zeta", "points_count": 1},
+                    ],
+                }
+            ]
+        ]
+    assert not _container_present(tracked_containers[0])
+
+
+def test_qdrant_teardown_removes_the_container_by_id_after_case_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracked_containers: list[str]
+) -> None:
+    def fail_send(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("synthetic case failure")
+
+    monkeypatch.setattr(recorder_v3, "_send", fail_send)
+    with pytest.raises(RuntimeError, match="synthetic case failure"):
+        with daemon_cases.harness_startup({"qdrant": {}}, tmp_path) as (_, started):
+            proxy = _track_container(started, tracked_containers)
+            _run(_daemon(tmp_path, proxy=proxy))
+    assert not _container_present(tracked_containers[0])
