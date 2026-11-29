@@ -21,6 +21,8 @@ use serde_json::{Map, Number, Value};
 use crate::config::FalkorConfig;
 use crate::degradation::ServiceState;
 
+pub mod suspension;
+
 /// Row from a FalkorDB query response.
 pub type Row = HashMap<String, Value>;
 

@@ -403,6 +403,116 @@ fn live_falkor_fixture_from(
     )))
 }
 
+/// Live tests against the isolated store; they run in the `falkor-store` nextest group.
+mod falkor_store {
+    use super::*;
+    use crate::falkor::suspension::{SAVED_KEY, SnapshotSuspension};
+
+    const SCHEDULE: &str = "3600 1 300 100";
+
+    /// An observer connection of the test's own, independent of the code under test.
+    fn raw_connection(config: &FalkorConfig) -> Connection {
+        let info = ConnectionInfo {
+            addr: ConnectionAddr::Tcp(config.host.clone(), config.port),
+            redis: RedisConnectionInfo {
+                password: config.password.clone(),
+                ..RedisConnectionInfo::default()
+            },
+        };
+        Client::open(info)
+            .and_then(|client| client.get_connection_with_timeout(Duration::from_secs(5)))
+            .expect("connect the observer to the isolated FalkorDB store")
+    }
+
+    fn config_get_save(conn: &mut Connection) -> String {
+        let reply: Vec<String> = redis::cmd("CONFIG")
+            .arg("GET")
+            .arg("save")
+            .query(conn)
+            .expect("CONFIG GET save");
+        reply.get(1).cloned().unwrap_or_default()
+    }
+
+    fn config_set_save(conn: &mut Connection, value: &str) -> redis::RedisResult<()> {
+        redis::cmd("CONFIG")
+            .arg("SET")
+            .arg("save")
+            .arg(value)
+            .query(conn)
+    }
+
+    fn exists(conn: &mut Connection, key: &str) -> bool {
+        redis::cmd("EXISTS")
+            .arg(key)
+            .query::<i64>(conn)
+            .expect("EXISTS")
+            == 1
+    }
+
+    /// Restores the `save` value the test found, and drops a saved key the test created.
+    struct RestoreStore {
+        conn: Connection,
+        found_save: String,
+        saved_key_existed: bool,
+    }
+
+    impl Drop for RestoreStore {
+        fn drop(&mut self) {
+            if let Err(error) = config_set_save(&mut self.conn, &self.found_save) {
+                eprintln!("could not restore the isolated store's save schedule: {error}");
+            }
+            if !self.saved_key_existed {
+                let _: redis::RedisResult<i64> =
+                    redis::cmd("DEL").arg(SAVED_KEY).query(&mut self.conn);
+            }
+        }
+    }
+
+    #[test]
+    fn suspension_round_trip() {
+        let Some((config, _graph_name)) =
+            live_falkor_fixture().expect("the live fixture resolves the isolated store")
+        else {
+            eprintln!("skipping live suspension test: GOBBY_TEST_FALKOR_PASSWORD is unset");
+            return;
+        };
+        let mut conn = raw_connection(&config);
+        let found_save = config_get_save(&mut conn);
+        let saved_key_existed = exists(&mut conn, SAVED_KEY);
+        let mut restore = RestoreStore {
+            conn,
+            found_save,
+            saved_key_existed,
+        };
+        config_set_save(&mut restore.conn, SCHEDULE).expect("CONFIG SET save");
+
+        let suspension = SnapshotSuspension::acquire(&config).expect("acquire on the live store");
+        let holder = suspension.holder_key().to_string();
+
+        assert_eq!(
+            config_get_save(&mut restore.conn),
+            "",
+            "while held, the store's save schedule is off"
+        );
+        assert!(
+            exists(&mut restore.conn, &holder),
+            "the holder key exists while held"
+        );
+
+        drop(suspension);
+
+        assert_eq!(
+            config_get_save(&mut restore.conn),
+            SCHEDULE,
+            "the last release restores the schedule"
+        );
+        assert!(
+            !exists(&mut restore.conn, &holder),
+            "release deletes the holder key"
+        );
+    }
+}
+
 #[test]
 fn existing_index_errors_are_recognized_case_insensitively() {
     for message in [
