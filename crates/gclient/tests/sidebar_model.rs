@@ -583,10 +583,10 @@ fn build_resolves_sandbox_state_from_session_and_run_records() {
     );
 }
 
-/// #22805: a Grok pane's row is named like any provider's. A seat with no agent
-/// definition is named by the pane's foreground command ("grok"), joined or not.
+/// A regular agent seat falls back to the default definition across providers.
+/// A bare terminal uses its foreground command.
 #[test]
-fn grok_row_takes_the_pane_command_when_no_definition_names_it() {
+fn joined_seat_uses_default_and_bare_terminal_keeps_its_command() {
     let rows = SidebarRows {
         sessions: BTreeMap::from([(
             PROJECT.to_string(),
@@ -611,8 +611,8 @@ fn grok_row_takes_the_pane_command_when_no_definition_names_it() {
     let model = model(&rows, &[joined, unjoined], &[grok_pane, bare_pane]);
 
     assert_eq!(
-        model.agents[0].name, "grok",
-        "a joined seat with no definition is named by the pane command"
+        model.agents[0].name, "default",
+        "a joined seat with no definition shows the default definition"
     );
     assert_eq!(model.agents[0].provider, "grok");
     assert_eq!(
