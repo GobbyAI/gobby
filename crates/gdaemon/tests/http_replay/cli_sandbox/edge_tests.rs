@@ -312,3 +312,94 @@ fn a_sealed_child_with_a_caller_edge_fails_closed_on_an_unscripted_host() {
     .expect("an earlier hit does not fail a later case");
     assert_eq!(next.response["exit"], json!(0));
 }
+
+/// How long the quiet probe and the daemon stand-in wait on each other's handshake file.
+const HANDSHAKE: Duration = Duration::from_secs(30);
+
+/// A child that makes no provider call: it marks `started`, waits (for at most `HANDSHAKE`)
+/// for `done`, and says whether it saw it.
+fn quiet_probe(dir: &Path, started: &Path, done: &Path) -> PathBuf {
+    let rounds = HANDSHAKE.as_millis() / 50;
+    let body = format!(
+        "#!/bin/sh\n\
+         : > '{started}'\n\
+         i=0\n\
+         while [ ! -f '{done}' ] && [ \"$i\" -lt {rounds} ]; do /bin/sleep 0.05; i=$((i + 1)); \
+         done\n\
+         if [ -f '{done}' ]; then echo daemon_hit=seen; else echo daemon_hit=missing; fi\n",
+        started = started.display(),
+        done = done.display(),
+    );
+    let path = dir.join("gobby-quiet-probe");
+    std::fs::write(&path, body).expect("write quiet probe");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod quiet probe");
+    path
+}
+
+/// Stand in for the family daemon: once the child has started, ask the shared edge for a host no
+/// edge script answers, then let the child exit.
+fn daemon_provider_request(proxy: SocketAddr, started: &Path, done: &Path) {
+    let deadline = std::time::Instant::now() + HANDSHAKE;
+    while !started.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Ok(mut stream) = std::net::TcpStream::connect(proxy) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let request = format!(
+            "CONNECT {UNSCRIPTED_HOST}:443 HTTP/1.1\r\nHost: {UNSCRIPTED_HOST}:443\r\n\r\n"
+        );
+        if stream.write_all(request.as_bytes()).is_ok() {
+            let mut reply = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut reply);
+        }
+    }
+    std::fs::write(done, "done").expect("write the daemon handshake");
+}
+
+#[test]
+fn a_daemon_request_through_a_shared_caller_edge_during_a_sealed_run_is_not_blamed_on_the_child() {
+    let dir = tempfile::tempdir().expect("probe dir");
+    let edge = super::ClosedEdge::start(dir.path()).expect("caller edge");
+    let (started, done) = (
+        dir.path().join("child-started"),
+        dir.path().join("daemon-done"),
+    );
+    let probe = quiet_probe(dir.path(), &started, &done);
+    let proxy = edge.edge().proxy;
+    let daemon = {
+        let (started, done) = (started.clone(), done.clone());
+        std::thread::spawn(move || daemon_provider_request(proxy, &started, &done))
+    };
+
+    let result = run_sealed_through(
+        &named_case("cli_probe_quiet_child"),
+        &probe,
+        TARGET_URL,
+        Some(PROBE_RUN_DATABASE_URL),
+        edge.edge(),
+    );
+    daemon.join().expect("the daemon stand-in");
+    let logged = edge
+        .edge()
+        .unscripted_since(0)
+        .expect("the shared edge's host log");
+
+    assert!(
+        logged.iter().any(|host| host == UNSCRIPTED_HOST),
+        "the daemon stand-in's request never reached the shared edge: {logged:?}"
+    );
+    assert!(
+        result.is_ok(),
+        "the daemon's own provider request during the run was blamed on the CLI child: {:?}",
+        result.as_ref().err()
+    );
+    let run = result.expect("the quiet probe's run");
+    assert_eq!(
+        stdout_values(&run.response, "daemon_hit="),
+        vec!["seen".to_owned()],
+        "{}",
+        run.response
+    );
+    assert_eq!(run.response["exit"], json!(0), "{}", run.response);
+}

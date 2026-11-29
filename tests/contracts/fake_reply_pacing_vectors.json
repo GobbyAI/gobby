@@ -1,0 +1,42 @@
+{
+  "family": "vector_family",
+  "description": "A loopback fake reply may carry delay_ms: the fake logs the request at once and writes its reply no sooner than that many milliseconds later. Both corpus loaders replay these manifest vectors: tests/contracts/test_cli_replay_determinism.py and http_replay/corpus_startup_tests.rs.",
+  "max_delay_ms": 60000,
+  "manifest_vectors": [
+    {
+      "name": "paced_reply",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "POST", "path": "/v1/chat/completions", "body": {"ok": true}, "delay_ms": 5000}]}}}}},
+      "error": null
+    },
+    {
+      "name": "paced_reply_zero_in_a_group",
+      "manifest": {"groups": {"vector_family": {"vector_group": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "/ping", "delay_ms": 0}]}}}}}},
+      "error": null
+    },
+    {
+      "name": "paced_reply_at_the_cap",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "/ping", "delay_ms": 60000}]}}}}},
+      "error": null
+    },
+    {
+      "name": "paced_reply_negative",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "/ping", "delay_ms": -1}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply delay_ms is a non-negative integer of at most 60000"
+    },
+    {
+      "name": "paced_reply_boolean",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "/ping", "delay_ms": true}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply delay_ms is a non-negative integer of at most 60000"
+    },
+    {
+      "name": "paced_reply_fractional",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "/ping", "delay_ms": 1.5}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply delay_ms is a non-negative integer of at most 60000"
+    },
+    {
+      "name": "paced_reply_over_the_cap",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "/ping", "delay_ms": 60001}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply delay_ms is a non-negative integer of at most 60000"
+    }
+  ]
+}

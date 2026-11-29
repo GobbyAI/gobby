@@ -60,6 +60,8 @@ class ScriptedReply:
 
     A ``hold`` reply is kept back from its request until the case boundary releases it
     (``release_held``) or the fake stops; the request itself is logged when it arrives.
+    A ``delay_ms`` reply paces its answer: it is written no sooner than that many milliseconds
+    after its request arrived.
     """
 
     method: str
@@ -68,6 +70,7 @@ class ScriptedReply:
     body: Any = None
     headers: Mapping[str, str] = field(default_factory=dict)
     hold: bool = False
+    delay_ms: int = 0
 
 
 class _Server(ThreadingHTTPServer):
