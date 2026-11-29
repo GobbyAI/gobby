@@ -20,6 +20,7 @@ from tests.contracts.catalog.daemon_cases import CatalogRecorderDaemon
 from tests.contracts.catalog.fakes.provider_http import LoopbackProvider, ScriptedReply
 from tests.contracts.catalog.fakes.qdrant import DOCKER, Hold, HoldableProxy
 from tests.contracts.http_corpus import CorpusError
+from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 
 pytestmark = pytest.mark.unit
 
@@ -28,6 +29,28 @@ FAMILY = "catalog_ai"
 HOLD = {"method": "GET", "path_prefix": "/work", "nth": 2}
 STATE = {"channel": "qdrant_state", "match": {}}
 FORBIDDEN_PORTS = {6333, 6334, 26333, 60891, 60892}
+
+
+def test_case_scope_is_a_noop_for_a_plain_recorder_daemon(tmp_path: Path) -> None:
+    daemon = RecorderDaemon(
+        http_url="http://127.0.0.1:0",
+        ws_port=0,
+        home=tmp_path,
+        project_dir=tmp_path,
+        pid=0,
+    )
+    assert daemon_cases.qdrant_proxy_of(daemon) is None
+
+    with daemon_cases.case_scope(daemon):
+        pass
+
+    error = RuntimeError("case failed")
+    with pytest.raises(RuntimeError, match="case failed") as raised:
+        with daemon_cases.case_scope(daemon):
+            raise error
+
+    assert raised.value is error
+    assert not getattr(error, "__notes__", ())
 
 
 def test_family_policy_records_qdrant_replay_debt() -> None:
