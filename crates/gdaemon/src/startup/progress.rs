@@ -1,8 +1,9 @@
 //! The startup-progress state behind `GET /api/admin/startup-progress`.
 //!
 //! One state exists per process, reached through [`shared`]. Process records (the hub step and
-//! hook-recorded steps) persist for the process; spawn records (worker-phase errors), `done` and
-//! `install_dir` reset at each worker spawn through [`StartupProgress::begin_spawn`].
+//! hook-recorded steps) persist for the process; spawn records (worker-phase errors and
+//! recovery records), `done` and `install_dir` reset at each worker spawn through
+//! [`StartupProgress::begin_spawn`].
 //!
 //! The body carries public text only: a name outside [`PUBLIC_STEP_NAMES`] is shown as
 //! [`UNNAMED_STEP`], and an error entry's text is always [`HOOK_STEP_FAILED`] or
@@ -12,6 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use gobby_core::family::StartupRecorder;
+use gobby_core::startup_step::StepOutcome;
 use serde::Serialize;
 
 /// The only step and subsystem names the body may carry. A family that needs a name on the row
@@ -23,6 +25,8 @@ pub const PUBLIC_STEP_NAMES: &[&str] = &[
     "startup_content",
     "config_runtime",
     "runtime_services",
+    "Agent lifecycle monitor",
+    "Pipeline recovery",
 ];
 
 /// The name shown for any step or subsystem outside [`PUBLIC_STEP_NAMES`].
@@ -47,10 +51,12 @@ pub fn shared() -> &'static Arc<StartupProgress> {
 }
 
 /// The name the body shows for `name`: the matching public name, or [`UNNAMED_STEP`]. A name
-/// outside the set is logged at warn and never serialized.
+/// outside the set is logged at warn and never serialized; [`UNNAMED_STEP`] itself is kept
+/// without a log line.
 fn public_name(name: &str) -> &'static str {
     match PUBLIC_STEP_NAMES.iter().find(|public| **public == name) {
         Some(public) => public,
+        None if name == UNNAMED_STEP => UNNAMED_STEP,
         None => {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -71,7 +77,7 @@ struct ErrorEntry {
 /// The body, with Python's keys in Python's order.
 #[derive(Serialize)]
 struct Body<'a> {
-    steps_completed: &'a [&'static str],
+    steps_completed: Vec<&'static str>,
     steps_scheduled: &'a [&'static str],
     errors: Vec<ErrorEntry>,
     done: bool,
@@ -89,6 +95,10 @@ struct Records {
     hook_errors: Vec<ErrorEntry>,
     /// Spawn records: worker-phase failures.
     phase_errors: Vec<ErrorEntry>,
+    /// Spawn records: recovery steps the worker's order reported as completed.
+    recovery_completed: Vec<&'static str>,
+    /// Spawn records: recovery steps the worker's order reported as failed.
+    recovery_errors: Vec<ErrorEntry>,
     done: bool,
     recovery_ready: bool,
     install_dir: Option<String>,
@@ -131,6 +141,8 @@ impl StartupProgress {
     pub fn begin_spawn(&self) {
         let mut records = self.records();
         records.phase_errors.clear();
+        records.recovery_completed.clear();
+        records.recovery_errors.clear();
         records.done = false;
         records.install_dir = None;
     }
@@ -175,17 +187,46 @@ impl StartupProgress {
         self.records().phase_errors.push(entry);
     }
 
+    /// Records a recovery step the worker's order reported, with `outcome`, as a spawn record.
+    /// A failed step carries only [`HOOK_STEP_FAILED`]. Recovery records no scheduled step, so
+    /// one is logged and not recorded.
+    pub fn record_recovery_step(&self, name: &'static str, outcome: StepOutcome) {
+        tracing::debug!(target: LOG_TARGET, "startup step {name} recorded by recovery");
+        let name = public_name(name);
+        match outcome {
+            StepOutcome::Completed => self.records().recovery_completed.push(name),
+            StepOutcome::Failed => {
+                let entry = ErrorEntry {
+                    subsystem: name,
+                    error: HOOK_STEP_FAILED,
+                };
+                self.records().recovery_errors.push(entry);
+            }
+            StepOutcome::Scheduled => tracing::warn!(
+                target: LOG_TARGET,
+                "recovery step {name} was reported as scheduled; recovery records only \
+                 completed and failed steps"
+            ),
+        }
+    }
+
     /// The compact JSON body of the startup-progress row.
     pub fn body(&self) -> Vec<u8> {
         let elapsed = elapsed_seconds((self.clock)());
         let records = self.records();
         let body = Body {
-            steps_completed: &records.completed,
+            steps_completed: records
+                .completed
+                .iter()
+                .chain(&records.recovery_completed)
+                .copied()
+                .collect(),
             steps_scheduled: &records.scheduled,
             errors: records
                 .hook_errors
                 .iter()
                 .chain(&records.phase_errors)
+                .chain(&records.recovery_errors)
                 .copied()
                 .collect(),
             done: records.done,

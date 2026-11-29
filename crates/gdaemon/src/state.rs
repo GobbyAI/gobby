@@ -9,6 +9,7 @@ use crate::{
     lifecycle::{
         backend::{BackendConfig, BackendStatus, BackendSupervisor, SupervisorExit},
         pid_file::{PidFileClaim, claim_from_environment},
+        worker_handshake::{RUNNER_DEFAULT, RunnerMode},
     },
 };
 use anyhow::{Context, Result};
@@ -144,6 +145,17 @@ impl RuntimeState {
         secret: &str,
         pool: Option<Arc<Pool>>,
     ) -> Result<Option<(Arc<Self>, BackendSupervisor)>> {
+        Self::prepare_with_runner(bootstrap, home, secret, pool, RUNNER_DEFAULT)
+    }
+
+    /// [`Self::prepare`] with a backend supervisor that serves `runner`.
+    pub fn prepare_with_runner(
+        bootstrap: &HubDatabaseBootstrap,
+        home: &Path,
+        secret: &str,
+        pool: Option<Arc<Pool>>,
+        runner: RunnerMode,
+    ) -> Result<Option<(Arc<Self>, BackendSupervisor)>> {
         if bootstrap.mode == RunMode::Node {
             anyhow::bail!(
                 "a node takes no native runtime; NodeServices::prepare claims its PID file"
@@ -171,7 +183,7 @@ impl RuntimeState {
             .environment
             .insert("GOBBY_TERMINAL_ROUTE".into(), route.into());
         let write_token = config.write_token.clone();
-        let supervisor = BackendSupervisor::with_lease(lease.clone(), claim, config);
+        let supervisor = BackendSupervisor::with_runner(lease.clone(), claim, config, runner);
         let state = Arc::new(Self {
             mode: bootstrap.mode,
             lease,

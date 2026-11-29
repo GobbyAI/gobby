@@ -45,6 +45,36 @@ CREDENTIAL_HEADERS = (
     "x-gobby-runtime-grant",
 )
 _PASSWORD = re.escape(TEST_HUB_USER)
+# The placeholder's own text is matched case-sensitively; only the percent escapes fold case.
+_PLACEHOLDER = r"@(?-i:redacted:[a-z0-9_]+)@"
+_ENCODED_PLACEHOLDER = r"(?:@|%40)(?-i:redacted)(?::|%3a)(?-i:[a-z0-9_]+)(?:@|%40)"
+_QUOTES = ("'", '"', r"\\\"")
+_ENCODED_QUOTES = (*_QUOTES, "%27", "%22")
+# The quote that ends a JSON string, or the escaped one that ends a string inside a JSON string,
+# counts as the end of the text only when JSON structure or the end of the text follows it.
+_STRING_END = r"(?:\"|\\\")(?=[\s,}\]]|$)"
+
+
+def _keyword_password(
+    key: str, held: str, quotes: Sequence[str], space: str, parameter_end: str
+) -> re.Pattern[str]:
+    """A keyword-DSN password that is neither empty nor exactly one placeholder.
+
+    libpq skips whitespace on both sides of ``=``, so whitespace does not end an empty value.
+    The value is admitted only when the text or the parameter (``parameter_end``) ends there, or
+    when it is exactly one placeholder, bare or inside one pair of quotes, followed by whitespace,
+    one of those ends or the end of the enclosing JSON string (``_STRING_END``). A quote right
+    after ``=`` never ends an empty value, because libpq reads it as the password. Any other value,
+    quoted or not, and any text joined to a placeholder, a single quote, a percent-encoded quote
+    or a raw ``&`` of the plain form included, is a password.
+    """
+    quoted = "|".join(f"{q}(?:{held})?{q}" for q in quotes)
+    empty_end = rf"(?:{parameter_end}$)"
+    end = rf"(?:{empty_end}|{_STRING_END})"
+    whole = rf"(?:{space})*(?:{empty_end}|(?:{held}|{quoted})(?:{space}|{end}))"
+    return re.compile(rf"{key}(?!{whole})", re.IGNORECASE)
+
+
 TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("agent_token", re.compile(r"gobby-agent-v1\.")),
     ("browser_token", re.compile(re.escape(BROWSER_COOKIE_PREFIX))),
@@ -53,14 +83,8 @@ TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("bearer", re.compile(r"Bearer\s+(?!@)[A-Za-z0-9._~+/=-]+")),
     ("set_cookie", re.compile(r"set-cookie", re.IGNORECASE)),
     ("database_url_password", re.compile(r"postgres(?:ql)?://[^\s:/@\"']+:(?!@)[^\s@\"'/]+@")),
-    # A keyword DSN whose whole password the registry wrote as its placeholder holds no secret;
-    # any text joined to the placeholder before the next separator is still a password.
-    (
-        "libpq_password",
-        re.compile(
-            r"password=(?![\s\"'&]|$|@redacted:[a-z0-9_]+@(?:[\s\"'&]|\\\"|$))", re.IGNORECASE
-        ),
-    ),
+    # A keyword DSN whose whole password the registry wrote as its placeholder holds no secret.
+    ("libpq_password", _keyword_password(r"password\s*=", _PLACEHOLDER, _QUOTES, r"\s", "")),
     ("hub_password", re.compile(rf"(?<![A-Za-z0-9_]){_PASSWORD}(?![A-Za-z0-9_])")),
     ("hub_password_encoded", re.compile(rf"%3a{_PASSWORD}%40", re.IGNORECASE)),
     ("hub_password_encoded", re.compile(rf"%253a{_PASSWORD}%2540", re.IGNORECASE)),
@@ -68,7 +92,13 @@ TEXT_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "encoded_database_url_password",
         re.compile(r"postgres(?:ql)?%3a%2f%2f[^\s\"'%]+%3a(?!%40)[^\s\"']*?%40", re.IGNORECASE),
     ),
-    ("encoded_libpq_password", re.compile(r"password%3d(?![\s\"'&]|$)", re.IGNORECASE)),
+    (
+        "encoded_libpq_password",
+        # In the encoded form a raw ``&`` ends the outer parameter, so it ends the value too.
+        _keyword_password(
+            r"password(?:\s|%20)*%3d", _ENCODED_PLACEHOLDER, _ENCODED_QUOTES, r"\s|%20", "&|"
+        ),
+    ),
     (
         "credential_header",
         re.compile(
