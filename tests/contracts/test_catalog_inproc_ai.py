@@ -76,6 +76,13 @@ def test_family_policy_records_binary_seed_replay_debt() -> None:
     ) in policy.read_text(encoding="utf-8")
 
 
+def test_family_policy_records_request_order_replay_debt() -> None:
+    policy = Path(__file__).parent / "catalog" / FAMILY / "family-policy.md"
+    assert 'Rust replay must honour provider_loopback match order "request"' in policy.read_text(
+        encoding="utf-8"
+    )
+
+
 @pytest.mark.parametrize("case_id", EXPECTED)
 def test_named_case_is_recorded(case_id: str) -> None:
     assert case_id in CASES, f"{case_id} is not recorded"

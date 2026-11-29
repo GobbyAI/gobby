@@ -24,6 +24,7 @@ rest:
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -288,13 +289,37 @@ def case_boundary(
     }
 
 
+class RequestOrderedCapture(ProviderLoopbackCapture):
+    """A capture for ``match.order == "request"``: the drained requests are sorted by fake,
+    method, path, query and body, so concurrent requests record in one order."""
+
+    def drain(self) -> list[dict[str, Any]]:
+        return sorted(super().drain(), key=_request_key)
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+def _request_key(item: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+    return (
+        item["fake"],
+        item["method"],
+        item["path"],
+        _canonical(item["query"]),
+        _canonical(item["body"]),
+    )
+
+
 @contextmanager
 def loopback_capture(daemon: Any, effect: Mapping[str, Any]) -> Iterator[ProviderLoopbackCapture]:
-    """Capture the case's requests, then reset listeners activated by a seed or the case send."""
+    """Capture the case's requests, then reset listeners activated by a seed or the case send.
+    An effect with ``match.order == "request"`` drains in request order, otherwise arrival."""
     fakes = _fakes_of(daemon)
     names = effect["match"]["fakes"]
+    ordered = effect["match"].get("order") == "request"
     try:
-        capture = ProviderLoopbackCapture(fakes, names)
+        capture = (RequestOrderedCapture if ordered else ProviderLoopbackCapture)(fakes, names)
     except ValueError as error:
         raise RecorderError(f"a provider_loopback side effect: {error}") from error
     try:

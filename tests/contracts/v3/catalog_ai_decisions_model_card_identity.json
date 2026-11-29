@@ -7,7 +7,7 @@
   "credential": "operator",
   "group": "llm_dec_model_card",
   "tags": [
-    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+    "head:677cb50be6cbe1098004ef0a15843cf255aab529"
   ],
   "ledger_key": "MCP gobby-decisions:evaluate",
   "invocation": {
@@ -57,9 +57,18 @@
       "match": {
         "fakes": [
           "decision"
-        ]
+        ],
+        "order": "request"
       },
       "recorded": [
+        {
+          "fake": "decision",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
         {
           "fake": "decision",
           "method": "POST",
@@ -82,14 +91,6 @@
               }
             }
           }
-        },
-        {
-          "fake": "decision",
-          "method": "GET",
-          "path": "/v1/models",
-          "query": {},
-          "content_type": null,
-          "body": null
         }
       ]
     }
