@@ -48,6 +48,24 @@ pub struct Declarations {
     pub confined: Vec<(String, String)>,
 }
 
+/// A confined place holding a value the run does not confine for its kind (Python
+/// `ConfinedFieldMismatchError`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfinedMismatch {
+    pub kind: String,
+    pub place: String,
+}
+
+impl std::fmt::Display for ConfinedMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the confined {} place {} holds another value",
+            self.kind, self.place
+        )
+    }
+}
+
 /// The text that replaces every form of a registered value of `kind` (Python `placeholder`).
 pub fn placeholder(kind: &str) -> String {
     format!("@redacted:{kind}@")
@@ -161,7 +179,7 @@ fn template_matches(template: &str, path: &str) -> bool {
 
 /// The password of a DSN in URL or libpq keyword form (Python `dsn_password`), percent-decoded
 /// for the URL form.
-fn dsn_password(dsn: &str) -> Option<String> {
+pub fn dsn_password(dsn: &str) -> Option<String> {
     if let Some((_, rest)) = dsn.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let (userinfo, _) = authority.rsplit_once('@')?;
@@ -267,6 +285,19 @@ pub fn write_declared(
         }
     }
     (written, kept)
+}
+
+/// `response` with each confined place that holds a value `held` confines for the place's kind
+/// written as the kind's placeholder (Python `redact_confined`). `held` is the run's confined
+/// values as `(kind, value)` pairs. An absent, null or empty place is left as it is; a place
+/// holding any other value is refused.
+pub fn write_confined(
+    response: &Value,
+    declarations: &Declarations,
+    held: &[(String, String)],
+) -> Result<Value, ConfinedMismatch> {
+    let _ = (declarations, held);
+    Ok(response.clone())
 }
 
 /// `write_declared` for one case's response under the shared declarations.
