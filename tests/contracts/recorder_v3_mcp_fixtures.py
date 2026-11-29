@@ -436,8 +436,9 @@ def bound_cli_session(home: Path, headers: Mapping[str, str] | None) -> Iterator
 
     The stdio wrapper runs as this process's child, so it reads the owner-only record keyed by
     this pid under ``home``. ``headers`` are a session recipe's bearer, session and caller
-    project headers; with none nothing is bound. Yields the bound session's project, or None.
-    The record is removed when the send ends.
+    project headers; with none nothing is bound. A recipe whose headers name no bearer or no
+    session is refused, since the record names both. Yields the bound session's project, or
+    None. The record is removed when the send ends.
     """
     if headers is None:
         yield None
@@ -448,6 +449,12 @@ def bound_cli_session(home: Path, headers: Mapping[str, str] | None) -> Iterator
         CALLER_PROJECT_HEADER,
         SESSION_HEADER,
     )
+
+    missing = [name for name in (AUTHORIZATION, SESSION_HEADER) if not headers.get(name)]
+    if missing:
+        raise McpFixturesError(
+            f"a stdio case binds a session credential only; its recipe sends no {missing}"
+        )
 
     record = {
         "token": headers[AUTHORIZATION].removeprefix("Bearer ").strip(),
