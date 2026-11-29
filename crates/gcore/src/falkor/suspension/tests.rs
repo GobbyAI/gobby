@@ -376,14 +376,16 @@ fn heartbeat_keeps_holder_alive_without_batches() {
     let suspension = acquire(&store, timing());
     let holder = suspension.holder_key().to_string();
 
-    // Two and a half TTLs pass on the fake clock with no ensure; each step waits for one
-    // heartbeat refresh after the clock moved.
-    for _ in 0..5 {
+    // Two and a half TTLs pass on the fake clock with no ensure; each step must observe one
+    // heartbeat refresh after the clock moved, so the holder outlives its TTL only through the
+    // heartbeat.
+    for step in 1..=5 {
         store.advance(500);
         let seen = store.lock().holder_refreshes;
-        if !wait_until(&store, |state| state.holder_refreshes > seen) {
-            break;
-        }
+        assert!(
+            wait_until(&store, |state| state.holder_refreshes > seen),
+            "the heartbeat refreshes the holder key after TTL step {step} without a batch"
+        );
     }
 
     assert_eq!(
