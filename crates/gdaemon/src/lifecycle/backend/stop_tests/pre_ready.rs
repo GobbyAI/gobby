@@ -13,6 +13,8 @@ use crate::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
 use crate::lifecycle::backend::stop::{DrainOutcome, FlightDisposition};
 use crate::lifecycle::shutdown_intent::ExitReadHold;
 
+mod readiness;
+
 const DRAIN: &str = "recovery.hook_inbox_drain";
 const SIGNAL_BOUND: Duration = Duration::from_millis(500);
 
@@ -37,6 +39,19 @@ async fn drain_report(drain: &mut watch::Receiver<Option<DrainOutcome>>) -> Drai
         "the drain reported its result within its budget"
     );
     outcome.unwrap().unwrap().expect("observed drain")
+}
+
+fn assert_worker_deadline(lines: &Lines, signal_ms: u64) {
+    let killed_at = lines
+        .phase_at("stop phase worker_terminated")
+        .expect("W2 ended");
+    let kill_wall_ms =
+        wall_ms().saturating_sub(u64::try_from(killed_at.elapsed().as_millis()).unwrap());
+    let wait_ms = kill_wall_ms.saturating_sub(signal_ms);
+    assert!(
+        (27_850..=28_500).contains(&wait_ms),
+        "kill was {wait_ms} ms after SIGTERM"
+    );
 }
 
 #[tokio::test]
@@ -176,16 +191,7 @@ async fn fault_drains(fault: RecoveryFault, trigger: Trigger) -> anyhow::Result<
             let outcome = drain_report(&mut drain).await;
             assert_eq!(outcome.in_flight, FlightDisposition::Moved);
             assert_eq!(outcome.status.signal(), Some(libc::SIGKILL));
-            let killed_at = lines
-                .phase_at("stop phase worker_terminated")
-                .expect("W2 ended");
-            let kill_wall_ms =
-                wall_ms().saturating_sub(u64::try_from(killed_at.elapsed().as_millis()).unwrap());
-            let wait_ms = kill_wall_ms.saturating_sub(signal_ms);
-            assert!(
-                (27_850..=28_500).contains(&wait_ms),
-                "kill was {wait_ms} ms after SIGTERM"
-            );
+            assert_worker_deadline(&lines, signal_ms);
         })
         .await;
     let expected = match trigger {

@@ -31,6 +31,12 @@ enum HandshakeStep<'a> {
     Failed(WorkerStartError),
     /// The reservation stopped startup after its last admitted frame completed.
     Aborted(WorkerAttachment),
+    /// The child did not finish startup before the readiness deadline.
+    #[allow(
+        dead_code,
+        reason = "the readiness deadline is not armed until the green commit"
+    )]
+    NeverReady { in_flight: InFlight<'a> },
     /// The start exchange moves to the stop driver.
     Interrupted {
         reason: StartInterrupt,
@@ -77,6 +83,12 @@ impl BackendSupervisor {
         pulse: &mut Pulse<'_>,
         requests: &mut StopRequests,
     ) -> HandshakeStep<'a> {
+        #[cfg(test)]
+        let _test_deadline = self
+            .test_readiness_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let interrupted = StopFlag::new();
         let startup_interrupted = interrupted.clone();
         let mut start = Box::pin(async move {
@@ -175,6 +187,10 @@ impl BackendSupervisor {
             HandshakeStep::Ready(attachment) => {
                 self.attach_generation(attachment, flag);
                 return Ok(StartNext::Serving);
+            }
+            HandshakeStep::NeverReady { in_flight } => {
+                drop(in_flight);
+                return Ok(StartNext::Crash);
             }
             HandshakeStep::Interrupted { reason, in_flight } => {
                 let stop = match reason {

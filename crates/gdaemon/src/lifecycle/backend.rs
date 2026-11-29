@@ -171,6 +171,9 @@ pub struct BackendSupervisor {
     /// Holds the spawn await at its return point so a request can arrive while it is pending.
     #[cfg(test)]
     spawn_hold: Option<ExitReadHold>,
+    /// The first handshake's injected deadline for deterministic boundary tests.
+    #[cfg(test)]
+    test_readiness_deadline: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Instant>>>,
 }
 
 impl BackendSupervisor {
@@ -220,7 +223,18 @@ impl BackendSupervisor {
             last_drain: watch::channel(None).0,
             #[cfg(test)]
             spawn_hold: None,
+            #[cfg(test)]
+            test_readiness_deadline: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn with_test_readiness_deadline(
+        mut self,
+        deadline: tokio::sync::oneshot::Receiver<Instant>,
+    ) -> Self {
+        self.test_readiness_deadline = std::sync::Mutex::new(Some(deadline));
+        self
     }
 
     /// The supervisor whose lifetimes run `gate` on the held lease, after the entry heartbeat
