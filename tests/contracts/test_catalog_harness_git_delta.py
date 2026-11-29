@@ -527,8 +527,8 @@ def test_startup_checkout_refuses_a_linked_worktree(
 
     monkeypatch.setattr(daemon_cases, "build_history", forbid_build)
     daemon = RecorderDaemon("http://127.0.0.1", 0, linked / "home", linked, 0)
-    with daemon_cases.harness_startup(startup_git, linked) as (_, started):
-        with pytest.raises(RecorderError, match="startup checkout"):
+    with pytest.raises(RecorderError, match="startup checkout"):
+        with daemon_cases.harness_startup(startup_git, linked) as (_, started):
             daemon_cases.with_fakes(daemon, started)
     assert (linked / ".git").read_text() == marker
 
@@ -550,8 +550,8 @@ def test_startup_checkout_refuses_dot_gobby_even_under_temp(
 
     monkeypatch.setattr(daemon_cases, "build_history", forbid_build)
     daemon = RecorderDaemon("http://127.0.0.1", 0, root / "home", root, 0)
-    with daemon_cases.harness_startup(startup_git, root) as (_, started):
-        with pytest.raises(RecorderError, match="disposable temporary directory"):
+    with pytest.raises(RecorderError, match="disposable temporary directory"):
+        with daemon_cases.harness_startup(startup_git, root) as (_, started):
             daemon_cases.with_fakes(daemon, started)
     assert not (root / ".git").exists()
     assert list(root.iterdir()) == []

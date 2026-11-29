@@ -6,7 +6,8 @@ and puts each fake's base URL in place of its ``@loopback:<name>@`` config place
 ``qdrant`` key starts a disposable docker Qdrant behind a holdable proxy and points the daemon's
 Qdrant URL at the proxy. The rest of the entry goes on to the startup applier. ``with_fakes``
 hands what was started to the cases on the daemon itself, and the case sequence then calls the
-rest:
+rest. With ``startup_git``, ``with_fakes`` replaces the daemon's temporary startup checkout
+with pinned history for one case. That case names the repository ``.`` in ``git_delta``:
 
 - ``case_scope`` around each whole case, seeds included, in every case loop that goes on after a
   failed case: however the case ends, every fake's held replies are released when it ends, also
@@ -27,11 +28,13 @@ rest:
 from __future__ import annotations
 
 import re
+import tempfile
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Any
 
 from tests.contracts.catalog.fakes.provider_http import (
@@ -64,19 +67,33 @@ from tests.contracts.recorder_v3_git import (
     build_history,
     check_shas,
 )
-from tests.contracts.recorder_v3_isolation import install_stub_executables
+from tests.contracts.recorder_v3_isolation import (
+    DAEMON_WRITE_LOG_NAME,
+    RemovalRefusedError,
+    install_stub_executables,
+    real_home,
+)
 from tests.contracts.recorder_v3_startup import StartupError
 from tests.contracts.recorder_v3_support import RecorderError
 
 CHECKOUT_REPO = "checkout"
-_LAUNCHER_DIRS = (".gobby", ".gobby-home", "git-histories", "native-bin", "path-bin")
+_LAUNCHER_DIRS = (
+    ".gobby",
+    ".gobby-home",
+    "git-histories",
+    "loopback-triggers",
+    "native-bin",
+    "path-bin",
+)
+_LAUNCHER_PATHS = (DAEMON_WRITE_LOG_NAME, *_LAUNCHER_DIRS)
 
 
-@dataclass(frozen=True)
+@dataclass
 class StartupGit:
     run_root: Path
     seed: Mapping[str, Any]
     history: Mapping[str, Any]
+    case_started: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +117,7 @@ class CatalogRecorderDaemon(RecorderDaemon):
     loopback_fakes: Mapping[str, LoopbackProvider] = field(default_factory=dict)
     qdrant_container: QdrantContainer | None = None
     qdrant_proxy: HoldableProxy | None = None
+    startup_git: StartupGit | None = None
 
 
 def _stub_triggers(
@@ -210,10 +228,10 @@ def harness_startup(
     startup_git = None
     if STARTUP_GIT_KEY in startup:
         seed = startup[STARTUP_GIT_KEY]
-        history = startup.get("git_histories", {}).get(seed["history"])
+        history = (startup.get("git_histories") or {}).get(seed["history"])
         if history is None:
             raise StartupError(f"no startup git history named {seed['history']!r}")
-        startup_git = StartupGit(run_root.resolve(), seed, history)
+        startup_git = StartupGit(_disposable_startup_root(run_root), seed, history)
     stub_entries = startup.get("stubs") or []
     fake_entries = startup.get("loopback_fakes") or {}
     triggers = _stub_triggers(fake_entries, stub_entries, run_root)
@@ -233,38 +251,91 @@ def harness_startup(
         yield rest, StartedHarness(fakes, container, proxy, stub_names, startup_git)
 
 
-def _seed_startup_checkout(daemon: RecorderDaemon, startup: StartupGit) -> None:
-    root = startup.run_root
-    if root != daemon.project_dir.resolve() or root != daemon.home.parent.resolve():
-        raise RecorderError("the startup checkout must be the daemon's run root")
+def _disposable_startup_root(run_root: Path) -> Path:
+    root = run_root.resolve()
+    temp_bases = (Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve())
+    checkout = Path(__file__).resolve().parents[3]
+    account_home = real_home().resolve()
+    real_gobby = (account_home / ".gobby").resolve()
+    if (
+        not any(root != base and root.is_relative_to(base) for base in temp_bases)
+        or root.is_relative_to(account_home)
+        or root.is_relative_to(real_gobby)
+        or root.is_relative_to(checkout)
+        or checkout.is_relative_to(root)
+        or any((parent / ".git").exists() for parent in root.parents)
+    ):
+        raise RecorderError("the startup checkout must be inside a disposable temporary directory")
+    return root
 
+
+def _startup_checkout_root(daemon: RecorderDaemon, run_root: Path) -> Path:
+    root = _disposable_startup_root(run_root)
+    if (
+        root != daemon.project_dir.resolve()
+        or root != daemon.home.parent.resolve()
+        or not daemon.home.resolve().is_relative_to(root)
+    ):
+        raise RecorderError("the startup checkout must be the daemon's run root")
+    git_dir = root / ".git"
+    if (
+        git_dir.is_symlink()
+        or git_dir.resolve() != git_dir
+        or (git_dir.exists() and not git_dir.is_dir())
+    ):
+        raise RecorderError("the startup checkout must have its own .git directory")
+    return root
+
+
+def _startup_file(root: Path, relative: str) -> Path:
+    path = Path(relative)
+    file = root / path
+    target = file.resolve()
+    reserved = (".git", *_LAUNCHER_PATHS)
+    if (
+        not path.parts
+        or path.is_absolute()
+        or ".." in path.parts
+        or path.parts[0] in reserved
+        or target == root
+        or not target.is_relative_to(root)
+        or target.relative_to(root).parts[0] in reserved
+    ):
+        raise RecorderError(f"invalid startup checkout file {relative!r}")
+    return file
+
+
+def _seed_startup_checkout(daemon: RecorderDaemon, startup: StartupGit) -> None:
     seed = startup.seed
     history = startup.history
     paths = set(seed.get("staged", {}))
-    for commit in history["commits"]:
-        paths.update(commit["files"])
-    for relative in paths:
-        path = Path(relative)
-        target = (root / path).resolve()
-        if (
-            path.is_absolute()
-            or ".." in path.parts
-            or target == root
-            or not target.is_relative_to(root)
-            or target.relative_to(root).parts[0] in (".git", *_LAUNCHER_DIRS)
-        ):
-            raise RecorderError(f"invalid startup checkout file {relative!r}")
-
+    for commit in history.get("commits") or []:
+        paths.update(commit.get("files") or {})
     try:
+        root = _startup_checkout_root(daemon, startup.run_root)
+        for relative in sorted(paths):
+            _startup_file(root, relative)
+        if (root / ".git").is_dir():
+            # Prefix each NUL-delimited record so _git's strip preserves leading spaces.
+            listed = _git(root, "ls-files", "-z", "--format=:%(path)", home=root)
+            tracked = [
+                _startup_file(root, entry[1:])
+                for entry in listed.split("\0")
+                if entry and entry[1:].split("/", 1)[0] not in _LAUNCHER_PATHS
+            ]
+            for path in tracked:
+                path.unlink(missing_ok=True)
         built = build_history(root, history, run_root=root)
         check_shas(seed["history"], built, history)
         (root / ".git/info/exclude").write_text(
-            "".join(f"/{directory}/\n" for directory in _LAUNCHER_DIRS), encoding="utf-8"
+            f"/{DAEMON_WRITE_LOG_NAME}\n"
+            + "".join(f"/{directory}/\n" for directory in _LAUNCHER_DIRS),
+            encoding="utf-8",
         )
         if seed.get("detach"):
             _git(root, "checkout", "--detach", home=root)
         apply_git_steps({"staged": seed.get("staged", {})}, checkout=root, run_root=root)
-    except GitHistoryError as error:
+    except (GitHistoryError, OSError, RemovalRefusedError, TimeoutExpired) as error:
         raise RecorderError(f"could not seed the startup checkout: {error}") from error
 
 
@@ -272,14 +343,15 @@ def with_fakes(daemon: RecorderDaemon, started: StartedHarness) -> RecorderDaemo
     """The daemon as the cases see it: holding what its startup started, when it started any."""
     if started.startup_git is not None:
         _seed_startup_checkout(daemon, started.startup_git)
-    if not started.fakes and started.qdrant_container is None:
+    if not (started.fakes or started.qdrant_container or started.startup_git):
         return daemon
-    values = {item.name: getattr(daemon, item.name) for item in fields(daemon)}
+    values = {item.name: getattr(daemon, item.name) for item in fields(RecorderDaemon)}
     return CatalogRecorderDaemon(
         **values,
         loopback_fakes=dict(started.fakes),
         qdrant_container=started.qdrant_container,
         qdrant_proxy=started.qdrant_proxy,
+        startup_git=started.startup_git,
     )
 
 
@@ -323,6 +395,10 @@ def case_boundary(
     Held and stub-triggered fakes need a ``provider_loopback`` capture to clean up at case end.
     A stub that ran during a seed keeps its listener up through the case's captured request.
     """
+    if isinstance(daemon, CatalogRecorderDaemon) and daemon.startup_git is not None:
+        if daemon.startup_git.case_started:
+            raise RecorderError("a seeded startup checkout may serve only one case")
+        daemon.startup_git.case_started = True
     fakes = _fakes_of(daemon)
     captured = {
         str(name)

@@ -1,7 +1,7 @@
 """The catalog harness startup keys of a schema 3 manifest, and the shape each must have.
 
-Three keys join a family's (or a group's) startup entry. The recorder daemon applies them itself,
-before the daemon starts; neither reaches the startup applier.
+The recorder applies the harness keys around daemon startup and keeps them out of the startup
+applier's input.
 
 - ``stubs``: ``[{name, replies: [{argv, stdout, stderr, exit_code}]}]``. Each stub is written into
   the run's own ``path-bin``, which leads the daemon's PATH. ``argv`` is a list of strings, or
@@ -14,6 +14,9 @@ before the daemon starts; neither reaches the startup applier.
 - ``qdrant``: ``{}``. A disposable docker Qdrant is started behind a holdable proxy for the
   daemon, and the daemon's Qdrant URL points at the proxy. The container is removed when the
   daemon's scope ends. The entry's ``config`` then names no ``databases.qdrant.url`` of its own.
+- ``startup_git``: ``{history, detach?, staged?}``. Replaces the temporary checkout with a
+  declared ``git_histories`` entry after startup and before the single case runs. That case
+  names the repository ``.`` in ``git_delta``.
 """
 
 from __future__ import annotations
@@ -130,9 +133,9 @@ def _startup_git_problem(entry: Mapping[str, Any]) -> str | None:
         return f"{STARTUP_GIT_KEY} needs a history and can specify detach and staged files"
     name = seed.get("history")
     histories = entry.get("git_histories")
-    if not isinstance(name, str) or not name or (
-        histories is not None and (not isinstance(histories, Mapping) or name not in histories)
-    ):
+    if not isinstance(name, str) or not name:
+        return f"{STARTUP_GIT_KEY} history must name a declared git_histories entry"
+    if "git_histories" in entry and (not isinstance(histories, Mapping) or name not in histories):
         return f"{STARTUP_GIT_KEY} history must name a declared git_histories entry"
     if not isinstance(seed.get("detach", False), bool):
         return f"{STARTUP_GIT_KEY} detach must be a boolean"
