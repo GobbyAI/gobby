@@ -1,4 +1,4 @@
-"""The places the secret registry writes in a response, and the keyword-DSN password scan.
+"""The places the secret registry writes in a response, and the keyword-DSN password scans.
 
 Daemon-free. Every secret here is generated at run time.
 """
@@ -57,6 +57,112 @@ def test_the_password_scan_refuses_raw_text_joined_to_a_placeholder() -> None:
     assert "libpq_password" not in pilot_scan.text_shapes(encoded), (
         "the scan refuses a placeholder password closed by an escaped quote"
     )
+
+
+def _quoted_raw_passwords() -> tuple[str, str, str]:
+    """A single-quoted raw password with a space, a double-quoted one, and a quoted tail."""
+    return (
+        f"'{secrets.token_urlsafe(12)} {secrets.token_urlsafe(12)}'",
+        f'"{secrets.token_urlsafe(24)}"',
+        f"'{placeholder(KIND)}{secrets.token_urlsafe(24)}'",
+    )
+
+
+def _placeholder_passwords() -> tuple[str, str, str]:
+    """The placeholder bare, single-quoted and double-quoted."""
+    return (placeholder(KIND), f"'{placeholder(KIND)}'", f'"{placeholder(KIND)}"')
+
+
+def test_the_keyword_dsn_password_scan_refuses_a_quoted_raw_password() -> None:
+    for raw in _quoted_raw_passwords():
+        assert "libpq_password" in pilot_scan.text_shapes(_keyword_dsn(raw)), (
+            "the scan admits a quoted raw keyword-DSN password"
+        )
+    for whole in _placeholder_passwords():
+        for text in (_keyword_dsn(whole), f"password={whole}"):
+            assert "libpq_password" not in pilot_scan.text_shapes(text), (
+                "the scan refuses a keyword-DSN password that is exactly one placeholder"
+            )
+
+
+def test_the_encoded_keyword_dsn_password_scan_refuses_a_quoted_raw_password() -> None:
+    for raw in _quoted_raw_passwords():
+        text = f"dsn=user%3dsynthetic%20password%3d{raw}"
+        assert "encoded_libpq_password" in pilot_scan.text_shapes(text), (
+            "the scan admits a quoted raw encoded keyword-DSN password"
+        )
+    for whole in _placeholder_passwords():
+        for text in (f"password%3d{whole}", f"dsn=password%3d{whole}&next=1"):
+            assert "encoded_libpq_password" not in pilot_scan.text_shapes(text), (
+                "the scan refuses an encoded keyword-DSN password that is exactly one placeholder"
+            )
+
+
+def _joined_raw_tails(raw: str) -> tuple[str, ...]:
+    """Raw text joined to a bare placeholder by a quote, an escaped quote or an ampersand."""
+    return (f"'{raw}'", f'"{raw}"', f'\\"{raw}\\"', f"',{raw}", f"']{raw}", f'":{raw}', f"&{raw}")
+
+
+def test_the_password_scan_refuses_raw_text_joined_to_a_placeholder_by_a_quote_or_ampersand() -> (
+    None
+):
+    raw = secrets.token_urlsafe(24)
+    for tail in _joined_raw_tails(raw):
+        assert "libpq_password" in pilot_scan.text_shapes(f"password={placeholder(KIND)}{tail}"), (
+            "the scan admits raw text joined to a placeholder"
+        )
+    encoded = "%40redacted%3a" + KIND + "%40"
+    plain_tails = _joined_raw_tails(raw)[:-1]
+    for tail in (*plain_tails, f"%27{raw}%27", f"%22{raw}%22", f"%27,{raw}", f"%22}}{raw}"):
+        assert "encoded_libpq_password" in pilot_scan.text_shapes(f"password%3d{encoded}{tail}"), (
+            "the scan admits raw text joined to an encoded placeholder"
+        )
+    closed = json.dumps({"dsn": f"password={placeholder(KIND)}", "next": 1})
+    assert "libpq_password" not in pilot_scan.text_shapes(closed), (
+        "the scan refuses a placeholder password closed by its JSON string"
+    )
+    query = json.dumps({"query": f"dsn=password%3d{encoded}&next=1"})
+    assert "encoded_libpq_password" not in pilot_scan.text_shapes(query), (
+        "the scan refuses an encoded placeholder password ended by its parameter"
+    )
+
+
+def test_the_password_scan_refuses_a_placeholder_shape_holding_uppercase_text() -> None:
+    raw = f"Raw{secrets.token_hex(12)}"
+    assert "libpq_password" in pilot_scan.text_shapes(f"password=@redacted:{raw}@"), (
+        "the scan admits uppercase raw text written in the placeholder shape"
+    )
+    assert "encoded_libpq_password" in pilot_scan.text_shapes(
+        f"password%3d%40redacted%3a{raw}%40"
+    ), "the scan admits uppercase raw text written in the encoded placeholder shape"
+    assert "encoded_libpq_password" not in pilot_scan.text_shapes(
+        f"password%3D%40redacted%3A{KIND}%40"
+    ), "the scan refuses an encoded placeholder whose percent escapes are uppercase"
+
+
+def test_the_password_scan_reads_whitespace_before_the_equals_sign() -> None:
+    raw = secrets.token_urlsafe(24)
+    for text in (f"password = {raw}", f"user=synthetic password\t={raw}"):
+        assert "libpq_password" in pilot_scan.text_shapes(text), (
+            "the scan admits a password whose key has whitespace before the equals sign"
+        )
+    assert "encoded_libpq_password" in pilot_scan.text_shapes(f"password%20%3d{raw}"), (
+        "the scan admits an encoded password whose key has whitespace before the equals sign"
+    )
+    assert "libpq_password" not in pilot_scan.text_shapes(f"password = {placeholder(KIND)}"), (
+        "the scan refuses a spaced key whose password is exactly one placeholder"
+    )
+
+
+def test_the_password_scan_refuses_a_value_that_opens_with_a_quote_and_json_structure() -> None:
+    raw = secrets.token_urlsafe(24)
+    for opening in ('",', '"}', '"]', '\\",', '" '):
+        assert "libpq_password" in pilot_scan.text_shapes(f"password={opening}{raw}"), (
+            "the scan admits a raw password that opens with a quote"
+        )
+        assert "encoded_libpq_password" in pilot_scan.text_shapes(f"password%3d{opening}{raw}"), (
+            "the scan admits a raw encoded password that opens with a quote"
+        )
 
 
 def test_an_empty_declared_place_is_kept_from_name_redaction() -> None:

@@ -727,6 +727,55 @@ def test_refusal_only_row_sends_a_declared_expired_agent_run(tmp_path: Path) -> 
     )
 
 
+# The invalid runtime-grant forms: the operator bearer with a grant the daemon refuses.
+GRANT_FORMS = (
+    "grant_tampered",
+    "grant_wrong_deployment",
+    "grant_wrong_schema",
+    "grant_wrong_api_contract",
+    "grant_stale_epoch",
+    "grant_expired",
+    "grant_revoked",
+)
+GRANT_CONFIG_ROUTE = "/api/runtime/config"
+
+
+def _operator_send(tmp_path: Path, credential: str, *, grant: bool) -> str:
+    """Send the config route with the run's operator bearer, and a grant header when asked."""
+    run_root, operator = _run_root(tmp_path)
+    case = _case("synthetic_grant_form", credential, "GET", GRANT_CONFIG_ROUTE)
+    headers = {"Authorization": f"Bearer {operator}"}
+    if grant:
+        headers["X-Gobby-Runtime-Grant"] = secrets.token_urlsafe(48)
+    counting = _Counting()
+    transport = PolicyTransport(counting, case=case, run_root=run_root, origin=ORIGIN)
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        try:
+            client.get(f"{ORIGIN}{GRANT_CONFIG_ROUTE}", headers=headers)
+        except SendRefusedError:
+            return "refused" if not counting.requests else "other"
+    return "sent" if len(counting.requests) == 1 else "other"
+
+
+def test_an_invalid_grant_form_sends_the_operator_bearer_with_its_grant(tmp_path: Path) -> None:
+    assert _operator_send(tmp_path / "grant", "grant", grant=True) == "sent", (
+        "the grant credential is refused on the config route"
+    )
+    other = _operator_send(tmp_path / "garbage", "invalid:bearer_garbage", grant=True)
+    assert other == "refused", "another invalid form presents the operator bearer and a grant"
+    bare: list[str] = []
+    sent: list[str] = []
+    for form in GRANT_FORMS:
+        credential = f"invalid:{form}"
+        assert pilot_policy._declared_kind(credential) in pilot_policy.REFUSING_KINDS
+        if _operator_send(tmp_path / f"{form}-bare", credential, grant=False) != "refused":
+            bare.append(form)
+        if _operator_send(tmp_path / form, credential, grant=True) != "sent":
+            sent.append(form)
+    assert not bare, f"grant forms sent with the operator bearer and no grant: {bare}"
+    assert not sent, f"grant forms refused with the operator bearer and a grant: {sent}"
+
+
 def test_files_proxy_hop_header_is_a_listed_template_override(tmp_path: Path) -> None:
     case = _case(
         "synthetic_files_hop",

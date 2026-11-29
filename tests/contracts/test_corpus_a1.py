@@ -8,6 +8,7 @@ file instead.
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import re
@@ -18,9 +19,14 @@ from typing import Any
 
 import pytest
 
+import gobby
+from gobby.runtime_grants.handshake import HandshakeRejection
+from gobby.runtime_grants.service import GrantRejection
+from gobby.servers.routes.runtime_handshake import grant_error_response
 from gobby.workflows.agent_models import AgentDefinitionBody
 from tests.contracts import pilot_family, pilot_policy, pilot_scan, pilot_writer
 from tests.contracts.recorder_v3_case import SECRET_VALUE_BYTES
+from tests.contracts.recorder_v3_credentials import INVALID_FORMS
 from tests.contracts.recorder_v3_isolation import presents_grant, role_issuer_block
 from tests.contracts.recorder_v3_redact import (
     SecretRegistry,
@@ -76,6 +82,20 @@ COMPONENT_RESIDUE = re.compile(
 # A 16-hex value of the confined shape that no run produces, for the writer's refusal.
 SYNTHETIC_CONFINED = "0123456789abcdef"
 UNLISTED_FIELD = "synthetic_unlisted_copy"
+SOURCE_ROOT = Path(gobby.__file__).resolve().parent
+RUNTIME_FAMILY = "a1_runtime"
+# A cannot_record row of the runtime family file that names a grant_error_response code carries
+# the code under this key; a row without it names no code.
+GRANT_CODE_KEY = "grant_error_code"
+# The grant_error_response codes no route can answer.
+UNREACHABLE_GRANT_CODES = ("signing_key_unavailable", "wrong_capability")
+# A maintenance-principal handshake that succeeds. The handshake refuses every maintenance
+# token, so only the refusal can be observed.
+MAINTENANCE_HANDSHAKE_CASE = "a1_runtime_handshake_maintenance_ok"
+# The symbol that refuses the issue; the row's reason has to name it.
+MAINTENANCE_REFUSER = "issue_maintenance_principal"
+# A reason that explains a code names the source file that makes the code unreachable.
+SOURCE_PREFIX = "src/gobby/"
 
 
 def _cases(*families: str) -> list[dict[str, Any]]:
@@ -414,6 +434,31 @@ def test_role_issuers_match_recorded_cases() -> None:
     )
 
 
+def _mint_principal_case(credential: str) -> dict[str, Any]:
+    """A synthetic case sending ``credential`` whose db_delta adds one grant mint principal."""
+    added = {"owner_kind": GRANT_MINT_OWNER_KIND}
+    return {
+        "name": "synthetic_mint_principal_status",
+        "credential": credential,
+        "db_delta": [{"table": f"synthetic.{PRINCIPAL_TABLE}", "recorded": {"added": [added]}}],
+    }
+
+
+def test_only_an_invalid_grant_form_case_issues_the_grant_mint_role() -> None:
+    assert _issues_grant_mint_role(_mint_principal_case("grant")), (
+        "a grant case that adds the mint's principal does not issue the mint's role"
+    )
+    issuing = {
+        credential
+        for credential in (f"invalid:{form}" for form in INVALID_FORMS)
+        if _issues_grant_mint_role(_mint_principal_case(credential))
+    }
+    assert issuing == pilot_policy.INVALID_GRANT_FORMS, (
+        "the invalid forms whose mint principal counts as the grant mint's role are "
+        f"{sorted(issuing)}, not exactly the invalid grant forms"
+    )
+
+
 def test_a1_global_state_cases_scoped_or_isolated() -> None:
     for family in FAMILIES:
         problems = pilot_scan.check_global_state(family, cases=_cases(family))
@@ -485,3 +530,198 @@ def test_sentinel_secret_create_template_holds_placeholder() -> None:
     assert not leaking, f"secret-create files that hold a run-generated secret value: {leaking}"
     hits = pilot_scan.scan_dirs(files)
     assert not hits, f"the secret-create files hold refused shapes: {hits}"
+
+
+def _called_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _class_code(node: ast.ClassDef) -> str | None:
+    """The string a class body assigns to ``code``, if it assigns one."""
+    for statement in node.body:
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(statement, ast.Assign):
+            targets, value = statement.targets, statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            targets, value = [statement.target], statement.value
+        if any(isinstance(t, ast.Name) and t.id == "code" for t in targets):
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                return value.value
+    return None
+
+
+def _grant_rejection_codes(trees: Mapping[str, ast.Module]) -> dict[str, str | None]:
+    """Each class of the grant rejection hierarchy in the source, with the code it carries."""
+    classes = {
+        node.name: node
+        for tree in trees.values()
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+    }
+    codes: dict[str, str | None] = {GrantRejection.__name__: GrantRejection.code}
+    grown = True
+    while grown:
+        grown = False
+        for name, node in classes.items():
+            parents = [p for p in (_called_name(b) for b in node.bases) if p in codes]
+            if name in codes or not parents:
+                continue
+            codes[name] = _class_code(node) or codes[parents[0]]
+            grown = True
+    return codes
+
+
+def _grant_error_codes() -> tuple[dict[str, list[str]], set[str], list[str]]:
+    """Each code grant_error_response can answer, read from the source, with where it is raised.
+
+    A code is answerable when the source constructs a HandshakeRejection with that literal code,
+    or constructs a class of the GrantRejection hierarchy that carries it. Also returned are the
+    codes the GrantRejection hierarchy carries, and, as problems, each HandshakeRejection whose
+    code is not a literal, since its code cannot be read.
+    """
+    trees: dict[str, ast.Module] = {}
+    for path in sorted(SOURCE_ROOT.rglob("*.py")):
+        text = path.read_text()
+        if "Rejection" in text:
+            trees[str(path.relative_to(SOURCE_ROOT.parent.parent))] = ast.parse(text)
+    grant_classes = _grant_rejection_codes(trees)
+    codes: dict[str, list[str]] = {}
+    problems: list[str] = []
+    for where, tree in trees.items():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = _called_name(node.func)
+            code: str | None = None
+            if name == HandshakeRejection.__name__:
+                keyword = next((k.value for k in node.keywords if k.arg == "code"), None)
+                if isinstance(keyword, ast.Constant) and isinstance(keyword.value, str):
+                    code = keyword.value
+                else:
+                    problems.append(f"{where}:{node.lineno}: a code that is not a literal")
+            elif name in grant_classes:
+                code = grant_classes[name]
+            if code is not None:
+                codes.setdefault(code, []).append(f"{where}:{node.lineno}")
+    carried = {code for code in grant_classes.values() if code is not None}
+    return codes, carried, problems
+
+
+def _unrecordable_grant_codes() -> Mapping[str, str]:
+    """The grant_error_response codes no a1_runtime case can record, each with its reason."""
+    return {
+        str(row[GRANT_CODE_KEY]): str(row.get("reason", ""))
+        for row in _runtime_rows()
+        if GRANT_CODE_KEY in row
+    }
+
+
+def _answers_code(response: Any, code: str) -> bool:
+    """Whether ``response`` is grant_error_response's answer for ``code``: its status and body."""
+    body = response.get("body") if isinstance(response, Mapping) else None
+    if not isinstance(body, Mapping) or body.get("code") != code or body.get("error") != code:
+        return False
+    expected = grant_error_response(HandshakeRejection(code, code=code)).status_code
+    return bool(response.get("status") == expected)
+
+
+def test_every_grant_error_code_is_recorded_or_cannot_record() -> None:
+    codes, grant_codes, problems = _grant_error_codes()
+    assert not problems, f"grant rejections whose code the source does not name: {problems}"
+    assert set(codes) & grant_codes, "the source raises no GrantRejection code"
+    assert set(codes) - grant_codes, "the source raises no HandshakeRejection code"
+    cases = _cases("a1_runtime")
+    recorded = {
+        code: sorted(str(c["name"]) for c in cases if _answers_code(c.get("response"), code))
+        for code in codes
+    }
+    unrecordable = _unrecordable_grant_codes()
+    missing = {
+        code: where
+        for code, where in sorted(codes.items())
+        if not recorded[code] and code not in unrecordable
+    }
+    assert not missing, (
+        f"grant_error_response codes neither recorded in a1_runtime nor listed as "
+        f"cannot_record: {missing}"
+    )
+    stale = sorted(code for code in unrecordable if code not in codes or recorded[code])
+    assert not stale, (
+        f"cannot_record grant codes the source never raises or a case records: {stale}"
+    )
+    blank = sorted(code for code, reason in unrecordable.items() if not reason.strip())
+    assert not blank, f"cannot_record grant codes without a reason: {blank}"
+
+
+def _runtime_rows() -> list[Mapping[str, Any]]:
+    """The cannot_record rows of the runtime family file, or none when the file is absent."""
+    document = pilot_policy.load_family_policies().get(RUNTIME_FAMILY, {})
+    return list(document.get("cannot_record", []))
+
+
+def test_a1_runtime_family_policy_lists_the_unreachable_maintenance_handshake() -> None:
+    path = pilot_policy.FAMILY_POLICY_DIR / f"{RUNTIME_FAMILY}.json"
+    assert path.is_file(), f"the {RUNTIME_FAMILY} family policy file {path} does not exist"
+    rows = [row for row in _runtime_rows() if MAINTENANCE_HANDSHAKE_CASE in str(row.get("item"))]
+    assert len(rows) == 1, (
+        f"the {RUNTIME_FAMILY} family policy holds {len(rows)} cannot_record rows for "
+        f"{MAINTENANCE_HANDSHAKE_CASE}"
+    )
+    assert MAINTENANCE_REFUSER in str(rows[0].get("reason")), (
+        f"the {MAINTENANCE_HANDSHAKE_CASE} row's reason does not name {MAINTENANCE_REFUSER}: "
+        f"{rows[0].get('reason')!r}"
+    )
+    assert str(rows[0].get("owner", "")).strip(), (
+        f"the {MAINTENANCE_HANDSHAKE_CASE} row names no owner"
+    )
+    assert GRANT_CODE_KEY not in rows[0], f"the {MAINTENANCE_HANDSHAKE_CASE} row names a grant code"
+    recorded = {str(case["name"]) for case in _cases(RUNTIME_FAMILY)}
+    assert MAINTENANCE_HANDSHAKE_CASE not in recorded, (
+        f"{MAINTENANCE_HANDSHAKE_CASE} is listed as cannot_record and is also recorded"
+    )
+
+
+def test_a1_runtime_family_policy_lists_the_unrecordable_grant_codes() -> None:
+    listed = {
+        str(row[GRANT_CODE_KEY]): str(row.get("reason", ""))
+        for row in _runtime_rows()
+        if GRANT_CODE_KEY in row
+    }
+    assert sorted(listed) == sorted(UNREACHABLE_GRANT_CODES), (
+        f"the {RUNTIME_FAMILY} family policy lists the grant codes {sorted(listed)} as "
+        f"cannot_record, not {sorted(UNREACHABLE_GRANT_CODES)}"
+    )
+    unsourced = sorted(code for code, reason in listed.items() if SOURCE_PREFIX not in reason)
+    assert not unsourced, (
+        f"family policy grant code rows whose reason names no source file: {unsourced}"
+    )
+
+
+def test_grant_code_coverage_reads_cannot_record_rows_from_the_family_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "family_policy"
+    directory.mkdir()
+    code, reason = "synthetic_unreachable_code", "synthetic reason"
+    rows = [
+        {
+            "item": "A synthetic grant code",
+            "reason": reason,
+            "owner": "synthetic",
+            GRANT_CODE_KEY: code,
+        },
+        {"item": "A synthetic row naming no code", "reason": "other", "owner": "synthetic"},
+    ]
+    document = {"family": RUNTIME_FAMILY, "cannot_record": rows, "admits": []}
+    (directory / f"{RUNTIME_FAMILY}.json").write_text(json.dumps(document))
+    monkeypatch.setattr(pilot_policy, "FAMILY_POLICY_DIR", directory)
+    read = dict(_unrecordable_grant_codes())
+    assert read == {code: reason}, (
+        f"the grant code coverage reads the cannot_record codes {sorted(read)}, not the "
+        f"{RUNTIME_FAMILY} family policy's code rows"
+    )

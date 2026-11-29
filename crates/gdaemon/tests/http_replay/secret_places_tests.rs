@@ -5,11 +5,13 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::secret_places::{
-    Declarations, declarations, parse_declarations, placeholder, redact_except, selects_route,
-    write_declared,
+    ConfinedMismatch, Declarations, declarations, dsn_password, parse_declarations, placeholder,
+    redact_except, selects_route, write_confined, write_declared,
 };
 
 const ROUTE: &str = "POST /api/synthetic/issue";
+const CONFINED_KIND: &str = "synthetic_confined";
+const CONFINED_PLACE: &str = "/body/grant/token";
 
 fn synthetic() -> Declarations {
     parse_declarations(&json!({
@@ -21,7 +23,7 @@ fn synthetic() -> Declarations {
             {"route": "*", "key": "synthetic_key", "kind": "synthetic_key"},
             {"route": "POST /api/synthetic/approve/{token}", "pointer": "/body/token", "kind": "synthetic_t"}
         ],
-        "CONFINED_FIELDS": [{"kind": "synthetic_confined", "places": ["/body/token"]}]
+        "CONFINED_FIELDS": [{"kind": CONFINED_KIND, "places": [CONFINED_PLACE]}]
     }))
 }
 
@@ -119,15 +121,143 @@ fn an_empty_place_stays_empty_and_a_null_place_is_name_redacted() {
 }
 
 #[test]
-fn a_confined_place_is_kept_only_as_its_exact_placeholder() {
+fn a_confined_place_holding_its_exact_placeholder_is_kept() {
     let route = "GET /api/synthetic/other";
-    let written = json!({"body": {"token": placeholder("synthetic_confined")}});
+    let written = json!({"body": {"grant": {"token": placeholder(CONFINED_KIND)}}});
     assert_eq!(redacted(&written, route), written);
-    let raw = json!({"body": {"token": generated()}});
+}
+
+#[test]
+fn a_confined_place_holding_a_held_value_is_written_as_its_placeholder() {
+    let token = generated();
+    let held = [(CONFINED_KIND.to_owned(), token.clone())];
+    let raw = json!({"body": {"grant": {"token": token}, "id": "kept"}});
+    let expected = json!({"body": {"grant": {"token": placeholder(CONFINED_KIND)}, "id": "kept"}});
+    let confined = write_confined(&raw, &synthetic(), &held);
     assert_eq!(
-        redacted(&raw, route),
-        json!({"body": {"token": "@secret@"}})
+        confined.as_ref(),
+        Ok(&expected),
+        "a held value at a confined place is not written as its placeholder"
     );
+    let compared = redacted(&confined.unwrap_or_default(), "GET /api/synthetic/other");
+    assert_eq!(
+        compared, expected,
+        "a written confined place is not kept from name redaction"
+    );
+}
+
+#[test]
+fn a_confined_place_holding_an_unheld_value_is_refused() {
+    let held = [(CONFINED_KIND.to_owned(), generated())];
+    let refusal = Err(ConfinedMismatch {
+        kind: CONFINED_KIND.to_owned(),
+        place: CONFINED_PLACE.to_owned(),
+    });
+    let other = json!({"body": {"grant": {"token": generated()}}});
+    assert_eq!(
+        write_confined(&other, &synthetic(), &held),
+        refusal,
+        "a confined place holding an unheld value is not refused"
+    );
+    let elsewhere = [("synthetic_other".to_owned(), generated())];
+    let other_kind = json!({"body": {"grant": {"token": elsewhere[0].1.clone()}}});
+    assert_eq!(
+        write_confined(&other_kind, &synthetic(), &elsewhere),
+        refusal,
+        "a value held for another kind is admitted at a confined place"
+    );
+    let number = json!({"body": {"grant": {"token": 7}}});
+    assert_eq!(
+        write_confined(&number, &synthetic(), &held),
+        refusal,
+        "a non-string value at a confined place is not refused"
+    );
+    for blank in [
+        json!({"body": {"grant": {"token": ""}}}),
+        json!({"body": {"grant": {"token": null}}}),
+        json!({"body": {}}),
+    ] {
+        assert_eq!(
+            write_confined(&blank, &synthetic(), &held),
+            Ok(blank.clone()),
+            "an empty, null or absent confined place is rewritten"
+        );
+    }
+}
+
+#[test]
+fn a_keyword_dsn_password_is_read_as_libpq_reads_it() {
+    let (a, b, c) = (generated(), generated(), generated());
+    let read = [
+        (
+            format!("user=u password='{a}{b}' dbname=d"),
+            format!("{a}{b}"),
+        ),
+        (
+            format!("user=u password='{a} {b}' dbname=d"),
+            format!("{a} {b}"),
+        ),
+        (
+            format!(r"user=u password='{a}\'{b}\\{c} {a}' dbname=d"),
+            format!(r"{a}'{b}\{c} {a}"),
+        ),
+        (
+            format!(r"user=u password={a}\ {b}\\{c} dbname=d"),
+            format!(r"{a} {b}\{c}"),
+        ),
+        (
+            format!("user=u password = '{a} {b}' dbname=d"),
+            format!("{a} {b}"),
+        ),
+        (format!("user=u password={a} dbname=d"), a.clone()),
+    ];
+    for (index, (dsn, password)) in read.iter().enumerate() {
+        assert_eq!(
+            dsn_password(dsn).as_deref(),
+            Some(password.as_str()),
+            "keyword DSN form {index} is not read as libpq reads it"
+        );
+    }
+    assert_eq!(
+        dsn_password("user=u password='' dbname=d"),
+        None,
+        "an empty quoted password is read as a password"
+    );
+}
+
+#[test]
+fn a_quoted_or_escaped_keyword_password_is_written_whole() {
+    let (a, b, c) = (generated(), generated(), generated());
+    let written = placeholder("synthetic_password");
+    let cases = [
+        (
+            format!("user=u password='{a} {b}' dbname=d"),
+            format!("user=u password='{written}' dbname=d"),
+        ),
+        (
+            format!(r"user=u password='{a} \'{b}\\{c}' dbname=d"),
+            format!("user=u password='{written}' dbname=d"),
+        ),
+        (
+            format!(r"user=u password={a}\ {b}\\{c} dbname=d"),
+            format!("user=u password={written} dbname=d"),
+        ),
+    ];
+    for (index, (dsn, expected)) in cases.iter().enumerate() {
+        let compared = redacted(&json!({"body": {"dsn": dsn}}), ROUTE);
+        let text = compared["body"]["dsn"].as_str().unwrap_or_default();
+        for chunk in [&a, &b, &c] {
+            assert!(
+                !text.contains(chunk.as_str()),
+                "keyword DSN form {index} leaves a fragment of the raw password"
+            );
+        }
+        assert_eq!(
+            compared,
+            json!({"body": {"dsn": expected}}),
+            "keyword DSN form {index} is not written as one placeholder"
+        );
+    }
 }
 
 #[test]
