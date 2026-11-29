@@ -102,11 +102,15 @@ RUNTIME_FAMILY = "a1_runtime"
 # A cannot_record row of the runtime family file that names a grant_error_response code carries
 # the code under this key; a row without it names no code.
 GRANT_CODE_KEY = "grant_error_code"
-# The grant_error_response codes no route can answer (record-lines, 9c review, the OPEN line).
+# The grant_error_response codes no route can answer.
 UNREACHABLE_GRANT_CODES = ("signing_key_unavailable", "wrong_capability")
-# The planned maintenance-principal handshake success, which the port omits (ruling O57).
+# A maintenance-principal handshake that succeeds. The handshake refuses every maintenance
+# token, so only the refusal can be observed.
 MAINTENANCE_HANDSHAKE_CASE = "a1_runtime_handshake_maintenance_ok"
-UNREACHABLE_BRANCH = "not ported: unreachable branch"
+# The symbol that refuses the issue; the row's reason has to name it.
+MAINTENANCE_REFUSER = "issue_maintenance_principal"
+# A reason that explains a code names the source file that makes the code unreachable.
+SOURCE_PREFIX = "src/gobby/"
 
 
 def _cases(*families: str) -> list[dict[str, Any]]:
@@ -671,13 +675,16 @@ def _runtime_rows() -> list[Mapping[str, Any]]:
 
 
 def test_a1_runtime_family_policy_lists_the_unreachable_maintenance_handshake() -> None:
+    path = pilot_policy.FAMILY_POLICY_DIR / f"{RUNTIME_FAMILY}.json"
+    assert path.is_file(), f"the {RUNTIME_FAMILY} family policy file {path} does not exist"
     rows = [row for row in _runtime_rows() if MAINTENANCE_HANDSHAKE_CASE in str(row.get("item"))]
     assert len(rows) == 1, (
         f"the {RUNTIME_FAMILY} family policy holds {len(rows)} cannot_record rows for "
         f"{MAINTENANCE_HANDSHAKE_CASE}"
     )
-    assert rows[0].get("reason") == UNREACHABLE_BRANCH, (
-        f"the {MAINTENANCE_HANDSHAKE_CASE} row gives the reason {rows[0].get('reason')!r}"
+    assert MAINTENANCE_REFUSER in str(rows[0].get("reason")), (
+        f"the {MAINTENANCE_HANDSHAKE_CASE} row's reason does not name {MAINTENANCE_REFUSER}: "
+        f"{rows[0].get('reason')!r}"
     )
     assert str(rows[0].get("owner", "")).strip(), (
         f"the {MAINTENANCE_HANDSHAKE_CASE} row names no owner"
@@ -699,8 +706,10 @@ def test_a1_runtime_family_policy_lists_the_unrecordable_grant_codes() -> None:
         f"the {RUNTIME_FAMILY} family policy lists the grant codes {sorted(listed)} as "
         f"cannot_record, not {sorted(UNREACHABLE_GRANT_CODES)}"
     )
-    blank = sorted(code for code, reason in listed.items() if not reason.strip())
-    assert not blank, f"family policy grant code rows without a reason: {blank}"
+    unsourced = sorted(code for code, reason in listed.items() if SOURCE_PREFIX not in reason)
+    assert not unsourced, (
+        f"family policy grant code rows whose reason names no source file: {unsourced}"
+    )
 
 
 def test_grant_code_coverage_reads_cannot_record_rows_from_the_family_policy(
