@@ -5,6 +5,12 @@
 
 - ``session <home> <external_id> [<agent_depth>]``: registers an idle terminal session of the
   E2E project for this machine, at that agent depth (default 0), and prints ``{"session_id"}``;
+- ``pane-session <home> <external_id>``: registers that idle terminal session at depth 0 and
+  writes the park bootstrap's fakes file, so every worker start opens a real pane for it on the
+  started terminal host, running a program the worker's PATH resolves as the Claude CLI; prints
+  ``{"session_id"}``;
+- ``live-wake <home> <session_id>``: prints ``{"live_wake_sent_at"}``, the session's recorded
+  live-wake time or null;
 - ``message <home> <session_id>``: writes one undelivered message to that session from itself
   and prints ``{"message_id"}``;
 - ``message-state <home> <message_id>``: prints ``{"delivered_at"}``, an ISO time or null;
@@ -30,6 +36,12 @@ from typing import Any
 PROJECT_ID = "00000000-0000-0000-0000-000000000e2e"
 CONTENT = "service lifecycle probe"
 DATABASE_URL_FILE = "service-database-url"
+# The park bootstrap's fakes file, which every worker start reads, and its pane program: it reads
+# no input and stays running until the host stops it.
+FAKES_FILE = "recovery-fakes.json"
+PANE_COMMAND = ["/bin/sleep", "86400"]
+PANE_CLI = "claude"
+LIVE_WAKE_VARIABLE = "live_wake_sent_at"
 
 
 def _database(home: Path) -> Any:
@@ -59,6 +71,23 @@ def session(home: Path, external_id: str, agent_depth: str = "0") -> dict[str, A
     )
     db.execute("UPDATE sessions SET status = 'idle' WHERE id = %s", (registered.id,))
     return {"session_id": registered.id}
+
+
+def pane_session(home: Path, external_id: str) -> dict[str, Any]:
+    registered = session(home, external_id)
+    pane = {"session_id": registered["session_id"], "project_id": PROJECT_ID}
+    pane["command"] = PANE_COMMAND
+    fakes = {"panes": [pane], "agent_cli": PANE_CLI}
+    (home / FAKES_FILE).write_text(json.dumps(fakes), encoding="utf-8")
+    return registered
+
+
+def live_wake(home: Path, session_id: str) -> dict[str, Any]:
+    row = _database(home).fetchone(
+        "SELECT variables ->> %s AS sent_at FROM session_variables WHERE session_id = %s",
+        (LIVE_WAKE_VARIABLE, session_id),
+    )
+    return {"live_wake_sent_at": None if row is None else row["sent_at"]}
 
 
 def message(home: Path, session_id: str) -> dict[str, Any]:
@@ -146,6 +175,8 @@ def config(home: Path, *assignments: str) -> dict[str, Any]:
 
 COMMANDS = {
     "session": session,
+    "pane-session": pane_session,
+    "live-wake": live_wake,
     "message": message,
     "message-state": message_state,
     "latest-message": latest_message,

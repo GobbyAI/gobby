@@ -19,6 +19,11 @@ const INBOX: &str = "hooks/inbox";
 const DISPATCHES: &str = "service-dispatches.jsonl";
 const WAKES: &str = "service-wakes.jsonl";
 const SDK_WAKES: &str = "service-sdk-wakes.jsonl";
+const TERMINAL_WAKES: &str = "service-terminal-wakes.jsonl";
+/// The park bootstrap's pane log: one record per worker start for each pane it opens or finds.
+const PANES: &str = "recovery-panes.jsonl";
+/// The provider session id of the session whose managed terminal is a live pane.
+const PANE_SESSION: &str = "5c0e7a1d-2b4f-4c8e-9a6d-3f1b0e2d4c18";
 const DRAIN_PASSES: &str = "service-drain-passes.jsonl";
 const CONTENT: &str = "service lifecycle probe";
 const DROP_LISTENER: &str = "service-drop-listener";
@@ -435,6 +440,94 @@ fn a_wake_with_no_live_channel_waits_for_the_next_hook_and_its_receipt() {
         !latest["delivered_at"].is_null(),
         "the receipt marked the woken message delivered: {latest}"
     );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+/// The records of `name` for `session`.
+fn records_for(home: &Path, name: &str, session: &str) -> Vec<Value> {
+    json_lines(home, name)
+        .into_iter()
+        .filter(|record| record["session_id"] == json!(session))
+        .collect()
+}
+
+/// A live wake to a session whose managed terminal is a live pane on the worker's terminal host
+/// reaches the pane through the host once and records `live_wake_sent_at`; a second wake inside
+/// the debounce sends nothing and leaves the recorded time unchanged.
+#[test]
+fn a_wake_reaches_a_managed_terminal_once_and_records_its_live_wake() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start(Case {
+        seed_commands: vec![vec!["pane-session", PANE_SESSION]],
+        ..Case::default()
+    });
+    let home = home_of(&daemon);
+    assert!(wait_open(&daemon), "the generation opened");
+    let opened = wait_until(WAIT, || {
+        json_lines(&home, PANES)
+            .iter()
+            .any(|pane| pane["opened"] == json!(true) && pane["state"] == json!("live"))
+    });
+    let panes = json_lines(&home, PANES);
+    assert!(
+        opened,
+        "the worker opened a live pane on its terminal host: {panes:?}"
+    );
+    let session = panes
+        .iter()
+        .find_map(|pane| pane["session_id"].as_str())
+        .expect("the pane's session")
+        .to_owned();
+    let operator = seed_command(&daemon, &["session", &provider_session_id()])["session_id"]
+        .as_str()
+        .expect("the operator session id")
+        .to_owned();
+    let wake = || {
+        post(
+            &daemon,
+            SEND_MESSAGE,
+            &json!({
+                "target": "session",
+                "target_id": session,
+                "from_session": operator,
+                "content": CONTENT,
+                "wake": true,
+            }),
+        )
+    };
+    let live_wake = || seed_command(&daemon, &["live-wake", &session])["live_wake_sent_at"].clone();
+    let first = wake();
+    let sent = wait_until(WAIT, || {
+        !records_for(&home, TERMINAL_WAKES, &session).is_empty()
+    });
+    assert!(sent, "the wake was sent to the managed terminal: {first:?}");
+    let terminal = records_for(&home, TERMINAL_WAKES, &session);
+    assert!(
+        terminal.iter().all(|wake| wake["delivered"] == json!(true)),
+        "the terminal wake was delivered: {terminal:?}"
+    );
+    let recorded = wait_until(WAIT, || !live_wake().is_null());
+    assert!(recorded, "the delivered wake recorded live_wake_sent_at");
+    let stamp = live_wake();
+    let second = wake();
+    let attempted = wait_until(WAIT, || records_for(&home, WAKES, &session).len() >= 2);
+    let wakes = records_for(&home, WAKES, &session);
+    assert!(
+        attempted,
+        "the second send attempted a live wake: {second:?}"
+    );
+    assert_eq!(
+        wakes[1]["skipped"],
+        json!("debounced"),
+        "the second wake inside the debounce was skipped: {wakes:?}"
+    );
+    assert_eq!(
+        records_for(&home, TERMINAL_WAKES, &session).len(),
+        1,
+        "the managed terminal was sent one wake"
+    );
+    assert_eq!(live_wake(), stamp, "live_wake_sent_at was recorded once");
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
 }

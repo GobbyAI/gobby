@@ -20,8 +20,9 @@ through ``readiness_bootstrap.py``. It reads ``<home>/service-lifecycle.json``:
   "ms"}`` to ``<home>/service-dispatches.jsonl``: ``executed`` is true when the hook route marks
   the envelope it ran, with its response, and false for the inbox replay's own mark after that
   route answered, so one execution is one ``executed`` record; every live wake attempt appends
-  ``{"pid", "session_id", "delivered", "error_code", "error_message", "ms"}`` to
-  ``<home>/service-wakes.jsonl``, and every SDK wake dispatch appends ``{"pid", "session_id",
+  ``{"pid", "session_id", "delivered", "method", "skipped", "error_code", "error_message", "ms"}``
+  to ``<home>/service-wakes.jsonl``, every managed-terminal wake send appends ``{"pid",
+  "session_id", "delivered", "ms"}`` to ``<home>/service-terminal-wakes.jsonl``, and every SDK wake dispatch appends ``{"pid", "session_id",
   "routed", "ms"}`` to ``<home>/service-sdk-wakes.jsonl``, ``routed`` telling whether it found an
   SDK resume route;
 - every inbox drain pass appends ``{"pid", "started_ms", "ms", "replayed"}`` to
@@ -69,9 +70,11 @@ INBOUND_SENT = "service-inbound-sent"
 DISPATCHES = "service-dispatches.jsonl"
 WAKES = "service-wakes.jsonl"
 SDK_WAKES = "service-sdk-wakes.jsonl"
+TERMINAL_WAKES = "service-terminal-wakes.jsonl"
 DRAIN_PASSES = "service-drain-passes.jsonl"
 INBOUND_EVENTS = "service-inbound-events.jsonl"
 SDK_WAKE_TARGET = ("gobby.events.wake_sdk", "dispatch_sdk_wake")
+TERMINAL_WAKE_TARGET = ("gobby.events.wake", "WakeDispatcher._send_managed_terminal_wake")
 DRAIN_TARGET = ("gobby.hooks.inbox", "drain_hook_inbox_once")
 BROADCAST_TARGET = ("gobby.runner_broadcasting", "setup_communications_event_broadcasting")
 BOOTS = "recovery-boots.jsonl"
@@ -265,6 +268,26 @@ def _dispatch_recorded(home: Path) -> Callable[[Any], Any]:
     return wrap
 
 
+def _terminal_wake_recorded(home: Path) -> Callable[[Any], Any]:
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        async def recorded(dispatcher: Any, session_id: str, *args: Any, **kwargs: Any) -> Any:
+            result = await original(dispatcher, session_id, *args, **kwargs)
+            outcome = result if isinstance(result, dict) else {}
+            record = {
+                "pid": os.getpid(),
+                "session_id": session_id,
+                "delivered": outcome.get("delivered"),
+                "ms": _now_ms(),
+            }
+            _append(home, TERMINAL_WAKES, record)
+            return result
+
+        return recorded
+
+    return wrap
+
+
 def _sdk_wake_recorded(home: Path) -> Callable[[Any], Any]:
     def wrap(original: Any) -> Any:
         @functools.wraps(original)
@@ -338,6 +361,8 @@ def _wake_recorded(home: Path) -> Callable[[Any], Any]:
                 "pid": os.getpid(),
                 "session_id": session_id,
                 "delivered": outcome.get("delivered"),
+                "method": outcome.get("method"),
+                "skipped": outcome.get("skipped"),
                 "error_code": outcome.get("error_code"),
                 "error_message": outcome.get("error_message"),
                 "ms": _now_ms(),
@@ -444,6 +469,7 @@ def install(home: Path, patches: ExitStack) -> None:
         park.replace("gobby.hooks.envelope_dedupe", qualified_name, _dispatch_recorded(home))
     park.replace(*WAKE_TARGET, _wake_recorded(home))
     park.replace(*SDK_WAKE_TARGET, _sdk_wake_recorded(home))
+    park.replace(*TERMINAL_WAKE_TARGET, _terminal_wake_recorded(home))
     park.replace(*DRAIN_TARGET, _drain_recorded(home))
     park.replace(*BROADCAST_TARGET, _broadcast_recorded(home))
     holds = directives.get("hold") or []
