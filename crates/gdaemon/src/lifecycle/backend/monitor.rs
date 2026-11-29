@@ -238,7 +238,6 @@ impl<'a> Pulse<'a> {
                     if exit.is_none() {
                         // A restart: admission reopens for the generation spawned next.
                         requests.finish_generation();
-                        supervisor.clear_committed_stop();
                     }
                     return exit;
                 }

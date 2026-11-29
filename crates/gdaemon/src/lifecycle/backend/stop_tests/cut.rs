@@ -476,6 +476,48 @@ async fn stop_in_the_crash_backoff_cuts_and_detaches_a_held_native() {
     assert!(!booted_after(home, 1), "no second worker was spawned");
 }
 
+/// A Restart that reopened admission leaves no budget behind: a later exit with no stop
+/// committed drains the periodic work as before, and cuts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_that_reopened_admission_leaves_no_cut_for_a_later_exit() {
+    let lines = logs();
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let home = tempdir.path();
+    let probe = Probe::new(Hold::Linger(Duration::from_secs(1)));
+    let crash = json!({ "exit_after": READY, "exit_status": 1, "exit_delay_ms": 200 });
+    let script = json!({
+        "periodic_groups": [FREE_A, FREE_B],
+        "by_spawn": { "1": crash.clone(), "2": crash },
+    });
+    let mut supervisor = cut_supervisor(home, &probe, None, &script);
+    let control = supervisor.stop_control();
+    let mut status = supervisor.subscribe();
+    let life = Lifetime::new();
+    let (exit, (first, second)) = life
+        .run(&mut supervisor, async {
+            let first = ready_ran(home, 1).await && backoff_entered(&mut status).await;
+            commit(&control, http_restart(false));
+            let second = ready_ran(home, 2).await && backoff_entered(&mut status).await;
+            // The shutdown that follows commits no stop.
+            (first, second)
+        })
+        .await;
+    assert!(first, "spawn 1 crashed into the backoff");
+    assert!(
+        second,
+        "the restart reopened admission, and spawn 2 crashed into its own backoff"
+    );
+    assert_eq!(
+        exit.as_ref().ok(),
+        Some(&SupervisorExit::Stopped),
+        "{exit:?}"
+    );
+    assert!(
+        warned_at(&lines, OUTLIVED).is_empty() && probe.finished(),
+        "nothing cut the periodic work: the native finished on its own"
+    );
+}
+
 /// J13c: the lease is held on the hub, so T2's release shows as a standby acquiring it.
 mod detach {
     use super::*;

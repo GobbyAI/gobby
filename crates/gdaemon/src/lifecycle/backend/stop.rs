@@ -137,9 +137,6 @@ impl BackendSupervisor {
             budget,
             stop_id,
         } = stop;
-        // Before any phase that can fail: a stop that does not respawn ends the lifetime, whose
-        // exit cuts the periodic work under this budget.
-        self.note_committed_stop(budget);
         // W0: `begin` fenced the generation; its exchange driver drains through W2 and W3.
         let exchange = self.take_for_stop();
         let generation = exchange.as_ref().map(ExchangeDriver::generation);
@@ -194,11 +191,7 @@ impl BackendSupervisor {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         let read = pulse.through(None, markers.after_exit(now)).await?;
         phase("marker_read");
-        let end = stop_end(&request, read, requests);
-        if matches!(end, StopEnd::Respawn) {
-            self.clear_committed_stop();
-        }
-        Ok(end)
+        Ok(stop_end(&request, read, requests))
     }
 
     /// A committed stop with no worker alive (a crash backoff, a childless lifetime): W1's
@@ -216,7 +209,6 @@ impl BackendSupervisor {
             budget,
             stop_id,
         } = stop;
-        self.note_committed_stop(budget);
         // The lease's native groups outlive a crashed worker, so a Stop cuts them here too.
         if request.intent == StopIntent::Stop {
             self.begin_periodic_cut(&budget);

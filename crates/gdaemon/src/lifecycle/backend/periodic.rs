@@ -69,9 +69,6 @@ pub(super) struct LeaseWork {
     /// A stop's periodic cut: the driver's drain task, and when the cut took effect (its
     /// deadline, or the call itself when that came later).
     cut: Mutex<Option<(JoinHandle<()>, Instant)>>,
-    /// The budget of the stop this lifetime committed, until a restart reopens admission. The
-    /// lifetime's exit cuts the periodic work under it.
-    committed: Mutex<Option<StopBudget>>,
     /// The attached generation's exchange driver.
     attached: Mutex<Option<ExchangeDriver>>,
 }
@@ -87,7 +84,6 @@ impl LeaseWork {
             retires: tokio::sync::Mutex::new(retires),
             driver: Mutex::new(None),
             cut: Mutex::new(None),
-            committed: Mutex::new(None),
             attached: Mutex::new(None),
         }
     }
@@ -278,24 +274,13 @@ impl BackendSupervisor {
         *lock(&self.lease_work.cut) = Some((handle, deadline.max(Instant::now())));
     }
 
-    /// A committed stop's entry: its budget bounds the periodic cut if the lifetime ends before
-    /// a restart reopens admission.
-    pub(super) fn note_committed_stop(&self, budget: StopBudget) {
-        *lock(&self.lease_work.committed) = Some(budget);
-    }
-
-    /// A committed restart reopened admission for the next generation, whose periodic work
-    /// goes on.
-    pub(super) fn clear_committed_stop(&self) {
-        lock(&self.lease_work.committed).take();
-    }
-
-    /// The lifetime's exit after a committed stop that did not respawn (a Restart that ended
-    /// the lifetime, or a stop phase's error): cuts the periodic work under that stop's
-    /// budget, before any lease-scoped teardown is awaited. A lost lease aborts the work in
-    /// `end_lease_work` instead.
+    /// The lifetime's exit while a committed stop's generation is unfinished (a Restart that
+    /// ended the lifetime, a stop phase's error, an exit before the stop was received): cuts
+    /// the periodic work under that stop's budget, read from `exit_intent`, before any
+    /// lease-scoped teardown is awaited. A restart's `finish_generation` clears it, and a lost
+    /// lease aborts the work in `end_lease_work` instead.
     pub(super) fn cut_on_exit(&self, exit: Option<SupervisorExit>) {
-        let committed = lock(&self.lease_work.committed).take();
+        let committed = *self.stop.exit_intent().borrow();
         if let Some(budget) = committed
             && exit != Some(SupervisorExit::LeaseLost)
         {
