@@ -7,8 +7,10 @@
 //! A replay scripts no provider reply, so a sealed run that names no edge of its own routes its
 //! child through a [`ClosedEdge`]: a loopback listener the run owns that logs the host of every
 //! proxied request and refuses it. A child that reached any provider host fails its case closed.
+//! The child reaches either edge through a [`ChildRelay`] of its own, so a host the run's daemon
+//! asked the same edge for while the child ran is never the child's.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +33,8 @@ const CLOSED_EDGE_REFUSAL: &[u8] =
     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const ACCEPT_POLL: Duration = Duration::from_millis(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest first request line the relay reads before it forwards, as the Python relay's.
+const MAX_HEAD_LINE_BYTES: u64 = 65_536;
 
 /// An HTTPS CONNECT edge a sealed CLI child's provider calls go through.
 pub(in super::super) struct CliEdge {
@@ -156,6 +160,131 @@ impl Drop for ClosedEdge {
     fn drop(&mut self) {
         self.halt();
     }
+}
+
+/// A loopback relay one sealed child reaches its edge through, as the Python sandbox's
+/// `ChildEdgeRelay` (`tests/contracts/cli_edge_relay.py`).
+///
+/// The run's edge is shared, and the daemon the child is bound to may send its own provider
+/// requests through it while the child runs, so the edge's log alone cannot say whose a host is.
+/// The relay logs the host of each request line the child sends it, then forwards the bytes it
+/// read and pipes the connection both ways to the edge unchanged. A case blames its child only for
+/// an edge host the child's relay also logged.
+pub(in super::super) struct ChildRelay {
+    edge: CliEdge,
+    hosts: Arc<Mutex<Vec<String>>>,
+    streams: Arc<Mutex<Vec<TcpStream>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ChildRelay {
+    /// Bind the relay on loopback in front of `upstream`; the child trusts `upstream`'s authority.
+    pub(in super::super) fn start(upstream: &CliEdge) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
+            .map_err(|error| format!("the child's provider edge relay listener: {error}"))?;
+        let proxy = listener
+            .local_addr()
+            .map_err(|error| format!("the child's provider edge relay address: {error}"))?;
+        let hosts = Arc::new(Mutex::new(Vec::new()));
+        let streams = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let target = upstream.proxy;
+        let (logged, open, stopping) =
+            (Arc::clone(&hosts), Arc::clone(&streams), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            while !stopping.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let (logged, open) = (Arc::clone(&logged), Arc::clone(&open));
+                        std::thread::spawn(move || relay(stream, target, &logged, &open));
+                    }
+                    Err(_) => std::thread::sleep(ACCEPT_POLL),
+                }
+            }
+        });
+        Ok(Self {
+            edge: CliEdge::new(proxy, upstream.ca_file.clone(), Arc::clone(&hosts)),
+            hosts,
+            streams,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// The edge the child's variables name: the relay, with the upstream edge's authority.
+    pub(in super::super) fn edge(&self) -> &CliEdge {
+        &self.edge
+    }
+
+    /// Every host the child's request lines named, in arrival order.
+    pub(in super::super) fn hosts(&self) -> Result<Vec<String>, &'static str> {
+        Ok(self
+            .hosts
+            .lock()
+            .map_err(|_| "provider edge relay host log poisoned")?
+            .clone())
+    }
+}
+
+impl Drop for ChildRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Ok(streams) = self.streams.lock() {
+            for stream in streams.iter() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+}
+
+/// Log the host of the connection's first line, then pipe the connection to the edge at `target`.
+fn relay(
+    stream: TcpStream,
+    target: SocketAddr,
+    hosts: &Mutex<Vec<String>>,
+    streams: &Mutex<Vec<TcpStream>>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let mut reader = BufReader::new(&stream);
+    let mut head = Vec::new();
+    let read = (&mut reader)
+        .take(MAX_HEAD_LINE_BYTES)
+        .read_until(b'\n', &mut head);
+    if !read.is_ok_and(|read| read > 0) {
+        return;
+    }
+    if let Ok(mut logged) = hosts.lock() {
+        logged.push(proxied_host(String::from_utf8_lossy(&head).trim_end()));
+    }
+    let Ok(mut upstream) = TcpStream::connect(target) else {
+        return;
+    };
+    if let Ok(mut open) = streams.lock() {
+        open.extend(
+            [stream.try_clone(), upstream.try_clone()]
+                .into_iter()
+                .flatten(),
+        );
+    }
+    if upstream.write_all(&head).is_err() || upstream.write_all(reader.buffer()).is_err() {
+        return;
+    }
+    let (Ok(mut from_edge), Ok(mut to_child)) = (upstream.try_clone(), stream.try_clone()) else {
+        return;
+    };
+    let back = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut from_edge, &mut to_child);
+        let _ = to_child.shutdown(std::net::Shutdown::Write);
+    });
+    let mut child = &stream;
+    let _ = std::io::copy(&mut child, &mut upstream);
+    let _ = upstream.shutdown(std::net::Shutdown::Write);
+    let _ = back.join();
 }
 
 /// A self-signed authority's certificate, PEM encoded. No leaf is ever issued under it.

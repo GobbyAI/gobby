@@ -13,12 +13,13 @@ import pytest
 
 from tests.contracts import recorder_v3, recorder_v3_cli
 from tests.contracts.cli_send_policy import CliSendRefusedError, check_cli_send
-from tests.contracts.recorder_daemon_v3 import RecorderDaemon, _apply_schema
+from tests.contracts.recorder_daemon_v3 import RecorderDaemon, _apply_schema, _write_envelope_key
 from tests.contracts.recorder_v3_cli_fixtures import (
     FIXTURES_FILE,
     CliFilesCapture,
     stage_transcript_archive,
 )
+from tests.contracts.recorder_v3_redact import KEK_NAME
 from tests.contracts.test_recorder_v3_cli_fixtures import (
     FAMILY_DAEMON_URL,
     _credential,
@@ -37,10 +38,14 @@ class _FixtureDaemon(RecorderDaemon):
 
 
 def _daemon(tmp_path: Path) -> RecorderDaemon:
+    # A daemon's home holds the synthetic envelope key its sealed CLI home is given.
+    home = tmp_path / "daemon-home"
+    home.mkdir(parents=True, exist_ok=True)
+    _write_envelope_key(home / KEK_NAME)
     return _FixtureDaemon(
         http_url=FAMILY_DAEMON_URL,
         ws_port=61235,
-        home=tmp_path / "daemon-home",
+        home=home,
         project_dir=tmp_path / "daemon-project",
         pid=0,
     )

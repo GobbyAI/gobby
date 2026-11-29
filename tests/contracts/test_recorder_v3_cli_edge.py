@@ -4,7 +4,9 @@ A CLI verb that calls a language model or an embedding provider runs inside the 
 Its child gets the run's edge as its HTTPS and HTTP proxy, with the edge's test authority as its
 trust root, while the loopback hosts (the run's daemon and the test hub) stay direct. A request
 the edge's scripts answer is a ``provider_edge`` capture of the case, as it is for an HTTP case;
-a request to a host no edge script answers fails the case closed, naming it.
+a request to a host no edge script answers fails the case closed, naming it. Only the child's own
+requests count: one the run's daemon sends through the same edge while the child runs is never
+blamed on the child.
 
 The probes are venv-interpreter scripts standing in for the gobby entry point. Each checks for a
 proxy first and exits before any connection when it has none, so no probe ever reaches a real
@@ -15,7 +17,9 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -93,6 +97,20 @@ try:
 except urllib.error.HTTPError as error:
     print("provider=" + str(error.code))
 """
+# Stands in for a gobby verb that calls no provider. It marks that it started, then waits (for at
+# most HANDSHAKE_SECONDS) until the daemon stand-in's own request through the edge is done.
+HANDSHAKE_PROBE = """#!@PYTHON@ -I
+import pathlib
+import time
+
+pathlib.Path(@STARTED@).write_text("started")
+done = pathlib.Path(@DONE@)
+deadline = time.monotonic() + 30
+while not done.exists() and time.monotonic() < deadline:
+    time.sleep(0.05)
+print("daemon_hit=" + ("seen" if done.exists() else "missing"))
+"""
+HANDSHAKE_SECONDS = 30.0
 
 
 def _run_database() -> RunDatabase:
@@ -270,6 +288,66 @@ def test_a_cli_case_whose_child_reaches_an_unscripted_provider_fails_closed_nami
         with pytest.raises(CliProviderEdgeError, match=name) as refused:
             _send(tmp_path, _cli_case(name), edge, daemon_url)
     assert UNSCRIPTED_HOST in str(refused.value), "the refusal does not name the provider host"
+
+
+def _handshake_probe(tmp_path: Path, started: Path, done: Path) -> Path:
+    """A child that makes no provider call: it marks ``started``, waits for ``done`` and says
+    whether it saw it."""
+    python = recorder_v3_cli.CHECKOUT_VENV / "bin" / "python"
+    path = tmp_path / "quiet-probe"
+    path.write_text(
+        HANDSHAKE_PROBE.replace("@PYTHON@", str(python))
+        .replace("@STARTED@", repr(str(started)))
+        .replace("@DONE@", repr(str(done)))
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _daemon_provider_request(edge: FakeEdge, started: Path, done: Path) -> None:
+    """Stand in for the family daemon: once the child has started, send one request to a host
+    no edge script answers through the same edge, then let the child exit."""
+    try:
+        deadline = time.monotonic() + HANDSHAKE_SECONDS
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        host, port = edge.address
+        trust = ssl.create_default_context(cafile=str(edge.ca_path()))
+        with httpx.Client(proxy=f"http://{host}:{port}", verify=trust, trust_env=False) as client:
+            try:
+                client.post(f"https://{UNSCRIPTED_HOST}{PROVIDER_PATH}", json={}, timeout=10.0)
+            except httpx.HTTPError:
+                pass
+    finally:
+        done.write_text("done")
+
+
+def test_a_daemon_request_through_the_shared_edge_during_a_cli_run_is_not_blamed_on_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = "cli_probe_quiet_child"
+    started, done = tmp_path / "child-started", tmp_path / "daemon-done"
+    refused: CliProviderEdgeError | None = None
+    response: dict[str, Any] = {}
+    with _started_edge(tmp_path / "edge") as edge, _loopback_daemon() as (daemon_url, _seen):
+        probe = _handshake_probe(tmp_path, started, done)
+        monkeypatch.setattr(recorder_v3_cli, "CLI_ENTRY_POINT", probe)
+        daemon = threading.Thread(
+            target=_daemon_provider_request, args=(edge, started, done), daemon=True
+        )
+        daemon.start()
+        try:
+            response = _send(tmp_path, _cli_case(name), edge, daemon_url)
+        except CliProviderEdgeError as error:
+            refused = error
+        daemon.join(timeout=HANDSHAKE_SECONDS)
+        hosts = {str(hit["host"]) for hit in edge.hits()}
+    assert UNSCRIPTED_HOST in hosts, "the daemon stand-in's request never reached the shared edge"
+    assert refused is None, (
+        f"the daemon's own provider request during the run was blamed on the CLI child: {refused}"
+    )
+    assert _stdout_value(response, "daemon_hit=") == ["seen"], response
+    assert response["exit"] == 0, response
 
 
 @pytest.mark.e2e

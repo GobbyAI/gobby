@@ -338,17 +338,22 @@ def open_case_cwd(
 ) -> Path:
     """The cwd ``case`` runs in: its ``invocation.cwd`` fixture, opened fresh for this run.
 
-    A ``project`` fixture is refused when no family project is open or its directory does not
-    exist, so the CLI never starts in a missing cwd.
+    A ``project`` fixture is refused when no family project is open, or when its directory does
+    not exist, a refusal that names that directory, so the CLI never starts in a missing cwd.
     """
     name = str(case.get("name", "<unnamed>"))
     fixture = (case.get("invocation") or {}).get(CWD_KEY, DEFAULT_CWD)
     if fixture == DEFAULT_CWD:
         return sandbox.cwd
     if fixture == "project":
-        if project_dir is None or not project_dir.is_dir():
+        if project_dir is None:
             raise CliSandboxError(
                 f"cli case {name!r} names the project cwd fixture, but no family project is open"
+            )
+        if not project_dir.is_dir():
+            raise CliSandboxError(
+                f"cli case {name!r} names the project cwd fixture, but the family project "
+                f"directory {project_dir} does not exist"
             )
         return project_dir.resolve()
     if fixture == "checkout":
