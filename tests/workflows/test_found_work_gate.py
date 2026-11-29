@@ -40,6 +40,7 @@ from gobby.workflows.found_work_gate import (
     FoundWorkStopAnalyzer,
     FoundWorkStopFacts,
     _analysis_cache_key,
+    _assistant_message,
     capture_found_work_handoff,
     capture_turn_prompt,
     is_permission_deferral_candidate,
@@ -51,6 +52,14 @@ from gobby.workflows.hooks import WorkflowHookHandler
 pytestmark = pytest.mark.unit
 
 SESSION_ID = "11111111-1111-4111-8111-111111111111"
+
+
+async def test_stop_analysis_reads_only_the_legacy_session_text_tail() -> None:
+    tail = "é" * 500
+    session = SimpleNamespace(last_assistant_content="Earlier text." + tail)
+    session_manager = SimpleNamespace(get=lambda _: session)
+    message = await _assistant_message(_event(HookEventType.STOP, {}), session_manager, SESSION_ID)
+    assert message == tail
 
 
 def _event(

@@ -620,15 +620,19 @@ fn task_line(row: &SidebarRow) -> Option<(String, String)> {
     Some((format!("Task {number}: "), title.clone()))
 }
 
-/// The agent's status line for line three when it holds no task. Control
-/// characters (ESC, C0, DEL, C1) are dropped before trimming, so a stored value
-/// draws as inert text; blank text counts as none.
+/// The agent's status line for line three when it holds no task. Each line
+/// break becomes a space. Other control characters are dropped before drawing.
 fn status_line(row: &SidebarRow) -> Option<String> {
     let printable: String = row
         .status_line
         .as_deref()?
+        .replace("\r\n", "\n")
         .chars()
-        .filter(|character| !character.is_control())
+        .filter_map(|character| match character {
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' => Some(' '),
+            character if !character.is_control() => Some(character),
+            _ => None,
+        })
         .collect();
     let trimmed = printable.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())

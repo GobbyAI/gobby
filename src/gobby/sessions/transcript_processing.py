@@ -26,7 +26,7 @@ from gobby.sessions.context_usage import (
     snapshot_from_token_usage,
     snapshot_from_window_metadata,
 )
-from gobby.sessions.message_stats import compute_message_stats
+from gobby.sessions.message_stats import compute_message_stats, latest_assistant_text
 from gobby.sessions.reported_usage import collect_runs
 from gobby.sessions.subagent_usage import read_all_subagent_events
 from gobby.sessions.summary_validity import is_summary_markdown_valid
@@ -349,7 +349,7 @@ class TranscriptProcessingMixin:
                 message_count=stats["message_count"],
                 turn_count=stats["turn_count"],
                 tool_call_count=stats["tool_call_count"],
-                last_assistant_content=stats["last_assistant_content"],
+                last_assistant_content=latest_assistant_text(stats_records),
             )
         except (ValueError, KeyError, TypeError):
             logger.warning(

@@ -357,7 +357,13 @@ class TestSessionRegistration:
             "last_assistant_content": None,
         }
         assert processor._stats["agy-session"] == expected
-        session_manager.update_stats.assert_called_once_with("agy-session", **expected)
+        session_manager.update_stats.assert_called_once_with(
+            "agy-session",
+            message_count=3,
+            turn_count=1,
+            tool_call_count=4,
+            new_assistant_content=None,
+        )
         render_call = render_messages.await_args
         assert render_call is not None
         rendered = render_call.args[1]

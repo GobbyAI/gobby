@@ -13,7 +13,7 @@ from typing import cast
 import aiofiles
 import psycopg
 
-from gobby.sessions.message_stats import MessageStats, StatsRecord
+from gobby.sessions.message_stats import MessageStats, StatsRecord, latest_assistant_text
 from gobby.sessions.observation_tracker import ObservationTracker
 from gobby.sessions.processor_quota import collect_live_quota, latch_quota_end
 from gobby.sessions.processor_types import ProcessorHost
@@ -106,7 +106,7 @@ class ProcessorTranscriptMixin:
                     message_count=stats.get("message_count", 0),
                     turn_count=stats.get("turn_count", 0),
                     tool_call_count=stats.get("tool_call_count", 0),
-                    last_assistant_content=stats.get("last_assistant_content"),
+                    new_assistant_content=latest_assistant_text(records),
                 )
             return stats
         except Exception:

@@ -35,6 +35,7 @@ from gobby.sessions.transcript_paths import MISSING_TRANSCRIPT_PATH
 from gobby.sessions.transcript_reader import TranscriptReader
 from gobby.storage.agents import TerminalAction
 from gobby.storage.sessions import LIVE_SESSION_STATUS_ORDER
+from gobby.utils.assistant_text import assistant_text_tail
 
 if TYPE_CHECKING:
     from gobby.storage.agents import LocalAgentRunManager
@@ -522,7 +523,7 @@ class SessionCoordinator:
 
             # Fallback: get last assistant message if no summary available
             if not result:
-                result = getattr(session, "last_assistant_content", None) or ""
+                result = assistant_text_tail(getattr(session, "last_assistant_content", None)) or ""
 
             # Fallback: check inter_session_messages for send_message data
             if not result:
@@ -581,7 +582,7 @@ class SessionCoordinator:
                     session = refreshed
                     result = (
                         getattr(session, "summary_markdown", None)
-                        or getattr(session, "last_assistant_content", None)
+                        or assistant_text_tail(getattr(session, "last_assistant_content", None))
                         or result
                     )
 

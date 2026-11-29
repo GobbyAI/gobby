@@ -23,7 +23,7 @@ def register_status_line_tools(
     @registry.tool(
         name="set_status_line",
         description=(
-            "Set or clear the one-line status this session shows about its current work. "
+            "Override this session's activity line until its next assistant message. "
             f"Pass null or a blank line to clear it. At most {STATUS_LINE_MAX_LENGTH} "
             "characters. Only the calling session's own line can be set."
         ),

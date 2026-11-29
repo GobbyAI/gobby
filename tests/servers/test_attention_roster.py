@@ -22,11 +22,13 @@ from httpx import ASGITransport, AsyncClient
 from gobby.agents.prompt_detector import PromptDetector
 from gobby.servers.http import HTTPServer
 from gobby.servers.routes.attention import AttentionAnswer, AttentionPane, create_attention_router
+from gobby.servers.websocket.broadcast import BroadcastMixin
 from gobby.sessions.processor import SessionMessageProcessor
 from gobby.sessions.transcripts.base import ParsedMessage
 from gobby.sessions.turn_lifecycle import TurnEvidence, TurnLifecycleReducer
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.attention import (
+    AttentionOrderingCoordinator,
     AttentionRosterRow,
     AttentionRosterTerminal,
     AttentionState,
@@ -39,6 +41,7 @@ from gobby.storage.tasks import LocalTaskManager
 from gobby.storage.tasks._transitions import release_task_claim_if_owned
 from gobby.storage.terminals import TerminalManager
 from gobby.utils.machine_id import require_machine_id
+from gobby.workflows.assistant_response_matching import assistant_response_text
 from gobby.workflows.state_manager import SessionVariableManager
 from tests.agents.detection_test_support import BundledDetectionRegistry
 
@@ -1594,10 +1597,35 @@ def test_roster_rows_without_an_override_carry_the_whole_last_message(
 
 
 @pytest.mark.asyncio
+async def test_activity_line_event_invalidates_the_roster(monkeypatch: pytest.MonkeyPatch) -> None:
+    publisher = BroadcastMixin()
+    publisher.clients = {object(): {}}
+    publisher.configure_attention_ordering(AttentionOrderingCoordinator(epoch="fixture-epoch"))
+    messages: list[dict[str, object]] = []
+
+    async def capture(message: dict[str, object]) -> None:
+        messages.append(message)
+
+    monkeypatch.setattr(publisher, "broadcast", capture)
+
+    await publisher.broadcast_session_event("session_activity_line_changed", "session-a")
+
+    assert messages == [
+        {
+            "type": "agent_event",
+            "event": "attention_metadata_changed",
+            "epoch": "fixture-epoch",
+            "seq": 1,
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_roster_tracks_new_assistant_text_and_expires_overrides(
     temp_db: HubDatabase,
     sample_project: dict[str, Any],
     session_manager: SessionManager,
+    record_property: Callable[[str, object], None],
 ) -> None:
     session = session_manager.register(
         external_id="roster-transcript",
@@ -1607,6 +1635,10 @@ async def test_roster_tracks_new_assistant_text_and_expires_overrides(
     )
     processor = SessionMessageProcessor(temp_db, session_manager=session_manager)
     roster = AttentionStateManager(temp_db)
+    changes: list[tuple[str, str]] = []
+    session_manager.register_session_change_listener(
+        lambda event, sid: changes.append((event, sid))
+    )
     full_text = "Working on the roster.\n\n" + "é" * 8192 + "\nFinished the latest check."
 
     def status() -> str | None:
@@ -1632,14 +1664,35 @@ async def test_roster_tracks_new_assistant_text_and_expires_overrides(
         session.id, [text(0, "assistant", "A preceding block."), text(1, "assistant", full_text)]
     )
     assert status() == full_text
+    assert changes.count(("session_activity_line_changed", session.id)) == 1
     assert stats["last_assistant_content"] == full_text[-500:]
     current = session_manager.get(session.id)
     assert current is not None
-    assert current.to_dict()["last_assistant_content"] == full_text[-500:]
+    assert current.last_assistant_content == full_text
+    projected = current.to_dict()
+    assert projected["last_assistant_content"] == full_text[-500:]
+    assert assistant_response_text(projected, {}) == full_text[-500:]
+    runs = LocalAgentRunManager(temp_db)
+    run = runs.create(
+        parent_session_id=session.id,
+        child_session_id=session.id,
+        provider="codex",
+        prompt="test",
+        agent_name="fixture-worker",
+    )
+    runs.start(run.id)
+    with _client(_server(temp_db, roster)) as client:
+        response = client.get("/api/attention/roster")
+    assert response.status_code == 200
+    [entry] = response.json()["entries"]
+    assert entry["status_line"] == full_text
+    record_property("roster_response_bytes", len(response.content))
 
     session_manager.set_status_line(session.id, "Waiting on review")
+    session_manager.update_stats(session.id, last_assistant_content="Replayed history.")
     await processor._process_parsed_batch(session.id, [text(2, "user", "Continue.")])
     assert status() == "Waiting on review"
+    assert changes.count(("session_activity_line_changed", session.id)) == 1
     await processor._process_parsed_batch(session.id, [text(3, "assistant", full_text)])
     assert status() == full_text
     await processor._process_parsed_batch(session.id, [text(4, "assistant", "Review finished.")])

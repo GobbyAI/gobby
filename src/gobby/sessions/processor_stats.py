@@ -20,6 +20,7 @@ from gobby.sessions.message_stats import (
 from gobby.sessions.processor_types import ProcessorHost
 from gobby.sessions.transcript_index import TranscriptIndexAppender, persist_index_sidecar
 from gobby.sessions.transcripts.base import ParsedMessage
+from gobby.utils.assistant_text import assistant_text_tail
 
 logger = logging.getLogger(__name__)
 
@@ -188,7 +189,7 @@ class ProcessorStatsMixin:
             stats["tool_call_count"] = max(0, tool_call_count)
         last_assistant = getattr(session, "last_assistant_content", None)
         if isinstance(last_assistant, str):
-            stats["last_assistant_content"] = last_assistant
+            stats["last_assistant_content"] = assistant_text_tail(last_assistant)
         return stats
 
     async def _persist_appender_snapshot(

@@ -550,7 +550,10 @@ fn full_multiline_agent_message_scrolls_across_one_rendered_line() {
         id: "assistant-message".into(),
         definition: "Synthetic".into(),
         kind: RowKind::Agent,
-        status_line: Some(format!("Start\r\nnext\nblock{} finished", " testing".repeat(80))),
+        status_line: Some(format!(
+            "Start\r\nnext\nblock{} finished",
+            " testing".repeat(80)
+        )),
         ..SidebarRow::default()
     };
     let area = Rect::new(0, 0, 30, 5);

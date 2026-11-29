@@ -270,6 +270,20 @@ class BroadcastMixin:
         """
         if not self.clients and self.native_publisher is None:
             return
+        if event == "session_activity_line_changed":
+            ordering = self._attention_ordering
+            if ordering is not None:
+                # A child may appear as a managed run or an interactive session.
+                # Invalidate the roster without projecting an entry from the event.
+                await self.broadcast(
+                    {
+                        "type": "agent_event",
+                        "event": "attention_metadata_changed",
+                        "epoch": ordering.epoch,
+                        "seq": ordering.next_seq(),
+                    }
+                )
+            return
         if "project_id" not in kwargs:
             project_id = await self._session_event_project_id(session_id)
             if project_id is not None:
