@@ -19,6 +19,7 @@ from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     harness_startup_problem,
     qdrant_hold_problem,
+    qdrant_state_problem,
 )
 from tests.contracts.catalog.post_answer_wait import WAIT_KEY, wait_problem
 from tests.contracts.http_corpus import (
@@ -822,9 +823,8 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
             raise CorpusError(f"{file_name}: a files_home_write capture needs a glob")
     if effect["channel"] == "provider_loopback":
         _check_provider_loopback(effect["match"], file_name)
-    if effect["channel"] == "qdrant_state" and effect["match"]:
-        unknown = sorted(effect["match"])
-        raise CorpusError(f"{file_name}: a qdrant_state capture has unknown match keys {unknown}")
+    if effect["channel"] == "qdrant_state" and (problem := qdrant_state_problem(effect["match"])):
+        raise CorpusError(f"{file_name}: a qdrant_state capture {problem}")
     if effect["channel"] == "git_delta":
         _check_git_delta(effect["match"], file_name)
 

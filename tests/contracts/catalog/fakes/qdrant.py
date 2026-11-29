@@ -33,6 +33,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from tests.contracts.catalog.fakes.provider_http import LOOPBACK_HOST
+from tests.contracts.catalog.post_answer_wait import POLL_SECONDS, PostAnswerWaitTimeout
 
 DOCKER = Path("/usr/local/bin/docker")
 QDRANT_IMAGE = (
@@ -251,14 +252,38 @@ class QdrantStateCapture:
     """Read the disposable container directly, outside the held-request proxy."""
 
     upstream: str
+    wait_for_absent: str | None = None
+    deadline_seconds: float = 0.0
+    case_name: str = ""
 
     @staticmethod
     def _result(response: httpx.Response) -> Any:
         return response.raise_for_status().json()["result"]
 
+    def _wait_for_collection_absence(self, client: httpx.Client, name: str) -> None:
+        deadline = time.monotonic() + self.deadline_seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                response = client.get("/collections", timeout=remaining)
+            except httpx.TimeoutException:
+                break
+            collections = self._result(response)["collections"]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if all(item["name"] != name for item in collections):
+                return
+            time.sleep(min(POLL_SECONDS, remaining))
+        raise PostAnswerWaitTimeout(
+            f"{self.case_name}: qdrant_state collection {name!r} did not disappear "
+            f"within {self.deadline_seconds:g}s"
+        )
+
     def drain(self) -> list[dict[str, Any]]:
         """Snapshot names, aliases and exact point counts after the case answers."""
         with httpx.Client(base_url=self.upstream, trust_env=False, timeout=10.0) as client:
+            if self.wait_for_absent is not None:
+                self._wait_for_collection_absence(client, self.wait_for_absent)
             aliases = self._result(client.get("/aliases"))["aliases"]
             collections = self._result(client.get("/collections"))["collections"]
             return [

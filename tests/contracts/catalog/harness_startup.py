@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from sys import float_info
 from typing import Any
 
 QDRANT_KEY = "qdrant"
@@ -84,6 +85,28 @@ def qdrant_hold_problem(value: Any) -> str | None:
         return "path_prefix must start with '/'"
     if not _is_int(value["nth"]) or value["nth"] < 1:
         return "nth must be a positive integer"
+    return None
+
+
+def qdrant_state_problem(match: Mapping[str, Any]) -> str | None:
+    """Validate the optional collection-absence wait on a Qdrant state capture."""
+    if unknown := sorted(set(match) - {"wait_for_absent"}):
+        return f"has unknown match keys {unknown}"
+    if not match:
+        return None
+    wait = match["wait_for_absent"]
+    if not isinstance(wait, dict) or set(wait) != {"collection", "deadline_seconds"}:
+        return "wait_for_absent needs exactly collection and deadline_seconds"
+    name = wait["collection"]
+    if not isinstance(name, str) or _QDRANT_NAME.fullmatch(name) is None:
+        return "wait_for_absent needs a valid collection name"
+    deadline = wait["deadline_seconds"]
+    if (
+        isinstance(deadline, bool)
+        or not isinstance(deadline, int | float)
+        or not 0 < deadline <= float_info.max
+    ):
+        return "wait_for_absent deadline_seconds must be a finite positive number"
     return None
 
 

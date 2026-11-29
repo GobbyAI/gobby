@@ -642,7 +642,9 @@ def _run_case(
                         daemon_cases.loopback_capture(daemon, effect)
                     )
                 elif channel == "qdrant_state":
-                    captures[index] = daemon_cases.qdrant_state_capture(daemon)
+                    captures[index] = daemon_cases.qdrant_state_capture(
+                        daemon, effect["match"], case_name=str(case["name"])
+                    )
 
             def deliver(sent: Mapping[str, Any]) -> Any:
                 if context is None:

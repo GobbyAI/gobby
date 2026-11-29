@@ -12,6 +12,8 @@ Rust replay must arm hold_qdrant on the disposable proxy, discard case holds at 
 
 Rust replay must create the declared Qdrant startup collections and aliases in the disposable container before starting the daemon.
 
+Rust replay must poll the disposable Qdrant in qdrant_state until the declared collection is absent, then capture state or fail the case at its declared deadline.
+
 ## LM Studio embedding switch recordings
 
 | Case | Replay expectation |

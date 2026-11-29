@@ -451,11 +451,21 @@ def arm_qdrant_hold(step: Any, proxy: HoldableProxy | None) -> None:
     proxy.hold(step["method"], step["path_prefix"], nth=step["nth"])
 
 
-def qdrant_state_capture(daemon: object) -> QdrantStateCapture:
+def qdrant_state_capture(
+    daemon: object, match: Mapping[str, Any] | None = None, *, case_name: str = ""
+) -> QdrantStateCapture:
     proxy = qdrant_proxy_of(daemon)
     if proxy is None:
         raise RecorderError("a qdrant_state capture needs a disposable Qdrant proxy")
-    return QdrantStateCapture(proxy.upstream)
+    if not match:
+        return QdrantStateCapture(proxy.upstream)
+    wait = match["wait_for_absent"]
+    return QdrantStateCapture(
+        proxy.upstream,
+        wait_for_absent=wait["collection"],
+        deadline_seconds=float(wait["deadline_seconds"]),
+        case_name=case_name,
+    )
 
 
 def _repo(daemon: Any, repo: str, checkout: Path | None) -> Path:
