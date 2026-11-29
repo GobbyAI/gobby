@@ -800,7 +800,7 @@ fn a_refresh_that_clears_the_status_line_clears_the_agent_row() {
 }
 
 #[test]
-fn a_seat_is_named_by_its_definition_beside_its_ref() {
+fn a_seat_retains_its_definition_when_its_pane_has_a_manual_name() {
     let mut seat = entry("session:s", Some("terminal-s"));
     seat.session_id = Some("s".into());
     seat.definition = Some("Lane 1 Worker".into());
@@ -814,8 +814,10 @@ fn a_seat_is_named_by_its_definition_beside_its_ref() {
             ..Default::default()
         }],
     );
-    let joined = model(&rows, std::slice::from_ref(&seat), &[]);
-    assert_eq!(joined.agents[0].name, "Lane 1 Worker");
+    let mut seat_pane = pane(1, "terminal-s", false, true);
+    seat_pane.label = Some("Field notes".into());
+    let joined = model(&rows, std::slice::from_ref(&seat), &[seat_pane]);
+    assert_eq!(joined.agents[0].name, "Field notes");
     assert_eq!(joined.agents[0].definition_label(), "Lane 1 Worker");
     assert_eq!(joined.agents[0].session_ref.as_deref(), Some("#14069"));
     let unjoined = model(&SidebarRows::default(), &[seat], &[]);

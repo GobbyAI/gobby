@@ -138,7 +138,7 @@ fn renamed_agent_pane_shows_its_custom_name_and_clearing_restores_identity() {
     ws.pane_mut(pane).label = Some("Port work".into());
     assert_eq!(
         pane_corners(&ws, &chrome, ws.pane(pane), false).title,
-        "  Port work"
+        "  #14069: Port work"
     );
     ws.pane_mut(pane).label = None;
     assert_eq!(
@@ -210,7 +210,10 @@ fn rename_identity_uses_the_visible_session_instead_of_the_terminal_command() {
         "#14069: default"
     );
     ws.pane_mut(pane).label = Some("Port work".into());
-    assert_eq!(pane_identity(&ws, &chrome, ws.pane(pane)), "Port work");
+    assert_eq!(
+        pane_identity(&ws, &chrome, ws.pane(pane)),
+        "#14069: Port work"
+    );
 }
 
 #[test]

@@ -651,6 +651,39 @@ async def test_resolve_actor_scope_allow_autonomous_admits_only_when_opted_in(
     assert not send_keys_target_in_scope(h.sessions, autonomous.id, outsider.id)
 
 
+async def test_pane_rename_stores_bare_title_and_keeps_tab_title(harness: _Harness) -> None:
+    h = harness
+    workspace = await h.ops.workspace_create(OPERATOR, "seat-names")
+    created = await h.ops.tab_create(OPERATOR, workspace.id, h.project_id, title="Fixed tab")
+    pane = created.panes[0]
+
+    first = await h.ops.pane_rename(OPERATOR, pane.id, "#41: Field notes")
+    second = await h.ops.pane_rename(OPERATOR, pane.id, "other-project#42: Final notes")
+
+    assert (first.label, second.label) == ("Field notes", "Final notes")
+    assert h.workspaces.list_tabs(workspace.id)[0].title == "Fixed tab"
+
+
+async def test_pane_title_clears_for_a_new_session_on_the_same_terminal(harness: _Harness) -> None:
+    h = harness
+    first = _session(h, "first-pane-owner", h.project_id)
+    second = _session(h, "second-pane-owner", h.project_id)
+    terminal = _live_terminal(h.terminals, h.project_id, "native", session_id=first.id)
+    workspace = await h.ops.workspace_create(OPERATOR, "seat-rebind")
+    created = await h.ops.tab_create(OPERATOR, workspace.id, h.project_id, terminal_id=terminal.id)
+    pane = created.panes[0]
+    await h.ops.pane_rename(OPERATOR, pane.id, "Field notes")
+
+    assert h.terminals.bind_session(terminal.id, first.id, h.project_id) is not None
+    original = h.workspaces.get_pane_for_terminal(terminal.id)
+    assert original is not None and original.label == "Field notes"
+
+    h.sessions.update_status(first.id, "expired")
+    assert h.terminals.bind_session(terminal.id, second.id, h.project_id) is not None
+    rebound = h.workspaces.get_pane_for_terminal(terminal.id)
+    assert rebound is not None and rebound.label is None
+
+
 async def test_ops_publish_events_and_raise_typed_errors(harness: _Harness) -> None:
     h = harness
     workspace = await h.ops.workspace_create(OPERATOR, "events")

@@ -926,7 +926,7 @@ fn a_terminal_row_puts_its_address_at_the_right_edge_while_the_name_leaves_room(
 }
 
 #[test]
-fn a_seat_line_one_is_its_definition_beside_its_ref() {
+fn a_seat_line_one_shares_its_pane_title_beside_its_ref() {
     let mut ws = Workspace::scripted();
     let session = |id: &str, reference: &str| SessionRow {
         id: id.to_string(),
@@ -974,12 +974,18 @@ fn a_seat_line_one_is_its_definition_beside_its_ref() {
     }));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().unwrap();
-    for id in ids {
-        ws.open_terminal(&format!("term-{id}"), "native", "epoch")
+    let [named, ..] = ids.map(|id| {
+        let pane = ws
+            .open_terminal(&format!("term-{id}"), "native", "epoch")
             .unwrap();
-    }
+        ws.pane_mut(pane).label = None;
+        pane
+    });
 
-    let chrome = Chrome::dark();
+    let mut chrome = Chrome::dark();
+    chrome.open_tab(named, "Fixed tab");
+    chrome.sidebar.pinned = true;
+    chrome.sidebar.width = 34;
     let rows = agent_rows(&ws, &chrome);
     let line_one = |id: &str| {
         let row = rows
@@ -1000,6 +1006,35 @@ fn a_seat_line_one_is_its_definition_beside_its_ref() {
         "   #80: Release #80",
         "a ref inside the definition is part of the name"
     );
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    for (manual, title) in [
+        (None, "Architect"),
+        (Some("Field notes"), "Field notes"),
+        (Some("Final notes"), "Final notes"),
+        (None, "Architect"),
+    ] {
+        ws.pane_mut(named).label = manual.map(str::to_owned);
+        chrome.compute_view(&ws, ratatui::layout::Rect::new(0, 0, 120, 40));
+        terminal
+            .draw(|frame| {
+                crate::ui::render_workspace(frame, &ws, &chrome);
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let expected = format!("#77: {title}");
+        assert_eq!(
+            screen.matches(&expected).count(),
+            2,
+            "pane and sidebar title: {screen}"
+        );
+    }
 }
 
 /// The style of the one span in `line` whose text is exactly `text`.
