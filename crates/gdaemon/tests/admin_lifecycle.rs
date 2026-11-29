@@ -180,7 +180,7 @@ async fn assert_managed(path: &str, scheme: &str) {
     let case = Case::new(Script::default());
     let request = signed(bearer(path, AGENT, scheme))
         .header("x-gobby-caller-project-id", "fixture-project")
-        .header("x-gobby-target-project-id", "fixture-target")
+        .header("x-gobby-project-id", "fixture-target")
         .header("x-gobby-session-id", "fixture-session")
         .header("x-gobby-agent-run-id", "fixture-run")
         .header("x-gobby-managed-execution-id", "fixture-execution")
@@ -215,10 +215,7 @@ async fn assert_managed(path: &str, scheme: &str) {
         observed.identity["x-gobby-caller-project-id"],
         "fixture-project"
     );
-    assert_eq!(
-        observed.identity["x-gobby-target-project-id"],
-        "fixture-target"
-    );
+    assert_eq!(observed.identity["x-gobby-project-id"], "fixture-target");
     assert_eq!(observed.identity["x-gobby-session-id"], "fixture-session");
     assert_eq!(observed.identity["x-gobby-agent-run-id"], "fixture-run");
     assert_eq!(
