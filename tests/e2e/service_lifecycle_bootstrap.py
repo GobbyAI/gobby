@@ -6,8 +6,8 @@ then hands over to ``recovery_park_bootstrap.main()``, which appends the worker 
 through ``readiness_bootstrap.py``. It reads ``<home>/service-lifecycle.json``:
 
 - every start op of ``gobby.worker.services`` and the inbound-open op append
-  ``{"pid", "op", "ms", "result"}`` (or ``"error"``) to ``<home>/service-ops.jsonl`` when they
-  return, and ``services.startup_ready`` is recorded with the startup-ready op;
+  ``{"pid", "op", "started_ms", "ms", "result"}`` (or ``"error"``) to
+  ``<home>/service-ops.jsonl`` when they return, and ``services.startup_ready`` is recorded with the startup-ready op;
 - every pass of the two lifespan monitors appends ``{"pid", "monitor"}`` to
   ``<home>/service-monitor-passes.jsonl``;
 - ``degraded_mark: <name>`` marks ``<name>`` degraded on the runner through
@@ -20,7 +20,12 @@ through ``readiness_bootstrap.py``. It reads ``<home>/service-lifecycle.json``:
   "ms"}`` to ``<home>/service-dispatches.jsonl``: ``executed`` is true when the hook route marks
   the envelope it ran, with its response, and false for the inbox replay's own mark after that
   route answered, so one execution is one ``executed`` record; every live wake attempt appends
-  ``{"pid", "session_id", "delivered", "error_code", "ms"}`` to ``<home>/service-wakes.jsonl``;
+  ``{"pid", "session_id", "delivered", "error_code", "error_message", "ms"}`` to
+  ``<home>/service-wakes.jsonl``, and every SDK wake dispatch appends ``{"pid", "session_id",
+  "routed", "ms"}`` to ``<home>/service-sdk-wakes.jsonl``, ``routed`` telling whether it found an
+  SDK resume route;
+- every inbox drain pass appends ``{"pid", "started_ms", "ms", "replayed"}`` to
+  ``<home>/service-drain-passes.jsonl`` when it returns;
 - ``fail_entry: <entry>`` makes that start op raise once, writing ``<home>/service-entry-failed``;
 - ``drop_listener: true`` lets the test end the first worker's bound listener: once
   ``<home>/service-drop-listener`` exists, the worker's uvicorn server is told to exit, with no
@@ -28,8 +33,10 @@ through ``readiness_bootstrap.py``. It reads ``<home>/service-lifecycle.json``:
 - ``census: true`` records every task and thread the boot starts to
   ``<home>/logs/task-census.jsonl`` with the task-census recorder;
 - ``inbound: {"channel_type": <synthetic type>}`` registers a test-only polling adapter for that
-  type. Its ``poll`` appends ``{"pid"}`` to ``<home>/service-inbound-fetches.jsonl`` and returns
-  one message the first time any worker fetches it, recorded in ``<home>/service-inbound-sent``.
+  type. Its ``poll`` appends ``{"pid", "ms"}`` to ``<home>/service-inbound-fetches.jsonl`` and
+  returns one message the first time any worker fetches it, recorded in
+  ``<home>/service-inbound-sent``; every communications event the worker fans out appends
+  ``{"pid", "event", "message_id", "ms"}`` to ``<home>/service-inbound-events.jsonl``.
 """
 
 from __future__ import annotations
@@ -61,6 +68,12 @@ INBOUND_FETCHES = "service-inbound-fetches.jsonl"
 INBOUND_SENT = "service-inbound-sent"
 DISPATCHES = "service-dispatches.jsonl"
 WAKES = "service-wakes.jsonl"
+SDK_WAKES = "service-sdk-wakes.jsonl"
+DRAIN_PASSES = "service-drain-passes.jsonl"
+INBOUND_EVENTS = "service-inbound-events.jsonl"
+SDK_WAKE_TARGET = ("gobby.events.wake_sdk", "dispatch_sdk_wake")
+DRAIN_TARGET = ("gobby.hooks.inbox", "drain_hook_inbox_once")
+BROADCAST_TARGET = ("gobby.runner_broadcasting", "setup_communications_event_broadcasting")
 BOOTS = "recovery-boots.jsonl"
 DISPATCH_TARGETS = ("finalize_envelope_processed", "mark_envelope_processed")
 WAKE_TARGET = ("gobby.events.wake", "WakeDispatcher._dispatch_live_wake_unlocked")
@@ -134,8 +147,13 @@ def _recorded_op(home: Path, directives: dict[str, Any], op: str) -> Callable[[A
                 _append(home, OPS, {"pid": os.getpid(), "op": op, "ms": _now_ms(), "raised": True})
                 raise RuntimeError(f"service lifecycle fault at {entry}")
 
-        def after(result: Any) -> None:
-            record: dict[str, Any] = {"pid": os.getpid(), "op": op, "ms": _now_ms()}
+        def after(result: Any, started: int) -> None:
+            record: dict[str, Any] = {
+                "pid": os.getpid(),
+                "op": op,
+                "started_ms": started,
+                "ms": _now_ms(),
+            }
             record["result"] = result
             if entry == "startup_ready":
                 services = getattr(getattr(_runner(), "http_server", None), "services", None)
@@ -148,6 +166,7 @@ def _recorded_op(home: Path, directives: dict[str, Any], op: str) -> Callable[[A
 
             @functools.wraps(original)
             async def recorded_async(*args: Any, **kwargs: Any) -> Any:
+                started = _now_ms()
                 before()
                 try:
                     result = await original(*args, **kwargs)
@@ -158,16 +177,17 @@ def _recorded_op(home: Path, directives: dict[str, Any], op: str) -> Callable[[A
                         {"pid": os.getpid(), "op": op, "ms": _now_ms(), "error": repr(exc)},
                     )
                     raise
-                after(result)
+                after(result, started)
                 return result
 
             return recorded_async
 
         @functools.wraps(original)
         def recorded(*args: Any, **kwargs: Any) -> Any:
+            started = _now_ms()
             before()
             result = original(*args, **kwargs)
-            after(result)
+            after(result, started)
             return result
 
         return recorded
@@ -245,6 +265,69 @@ def _dispatch_recorded(home: Path) -> Callable[[Any], Any]:
     return wrap
 
 
+def _sdk_wake_recorded(home: Path) -> Callable[[Any], Any]:
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        async def recorded(dispatcher: Any, session_id: str, *args: Any, **kwargs: Any) -> Any:
+            result = await original(dispatcher, session_id, *args, **kwargs)
+            record = {
+                "pid": os.getpid(),
+                "session_id": session_id,
+                "routed": result is not None,
+                "ms": _now_ms(),
+            }
+            _append(home, SDK_WAKES, record)
+            return result
+
+        return recorded
+
+    return wrap
+
+
+def _drain_recorded(home: Path) -> Callable[[Any], Any]:
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        async def recorded(*args: Any, **kwargs: Any) -> Any:
+            started = _now_ms()
+            replayed = await original(*args, **kwargs)
+            record = {"pid": os.getpid(), "started_ms": started, "ms": _now_ms()}
+            record["replayed"] = replayed
+            _append(home, DRAIN_PASSES, record)
+            return replayed
+
+        return recorded
+
+    return wrap
+
+
+def _broadcast_recorded(home: Path) -> Callable[[Any], Any]:
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        def recorded(websocket_server: Any, communications_manager: Any) -> Any:
+            result = original(websocket_server, communications_manager)
+            fan_out = communications_manager.event_callback
+            if fan_out is None:
+                return result
+
+            async def recorded_event(event: str, **kwargs: Any) -> Any:
+                message = kwargs.get("message")
+                record = {
+                    "pid": os.getpid(),
+                    "event": event,
+                    "message_id": getattr(message, "id", None),
+                    "ms": _now_ms(),
+                }
+                _append(home, INBOUND_EVENTS, record)
+                return await fan_out(event, **kwargs)
+
+            communications_manager.event_callback = recorded_event
+            return result
+
+        return recorded
+
+    return wrap
+
+
 def _wake_recorded(home: Path) -> Callable[[Any], Any]:
     def wrap(original: Any) -> Any:
         @functools.wraps(original)
@@ -256,6 +339,7 @@ def _wake_recorded(home: Path) -> Callable[[Any], Any]:
                 "session_id": session_id,
                 "delivered": outcome.get("delivered"),
                 "error_code": outcome.get("error_code"),
+                "error_message": outcome.get("error_message"),
                 "ms": _now_ms(),
             }
             _append(home, WAKES, record)
@@ -317,7 +401,7 @@ def _register_inbound_adapter(home: Path, channel_type: str) -> None:
             return False
 
         async def poll(self) -> list[CommsMessage]:
-            _append(home, INBOUND_FETCHES, {"pid": os.getpid()})
+            _append(home, INBOUND_FETCHES, {"pid": os.getpid(), "ms": _now_ms()})
             if not _claim(home, INBOUND_SENT):
                 return []
             return [
@@ -359,6 +443,9 @@ def install(home: Path, patches: ExitStack) -> None:
     for qualified_name in DISPATCH_TARGETS:
         park.replace("gobby.hooks.envelope_dedupe", qualified_name, _dispatch_recorded(home))
     park.replace(*WAKE_TARGET, _wake_recorded(home))
+    park.replace(*SDK_WAKE_TARGET, _sdk_wake_recorded(home))
+    park.replace(*DRAIN_TARGET, _drain_recorded(home))
+    park.replace(*BROADCAST_TARGET, _broadcast_recorded(home))
     holds = directives.get("hold") or []
     boot = _boot_index(home)
     for hold in [holds] if isinstance(holds, dict) else holds:

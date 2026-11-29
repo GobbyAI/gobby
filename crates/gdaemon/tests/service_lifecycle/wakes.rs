@@ -11,13 +11,16 @@ use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
 use super::{
-    Case, WAIT, admission_state, boots, checkout_python, gated, held, home_of, json_lines, post,
-    release, run_wake_seed, start, test_hub, wait_open, wait_until,
+    Case, WAIT, admission_state, boots, checkout_python, gated, held, home_of, json_lines,
+    op_records, post, release, run_wake_seed, start, test_hub, wait_open, wait_until,
 };
 
 const INBOX: &str = "hooks/inbox";
 const DISPATCHES: &str = "service-dispatches.jsonl";
 const WAKES: &str = "service-wakes.jsonl";
+const SDK_WAKES: &str = "service-sdk-wakes.jsonl";
+const DRAIN_PASSES: &str = "service-drain-passes.jsonl";
+const CONTENT: &str = "service lifecycle probe";
 const DROP_LISTENER: &str = "service-drop-listener";
 const ENVELOPE_HEADER: &str = "X-Gobby-Envelope-Id";
 const RECEIPT_FIELD: &str = "_gobby_delivery_receipt";
@@ -178,6 +181,34 @@ fn dispatches_of(home: &Path, id: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The ms the first hook-route execution of envelope `id` was recorded at.
+fn first_dispatch_ms(home: &Path, id: &str) -> u64 {
+    dispatches_of(home, id)
+        .first()
+        .and_then(|record| record["ms"].as_u64())
+        .expect("the envelope was dispatched")
+}
+
+/// Waits until an inbox drain pass that started after `after_ms` has returned. The periodic
+/// drain runs once at the open and then every minute; a pass begun after a dispatch is the
+/// replay that would repeat an envelope whose processed mark was lost.
+fn a_drain_pass_after(home: &Path, after_ms: u64) -> bool {
+    wait_until(WAIT, || {
+        json_lines(home, DRAIN_PASSES).iter().any(|pass| {
+            pass["started_ms"]
+                .as_u64()
+                .is_some_and(|started| started > after_ms)
+        })
+    })
+}
+
+/// Whether a hook answer injects the probe message: it carries a receipt or the message text.
+fn injects_message(answer: &Option<(u16, Value)>) -> bool {
+    answer.as_ref().is_some_and(|(_, body)| {
+        !body[RECEIPT_FIELD].is_null() || body["hookSpecificOutput"].to_string().contains(CONTENT)
+    })
+}
+
 /// Ends the open generation's listener and waits for the replacement to open.
 fn replace_generation(daemon: &FullDaemon) {
     let home = home_of(daemon);
@@ -266,6 +297,9 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
     let ack = inbox(&home).join(format!("{id}.json"));
     let state = admission_state(&daemon);
     let still_gated = gated(&post(&daemon, "/api/service-lifecycle/probe", &json!({})));
+    // A negative window: while the gate is shut neither the hook route's sweep nor the periodic
+    // drain, which starts at the open, can consume the acknowledgement, so a few seconds show
+    // that nothing else does.
     std::thread::sleep(std::time::Duration::from_secs(5));
     let waiting = ack.exists();
     let unmarked = delivered_at(&daemon, &message);
@@ -283,7 +317,12 @@ fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
         "nothing marks the message while gated: {unmarked}"
     );
     assert!(wait_open(&daemon), "the replacement opened");
-    let (_, _) = deliver(&daemon, external);
+    let (after_open, _) = deliver(&daemon, external);
+    assert!(
+        !injects_message(&after_open),
+        "the first hook after the open does not inject the acknowledged message again: \
+         {after_open:?}"
+    );
     let marked = wait_until(WAIT, || !delivered_at(&daemon, &message).is_null());
     assert!(
         marked,
@@ -320,11 +359,15 @@ fn a_hook_refused_at_ingress_after_bind_is_dispatched_once_after_the_open() {
     assert!(wait_open(&daemon), "the generation opened");
     let dispatched = wait_until(WAIT, || !dispatches_of(&home, &id).is_empty());
     assert!(dispatched, "the refused hook was dispatched after the open");
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    let first = first_dispatch_ms(&home, &id);
+    assert!(
+        a_drain_pass_after(&home, first),
+        "a periodic drain pass ran after the dispatch"
+    );
     assert_eq!(
         dispatches_of(&home, &id).len(),
         1,
-        "the refused hook was dispatched exactly once"
+        "the refused hook was dispatched exactly once, a later drain pass replaying nothing"
     );
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
@@ -339,9 +382,15 @@ fn a_wake_with_no_live_channel_waits_for_the_next_hook_and_its_receipt() {
     let home = home_of(&daemon);
     assert!(wait_open(&daemon), "the generation opened");
     let external = &provider_session_id();
-    let session = seed_command(&daemon, &["session", external])["session_id"]
+    // A spawned agent's session: past the top-level no-terminal refusal to the SDK branch.
+    let session = seed_command(&daemon, &["session", external, "1"])["session_id"]
         .as_str()
         .expect("the session id")
+        .to_owned();
+    // The operator's own terminal sends: a seat with no definition admits only that sender.
+    let operator = seed_command(&daemon, &["session", &provider_session_id()])["session_id"]
+        .as_str()
+        .expect("the operator session id")
         .to_owned();
     let sent = post(
         &daemon,
@@ -349,7 +398,7 @@ fn a_wake_with_no_live_channel_waits_for_the_next_hook_and_its_receipt() {
         &json!({
             "target": "session",
             "target_id": session,
-            "from_session": session,
+            "from_session": operator,
             "content": "service lifecycle probe",
             "wake": true,
         }),
@@ -364,8 +413,16 @@ fn a_wake_with_no_live_channel_waits_for_the_next_hook_and_its_receipt() {
     assert!(
         wakes.iter().any(|wake| wake["session_id"] == json!(session)
             && wake["delivered"] == json!(false)
-            && wake["error_code"] == json!("no_live_wake_channel")),
-        "the wake found no live channel: {wakes:?}"
+            && wake["error_code"] == json!("no_live_wake_channel")
+            && wake["error_message"]
+                == json!("No live wake channel is available for this session")),
+        "the wake found no live channel on the SDK branch: {wakes:?}"
+    );
+    let sdk = json_lines(&home, SDK_WAKES);
+    assert!(
+        sdk.iter()
+            .any(|wake| wake["session_id"] == json!(session) && wake["routed"] == json!(false)),
+        "the wake tried the SDK resume route and found none: {sdk:?}"
     );
     let (answer, receipt) = deliver(&daemon, external);
     assert!(
@@ -450,7 +507,11 @@ fn the_replacement_barrier_drains_only_envelopes_from_before_its_bind() {
         dispatched,
         "the later envelope was dispatched after the open"
     );
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    let first = first_dispatch_ms(&home, &after);
+    assert!(
+        a_drain_pass_after(&home, first),
+        "a periodic drain pass ran after the dispatch"
+    );
     assert_eq!(
         dispatches_of(&home, &after).len(),
         1,
@@ -468,10 +529,14 @@ fn the_replacement_barrier_drains_only_envelopes_from_before_its_bind() {
 const CHANNEL_TYPE: &str = "service_lifecycle_synthetic";
 const CHANNEL: &str = "service-lifecycle-inbound";
 const FETCHES: &str = "service-inbound-fetches.jsonl";
+const INBOUND_EVENTS: &str = "service-inbound-events.jsonl";
+const INBOUND_OPEN: &str = "communications_inbound_open";
+const RECEIVED: &str = "comms.message_received";
 
-/// Inbound communications wait for the open: the polling adapter fetches nothing while the
-/// barrier is held or in a generation sealed incomplete, and after the replacement opens it
-/// fetches and the one message it returns is stored once.
+/// Inbound communications wait for the open: the polling adapter fetches nothing and nothing is
+/// stored or fanned out while the barrier is held or in a generation sealed incomplete; the
+/// replacement fetches only once its inbound open has begun, and the one message it returns is
+/// stored once, and its one event fanned out once, through a later poll.
 #[test]
 fn inbound_polling_waits_for_the_open_and_stores_one_message() {
     let Some(_url) = test_hub() else { return };
@@ -485,16 +550,32 @@ fn inbound_polling_waits_for_the_open_and_stores_one_message() {
         ..Case::default()
     });
     let home = home_of(&daemon);
+    let stored = |daemon: &FullDaemon| {
+        seed_command(daemon, &["inbound-state", CHANNEL])["stored"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let received = |home: &Path| {
+        json_lines(home, INBOUND_EVENTS)
+            .into_iter()
+            .filter(|event| event["event"] == json!(RECEIVED))
+            .count()
+    };
     assert!(
         wait_until(WAIT, || held(&home, 1, DRAIN).exists()),
         "the generation reached its held barrier drain"
     );
+    // A negative window: a started poller polls at once, so a fetch the held barrier failed to
+    // stop would be recorded within these seconds.
     std::thread::sleep(std::time::Duration::from_secs(5));
     let while_held = json_lines(&home, FETCHES);
+    let stored_while_held = stored(&daemon);
+    let received_while_held = received(&home);
     release(&home, 1, DRAIN);
     assert!(
-        while_held.is_empty(),
-        "nothing was fetched while the barrier was held: {while_held:?}"
+        while_held.is_empty() && stored_while_held == 0 && received_while_held == 0,
+        "nothing was fetched, stored or fanned out while the barrier was held: \
+         {while_held:?}, {stored_while_held} stored, {received_while_held} event(s)"
     );
     let first = json_lines(&home, super::BOOTS)
         .first()
@@ -505,20 +586,41 @@ fn inbound_polling_waits_for_the_open_and_stores_one_message() {
         "the incomplete generation was replaced"
     );
     assert!(wait_open(&daemon), "the replacement opened");
+    let replacement = json_lines(&home, super::BOOTS)
+        .get(1)
+        .map(|boot| boot["pid"].clone())
+        .unwrap_or_default();
     let fetched = wait_until(WAIT, || !json_lines(&home, FETCHES).is_empty());
-    let fetches = json_lines(&home, FETCHES);
     assert!(fetched, "the replacement's adapter fetched after the open");
+    let opened_at = op_records(&home, INBOUND_OPEN)
+        .iter()
+        .filter(|record| record["pid"] == replacement)
+        .find_map(|record| record["started_ms"].as_u64());
+    let fetches = json_lines(&home, FETCHES);
     assert!(
         fetches.iter().all(|fetch| fetch["pid"] != first),
         "the generation sealed incomplete never fetched: {fetches:?}"
     );
-    let stored = wait_until(WAIT, || {
-        seed_command(&daemon, &["inbound-state", CHANNEL])["stored"] == json!(1)
-    });
     assert!(
-        stored,
-        "the one fetched message is stored once: {}",
-        seed_command(&daemon, &["inbound-state", CHANNEL])
+        opened_at.is_some_and(|opened| fetches
+            .iter()
+            .all(|fetch| { fetch["ms"].as_u64().is_some_and(|ms| ms >= opened) })),
+        "every fetch came once the replacement's inbound open had begun at {opened_at:?}: \
+         {fetches:?}"
+    );
+    assert!(
+        wait_until(WAIT, || stored(&daemon) >= 1),
+        "the fetched message is stored"
+    );
+    // Settle on a later poll, so a duplicate the next fetch would store is counted.
+    let polled_again = wait_until(WAIT, || json_lines(&home, FETCHES).len() > fetches.len());
+    assert!(polled_again, "the adapter polled again after the store");
+    assert_eq!(stored(&daemon), 1, "the one fetched message is stored once");
+    assert_eq!(
+        received(&home),
+        1,
+        "the stored message's event is fanned out once: {:?}",
+        json_lines(&home, INBOUND_EVENTS)
     );
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);

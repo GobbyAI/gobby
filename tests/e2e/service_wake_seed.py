@@ -3,8 +3,8 @@
 ``service_wake_seed.py <command> <home> [args...]`` reads the run database's URL from
 ``<home>/service-database-url``, which the harness seed writes, and prints one JSON object:
 
-- ``session <home> <external_id>``: registers an idle terminal session of the E2E project for
-  this machine and prints ``{"session_id"}``;
+- ``session <home> <external_id> [<agent_depth>]``: registers an idle terminal session of the
+  E2E project for this machine, at that agent depth (default 0), and prints ``{"session_id"}``;
 - ``message <home> <session_id>``: writes one undelivered message to that session from itself
   and prints ``{"message_id"}``;
 - ``message-state <home> <message_id>``: prints ``{"delivered_at"}``, an ISO time or null;
@@ -45,7 +45,7 @@ def _machine_id(home: Path) -> str:
     return (home / "machine_id").read_text(encoding="utf-8").strip()
 
 
-def session(home: Path, external_id: str) -> dict[str, Any]:
+def session(home: Path, external_id: str, agent_depth: str = "0") -> dict[str, Any]:
     from gobby.storage.sessions import SessionManager
 
     db = _database(home)
@@ -55,6 +55,7 @@ def session(home: Path, external_id: str) -> dict[str, Any]:
         source="claude",
         project_id=PROJECT_ID,
         session_type="terminal",
+        agent_depth=int(agent_depth),
     )
     db.execute("UPDATE sessions SET status = 'idle' WHERE id = %s", (registered.id,))
     return {"session_id": registered.id}
