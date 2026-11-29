@@ -229,7 +229,8 @@ def send_seed_http(
     answers a tool-level failure with HTTP 200 as well. A REST tool seed that declares
     ``expect: tool_failure`` must instead answer HTTP 200 with ``success`` false, and the key is
     refused on any other path. A step that declares another ``status`` (a started background
-    job's 202) must answer exactly that status, and its body is not read. With a
+    job's 202) must answer exactly that status, and its body is not read; its header and edge
+    captures are taken as for any other step. With a
     recipe ``context`` the step's credential sends its recipe's headers, then the step's own
     headers.
 
@@ -273,18 +274,17 @@ def send_seed_http(
     if declared is not None:
         if response.status_code != declared:
             raise RecorderError(f"seed {path} answered {response.status_code}, not {declared}")
-        return _captured_headers(response, capture, path=path, registry=registry)
-    if expects_failure and response.status_code != 200:
+    elif expects_failure and response.status_code != 200:
         raise RecorderError(
             f"seed {path} expected a tool failure and answered HTTP {response.status_code}"
         )
-    if response.status_code not in SEED_STATUSES:
+    elif response.status_code not in SEED_STATUSES:
         raise RecorderError(f"seed {path} answered {response.status_code}")
     captured = _captured_headers(response, capture, path=path, registry=registry)
     if edge_capture is not None:
         assert isinstance(edge, MintedValueEdge), "the step was refused above without an edge"
         captured.update(_captured_edge_values(edge, edge_capture, path=path, registry=registry))
-    if not path.startswith(REST_TOOL_PREFIX):
+    if declared is not None or not path.startswith(REST_TOOL_PREFIX):
         return captured
     try:
         body = response.json()
