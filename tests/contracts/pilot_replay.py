@@ -14,7 +14,6 @@ import json
 import re
 import subprocess
 import sys
-import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -153,41 +152,72 @@ def group_key(
     return family
 
 
-# The monitor sleeps one whole interval before its first check, so on a daemon of its own a
-# terminal-context case is out of a poll's reach only while it ends before spawn + one interval.
+# The monitor sleeps one whole interval before its first check, and that sleep starts at
+# SessionLivenessMonitor.start(), which logs LIVENESS_START_MESSAGE. On a daemon of its own a
+# terminal-context case is out of a poll's reach only while it ends before that logged start +
+# one interval. The log stamps whole local seconds, so the start read is never later than the
+# real one, and the case end is read on the same host's local wall clock.
 LIVENESS_POLL_SECONDS = _DEFAULT_POLL_INTERVAL
+LIVENESS_START_MESSAGE = "SessionLivenessMonitor started"
+DAEMON_LOG_NAME = "daemon.log"
+LOG_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+_LOG_TIME_WIDTH = len("YYYY-MM-DD HH:MM:SS")
+_CROSSED = "liveness poll may have crossed this case window"
 
 
 class LivenessWindowError(RuntimeError):
-    """An isolated terminal-context case ended at or after its daemon's first liveness poll."""
+    """An isolated terminal-context case ended at or after its daemon's first liveness poll, or
+    its daemon log names no readable monitor start to bound it by."""
+
+
+def monitor_start(log_text: str, *, case_name: str) -> datetime:
+    """The local wall time of the last monitor start ``log_text`` records.
+
+    A log with no start line, or one whose time cannot be read, is refused with the named error
+    and its reason; no other anchor stands in for it.
+    """
+    lines = [line for line in log_text.splitlines() if LIVENESS_START_MESSAGE in line]
+    if not lines:
+        raise LivenessWindowError(
+            f"{case_name}: {_CROSSED} (the daemon log records no monitor start)"
+        )
+    stamp = lines[-1][:_LOG_TIME_WIDTH]
+    try:
+        return datetime.strptime(stamp, LOG_TIME_FORMAT)
+    except ValueError as error:
+        raise LivenessWindowError(
+            f"{case_name}: {_CROSSED} (the monitor start time {stamp!r} is unreadable)"
+        ) from error
 
 
 def check_liveness_window(
-    case: Mapping[str, Any], *, spawned_at: float, closed_at: float
+    case: Mapping[str, Any], *, started_at: datetime, closed_at: datetime
 ) -> float | None:
-    """Seconds from the daemon's spawn to the end of a terminal-context case, on the monotonic
-    clock; ``None`` for any other case. A case ending at or past the first poll is refused."""
+    """Seconds from the monitor's start to the end of a terminal-context case; ``None`` for any
+    other case. A case ending at or past the first poll is refused."""
     if not seeds_terminal_context(case):
         return None
-    elapsed = closed_at - spawned_at
+    elapsed = (closed_at - started_at).total_seconds()
     if elapsed >= LIVENESS_POLL_SECONDS:
         raise LivenessWindowError(
-            f"{case.get('name')}: liveness poll may have crossed this case window "
-            f"(it ended {elapsed:.2f} s after the daemon spawn; the first poll is due at "
-            f"{LIVENESS_POLL_SECONDS:.0f} s)"
+            f"{case.get('name')}: {_CROSSED} (it ended {elapsed:.2f} s after the monitor start; "
+            f"the first poll is due at {LIVENESS_POLL_SECONDS:.0f} s)"
         )
     return elapsed
 
 
 def _closed_case_window(case: Mapping[str, Any], daemon: Any) -> None:
     """Check a terminal-context case that just ended against its daemon's first poll and report
-    its duration. The daemon's spawn time is read only for such a case."""
-    closed_at = time.monotonic()
+    its duration. The daemon log is read only for such a case."""
+    closed_at = datetime.now()
     if not seeds_terminal_context(case):
         return
-    elapsed = check_liveness_window(case, spawned_at=daemon.spawned_at, closed_at=closed_at)
+    log = Path(daemon.home) / "logs" / DAEMON_LOG_NAME
+    text = log.read_text(errors="replace") if log.exists() else ""
+    started_at = monitor_start(text, case_name=str(case.get("name")))
+    elapsed = check_liveness_window(case, started_at=started_at, closed_at=closed_at)
     sys.stderr.write(
-        f"liveness window {case.get('name')}: ended {elapsed:.2f} s after the daemon spawn\n"
+        f"liveness window {case.get('name')}: ended {elapsed:.2f} s after the monitor start\n"
     )
 
 

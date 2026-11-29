@@ -85,8 +85,6 @@ class RecorderDaemon:
     home: Path
     project_dir: Path
     pid: int
-    # The monotonic clock read just before the daemon process was spawned.
-    spawned_at: float
     test_user_password: str = field(default="", repr=False)
     test_user_password_hash: str = field(default="", repr=False)
     # The startup's named git histories, which a case's git seed builds in its checkout.
@@ -472,8 +470,6 @@ def isolated_daemon(
             path_bin_entries=path_bin_entries,
         )
         env.update(daemon_variables(startup))
-        # Read before the spawn, so a bound measured from it is never later than the spawn.
-        spawned_at = time.monotonic()
         with start_isolated_daemon(
             root, (config_path, http_port, ws_port), env=env, host_socket_dir=socket_dir
         ) as instance:
@@ -484,7 +480,6 @@ def isolated_daemon(
                 home=home,
                 project_dir=root,
                 pid=instance.pid,
-                spawned_at=spawned_at,
                 test_user_password=password,
                 test_user_password_hash=password_hash,
                 git_histories=dict((startup or {}).get("git_histories") or {}),
