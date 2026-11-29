@@ -8,11 +8,13 @@ from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
-from tests.contracts import corpus_v3, recorder_v3
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from tests.contracts import corpus_v3, recorder_v3, recorder_v3_case, recorder_v3_seeds
 from tests.contracts.catalog import daemon_cases
 from tests.contracts.catalog.daemon_cases import CatalogRecorderDaemon
 from tests.contracts.catalog.fakes.provider_http import LoopbackProvider, ScriptedReply
@@ -26,6 +28,15 @@ FAMILY = "catalog_ai"
 HOLD = {"method": "GET", "path_prefix": "/work", "nth": 2}
 STATE = {"channel": "qdrant_state", "match": {}}
 FORBIDDEN_PORTS = {6333, 6334, 26333, 60891, 60892}
+
+
+def test_family_policy_records_qdrant_replay_debt() -> None:
+    policy = Path(__file__).parent / "catalog" / FAMILY / "family-policy.md"
+    assert (
+        "Rust replay must arm hold_qdrant on the disposable proxy, discard case holds at teardown, "
+        "and capture sorted aliases and exact collection point counts through qdrant_state "
+        "after the answer."
+    ) in policy.read_text(encoding="utf-8")
 
 
 @pytest.fixture(autouse=True)
@@ -48,6 +59,24 @@ def _case(**extra: Any) -> dict[str, Any]:
         "mask": [],
         **extra,
     }
+
+
+def test_runtime_seed_kinds_stay_out_of_per_case_seeding(tmp_path: Path) -> None:
+    runtime_kinds = {"http", "sql", "wait_held", "hold_qdrant"}
+    prepared_kinds = {"project", "principal", "git", "team", "file", "symlink", "files"}
+    assert recorder_v3_seeds.SEED_KINDS == runtime_kinds | prepared_kinds
+    assert recorder_v3_case.PILOT_SEED_KINDS == prepared_kinds
+    for kind in prepared_kinds:
+        assert recorder_v3_case.is_pilot(_case(seed=[{kind: {}}])), kind
+
+    case = _case(seed=[{kind: {}} for kind in sorted(runtime_kinds)])
+    assert not recorder_v3_case.is_pilot(case)
+    database = Mock(spec=PostgresHubDatabase)
+    seeded = recorder_v3_seeds._apply_case_seeds(
+        case, database=database, run_root=tmp_path, run_token="synthetic", histories={}
+    )
+    assert seeded == recorder_v3_seeds.SeededCase()
+    assert not database.mock_calls
 
 
 def _run(
@@ -154,11 +183,12 @@ def test_failed_seed_after_an_armed_hold_clears_it(
     assert proxy._pinning("GET", "/work") is None, "the failed case left a hold for the next case"
 
 
+@pytest.mark.parametrize("stage", ["seed", "send"])
 def test_release_failure_preserves_the_primary_exception(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     fake = LoopbackProvider("synthetic-release", [])
-    primary = RuntimeError("synthetic seed failure")
+    primary = RuntimeError("synthetic primary failure")
     releases: list[None] = []
 
     def fail_send(*_args: Any, **_kwargs: Any) -> None:
@@ -168,12 +198,17 @@ def test_release_failure_preserves_the_primary_exception(
         releases.append(None)
         raise RuntimeError("synthetic release failure")
 
-    monkeypatch.setattr(recorder_v3, "send_seed_http", fail_send)
+    monkeypatch.setattr(recorder_v3, "send_seed_http" if stage == "seed" else "_send", fail_send)
     monkeypatch.setattr(fake, "release_held", fail_release)
-    with pytest.raises(RuntimeError, match="synthetic seed failure") as caught:
-        _run(_daemon(tmp_path, fake=fake), seed=[{"http": {}}])
+    with pytest.raises(RuntimeError, match="synthetic primary failure") as caught:
+        _run(
+            _daemon(tmp_path, fake=fake),
+            seed=[{"http": {}}] if stage == "seed" else [],
+            effects=[{"channel": "provider_loopback", "match": {"fakes": [fake.name]}}],
+        )
     assert caught.value is primary
-    assert len(releases) == 1, "the recorder skipped case cleanup after a failed seed"
+    assert releases, "the recorder skipped release during cleanup"
+    assert any("synthetic release failure" in note for note in getattr(primary, "__notes__", []))
 
 
 def _load(tmp_path: Path, **extra: Any) -> list[dict[str, Any]]:

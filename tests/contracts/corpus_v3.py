@@ -18,6 +18,7 @@ from tests.contracts.b64json_placeholder import ANSWERS_KEY, answers_problem
 from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     harness_startup_problem,
+    qdrant_hold_problem,
 )
 from tests.contracts.catalog.post_answer_wait import WAIT_KEY, wait_problem
 from tests.contracts.http_corpus import (
@@ -34,7 +35,7 @@ from tests.contracts.http_corpus import (
 )
 from tests.contracts.normalizers_v3 import FIELD_NORMALIZERS, NormalizationError, pattern_of
 from tests.contracts.platform_http import case_key_refusal
-from tests.contracts.recorder_v3_seeds import SEED_KINDS
+from tests.contracts.recorder_v3_seeds import HOLD_QDRANT_SEED, SEED_KINDS
 
 V2_DIR = CORPUS_DIR
 V3_DIR = Path(__file__).resolve().parent / "v3"
@@ -48,6 +49,7 @@ CHANNELS = frozenset(
         "files_home_write",
         "provider_edge",
         "provider_loopback",
+        "qdrant_state",
         "git_delta",
     }
 )
@@ -405,6 +407,10 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
         for step in value:
             _check_seed_expect(step, file_name)
             _check_seed_capture(step, file_name, bound)
+            if HOLD_QDRANT_SEED in step:
+                problem = qdrant_hold_problem(step[HOLD_QDRANT_SEED])
+                if problem is not None:
+                    raise CorpusError(f"{file_name}: {HOLD_QDRANT_SEED} {problem}")
     elif not isinstance(value, list):
         raise CorpusError(f"{file_name}: {name} must be a list")
 
@@ -816,6 +822,9 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
             raise CorpusError(f"{file_name}: a files_home_write capture needs a glob")
     if effect["channel"] == "provider_loopback":
         _check_provider_loopback(effect["match"], file_name)
+    if effect["channel"] == "qdrant_state" and effect["match"]:
+        unknown = sorted(effect["match"])
+        raise CorpusError(f"{file_name}: a qdrant_state capture has unknown match keys {unknown}")
     if effect["channel"] == "git_delta":
         _check_git_delta(effect["match"], file_name)
 

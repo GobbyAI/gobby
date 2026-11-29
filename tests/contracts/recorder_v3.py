@@ -53,6 +53,7 @@ from tests.contracts import (
 )
 from tests.contracts.catalog import daemon_cases, post_answer_wait
 from tests.contracts.catalog.fakes.provider_http import LoopbackProvider
+from tests.contracts.catalog.fakes.qdrant import HoldableProxy
 from tests.contracts.comms.fake_edge import FakeEdge
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.normalizers_v3 import (
@@ -191,6 +192,7 @@ def apply_seed(
     seed_dir: Path = SEED_DIR,
     send_http: Callable[[Mapping[str, Any]], None] | None = None,
     loopback_fakes: Mapping[str, LoopbackProvider] | None = None,
+    qdrant_proxy: HoldableProxy | None = None,
 ) -> None:
     """Apply one case's seed steps in order; a failing step fails the run."""
     for index, step in enumerate(steps):
@@ -210,6 +212,8 @@ def apply_seed(
             recorder_v3_seeds.wait_held(
                 step[recorder_v3_seeds.WAIT_HELD_SEED], loopback_fakes or {}
             )
+        elif recorder_v3_seeds.HOLD_QDRANT_SEED in step:
+            daemon_cases.arm_qdrant_hold(step[recorder_v3_seeds.HOLD_QDRANT_SEED], qdrant_proxy)
         elif "git" in step or next(iter(step), "") in PER_CASE_SEED_KINDS:
             # Per-case seeds: applied before these steps, when the case is prepared.
             continue
@@ -561,7 +565,7 @@ def _run_case(
     window_start = datetime.now(UTC)
     # The attachment ids an upload minted, which its answer and its captures write as placeholders.
     minted: list[str] = []
-    with closing(pool):
+    with closing(pool), daemon_cases.case_scope(daemon):
         client = pool.client(case)
         prepared = prepare_case(
             run, daemon, case, client=client, registry=run_registry, operator=operator
@@ -587,7 +591,13 @@ def _run_case(
                 )
             )
 
-        apply_seed(run, seed, send_http=seed_http, loopback_fakes=daemon_cases._fakes_of(daemon))
+        apply_seed(
+            run,
+            seed,
+            send_http=seed_http,
+            loopback_fakes=daemon_cases._fakes_of(daemon),
+            qdrant_proxy=daemon_cases.qdrant_proxy_of(daemon),
+        )
         entries = list(case.get("db_delta", []))
         effects = list(case.get("side_effects", []))
         before = [snapshot_table(run, entry) for entry in entries]
@@ -631,6 +641,8 @@ def _run_case(
                     captures[index] = stack.enter_context(
                         daemon_cases.loopback_capture(daemon, effect)
                     )
+                elif channel == "qdrant_state":
+                    captures[index] = daemon_cases.qdrant_state_capture(daemon)
 
             def deliver(sent: Mapping[str, Any]) -> Any:
                 if context is None:

@@ -41,6 +41,24 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def qdrant_hold_problem(value: Any) -> str | None:
+    """Validate the runtime seed arguments accepted by the holdable proxy."""
+    if not isinstance(value, Mapping):
+        return "must be an object"
+    if set(value) != {"method", "path_prefix", "nth"}:
+        return "needs exactly method, path_prefix and nth"
+    method = value["method"]
+    methods = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+    if not isinstance(method, str) or method not in methods:
+        return "method must name a supported uppercase HTTP method"
+    prefix = value["path_prefix"]
+    if not isinstance(prefix, str) or not prefix.startswith("/"):
+        return "path_prefix must start with '/'"
+    if not _is_int(value["nth"]) or value["nth"] < 1:
+        return "nth must be a positive integer"
+    return None
+
+
 def _stub_reply_problem(reply: Any) -> str | None:
     if not isinstance(reply, dict) or set(reply) - _STUB_REPLY_KEYS:
         return f"a stub reply names only {sorted(_STUB_REPLY_KEYS)}"

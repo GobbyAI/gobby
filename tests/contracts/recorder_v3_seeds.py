@@ -33,20 +33,17 @@ if TYPE_CHECKING:
 
 PILOT_NS = uuid.UUID("5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80")
 WAIT_HELD_SEED = "wait_held"
-SEED_KINDS = frozenset(
-    {
-        "http",
-        "sql",
-        "project",
-        "principal",
-        "git",
-        "team",
-        "file",
-        "symlink",
-        WAIT_HELD_SEED,
-        FILES_SEED_KIND,
-    }
-)
+HOLD_QDRANT_SEED = "hold_qdrant"
+RUNTIME_SEED_KINDS = frozenset({"http", "sql", WAIT_HELD_SEED, HOLD_QDRANT_SEED})
+SEED_KINDS = RUNTIME_SEED_KINDS | {
+    "project",
+    "principal",
+    "git",
+    "team",
+    "file",
+    "symlink",
+    FILES_SEED_KIND,
+}
 PRINCIPAL_KINDS = frozenset({"session", "agent_run", "tool", "maintenance"})
 # Principal kinds whose seed also issues a login-capable managed execution through the product.
 MANAGED_PRINCIPAL_KINDS = frozenset({"tool", "maintenance"})
@@ -226,7 +223,7 @@ def _apply_case_seeds(
         kind, body = ("git", step) if "git" in step else next(iter(step.items()))
         if kind not in SEED_KINDS:
             raise SeedError(f"{name}: unknown seed kind {kind!r}")
-        if kind in ("http", "sql", WAIT_HELD_SEED):
+        if kind in RUNTIME_SEED_KINDS:
             continue
         if kind == FILES_SEED_KIND:
             file_steps.append(body)

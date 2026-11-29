@@ -28,7 +28,7 @@ from io import BufferedIOBase
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -40,8 +40,8 @@ QDRANT_IMAGE = (
 )
 QDRANT_HTTP_PORT = 6333
 CONTAINER_PREFIX = "gobby-corpus-qdrant-"
-# Qdrant's default ports, the operator's alternate Qdrant port and the test hub's port.
-FORBIDDEN_PORTS = frozenset({6333, 6334, 26333, 60891})
+# Qdrant's default and alternate ports, and the live and isolated hub ports.
+FORBIDDEN_PORTS = frozenset({6333, 6334, 26333, 60891, 60892})
 DOCKER_TIMEOUT_SECONDS = 60.0
 READY_TIMEOUT_SECONDS = 60.0
 PORT_ATTEMPTS = 5
@@ -231,6 +231,46 @@ class QdrantContainer:
         self._remove()
 
 
+@dataclass(frozen=True)
+class QdrantStateCapture:
+    """Read the disposable container directly, outside the held-request proxy."""
+
+    upstream: str
+
+    @staticmethod
+    def _result(response: httpx.Response) -> Any:
+        return response.raise_for_status().json()["result"]
+
+    def drain(self) -> list[dict[str, Any]]:
+        """Snapshot names, aliases and exact point counts after the case answers."""
+        with httpx.Client(base_url=self.upstream, trust_env=False, timeout=10.0) as client:
+            aliases = self._result(client.get("/aliases"))["aliases"]
+            collections = self._result(client.get("/collections"))["collections"]
+            return [
+                {
+                    "aliases": [
+                        {
+                            "alias_name": alias["alias_name"],
+                            "collection_name": alias["collection_name"],
+                        }
+                        for alias in sorted(aliases, key=lambda item: item["alias_name"])
+                    ],
+                    "collections": [
+                        {
+                            "name": name,
+                            "points_count": self._result(
+                                client.post(
+                                    f"/collections/{quote(name, safe='')}/points/count",
+                                    json={"exact": True},
+                                )
+                            )["count"],
+                        }
+                        for name in sorted(item["name"] for item in collections)
+                    ],
+                }
+            ]
+
+
 class Hold:
     """One pinned request at a holdable proxy."""
 
@@ -304,6 +344,13 @@ class HoldableProxy:
             self._holds.append(hold)
         return hold
 
+    def drop_holds(self) -> None:
+        """Drop pending requests and discard all rules armed by the completed case."""
+        with self._lock:
+            holds, self._holds = self._holds, []
+        for hold in holds:
+            hold.drop()
+
     def forwarded(self) -> list[dict[str, Any]]:
         """Each forwarded request as ``{method, path, status}``, in forwarding order."""
         with self._lock:
@@ -372,8 +419,14 @@ class HoldableProxy:
         return Handler
 
     def __enter__(self) -> Self:
+        for _ in range(PORT_ATTEMPTS):
+            server = _ProxyServer((LOOPBACK_HOST, 0), self._handler())
+            if server.server_address[1] not in FORBIDDEN_PORTS:
+                break
+            server.server_close()
+        else:
+            raise RuntimeError("the holdable proxy could not bind an allowed ephemeral port")
         self._client = httpx.Client(trust_env=False, timeout=30.0)
-        server = _ProxyServer((LOOPBACK_HOST, 0), self._handler())
         self._server = server
         self.port = server.server_address[1]
         self._thread = threading.Thread(
@@ -388,10 +441,7 @@ class HoldableProxy:
         error: BaseException | None,
         trace: TracebackType | None,
     ) -> None:
-        with self._lock:
-            holds = list(self._holds)
-        for hold in holds:
-            hold.drop()
+        self.drop_holds()
         server, thread, client = self._server, self._thread, self._client
         self._server = self._thread = self._client = None
         if server is not None:

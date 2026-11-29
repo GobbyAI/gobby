@@ -8,6 +8,8 @@ Rust replay must honour provider_loopback match order "request" (sort by fake, m
 
 Rust replay must expand @loopback:<name>@ in request templates to the fake's base URL at send time
 
+Rust replay must arm hold_qdrant on the disposable proxy, discard case holds at teardown, and capture sorted aliases and exact collection point counts through qdrant_state after the answer.
+
 ## LM Studio embedding switch recordings
 
 | Case | Replay expectation |

@@ -25,9 +25,7 @@ from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_seeds import Principal, SeededCase
 
 LANDED_CREDENTIALS = frozenset({"none", "operator", "grant"})
-PILOT_SEED_KINDS = frozenset(
-    recorder_v3_seeds.SEED_KINDS - {"http", "sql", recorder_v3_seeds.WAIT_HELD_SEED}
-)
+PILOT_SEED_KINDS = recorder_v3_seeds.SEED_KINDS - recorder_v3_seeds.RUNTIME_SEED_KINDS
 PLACEHOLDER_MARKERS = (
     "@session_id:",
     "@run_id:",

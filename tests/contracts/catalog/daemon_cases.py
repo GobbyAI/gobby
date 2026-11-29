@@ -46,6 +46,7 @@ from tests.contracts.catalog.fakes.provider_http import (
 from tests.contracts.catalog.fakes.qdrant import (
     HoldableProxy,
     QdrantContainer,
+    QdrantStateCapture,
     docker_precondition,
 )
 from tests.contracts.catalog.fakes.stubs import (
@@ -62,6 +63,7 @@ from tests.contracts.catalog.harness_startup import (
     STARTUP_GIT_KEY,
     harness_startup_problem,
     loopback_placeholders,
+    qdrant_hold_problem,
 )
 from tests.contracts.normalizers_v3 import NormalizationError, _parent_and_token
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
@@ -431,6 +433,25 @@ def _fakes_of(daemon: Any) -> Mapping[str, LoopbackProvider]:
     return daemon.loopback_fakes if isinstance(daemon, CatalogRecorderDaemon) else {}
 
 
+def qdrant_proxy_of(daemon: object) -> HoldableProxy | None:
+    return daemon.qdrant_proxy if isinstance(daemon, CatalogRecorderDaemon) else None
+
+
+def arm_qdrant_hold(step: Any, proxy: HoldableProxy | None) -> None:
+    if (problem := qdrant_hold_problem(step)) is not None:
+        raise RecorderError(f"a hold_qdrant seed {problem}")
+    if proxy is None:
+        raise RecorderError("a hold_qdrant seed needs a disposable Qdrant proxy")
+    proxy.hold(step["method"], step["path_prefix"], nth=step["nth"])
+
+
+def qdrant_state_capture(daemon: object) -> QdrantStateCapture:
+    proxy = qdrant_proxy_of(daemon)
+    if proxy is None:
+        raise RecorderError("a qdrant_state capture needs a disposable Qdrant proxy")
+    return QdrantStateCapture(proxy.upstream)
+
+
 def _repo(daemon: Any, repo: str, checkout: Path | None) -> Path:
     if repo != CHECKOUT_REPO:
         return Path(daemon.home.parent) / repo
@@ -449,14 +470,28 @@ def _states(daemon: Any, effect: Mapping[str, Any], checkout: Path | None) -> di
 
 
 @contextmanager
+def _case_cleanup() -> Iterator[ExitStack]:
+    with ExitStack() as cleanup:
+        try:
+            yield cleanup
+        except BaseException as case_error:
+            try:
+                cleanup.close()
+            except Exception as cleanup_error:
+                case_error.add_note(f"case cleanup failed: {cleanup_error}")
+            raise
+
+
+@contextmanager
 def case_scope(daemon: Any) -> Iterator[None]:
-    """Release held replies and reset stub triggers even when a case fails during its seeds."""
-    try:
+    """Clean up holds and triggers even when a case fails before capture starts."""
+    with _case_cleanup() as cleanup:
+        for fake in reversed(tuple(_fakes_of(daemon).values())):
+            cleanup.callback(fake.reset_stub_trigger)
+            cleanup.callback(fake.release_held)
+        if (proxy := qdrant_proxy_of(daemon)) is not None:
+            cleanup.callback(proxy.drop_holds)
         yield
-    finally:
-        for fake in _fakes_of(daemon).values():
-            fake.release_held()
-            fake.reset_stub_trigger()
 
 
 def case_boundary(
@@ -534,12 +569,10 @@ def loopback_capture(daemon: Any, effect: Mapping[str, Any]) -> Iterator[Provide
         capture = (RequestOrderedCapture if ordered else ProviderLoopbackCapture)(fakes, names)
     except ValueError as error:
         raise RecorderError(f"a provider_loopback side effect: {error}") from error
-    try:
-        with capture:
-            yield capture
-    finally:
-        for name in names:
-            fakes[name].reset_stub_trigger()
+    with _case_cleanup() as cleanup:
+        for name in reversed(names):
+            cleanup.callback(fakes[name].reset_stub_trigger)
+        yield cleanup.enter_context(capture)
 
 
 _GIT_SHA = re.compile(r"(?<![0-9a-zA-Z])[0-9a-f]{7,40}(?![0-9a-zA-Z])")
