@@ -516,16 +516,6 @@ fn start_ops(frames: &[Value], pid: u32) -> Vec<String> {
         .collect()
 }
 
-/// The intent marker an HTTP stop or restart writes before Python's shutdown starts; its
-/// `timestamp` is the write time.
-const INTENT_MARKER: &str = "shutdown_intent_active.json";
-/// How long after the marker write gdaemon has observed the stop: it reads the marker on its 1 s
-/// lease heartbeat, and 0.5 s more covers scheduling. A frame read later than this was sent after
-/// gdaemon knew of the stop. The worker sets `stopping` up to 0.5 s after the admin route
-/// returns, so a frame can reach a stopping worker before this bound; plan section 2 answers that
-/// frame `worker_unusable`.
-const STOP_OBSERVED_WITHIN: f64 = 1.5;
-
 /// One admission sample read while a stop drains: the state `gdaemon.admission` reports and
 /// whether the worker still ran when it was read.
 #[derive(Debug)]
@@ -535,22 +525,6 @@ struct Sample {
 }
 
 impl Drain {
-    /// The intent marker's write time, once the marker exists.
-    fn intent_written_at(&self) -> Option<f64> {
-        let text = std::fs::read_to_string(self.home.join(INTENT_MARKER)).ok()?;
-        serde_json::from_str::<Value>(&text).ok()?["timestamp"].as_f64()
-    }
-
-    /// Waits for the intent marker and returns its write time.
-    fn wait_intent_written(&self) -> Result<f64, String> {
-        let mut written = None;
-        wait_until(PARK_WAIT, || {
-            written = self.intent_written_at();
-            written.is_some()
-        });
-        written.ok_or_else(|| format!("the stop wrote {INTENT_MARKER}{}", self.notes()))
-    }
-
     /// Reads admission until gdaemon exits, while the worker drains and after it has exited.
     /// Only answered reads are kept.
     fn sample_until_exit(&mut self, worker: u32) -> Result<Vec<Sample>, String> {
@@ -589,22 +563,14 @@ impl Drain {
     }
 }
 
-/// The frame claims an HTTP stop must meet, given the marker write time `written_at`: no frame is
-/// read once gdaemon has observed the stop, and any frame that reached the stopping worker was
-/// answered without running its handler (`worker_unusable`), so it ran no start op.
-fn http_stop_frame_failures(frames: &[Value], written_at: f64) -> Vec<String> {
-    let bound = written_at + STOP_OBSERVED_WITHIN;
+/// The frame claim an HTTP stop or restart must meet: any frame that reached the stopping worker
+/// was answered without running its handler (`worker_unusable`), so it ran no start op. On this
+/// path the worker stops itself and gdaemon sends it no signal, so no gdaemon-side event marks
+/// when gdaemon observed the stop, and a wall-clock bound from the marker write depends on load;
+/// no "no frame after" claim is made here. The SIGTERM cases check that no frame reaches a
+/// stopping worker at all.
+fn http_stop_frame_failures(frames: &[Value]) -> Vec<String> {
     let mut failures = Vec::new();
-    let late: Vec<&Value> = frames
-        .iter()
-        .filter(|frame| frame["at"].as_f64().is_some_and(|at| at > bound))
-        .collect();
-    if !late.is_empty() {
-        failures.push(format!(
-            "gdaemon sends no frame once it has observed the stop \
-             ({STOP_OBSERVED_WITHIN} s after the marker write at {written_at}): {late:?}"
-        ));
-    }
     for frame in frames_while_stopping(frames) {
         let answer = frames.iter().find(|answer| {
             answer["answer"] == json!(true)

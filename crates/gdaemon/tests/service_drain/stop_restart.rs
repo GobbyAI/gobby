@@ -1,7 +1,7 @@
 //! `gobby stop` and `gobby restart` against a Rust-mode worker. The CLI takes the admin routes,
-//! which Python serves: the stop runs Python's own shutdown sequence in the worker, gdaemon sends
-//! no frame once it has observed the stop and any frame that reached the stopping worker is
-//! answered `worker_unusable`, and a restart reaches a new open generation.
+//! which Python serves: the stop runs Python's own shutdown sequence in the worker, any frame that
+//! reached the stopping worker is answered `worker_unusable` and runs nothing, and a restart
+//! reaches a new open generation.
 
 use std::thread;
 
@@ -133,7 +133,6 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
     }
     let worker = drain.daemon.current_worker_pid().expect("a worker");
     let stop = cli_thread(&drain, "stop");
-    let written_at = drain.wait_intent_written();
     if let Err(failure) = drain.wait_parked("the Stop-hook grace") {
         failures.push(failure);
     } else {
@@ -193,10 +192,7 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
             "the route stopped the worker: no signal, one shutdown, a clean exit: {events:?}"
         ));
     }
-    match written_at {
-        Ok(written_at) => failures.extend(http_stop_frame_failures(&drain.frames(), written_at)),
-        Err(failure) => failures.push(failure),
-    }
+    failures.extend(http_stop_frame_failures(&drain.frames()));
     if drain.boots() != 1 {
         failures.push(format!(
             "the stop replaces no worker: {} boots",
@@ -305,7 +301,6 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
     let worker = drain.daemon.current_worker_pid().expect("a worker");
     let generation = drain.generation();
     let restart = cli_thread(&drain, "restart");
-    let written_at = drain.wait_intent_written();
     // Admission is read from the restart until the new generation opens: the retired worker's
     // exit resets it, so a read after that exit and before the new open finds it unbound.
     let mut reset_seen = false;
@@ -355,10 +350,7 @@ fn gobby_restart_sends_the_hold_notice_and_reaches_a_new_open() {
         .into_iter()
         .filter(|frame| frame["pid"] == json!(worker))
         .collect();
-    match written_at {
-        Ok(written_at) => failures.extend(http_stop_frame_failures(&retired, written_at)),
-        Err(failure) => failures.push(failure),
-    }
+    failures.extend(http_stop_frame_failures(&retired));
     match drain.snapshot(Leg::Rust) {
         Ok(snapshot) => {
             for label in ["listener", "peer"] {

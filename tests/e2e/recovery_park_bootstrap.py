@@ -562,8 +562,8 @@ def _drain_park(home: Path, mode: str, release: bool) -> Callable[[Any], Any]:
 
 
 def _record_frames(home: Path) -> Callable[[Any], Any]:
-    """Append each frame the serve loop reads: its command, its op, whether the stop began and
-    when it arrived. Once the serve loop has answered it, append an ``answer`` record naming
+    """Append each frame the serve loop reads: its arrival order, command and op, and whether
+    the stop began. Once the serve loop has answered it, append an ``answer`` record naming
     whether the frame's handler ran; a frame refused once the stop began is answered
     ``worker_unusable`` without it."""
     arrived = [0]
@@ -582,7 +582,6 @@ def _record_frames(home: Path) -> Callable[[Any], Any]:
             record = {
                 "pid": os.getpid(),
                 "seq": seq,
-                "at": time.time(),
                 "command": envelope.get("command"),
                 "op": body.get("op") if isinstance(body, dict) else None,
                 "stopping": serving._stopping(),
