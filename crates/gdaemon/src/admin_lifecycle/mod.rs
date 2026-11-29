@@ -11,7 +11,8 @@ use gobby_core::route_family::{
 };
 
 use crate::front_door::FrontDoorState;
-use crate::lifecycle::worker_handshake::RUNNER_DEFAULT;
+use crate::front_door::admission::AdmissionHandle;
+use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
 use crate::startup::family::row_backend;
 
 pub mod admission;
@@ -64,11 +65,38 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
 
     fn serve_claim<'a>(
         &'a self,
-        _state: &'a FrontDoorState,
-        _peer: SocketAddr,
+        state: &'a FrontDoorState,
+        peer: SocketAddr,
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
-        Box::pin(async { Ok(request) })
+        Box::pin(async move {
+            let mode = state
+                .context
+                .extension::<RunnerMode>()
+                .as_deref()
+                .copied()
+                .unwrap_or(RUNNER_DEFAULT);
+            if mode != RunnerMode::Rust {
+                return Ok(request);
+            }
+            let Some(ports) = state.context.extension::<ports::AdminLifecyclePorts>() else {
+                return Err(bodies::unavailable(state));
+            };
+            if ports.stop.in_progress() {
+                return Err(bodies::shutdown_in_progress());
+            }
+            if state.client.forwards()
+                && !state
+                    .admission
+                    .as_ref()
+                    .is_some_and(AdmissionHandle::is_open)
+            {
+                return Err(bodies::unavailable(state));
+            }
+            let (parts, body) = request.into_parts();
+            admission::admit(state, &ports, &parts, peer, body).await?;
+            Err(bodies::not_implemented())
+        })
     }
 }
 
