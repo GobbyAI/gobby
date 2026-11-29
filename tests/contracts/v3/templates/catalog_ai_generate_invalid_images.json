@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_invalid_images",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_baseline",
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "prompt": "Describe the synthetic fixture.",
+      "provider": "endpoint:synthetic-absent",
+      "model": "synthetic-absent",
+      "images": [
+        "@checkout@/absent.png"
+      ]
+    }
+  },
+  "seed": [{"project": {}}],
+  "normalizers": {"/response/body/detail": "run_home"},
+  "mask": []
+}

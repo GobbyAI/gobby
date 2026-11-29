@@ -11,6 +11,7 @@ SURFACES = {
     "switch_start": "HTTP POST /api/embeddings/switch/start",
     "switch_abort": "HTTP POST /api/embeddings/switch/abort",
     "switch_resume": "HTTP POST /api/embeddings/switch/resume",
+    "config": "HTTP PATCH /api/config/values",
 }
 
 BEHAVIOUR = {
@@ -65,15 +66,15 @@ BEHAVIOUR = {
         "local_upload",
         "codex_responses",
         "upload_limit",
+        "upload_limit_accepts_exact_size",
         "hostile_filename",
         "unavailable",
         "error_mapping",
         "invalid_description",
         "unproven_provider",
         "temp_mode_and_cleanup",
-        "startup_sweep",
     ),
-    "vision_status": ("claude_discovery",),
+    "vision_status": ("claude_discovery", "claude_absent"),
     "status": (
         "default_capabilities",
         "voice_disabled",
@@ -138,7 +139,6 @@ BEHAVIOUR = {
         "legacy_resume_flip",
         "gc_legacy_alias",
         "gc_generation_acks",
-        "config_mutation_blocked",
         "journal_round_trip",
         "crash_staging_journal",
         "crash_stage_checks",
@@ -157,6 +157,7 @@ BEHAVIOUR = {
         "already_flipping",
     ),
     "switch_resume": ("empty_or_running",),
+    "config": ("switch_mutation_blocked",),
 }
 
 CRASH_POINTS = tuple(name for name in BEHAVIOUR["switch_start"] if name.startswith("crash_"))

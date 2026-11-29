@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_timeout_caps",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_held_timeout",
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "prompt": "Describe the synthetic fixture.",
+      "provider": "endpoint:synthetic-held",
+      "model": "synthetic-held-model",
+      "total_timeout_seconds": 10,
+      "candidate_timeout_seconds": 20
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "held"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

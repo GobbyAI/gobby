@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_vllm_detect_and_start",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_switch_single",
+  "ledger_key": "HTTP POST /api/embeddings/switch/start",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/start",
+    "query": {},
+    "headers": {},
+    "body": {
+      "catalog_key": "qwen3-0.6b-q8"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key"
+      ],
+      "where": {
+        "key": "ai.embeddings.switch_run"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "switch"
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/run_id": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}$",
+      "sample": "00000000"
+    }
+  },
+  "mask": []
+}

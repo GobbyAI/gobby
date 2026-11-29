@@ -1,0 +1,94 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_openrouter_choice",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_dec_openrouter_choice",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic decision"
+      },
+      "questions": {
+        "selection": {
+          "type": "choice",
+          "instructions": "Choose the supported value.",
+          "criteria": {
+            "accept": "Matches the fixture.",
+            "reject": "Differs from the fixture."
+          }
+        }
+      }
+    }
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "answers": {
+        "selection": {
+          "type": "choice",
+          "success": true,
+          "answer": {
+            "choice": "accept",
+            "probabilities": {
+              "accept": 0.9,
+              "reject": 0.1
+            },
+            "confidence": 0.9
+          },
+          "response_model": "synthetic-decision-response",
+          "backend_identity": null
+        }
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "decision"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "decision",
+          "method": "POST",
+          "path": "/alpha/decisions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "model": "synthetic-decision-model",
+            "state": {
+              "fixture": "synthetic decision"
+            },
+            "questions": {
+              "selection": {
+                "type": "choice",
+                "instructions": "Choose the supported value.",
+                "criteria": {
+                  "accept": "Matches the fixture.",
+                  "reject": "Differs from the fixture."
+                }
+              }
+            },
+            "provider": {
+              "zdr": true,
+              "data_collection": "deny"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

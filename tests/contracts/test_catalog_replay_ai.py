@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from itertools import groupby
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,10 @@ POLICY = pilot_policy.load_policy()
 HTTP_CASES = Path(__file__).resolve().parent / "http"
 # The one parameter while no case is recorded, so the replay test fails rather than skipping.
 NO_CASE = "no_recorded_case"
+
+MANIFEST = pilot_family.manifest()
+GROUP_PLAN = pilot_replay.plan_groups(list(CASES.values()), MANIFEST)
+REPLAY_NAMES = [name for names in GROUP_PLAN.groups.values() for name in names]
 
 # Each surface's ledger key and its named behaviour cases.
 SURFACES: dict[str, str] = {
@@ -174,9 +179,32 @@ RECORDED: dict[str, str] = {
 }
 
 
+class CurrentReplayGroup:
+    def __init__(self, tmp_path_factory: pytest.TempPathFactory) -> None:
+        self.tmp_path_factory = tmp_path_factory
+        self.key: str | None = None
+        self.replay: pilot_replay.ReplayGroups | None = None
+
+    def for_key(self, key: str) -> pilot_replay.ReplayGroups:
+        if self.key != key:
+            self.close()
+        if self.replay is None:
+            self.replay = pilot_replay.ReplayGroups(
+                FAMILIES, scratch=self.tmp_path_factory.mktemp("replay")
+            )
+            self.key = key
+        return self.replay
+
+    def close(self) -> None:
+        if self.replay is not None:
+            self.replay.close()
+            self.replay = None
+            self.key = None
+
+
 @pytest.fixture(scope="module")
-def groups(tmp_path_factory: pytest.TempPathFactory) -> Iterator[pilot_replay.ReplayGroups]:
-    replay = pilot_replay.ReplayGroups(FAMILIES, scratch=tmp_path_factory.mktemp("replay"))
+def groups(tmp_path_factory: pytest.TempPathFactory) -> Iterator[CurrentReplayGroup]:
+    replay = CurrentReplayGroup(tmp_path_factory)
     try:
         yield replay
     finally:
@@ -259,19 +287,33 @@ def test_referenced_grant_case_holds(key: tuple[str, str]) -> None:
     assert response["body"].get("code") == code, f"{stem}.json does not refuse with {code}"
 
 
-@pytest.mark.parametrize("name", list(CASES) or [NO_CASE])
-def test_replay_case(name: str, request: pytest.FixtureRequest) -> None:
+def test_replay_groups_are_contiguous_in_manifest_order() -> None:
+    def key(name: str) -> str:
+        return pilot_replay.group_key(CASES[name], MANIFEST)
+
+    manifest_groups: dict[str, list[str]] = {}
+    for name in CASES:
+        manifest_groups.setdefault(key(name), []).append(name)
+    assert [(group, list(names)) for group, names in groupby(REPLAY_NAMES, key)] == list(
+        manifest_groups.items()
+    )
+
+
+@pytest.mark.parametrize("name", REPLAY_NAMES or [NO_CASE])
+def test_replay_case(name: str, request: pytest.FixtureRequest, groups: CurrentReplayGroup) -> None:
     assert name in CASES, "the catalog_ai family has no recorded case to replay"
     case = CASES[name]
     heads = [tag for tag in case.get("tags", []) if str(tag).startswith("head:")]
     assert len(heads) == 1, f"{name} carries no single recording head to replay against"
     group = case.get("group")
     # Fixed-port fakes share a port, so each of these cases owns a short-lived daemon.
-    fixture = (
-        "fixed_port_groups" if group in ("lms_reload", "lms_recover", "lms_cooldown") else "groups"
-    )
-    groups: pilot_replay.ReplayGroups = request.getfixturevalue(fixture)
-    daemon = groups.daemon_for(case)
+    replay: pilot_replay.ReplayGroups
+    if group in ("lms_reload", "lms_recover", "lms_cooldown"):
+        groups.close()
+        replay = request.getfixturevalue("fixed_port_groups")
+    else:
+        replay = groups.for_key(pilot_replay.group_key(case, MANIFEST))
+    daemon = replay.daemon_for(case)
     stub_log = stub_call_log(daemon.run_home.parent)
     # Snapshot the startup probes before counting recovery attempts from the case and its seed.
     first_case_call = len(read_stub_calls(stub_log)) if group == "lms_cooldown" else 0

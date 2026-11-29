@@ -34,6 +34,8 @@ def test_record_catalog_ai() -> None:
         "capacity.json",
         "collectors.json",
         "embedding_reload.json",
+        "llm_effects.json",
+        "llm_more_effects.json",
         "quota.json",
         "refresh.json",
         "startup.json",

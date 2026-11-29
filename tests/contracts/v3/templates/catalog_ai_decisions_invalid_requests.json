@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_invalid_requests",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_baseline",
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic decision"
+      },
+      "questions": {}
+    }
+  },
+  "mask": []
+}

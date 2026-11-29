@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_vision_status_claude_discovery",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_vision_cli",
+  "ledger_key": "HTTP GET /api/llm/vision/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/llm/vision/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "normalizers": {
+    "/response/body/bindings/0/metadata/api_base": {
+      "name": "pattern",
+      "pattern": "http://127\\.0\\.0\\.1:[0-9]+",
+      "sample": "http://127.0.0.1:9"
+    }
+  },
+  "mask": []
+}

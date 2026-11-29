@@ -41,6 +41,12 @@ EXPECTED: tuple[str, ...] = (
     "quota_alerts_sink_failure",
     "embeddings_lmstudio_cli_missing_reason",
     "embeddings_ollama_not_found_reload",
+    "chat_claude_tool_callback",
+    "chat_droid_tool_callback",
+    "vision_startup_sweep",
+    "switch_lmstudio_missing_base",
+    "decisions_malformed_reply",
+    "decisions_log_state_redaction",
 )
 
 
