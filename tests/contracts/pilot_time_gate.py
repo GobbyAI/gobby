@@ -2,7 +2,8 @@
 
 It reads the junit files of the six replay targets from one scratch directory and fails when any
 target took more than 600 s, when all of them took more than 1,800 s together, or when a file is
-missing, unreadable or reports no test. The wall time of a target is the ``time`` attribute of its
+missing, unreadable or reports no test, or holds a test suite whose time is missing, negative or
+not finite or whose test count is negative. The wall time of a target is the ``time`` attribute of its
 junit test suites, which includes fixture setup and teardown, so daemon starts are inside it.
 
 Run as a script with the scratch directory: ``python tests/contracts/pilot_time_gate.py <dir>``.
@@ -12,6 +13,7 @@ It imports nothing from the test tree, so it runs from any working directory.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Sequence
@@ -59,11 +61,25 @@ def read_time(path: Path) -> TargetTime:
     except ElementTree.ParseError:
         return TargetTime(path, problem=f"{path.name}: the junit file is not readable XML")
     suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
-    try:
-        tests = sum(int(suite.get("tests", "0")) for suite in suites)
-        seconds = sum(float(suite.get("time", "0")) for suite in suites)
-    except ValueError:
-        return TargetTime(path, problem=f"{path.name}: a test count or time is not a number")
+    counts: list[int] = []
+    times: list[float] = []
+    for suite in suites:
+        written = suite.get("time")
+        if written is None:
+            return TargetTime(path, problem=f"{path.name}: a test suite has no time")
+        try:
+            count, measured = int(suite.get("tests", "0")), float(written)
+        except ValueError:
+            return TargetTime(path, problem=f"{path.name}: a test count or time is not a number")
+        if not math.isfinite(measured):
+            return TargetTime(path, problem=f"{path.name}: a test suite time is not finite")
+        if measured < 0:
+            return TargetTime(path, problem=f"{path.name}: a test suite has a negative time")
+        if count < 0:
+            return TargetTime(path, problem=f"{path.name}: a test suite has a negative test count")
+        counts.append(count)
+        times.append(measured)
+    tests, seconds = sum(counts), sum(times)
     if not suites or tests <= 0:
         return TargetTime(path, problem=f"{path.name}: the junit file reports no test")
     return TargetTime(path, tests=tests, seconds=seconds)
