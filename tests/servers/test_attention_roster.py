@@ -1593,6 +1593,7 @@ def test_roster_rows_without_an_override_carry_the_whole_last_message(
 
     assert lines[talking.id] == message
     assert lines[stated.id] == "Waiting on review"
+    assert [row.kind for row in rows if row.session_id == worker.id] == ["run"]
     assert _live_roster_entry(temp_db, f"run:{run.id}")["status_line"] == message
 
 
@@ -1602,13 +1603,18 @@ async def test_activity_line_event_invalidates_the_roster(monkeypatch: pytest.Mo
     publisher.clients = {object(): {}}
     publisher.configure_attention_ordering(AttentionOrderingCoordinator(epoch="fixture-epoch"))
     messages: list[dict[str, object]] = []
+    published = asyncio.Event()
 
     async def capture(message: dict[str, object]) -> None:
         messages.append(message)
+        published.set()
 
     monkeypatch.setattr(publisher, "broadcast", capture)
 
     await publisher.broadcast_session_event("session_activity_line_changed", "session-a")
+    await publisher.broadcast_session_event("session_activity_line_changed", "session-b")
+    assert not messages
+    await asyncio.wait_for(published.wait(), timeout=3.0)
 
     assert messages == [
         {

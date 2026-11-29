@@ -1313,12 +1313,15 @@ fn a_status_line_with_control_characters_draws_only_its_printable_text() {
     let row = SidebarRow {
         definition: "synthetic".into(),
         reference: "#15976".into(),
-        status_line: Some("\u{1b}[31mReviewing\u{1b}[0m the \u{7}ticker\u{85}".into()),
+        status_line: Some(
+            "\u{1b}[31mReviewing\u{1b}[0m\tthe\u{b}full\u{c}Agents\u{85}\u{7}tick\u{202e}e\u{2066}r\u{200b}"
+                .into(),
+        ),
         kind: RowKind::Agent,
         ..SidebarRow::default()
     };
-    let line = row_third_line(&row, 40, &chrome);
-    assert_eq!(line_text(&line), "   [31mReviewing[0m the ticker");
+    let line = row_third_line(&row, 64, &chrome);
+    assert_eq!(line_text(&line), "   [31mReviewing[0m the full Agents ticker");
     assert_no_control_characters(&line);
 }
 
@@ -1353,7 +1356,11 @@ fn a_status_line_longer_than_the_row_scrolls_across_line_three() {
     };
     let first = line_text(&row_third_line(&row, 24, &chrome));
     assert_eq!(first, "   Reviewing the sidebar");
-    assert!(row_travel(&row, 24) > 0);
+    assert_eq!(
+        row_travel(&row, 24),
+        0,
+        "status must not slow the shared title ticker"
+    );
     chrome.ticker = (TICKER_PAUSE + 2) * TICKER_STEP;
     let later = line_text(&row_third_line(&row, 24, &chrome));
     assert_ne!(later, first);
