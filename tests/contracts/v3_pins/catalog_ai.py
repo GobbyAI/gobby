@@ -199,4 +199,6 @@ CATALOG_AI: tuple[str, ...] = (
     "catalog_ai_switch_start_vllm_dimension_mismatch.json",
     "catalog_ai_switch_start_provider_detection.json",
     "catalog_ai_switch_start_vllm_detect_and_start.json",
+    "catalog_ai_switch_start_lmstudio_loaded_model.json",
+    "catalog_ai_switch_start_lmstudio_model_count.json",
 )

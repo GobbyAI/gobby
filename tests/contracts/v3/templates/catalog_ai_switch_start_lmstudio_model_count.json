@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_lmstudio_model_count",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_switch_lms_empty",
+  "ledger_key": "HTTP POST /api/embeddings/switch/start",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/start",
+    "query": {},
+    "headers": {},
+    "body": {
+      "catalog_key": "qwen3-0.6b-q8",
+      "provider": "lmstudio",
+      "api_base": "@loopback:switch@/v1"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {"fakes": ["switch"]}
+    }
+  ],
+  "mask": []
+}

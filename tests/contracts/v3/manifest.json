@@ -1766,6 +1766,8 @@
     "catalog_ai_switch_start_vllm_dimension_mismatch.json",
     "catalog_ai_switch_start_provider_detection.json",
     "catalog_ai_switch_start_vllm_detect_and_start.json",
+    "catalog_ai_switch_start_lmstudio_loaded_model.json",
+    "catalog_ai_switch_start_lmstudio_model_count.json",
     "a1_config_build_root_ok.json",
     "a1_config_effective_ok.json",
     "a1_config_generation_activate_ok.json",
@@ -3189,6 +3191,48 @@
         "qdrant": {},
         "config": {"mcp.tool_embeddings.scoped_payload_version":4},
         "loopback_fakes": {}
+      },
+      "llm_switch_lms_loaded": {
+        "qdrant": {},
+        "config": {
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:switch@/v1",
+          "ai.embeddings.model": "synthetic-active-embed",
+          "ai.embeddings.dim": 1024
+        },
+        "loopback_fakes": {
+          "switch": {
+            "replies": [
+              {"method":"GET","path":"/api/v1/models","body":{"models":[{"type":"embedding","loaded_instances":[{"id":"synthetic-lms-embed"}]}]}},
+              {"method":"POST","path":"/v1/embeddings","body":{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]}}
+            ]
+          }
+        },
+        "stubs": [
+          {
+            "name": "lms",
+            "replies": [
+              {"argv":["server","status"],"stdout":"stopped","exit_code":0},
+              {"argv":["server","start"],"stderr":"synthetic fixture stops after the start response","exit_code":1}
+            ]
+          }
+        ]
+      },
+      "llm_switch_lms_empty": {
+        "qdrant": {},
+        "config": {
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:switch@/v1",
+          "ai.embeddings.model": "synthetic-active-embed",
+          "ai.embeddings.dim": 1024
+        },
+        "loopback_fakes": {
+          "switch": {
+            "replies": [
+              {"method":"GET","path":"/api/v1/models","body":{"models":[{"type":"embedding","loaded_instances":[]},{"type":"llm","loaded_instances":[{"id":"synthetic-lms-chat"}]}]}}
+            ]
+          }
+        }
       },
       "llm_switch_dimension": {
         "qdrant": {},

@@ -40,13 +40,6 @@ DEFERRED = {
     f"{FAMILY}_switch_abort_already_flipping": (
         "The daemon harness needs a Qdrant hold seed to pause the flip before abort."
     ),
-    **{
-        f"{FAMILY}_switch_start_{name}": (
-            "The daemon harness substitutes loopback URLs in startup config only. This request "
-            "needs its fake's runtime URL in the HTTP body."
-        )
-        for name in ("lmstudio_loaded_model", "lmstudio_model_count")
-    },
 }
 CANNOT_RECORD = {
     f"{FAMILY}_chat_claude_tool_callback": "chat_claude_tool_callback",
