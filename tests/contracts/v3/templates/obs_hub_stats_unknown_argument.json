@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "obs_hub_stats_unknown_argument",
+  "kind": "mcp",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-hub:hub_stats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "hub_stats",
+    "arguments": {
+      "synthetic_unknown": 1
+    }
+  },
+  "mask": []
+}

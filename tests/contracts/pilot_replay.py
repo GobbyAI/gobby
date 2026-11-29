@@ -472,6 +472,7 @@ def record_family(
     real_home: Path | None = None,
     hooks: RecordHooks | None = None,
     cases: Sequence[str] | None = None,
+    response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
     edge: ProviderEdgeLog | None = None,
 ) -> FamilyRecording:
     """Record every template of one family, group by group, in manifest or reverse order.
@@ -479,6 +480,8 @@ def record_family(
     With ``cases`` only the named cases are recorded, and no daemon starts for a group none of
     whose cases is named. ``edge`` is the provider edge the group daemons route through; a
     recording without one is refused before any run database or daemon starts.
+    ``response_secret_fields``, when given, replaces the pilot policy's answer secret fields;
+    a platform family passes the pilot's fields plus its own.
 
     The roles each case newly records in the run database must match the role issuer block.
     The write audits watch the real ``.gobby``; a write inside this checkout, which a linked
@@ -524,7 +527,11 @@ def record_family(
                         registry=registry,
                         role_issuers=issuers,
                         after_pass_observation=policy["after_pass_observation"],
-                        response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
+                        response_secret_fields=(
+                            policy["RESPONSE_SECRET_FIELDS"]
+                            if response_secret_fields is None
+                            else response_secret_fields
+                        ),
                     )
                     entry = RecordedCase(name, group, daemon.pid, _with_head(case, head))
                     recorded.append(entry)
@@ -554,6 +561,7 @@ def record_family_to(
     scratch: Path,
     reverse: bool = False,
     cases: Sequence[str] | None = None,
+    response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
     edge: ProviderEdgeLog | None = None,
 ) -> FamilyRecording:
     """Record one family and write each case into ``out`` through the one writer.
@@ -579,6 +587,7 @@ def record_family_to(
         reverse=reverse,
         hooks=RecordHooks(on_started=started, on_case=write),
         cases=cases,
+        response_secret_fields=response_secret_fields,
         edge=edge,
     )
 

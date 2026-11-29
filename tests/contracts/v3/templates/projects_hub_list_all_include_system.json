@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "projects_hub_list_all_include_system",
+  "kind": "mcp",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "MCP gobby-hub:list_all_projects",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_all_projects",
+    "arguments": {
+      "include_system": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

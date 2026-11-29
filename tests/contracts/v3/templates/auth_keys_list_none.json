@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_list_none",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/auth/keys",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/keys",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "platform_http": true,
+  "mask": []
+}

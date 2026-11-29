@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_terminate_exited",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-sessions:terminate_terminal",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "terminate_terminal",
+    "arguments": {
+      "reference": "7a92e397-48df-5412-9a83-b0e8494cf460"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "terminal_gap_terminate_exited.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Terminal 7a92e397-48df-5412-9a83-b0e8494cf460 is not live",
+    "error_code": "not_live"
+  },
+  "mask": []
+}

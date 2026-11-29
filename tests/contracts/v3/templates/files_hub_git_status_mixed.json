@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_git_status_mixed",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/git-status",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/git-status",
+    "query": {
+      "project_id": "5bafdb0c-0cb0-5eab-82c8-2bdf830cf6ff"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files",
+      "dirty": {
+        "README.md": "Changed.\n",
+        "fresh.txt": "new\n",
+        "src/extra.py": "x = 1\n"
+      }
+    }
+  ],
+  "mask": []
+}

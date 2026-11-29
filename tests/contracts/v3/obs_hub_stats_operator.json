@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "obs_hub_stats_operator",
+  "kind": "mcp",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "MCP gobby-hub:hub_stats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "hub_stats",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_hub_stats_operator.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "stats": {
+        "project_count": 1,
+        "tasks": {
+          "total": 2,
+          "by_state": {
+            "open": 2
+          }
+        },
+        "sessions": {
+          "total": 2,
+          "by_status": {
+            "active": 1,
+            "expired": 1
+          }
+        },
+        "memories": 1
+      }
+    }
+  },
+  "mask": []
+}

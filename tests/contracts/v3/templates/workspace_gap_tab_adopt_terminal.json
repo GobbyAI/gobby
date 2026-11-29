@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_tab_adopt_terminal",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:create_tab",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "create_tab",
+    "arguments": {
+      "workspace": "52f95194-b4ea-5568-9d17-ebad8672d537",
+      "project_id": "38e2002b-4b52-5d73-93bb-9a2816bf2e4c",
+      "terminal_id": "b0fcffda-cebb-5a3a-973c-94123078866b",
+      "title": "adopted"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_tab_adopt_terminal.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/result/panes/0/created_at": "ts_rank",
+    "/response/result/panes/0/id": "uuid_ordinal",
+    "/response/result/panes/0/tab_id": "uuid_ordinal",
+    "/response/result/panes/0/updated_at": "ts_rank",
+    "/response/result/tabs/0/created_at": "ts_rank",
+    "/response/result/tabs/0/id": "uuid_ordinal",
+    "/response/result/tabs/0/layout/pane_id": "uuid_ordinal",
+    "/response/result/tabs/0/updated_at": "ts_rank"
+  },
+  "db_delta": [
+    {
+      "table": "workspaces",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "ref",
+        "name"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "workspace_tabs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "workspace_id",
+        "position",
+        "title"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "workspace_panes",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "tab_id",
+        "terminal_id",
+        "label"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "tab_id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

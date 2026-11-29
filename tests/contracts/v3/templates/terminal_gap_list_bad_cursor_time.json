@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_list_bad_cursor_time",
+  "kind": "http",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/terminals",
+  "request": {
+    "method": "GET",
+    "path": "/api/terminals",
+    "query": {
+      "project_id": "2ee5a892-b2cc-5b8f-9a8c-9838ec0bf313",
+      "cursor": "yesterday|0b5f0000-0000-4000-8000-00000000e404"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "auth_status_none",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP GET /api/auth/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "23"
+    },
+    "body": {
+      "authenticated": false
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

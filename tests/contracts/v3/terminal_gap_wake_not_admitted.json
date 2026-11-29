@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_wake_not_admitted",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-sessions:send_wake",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "send_wake",
+    "arguments": {
+      "session_id": "@session_id:target@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-terminal-caller"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "target",
+        "agent": "synthetic-wake-guarded"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "The recipient definition does not admit this sender's capabilities. Report to the report_to session named in your launch prompt, or through your report route. Use gobby-agents:send_message(target='session', target_id=<report route>).",
+    "error_code": "message_recipient_not_allowed",
+    "idempotency_key": "@mask@"
+  },
+  "mask": [
+    "/response/idempotency_key"
+  ]
+}

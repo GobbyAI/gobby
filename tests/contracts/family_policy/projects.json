@@ -1,0 +1,53 @@
+{
+  "family": "projects",
+  "cannot_record": [
+    {
+      "item": "MCP stdio gobby:init_project succeeding",
+      "reason": "The stdio wrapper answers every call with its fixed refusal to use the CLI, so the tool has no success to record; both refusal forms are recorded",
+      "owner": "tests/mcp_proxy/test_mcp_proxy_stdio.py"
+    },
+    {
+      "item": "POST /api/projects/{project_id}/purge completing",
+      "reason": "The purge soft-deletes the project and unregisters its checkouts, then its code-index step calls the native code index, which the recording daemon refuses for a case project it has not admitted, so every purge of a live project records the failed answer",
+      "owner": "tests/projects/test_purge_service.py"
+    },
+    {
+      "item": "PUT and PATCH /api/projects/{project_id} answering 503 for an unreadable project.json, or 422 for one that is not UTF-8",
+      "reason": "A case seed writes project.json only as text over the marker file, so it can neither make the path unreadable nor write bytes that are not UTF-8",
+      "owner": "tests/servers/routes/test_projects_routes.py"
+    },
+    {
+      "item": "HTTP /api/projects routes answering 503 when the session manager or the project purge service is unavailable",
+      "reason": "A running daemon always builds the session manager and the purge service, so the unavailable answers cannot be reached over the wire",
+      "owner": "tests/servers/routes/test_projects_routes.py"
+    },
+    {
+      "item": "MCP gobby-hub:list_all_projects answering that the hub database is unavailable or that its query failed",
+      "reason": "A running daemon always holds its hub database and the query reads only committed rows, so neither branch can be reached over the wire",
+      "owner": "tests/mcp_proxy/tools/test_hub.py"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "projects": [
+      {"method": "GET", "route": "/api/projects"},
+      {"method": "POST", "route": "/api/projects/init"},
+      {"method": "GET", "route": "/api/projects/{project_id}"},
+      {"method": "GET", "route": "/api/projects/{project_id}/checkouts"},
+      {"method": "POST", "route": "/api/projects/{project_id}/checkouts"},
+      {"method": "POST", "route": "/api/projects/{project_id}/checkouts/{machine_id}/rebind"},
+      {"method": "PUT", "route": "/api/projects/{project_id}"},
+      {"method": "PATCH", "route": "/api/projects/{project_id}"},
+      {"method": "DELETE", "route": "/api/projects/{project_id}"},
+      {"method": "POST", "route": "/api/projects/{project_id}/purge"}
+    ]
+  },
+  "tools": {
+    "hub_projects": [
+      {"server": "gobby-hub", "tool": "list_all_projects"}
+    ],
+    "stdio_projects": [
+      {"server": "gobby", "tool": "init_project"}
+    ]
+  }
+}

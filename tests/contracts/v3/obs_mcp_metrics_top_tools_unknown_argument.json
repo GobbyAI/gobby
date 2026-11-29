@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_top_tools_unknown_argument",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_top_tools",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_top_tools",
+    "arguments": {
+      "synthetic_unknown": 1
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'synthetic_unknown'. Valid parameters: ['project_id', 'limit', 'order_by']\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'synthetic_unknown'. Valid parameters: ['project_id', 'limit', 'order_by']"
+    ],
+    "server_name": "gobby-metrics",
+    "tool_name": "get_top_tools",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "default": 10
+        },
+        "order_by": {
+          "type": "string",
+          "default": "call_count"
+        }
+      },
+      "required": []
+    }
+  },
+  "mask": []
+}
