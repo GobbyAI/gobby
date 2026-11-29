@@ -31,13 +31,6 @@
       "git": "base"
     }
   ],
-  "normalizers": {
-    "/response/error": {
-      "name": "pattern",
-      "pattern": "/[A-Za-z0-9._/-]+/synthetic-absent",
-      "sample": "/run/projects/case/synthetic-absent"
-    }
-  },
   "db_delta": [
     {
       "table": "worktrees",

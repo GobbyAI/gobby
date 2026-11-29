@@ -28,13 +28,6 @@
       }
     }
   ],
-  "normalizers": {
-    "/response/error": {
-      "name": "pattern",
-      "pattern": "/[A-Za-z0-9._/-]+/\\.gobby-home/\\.gobby/clones/E2E Test Project",
-      "sample": "/run/.gobby-home/.gobby/clones/E2E Test Project"
-    }
-  },
   "db_delta": [
     {
       "table": "clones",
