@@ -20,7 +20,8 @@
 //! fence check, one policy pass under its deadline, the cancel admission (which, with no
 //! namespace on `/mcp`, admits every call), the fence commit (a session that died
 //! since the probe gets the SDK's 404 once), the dispatch under the client guard, the
-//! post-dispatch hook, and the answer in Python's shapes.
+//! post-dispatch hook for a call past Python's argument check, the schema lease latch, and
+//! the answer in Python's shapes.
 //!
 //! The listener's [`NativeRuntime`] holds the [`NativeTools`] the gateway dispatches to,
 //! with the host policy and the session table, all built once at start.
@@ -295,7 +296,7 @@ impl Call<'_> {
         let Ok(effect) = self.table.fence(&ticket).await else {
             return Some(session_not_found());
         };
-        let result = dispatch(
+        let result = match dispatch(
             self.tools,
             &context,
             &call,
@@ -304,14 +305,19 @@ impl Call<'_> {
             (effect, running),
             self.metrics_pool,
         )
-        .await;
-        self.tools
-            .post_dispatch()
-            .after(&context, &call, &result)
-            .await;
+        .await
+        {
+            Invoked::Dispatched(result) => {
+                self.tools
+                    .post_dispatch()
+                    .after(&context, &call, &result)
+                    .await;
+                result
+            }
+            Invoked::Refused(refusal) => refusal,
+        };
         if let Some(leases) = self.tools.leases()
-            && result.get("error_code").and_then(Value::as_str) == Some("INVALID_ARGUMENTS")
-            && result.get("schema").is_some_and(Value::is_object)
+            && latches_schema_lease(&result)
         {
             match self.table.fence(&ticket).await {
                 Ok(_effect) => {
@@ -365,6 +371,24 @@ pub(super) async fn policy_pass(
     }
 }
 
+/// What [`invoke`] made of one call.
+pub(super) enum Invoked {
+    /// The call reached the dispatch, and this is what it answered, success or not. The
+    /// post-dispatch hook runs for it.
+    Dispatched(Value),
+    /// Python's own argument check refused the call before the dispatch, so no metrics are
+    /// recorded and no post-dispatch hook runs (tool_execution.py:520-543, 570-626).
+    Refused(Value),
+}
+
+/// Whether `result` latches the tool's schema lease for the caller session: an
+/// `INVALID_ARGUMENTS` result carrying an object schema, whatever answered it
+/// (tool_execution.py:222-234).
+pub(super) fn latches_schema_lease(result: &Value) -> bool {
+    result.get("error_code").and_then(Value::as_str) == Some("INVALID_ARGUMENTS")
+        && result.get("schema").is_some_and(Value::is_object)
+}
+
 /// Dispatches `call` in `context`, holding the session `effect` and the cancel registration
 /// while the tool runs. A guarded call is awaited for its timeout plus the wrapper's grace,
 /// after which the wrapper's timeout payload answers and the call keeps running, still
@@ -377,7 +401,7 @@ async fn dispatch(
     guard: &ClientGuard,
     effect: (EffectGuard, Running),
     metrics_pool: Option<&Arc<Pool>>,
-) -> Value {
+) -> Invoked {
     let tool_context = ToolContext {
         session_id: Some(context.session_id.clone()),
         project_id: context.project_id.clone(),
@@ -422,22 +446,24 @@ async fn dispatch(
                 call.server,
                 call.tool
             );
-            failed(
+            Invoked::Dispatched(failed(
                 &call.server,
                 &call.tool,
                 "EXECUTION_ERROR",
                 "Tool call ended without a result".to_owned(),
-            )
+            ))
         }
-        Err(_) => call_tool::wrapper_timeout(&guard.tool, timeout),
+        Err(_) => Invoked::Dispatched(call_tool::wrapper_timeout(&guard.tool, timeout)),
     }
 }
 
 /// The tool's result, or Python's except-path payload for its error. Python checks the
-/// arguments before the dispatch whose finally block records metrics, and answers a
-/// refusal from there (tool_execution.py:499-545, 691-723). So Python's own check and then
-/// the registry's schema check run first, and a refusal of either records nothing; from
-/// the dispatch on, every outcome is recorded, a handler's own refusal included.
+/// arguments with its own checker before the dispatch whose finally block records metrics,
+/// and answers a refusal from there (tool_execution.py:499-545, 691-723), so that refusal
+/// records nothing. A call past that check is dispatched, and every outcome from there on
+/// is recorded: the registry's schema check, which runs inside the call ahead of the
+/// handler and stands where Python's tool would refuse a bound only the schema states, and
+/// a handler's own refusal alike.
 pub(super) async fn invoke(
     registry: &ToolRegistry,
     server: &str,
@@ -445,7 +471,7 @@ pub(super) async fn invoke(
     context: ToolContext,
     mut arguments: Value,
     metrics_pool: Option<&Pool>,
-) -> Value {
+) -> Invoked {
     if let (Some(registered), Value::Object(map)) = (registry.tool(server, tool), &mut arguments)
         && argument_check::applies(registered.input_schema())
     {
@@ -458,12 +484,21 @@ pub(super) async fn invoke(
         );
         let errors = argument_check::check(map, schema);
         if !errors.is_empty() {
-            return argument_check::refusal(server, tool, errors, schema);
+            return Invoked::Refused(argument_check::refusal(server, tool, errors, schema));
         }
     }
-    if let Err(ToolError::InvalidArguments(message)) = registry.check(server, tool, &arguments) {
-        return invalid_arguments(registry, server, tool, message);
-    }
+    Invoked::Dispatched(dispatched(registry, server, tool, context, arguments, metrics_pool).await)
+}
+
+/// The result of the dispatch of a call past Python's check, recorded in `metrics_pool`.
+async fn dispatched(
+    registry: &ToolRegistry,
+    server: &str,
+    tool: &str,
+    context: ToolContext,
+    arguments: Value,
+    metrics_pool: Option<&Pool>,
+) -> Value {
     let recorder = metrics_pool.and_then(|pool| Recorder::new(pool, &context));
     let started = Instant::now();
     let result = AssertUnwindSafe(registry.call(server, tool, context, arguments))

@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::dispatch::{CallContext, CanonicalCall};
-use super::intercept::{self, NativeTools};
+use super::intercept::{self, Invoked, NativeTools};
 use super::routing::Dispatch;
 
 /// The request header naming a call's client-chosen id.
@@ -388,6 +388,10 @@ impl CallEntry {
     /// pass. Only after both is the call admitted in its namespace, immediately before the
     /// Native handler is invoked or the call is sent upstream, so a cancel that lands before
     /// that step keeps the call from reaching any backend.
+    ///
+    /// A Native call then answers as the `/mcp` call does: the post-dispatch hook runs only
+    /// for a call past Python's own argument check, and an `INVALID_ARGUMENTS` result
+    /// carrying a schema records the tool's schema lease for the caller session after it.
     pub async fn call(&self, call: EntryCall<'_>) -> Option<Value> {
         let context = self
             .tools
@@ -426,7 +430,7 @@ impl CallEntry {
             project_id: context.project_id.clone(),
             ..ToolContext::default()
         };
-        let result = intercept::invoke(
+        let result = match intercept::invoke(
             self.tools.registry(),
             &canonical.server,
             &canonical.tool,
@@ -434,11 +438,24 @@ impl CallEntry {
             Value::Object(canonical.arguments.clone()),
             self.metrics_pool.as_deref(),
         )
-        .await;
-        self.tools
-            .post_dispatch()
-            .after(&context, &canonical, &result)
-            .await;
+        .await
+        {
+            Invoked::Dispatched(result) => {
+                self.tools
+                    .post_dispatch()
+                    .after(&context, &canonical, &result)
+                    .await;
+                result
+            }
+            Invoked::Refused(refusal) => refusal,
+        };
+        if let Some(leases) = self.tools.leases()
+            && intercept::latches_schema_lease(&result)
+        {
+            leases
+                .record(&context.session_id, &canonical.server, &canonical.tool)
+                .await;
+        }
         Some(result)
     }
 }

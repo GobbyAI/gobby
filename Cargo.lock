@@ -2564,6 +2564,7 @@ dependencies = [
  "postgres",
  "rand 0.8.6",
  "rcgen",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",

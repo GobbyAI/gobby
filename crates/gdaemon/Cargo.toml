@@ -67,6 +67,7 @@ dirs = "6"
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+schemars = "1.2"
 time = { version = "0.3", features = ["parsing"] }
 assert_cmd = "2"
 tempfile = "3"

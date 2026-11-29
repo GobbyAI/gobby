@@ -115,6 +115,18 @@ impl ToolFamily for Family {
                         },
                     );
                 }
+                if *name == "scoped" {
+                    // Requires a session and a project argument, and answers with the ones
+                    // it was given.
+                    return ToolDefinition::new(
+                        name,
+                        description,
+                        move |_ctx: ToolContext, scoped: ScopedArguments| {
+                            *dispatched.lock().expect("dispatches") += 1;
+                            async move { Ok(scoped.received()) }
+                        },
+                    );
+                }
                 if *name == "bounded" {
                     // Two required integers, each bounded to 0..=255 by its schema, which
                     // only the registry's schema check enforces.
@@ -170,6 +182,24 @@ impl ToolFamily for Family {
     }
 }
 
+/// The input of a fixture tool whose schema requires a session and a project argument.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ScopedArguments {
+    session_id: String,
+    project_id: String,
+}
+
+impl ScopedArguments {
+    /// The tool's answer: the session and project arguments it was given.
+    fn received(&self) -> Value {
+        json!({
+            "success": true,
+            "session_id": self.session_id,
+            "project_id": self.project_id,
+        })
+    }
+}
+
 /// The fixture registry: [`NATIVE`] with a tool that carries its own brief and one that
 /// does not, [`MIXED`] in an order that differs from Python's list of it, [`RELAYED`], and
 /// [`TYPED`].
@@ -217,6 +247,7 @@ fn registry(dispatched: &Shared<usize>) -> ToolRegistry {
             vec![
                 ("ranged", "Ranged. Detail.", None),
                 ("bounded", "Bounded. Detail.", None),
+                ("scoped", "Scoped. Detail.", None),
             ],
         ),
     ])
@@ -1475,6 +1506,61 @@ async fn a_refusal_before_the_dispatch_runs_no_post_dispatch_hook() {
         wanted.push((label, 200, hooked));
     }
     assert_eq!(observed, wanted);
+}
+
+/// Python fills a required `session_id` or `project_id` the arguments lack with the caller's
+/// resolved session and project before its argument check (tool_execution.py:508-514,
+/// :143-164), so a Native tool whose input schema requires both, called without them,
+/// receives the caller's. Arguments that name them keep their own.
+#[tokio::test]
+async fn a_tool_requiring_session_and_project_arguments_receives_the_callers() {
+    let gateway = Discovery::new(Arc::new(RecordingStore::default())).await;
+    let door = gateway.door("key-1");
+    let rows = [
+        ("neither named", json!({}), (CALLER_SESSION, CALLER_PROJECT)),
+        (
+            "both named",
+            json!({"session_id": "named-session", "project_id": "named-project"}),
+            ("named-session", "named-project"),
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (label, arguments, (session, project))) in (2..).zip(rows) {
+        assert!(gateway.ensure_entry(api_key_owner("key-1")));
+        let answer = send(&door, &native_call(id, TYPED, "scoped", arguments)).await;
+        observed.push((label, answer.status, served_result(&answer.body)));
+        wanted.push((
+            label,
+            200,
+            (
+                json!(false),
+                json!({"session_id": session, "project_id": project}),
+            ),
+        ));
+    }
+    assert_eq!(
+        (observed, gateway.effects().dispatched),
+        (wanted, 2),
+        "the tool receives the caller's session and project only where the call names none"
+    );
+}
+
+/// The `isError` flag of the SDK event `body` and its one text block, read as JSON when it
+/// is JSON and as a string otherwise.
+fn served_result(body: &str) -> (Value, Value) {
+    let data = body
+        .strip_prefix("event: message\r\ndata: ")
+        .and_then(|rest| rest.strip_suffix("\r\n\r\n"))
+        .expect("one SDK event");
+    let message: Value = serde_json::from_str(data).expect("a JSON-RPC message");
+    let text = message["result"]["content"][0]["text"]
+        .as_str()
+        .expect("a text block");
+    (
+        message["result"]["isError"].clone(),
+        serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned())),
+    )
 }
 
 /// A handler's own INVALID_ARGUMENTS is raised inside the dispatch, so Python's finally block

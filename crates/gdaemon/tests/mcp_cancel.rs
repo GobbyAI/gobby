@@ -146,8 +146,16 @@ impl Shared {
 }
 
 /// The fixture's tools that only the call entry's Native leg reaches, beside [`TOOLS`]:
-/// `ranged_tool` takes two required integers, and `refusing_tool` refuses its arguments.
-const NATIVE_ONLY_TOOLS: [&str; 2] = ["ranged_tool", "refusing_tool"];
+/// `ranged_tool` takes two required integers, `refusing_tool` refuses its arguments, and
+/// `scoped_tool` requires a session and a project argument and answers with them.
+const NATIVE_ONLY_TOOLS: [&str; 3] = ["ranged_tool", "refusing_tool", "scoped_tool"];
+
+/// The input of `scoped_tool`.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ScopedArguments {
+    session_id: String,
+    project_id: String,
+}
 
 /// The fixture family: `native_tool` answers after passing the native park; the Proxy and
 /// Compare tools are registered so the table names them, and are never dispatched here.
@@ -205,6 +213,23 @@ impl ToolFamily for FixtureFamily {
                 },
             )
         };
+        let scoped = {
+            let shared = Arc::clone(&self.shared);
+            ToolDefinition::new(
+                "scoped_tool",
+                "Fixture tool",
+                move |_ctx: ToolContext, scoped: ScopedArguments| {
+                    shared.dispatched.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        Ok(json!({
+                            "success": true,
+                            "session_id": scoped.session_id,
+                            "project_id": scoped.project_id,
+                        }))
+                    }
+                },
+            )
+        };
         ToolServer::new(
             SERVER,
             "Fixture cancel server",
@@ -214,6 +239,7 @@ impl ToolFamily for FixtureFamily {
                 unreached("compare_tool"),
                 ranged,
                 refusing,
+                scoped,
             ],
         )
     }
@@ -897,23 +923,25 @@ async fn a_dropped_call_leaves_a_completed_marker_and_no_running_registration() 
 /// Python's after-tool step runs only inside the dispatch (tool_execution.py:570-626), so a
 /// call its own argument check refuses before the dispatch (tool_execution.py:520-543) runs
 /// it zero times, and so does a call that meets its tombstone. A dispatched call runs it
-/// once.
+/// once. The check's refusal still carries the tool's schema, so call_tool's latch records
+/// its schema lease (tool_execution.py:222-234) with no hook before it.
 #[tokio::test(start_paused = true)]
 async fn a_call_entry_refusal_before_the_dispatch_runs_no_post_dispatch_hook() {
     let fixture = Fixture::new();
     fixture.registry.cancel(&session_a(), "stoned");
+    let lease = format!("lease {CALLER_SESSION} {SERVER}:ranged_tool");
     let rows = [
         (
             "a missing required property",
             "call-1",
             json!({"start": 1}),
-            Vec::<String>::new(),
+            vec![lease.clone()],
         ),
         (
             "a property outside the schema",
             "call-2",
             json!({"start": 1, "end": 2, "step": 3}),
-            vec![],
+            vec![lease],
         ),
         (
             "a tombstoned id",
@@ -978,6 +1006,45 @@ async fn a_native_argument_refusal_with_a_schema_latches_its_lease_after_the_hoo
             Some(with_any_message(upstream_refusal("proxy_tool"))),
             Vec::<String>::new(),
         )
+    );
+}
+
+/// The call entry's Native leg fills a required `session_id` or `project_id` the arguments
+/// lack with the caller's resolved session and project, as Python does before its argument
+/// check (tool_execution.py:508-514, :143-164); arguments that name them keep their own.
+#[tokio::test(start_paused = true)]
+async fn a_call_entry_tool_requiring_session_and_project_arguments_receives_the_callers() {
+    let fixture = Fixture::new();
+    let rows = [
+        (
+            "neither named",
+            "call-1",
+            json!({}),
+            (CALLER_SESSION, CALLER_PROJECT),
+        ),
+        (
+            "both named",
+            "call-2",
+            json!({"session_id": "named-session", "project_id": "named-project"}),
+            ("named-session", "named-project"),
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (label, call_id, arguments, (session, project)) in rows {
+        let result = fixture
+            .call_with(&session_a(), call_id, "scoped_tool", arguments)
+            .await;
+        observed.push((label, result));
+        expected.push((
+            label,
+            Some(json!({"success": true, "session_id": session, "project_id": project})),
+        ));
+    }
+    assert_eq!(
+        (observed, fixture.shared.dispatched.load(Ordering::SeqCst)),
+        (expected, 2),
+        "the tool receives the caller's session and project only where the call names none"
     );
 }
 
