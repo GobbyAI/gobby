@@ -653,7 +653,7 @@ class WorkspaceOps(WorkspacePaneIOMixin):
         await self._emit("pane.renamed", target.workspace.id, panes=(renamed,))
         return renamed
 
-    async def publish_pane_label(self, pane_id: str) -> None:
+    async def _publish_pane_label(self, pane_id: str) -> None:
         """Publish the current pane row after an automatic label reset commits."""
         async with self._publish_fence:
             try:

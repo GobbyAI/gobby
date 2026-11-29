@@ -714,7 +714,7 @@ async def test_pane_title_tracks_last_bound_session(
     assert rebound is not None and rebound.label == ("Field notes" if keep_title else None)
     assert resets == ([] if keep_title else [pane.id])
     if not keep_title:
-        await h.ops.publish_pane_label(pane.id)
+        await h.ops._publish_pane_label(pane.id)
         assert h.events[-1]["kind"] == "pane.renamed"
         assert h.events[-1]["panes"][0]["label"] is None
 

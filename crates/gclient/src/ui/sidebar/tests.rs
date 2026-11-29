@@ -60,7 +60,8 @@ fn scripted_workspace() -> Workspace {
     }));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().unwrap();
-    ws.open_terminal("term-alpha", "native", "epoch").unwrap();
+    let alpha = ws.open_terminal("term-alpha", "native", "epoch").unwrap();
+    ws.pane_mut(alpha).label = None;
     ws.open_terminal("term-beta", "native", "epoch").unwrap();
     ws
 }

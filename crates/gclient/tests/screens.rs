@@ -198,7 +198,11 @@ fn projects_agents() -> (Workspace, Chrome) {
     }));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().expect("install roster");
-    for terminal_id in ["term-alpha", "term-beta", "term-gamma"] {
+    let alpha = ws
+        .open_terminal("term-alpha", "native", "epoch")
+        .expect("open agent terminal");
+    ws.pane_mut(alpha).label = None;
+    for terminal_id in ["term-beta", "term-gamma"] {
         ws.open_terminal(terminal_id, "native", "epoch")
             .expect("open terminal");
     }

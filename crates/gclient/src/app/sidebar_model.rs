@@ -199,7 +199,6 @@ impl AgentEntry {
 
     pub(crate) fn pane_title(&self, pane: Option<&Pane>) -> String {
         if self.managed
-            || self.session_id.is_some()
             || self.session_ref.is_some()
             || self.agent_definition_name.is_some()
             || !self.provider.trim().is_empty()

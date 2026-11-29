@@ -152,7 +152,7 @@ def setup_pane_label_broadcasting(
     def schedule(pane_id: str) -> None:
         ops = workspace_ops_ref()
         if ops is not None:
-            _schedule_agent_broadcast(ops.publish_pane_label(pane_id), event_type="pane.renamed")
+            _schedule_agent_broadcast(ops._publish_pane_label(pane_id), event_type="pane.renamed")
 
     def observe(pane_id: str) -> None:
         try:

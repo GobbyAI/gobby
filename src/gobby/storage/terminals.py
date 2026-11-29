@@ -495,9 +495,11 @@ class TerminalManager(TerminalReapQueryMixin, TerminalSettlementMixin):
         with self.db.transaction() as conn:
             row = conn.execute(
                 f"""
-                WITH prior AS (SELECT id, session_id FROM terminals WHERE id = %s FOR UPDATE)
+                WITH prior AS (
+                    SELECT id, last_bound_session_id FROM terminals WHERE id = %s FOR UPDATE
+                )
                 UPDATE terminals t
-                SET session_id = s.id, updated_at = now()
+                SET session_id = s.id, last_bound_session_id = s.id, updated_at = now()
                 FROM sessions s, prior
                 WHERE t.id = prior.id AND s.id = %s
                   AND t.agent_run_id IS NULL
@@ -505,13 +507,14 @@ class TerminalManager(TerminalReapQueryMixin, TerminalSettlementMixin):
                   AND t.state IN ('pending', 'live')
                   AND s.session_type = 'terminal'
                   AND (t.session_id IS NOT DISTINCT FROM %s OR t.session_id = s.id)
-                RETURNING {terminal_columns("t")}, prior.session_id::text AS prior_session_id
+                RETURNING {terminal_columns("t")},
+                          prior.last_bound_session_id::text AS prior_session_id
                 """,
                 (terminal_id, session_id, str(UUID(project_id)), previous_session_id),
             ).fetchone()
             if row is None:
                 return None
-            if row["prior_session_id"] != session_id:
+            if row["prior_session_id"] is not None and row["prior_session_id"] != session_id:
                 clear_pane_label(self.db, terminal_id)
             conn.execute(
                 """
