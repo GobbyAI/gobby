@@ -6,6 +6,8 @@ tests/contracts/catalog/catalog_ai/, replayed in process.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from tests.contracts.catalog import corpus
@@ -52,6 +54,14 @@ EXPECTED: tuple[str, ...] = (
 
 def test_inproc_has_cases() -> None:
     assert CASES, "the catalog_ai family has no recorded in-process case"
+
+
+def test_family_policy_records_binary_seed_replay_debt() -> None:
+    policy = Path(__file__).parent / "catalog" / FAMILY / "family-policy.md"
+    assert (
+        "Rust seed loader must accept content_base64 file seeds "
+        "(tests/contracts/recorder_v3_seeds.py, key content_base64)"
+    ) in policy.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("case_id", EXPECTED)
