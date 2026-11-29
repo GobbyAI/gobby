@@ -77,8 +77,14 @@ pub const AGENT_CAPABILITY_MATRIX: &[AgentRoute] = &[
     row("POST", "/api/admin/restart", true),
 ];
 
-/// The first row that admits `method` on the decoded `path`, or `None` when the route is
-/// outside agent capability.
+/// Rows for routes only the native daemon serves, which Python's table does not hold (ruling
+/// R60). `POST /api/mcp/tools/cancel` is the gateway's cancel route
+/// (`.gobby/plans/external-mcp-multiplexer.md`); it binds identity, so a caller cancels
+/// only its own session's calls.
+pub const NATIVE_ONLY_ROWS: &[AgentRoute] = &[row("POST", "/api/mcp/tools/cancel", true)];
+
+/// The first row that admits `method` on the decoded `path`, Python's rows before the
+/// native-only ones, or `None` when the route is outside agent capability.
 pub fn capability_allows(method: &Method, path: &str) -> Option<&'static AgentRoute> {
     let method = method.as_str().to_ascii_uppercase();
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -87,6 +93,7 @@ pub fn capability_allows(method: &Method, path: &str) -> Option<&'static AgentRo
     }
     AGENT_CAPABILITY_MATRIX
         .iter()
+        .chain(NATIVE_ONLY_ROWS)
         .find(|entry| entry.method == method && template_matches(entry.route, &segments))
 }
 
