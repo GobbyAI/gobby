@@ -15,5 +15,10 @@
     "stdin": "",
     "cwd": "project"
   },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    }
+  ],
   "mask": []
 }

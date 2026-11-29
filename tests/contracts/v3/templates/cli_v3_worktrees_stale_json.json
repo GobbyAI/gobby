@@ -14,5 +14,10 @@
     ],
     "stdin": ""
   },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    }
+  ],
   "mask": []
 }

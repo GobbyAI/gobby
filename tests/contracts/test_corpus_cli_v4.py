@@ -65,6 +65,8 @@ WRITE_TABLES = {
     "skills remove": "skills",
 }
 FILE_WRITERS = {"memory backup", "skills init", "skills new"}
+# The interval at which `memory dream` polls its run (src/gobby/cli/memory/dream.py).
+DREAM_POLL_MS = 2000
 # Cases whose CLI reports a failure yet exits 0, each with its known-bad tag.
 FALSE_SUCCESSES = {
     "cli_v4_memory_reindex_embeddings_unconfigured": (
@@ -303,6 +305,25 @@ def test_v4_error_reports_that_exit_zero_are_known_bad(v4_cases: list[dict[str, 
         if cases[name]["response"]["exit"] != 0 or tag not in cases[name].get("tags", ())
     ]
     assert not untagged, f"V4 exit-0 refusals without their known-bad tag: {untagged}"
+
+
+def test_v4_loopback_model_replies_outlast_the_dream_status_poll() -> None:
+    """Each scripted model reply is held past one status poll, so every poll order prints alike.
+
+    `memory dream` prints each distinct checkpoint it sees while it polls the run, and the run
+    holds its sweep-open checkpoint while the model call is in flight. A reply paced longer than
+    one poll interval puts a poll inside that window on every run.
+    """
+    startup = pilot_family.manifest()["startup"][FAMILY]
+    replies = [
+        (name, reply)
+        for name, fake in startup.get("loopback_fakes", {}).items()
+        for reply in fake["replies"]
+        if reply["path"].endswith("/chat/completions")
+    ]
+    assert replies, "the V4 startup scripts no loopback model reply"
+    unpaced = [name for name, reply in replies if reply.get("delay_ms", 0) <= DREAM_POLL_MS]
+    assert not unpaced, f"V4 loopback model replies not held past one status poll: {unpaced}"
 
 
 def test_v4_goldens_match_their_templates(v4_cases: list[dict[str, Any]]) -> None:

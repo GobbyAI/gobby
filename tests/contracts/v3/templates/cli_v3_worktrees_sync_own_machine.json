@@ -25,6 +25,9 @@
       "git": "synthetic_merge"
     },
     {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
       "sql": "cli_v3_state.sql"
     },
     {

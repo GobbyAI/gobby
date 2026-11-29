@@ -17,6 +17,9 @@
   },
   "seed": [
     {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
       "sql": "cli_v3_state.sql"
     }
   ],

@@ -2400,7 +2400,8 @@
                 "message": {"role": "assistant", "content": "{\"actions\":[{\"memory_id\":\"b4440000-0000-4000-8000-000000000001\",\"action\":\"keep\",\"reason\":\"Synthetic orchard inventory is current.\",\"confidence\":1}],\"summary\":\"Synthetic orchard reviewed.\"}"},
                 "finish_reason": "stop"
               }]
-            }
+            },
+            "delay_ms": 5000
           }]
         }
       }

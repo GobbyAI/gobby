@@ -18,5 +18,10 @@
   "db_delta": [
     {"table": "workspaces", "key": ["name"], "columns": ["name"], "order": "set"}
   ],
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    }
+  ],
   "mask": []
 }

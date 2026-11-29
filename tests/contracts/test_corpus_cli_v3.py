@@ -65,6 +65,16 @@ FOREIGN_OWNER_REFUSALS = (
     "cli_v3_worktrees_release_seeded",
     "cli_v3_worktrees_sync_seeded",
 )
+# The family shares one daemon, so every case that reads or writes its state applies this seed
+# before its other SQL seeds. These cases seed nothing else, yet read rows other cases write.
+RESET_SEED = "cli_v3_reset.sql"
+SEEDLESS_STATE_READERS = {
+    "cli_v3_merge_abort_no_active",
+    "cli_v3_merge_apply_no_active",
+    "cli_v3_merge_resolve_no_active",
+    "cli_v3_workspaces_create_empty",
+    "cli_v3_worktrees_stale_json",
+}
 LEGACY_CLONE_TAG = "known_bad_candidate:cli-clones-legacy-mcp-route"
 LEGACY_CLONE_ROWS = {"clones create", "clones delete", "clones merge", "clones sync"}
 WRITE_EFFECTS = {
@@ -297,6 +307,18 @@ def test_v3_foreign_owned_worktrees_record_the_ownership_refusal() -> None:
     assert not unrefused, (
         f"V3 foreign-owned worktree goldens without a current refusal: {unrefused}"
     )
+
+
+def test_v3_state_reading_templates_start_from_the_family_reset() -> None:
+    """Each case that reads or writes family state starts from the reset, whatever ran before."""
+    unreset = []
+    for path in sorted((pilot_family.V3_DIR / "templates").glob(f"{FAMILY}_*.json")):
+        template = json.loads(path.read_text(encoding="utf-8"))
+        sql = [str(step["sql"]) for step in template.get("seed", []) if "sql" in step]
+        reads_state = bool(sql) or template["name"] in SEEDLESS_STATE_READERS
+        if reads_state and (sql[:1] != [RESET_SEED] or sql.count(RESET_SEED) != 1):
+            unreset.append(template["name"])
+    assert not unreset, f"V3 templates that do not start from {RESET_SEED}: {unreset}"
 
 
 def test_v3_goldens_match_their_templates() -> None:

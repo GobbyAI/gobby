@@ -1,7 +1,7 @@
 -- Seed only the harness project. The sandboxed CLI runs as the isolated daemon's machine, which
 -- registered the project's checkout at startup, so every row is that machine's and every path
--- derives from its checkout. The seeded worktree is reset on every case, so no case inherits the
--- path, branch, owner or session an earlier case's seed gave it.
+-- derives from its checkout. It follows cli_v3_reset.sql, which removes every row an earlier case
+-- or seed left, so no case inherits the path, branch, owner or session an earlier one gave a row.
 INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
                       seq_num, model, created_at, updated_at)
 VALUES ('a3110000-0000-4000-8000-000000000001', 'synthetic-cli-session',

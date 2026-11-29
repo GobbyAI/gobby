@@ -1,8 +1,8 @@
 -- A synthetic machine other than the isolated daemon's, which the sandboxed CLI runs as, owns the
 -- seeded worktree, so a worktree verb run against it meets the CLI's machine ownership refusal.
 -- An assigned worktree moves to that machine's own session, since a worktree's session belongs
--- to the worktree's machine. Applied last; cli_v3_state.sql hands the worktree back to the
--- daemon's machine for the next case.
+-- to the worktree's machine. Applied last; cli_v3_reset.sql removes the foreign machine, its
+-- session and the worktree before the next case's seeds.
 INSERT INTO machines (id, hostname, owner_user_id)
 SELECT 'a3110000-0000-4000-8000-0000000000f1', 'synthetic-foreign-machine', owner_user_id
 FROM machines WHERE id = '21000000-0000-4000-8000-000000000002'

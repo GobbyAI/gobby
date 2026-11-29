@@ -5,6 +5,7 @@
   "family": "cli_v4",
   "backend": "up",
   "credential": "operator",
+  "daemon": "own",
   "ledger_key": "CLI gobby skills hub add",
   "invocation": {
     "argv": [

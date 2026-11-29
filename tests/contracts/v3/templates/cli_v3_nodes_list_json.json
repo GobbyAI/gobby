@@ -16,6 +16,6 @@
     ],
     "stdin": ""
   },
-  "seed": [{"sql": "cli_v3_node_identity.sql"}],
+  "seed": [{"sql": "cli_v3_reset.sql"}, {"sql": "cli_v3_node_identity.sql"}],
   "mask": []
 }

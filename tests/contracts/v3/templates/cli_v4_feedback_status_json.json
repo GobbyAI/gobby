@@ -15,5 +15,10 @@
     "stdin": null,
     "sandbox": "test_hub"
   },
+  "seed": [
+    {
+      "sql": "cli_v4_feedback.sql"
+    }
+  ],
   "mask": []
 }

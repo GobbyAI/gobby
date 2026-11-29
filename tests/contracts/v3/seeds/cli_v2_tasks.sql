@@ -3,7 +3,9 @@
 -- removed first (dependencies go with their tasks), then six synthetic tasks are seeded.
 -- The plan fixture project's code index row, which cli_v2_code_index.sql adds for the isolated
 -- daemon's machine, is removed too; that machine's own checkouts stay. So are the tasks of the
--- project with no checkout, which cli_v2_tasks_no_checkout.sql moves #4 into.
+-- project with no checkout, which cli_v2_tasks_no_checkout.sql moves #4 into. The synthetic
+-- expansion prompts that cli_v2_expansion_prompts.sql adds go as well, so a case that renders an
+-- expansion prompt sees them only when its own seeds add them.
 -- #1 is an epic with the child #2; #3 blocks #2; #4 is closed with the git fixture's commit
 -- linked; #5 is escalated; #6 stands alone.
 DELETE FROM code_indexed_project_states
@@ -11,6 +13,8 @@ WHERE machine_id = '21000000-0000-4000-8000-000000000002'
   AND project_id = '5a4db0c5-0000-4000-8000-00000000c11b';
 DELETE FROM expansion_runs WHERE project_id = '00000000-0000-0000-0000-000000000e2e';
 DELETE FROM plans WHERE project_id = '00000000-0000-0000-0000-000000000e2e';
+DELETE FROM prompts
+WHERE id IN ('c2000000-0000-4000-8000-00000000c121', 'c2000000-0000-4000-8000-00000000c122');
 DELETE FROM tasks
 WHERE project_id IN ('00000000-0000-0000-0000-000000000e2e', 'c2000000-0000-4000-8000-0000000000f0');
 INSERT INTO tasks (id, project_id, title, priority, task_type, review_status, category, review_fail_count, seq_num, path_cache, parent_task_id, labels, commits, closed_reason, closed_at, escalated_at, escalation_reason, is_escalated, created_at, updated_at)
