@@ -1,0 +1,720 @@
+//! Wakes and receipts wait for the generation's open: a won receipt marks its message once, an
+//! acknowledgement written while the gate is shut is consumed only after the open, a hook the gate
+//! refused after bind is dispatched once after the open, and a live wake with no channel leaves the
+//! message for the next hook.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gobby_test_support::full_daemon::FullDaemon;
+use gobby_test_support::http_sender::agent;
+use serde_json::{Value, json};
+
+use super::{
+    Case, WAIT, admission_state, boots, checkout_python, gated, held, home_of, json_lines,
+    op_records, post, release, run_wake_seed, start, test_hub, wait_open, wait_until,
+};
+
+const INBOX: &str = "hooks/inbox";
+const DISPATCHES: &str = "service-dispatches.jsonl";
+const WAKES: &str = "service-wakes.jsonl";
+const SDK_WAKES: &str = "service-sdk-wakes.jsonl";
+const TERMINAL_WAKES: &str = "service-terminal-wakes.jsonl";
+/// The park bootstrap's pane log: one record per worker start for each pane it opens or finds.
+const PANES: &str = "recovery-panes.jsonl";
+/// The provider session id of the session whose managed terminal is a live pane.
+const PANE_SESSION: &str = "5c0e7a1d-2b4f-4c8e-9a6d-3f1b0e2d4c18";
+const DRAIN_PASSES: &str = "service-drain-passes.jsonl";
+const CONTENT: &str = "service lifecycle probe";
+const DROP_LISTENER: &str = "service-drop-listener";
+const ENVELOPE_HEADER: &str = "X-Gobby-Envelope-Id";
+const RECEIPT_FIELD: &str = "_gobby_delivery_receipt";
+const CLASSIFICATION: &str = "hook_barrier_classification";
+const DRAIN: &str = "hook_inbox_drain";
+const SEND_MESSAGE: &str = "/api/mcp/gobby-agents/tools/send_message";
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after the epoch")
+        .as_millis()
+}
+
+/// A ghook-shaped envelope id stamped `ms`.
+fn envelope_id(ms: u128) -> String {
+    format!("n-{ms}-{}", uuid::Uuid::new_v4())
+}
+
+fn inbox(home: &Path) -> PathBuf {
+    home.join(INBOX)
+}
+
+fn machine_id(home: &Path) -> String {
+    std::fs::read_to_string(home.join("machine_id"))
+        .expect("the harness home names its machine")
+        .trim()
+        .to_owned()
+}
+
+fn seed_command(daemon: &FullDaemon, command: &[&str]) -> Value {
+    run_wake_seed(&checkout_python(), &home_of(daemon), command).expect("the wake seed runs")
+}
+
+/// A provider session id: Claude's are UUIDs, and the hook route keys a receipt to one.
+fn provider_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// A PreToolUse hook envelope from the session with `external_id`.
+fn pre_tool_use(daemon: &FullDaemon, external_id: &str) -> Value {
+    let home = home_of(daemon);
+    let project = daemon.home().join("project");
+    json!({
+        "schema_version": 1,
+        "enqueued_at": "2026-11-28T00:00:00Z",
+        "critical": false,
+        "response_capability": "hook-response.v1",
+        "hook_type": "PreToolUse",
+        "source": "claude",
+        "input_data": {
+            "hook_event_name": "PreToolUse",
+            "session_id": external_id,
+            "machine_id": machine_id(&home),
+            "cwd": project.display().to_string(),
+            "tool_name": "Read",
+            "tool_input": {"file_path": project.join("README.md").display().to_string()},
+        },
+    })
+}
+
+/// Writes `envelope` to the inbox as ghook enqueues it before delivery.
+fn enqueue(home: &Path, id: &str, envelope: &Value) {
+    let dir = inbox(home);
+    std::fs::create_dir_all(&dir).expect("create the hook inbox");
+    std::fs::write(dir.join(format!("{id}.json")), envelope.to_string()).expect("enqueue");
+}
+
+/// Overwrites the delivered envelope's inbox file with its delivery acknowledgement, as ghook
+/// does once the hook output is flushed.
+fn acknowledge(home: &Path, receipt: &Value) {
+    let original = receipt["original_envelope_id"]
+        .as_str()
+        .expect("the receipt names its envelope");
+    let ack = json!({
+        "schema_version": 1,
+        "kind": "delivery-receipt",
+        "enqueued_at": "2026-11-28T00:00:00Z",
+        "receipt_id": receipt["receipt_id"],
+        "original_envelope_id": original,
+        "delivery_generation": receipt["delivery_generation"],
+    });
+    let dir = inbox(home);
+    std::fs::create_dir_all(&dir).expect("create the hook inbox");
+    std::fs::write(dir.join(format!("{original}.json")), ack.to_string()).expect("acknowledge");
+}
+
+/// A live hook delivery from the provider session `external_id`: the envelope is enqueued, then
+/// posted with its id. On a 200 the inbox file is removed, or replaced by the acknowledgement
+/// when the answer carries a receipt, which is returned with the body.
+fn deliver(daemon: &FullDaemon, external_id: &str) -> (Option<(u16, Value)>, Option<Value>) {
+    let home = home_of(daemon);
+    let id = envelope_id(now_ms());
+    let envelope = pre_tool_use(daemon, external_id);
+    enqueue(&home, &id, &envelope);
+    let answer = post_hook(daemon, &id, &envelope);
+    let receipt = answer
+        .as_ref()
+        .filter(|(status, _)| *status == 200)
+        .map(|(_, body)| body[RECEIPT_FIELD].clone())
+        .filter(|receipt| !receipt.is_null());
+    match (&answer, &receipt) {
+        (_, Some(receipt)) => acknowledge(&home, receipt),
+        (Some((200, _)), None) => {
+            let _ = std::fs::remove_file(inbox(&home).join(format!("{id}.json")));
+        }
+        _ => {}
+    }
+    (answer, receipt)
+}
+
+fn post_hook(daemon: &FullDaemon, id: &str, envelope: &Value) -> Option<(u16, Value)> {
+    let url = format!("{}/api/hooks/execute", daemon.front_door());
+    let result = agent()
+        .post(&url)
+        .set(
+            "Authorization",
+            &format!("Bearer {}", daemon.operator_key()),
+        )
+        .set(ENVELOPE_HEADER, id)
+        .set("Content-Type", "application/json")
+        .send_string(&envelope.to_string());
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => error.into_response()?,
+    };
+    let status = response.status();
+    let body = response
+        .into_string()
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    Some((status, body))
+}
+
+/// The registered session's id and one undelivered message to it.
+fn session_with_message(daemon: &FullDaemon, external_id: &str) -> (String, String) {
+    let session = seed_command(daemon, &["session", external_id])["session_id"]
+        .as_str()
+        .expect("the session id")
+        .to_owned();
+    let message = seed_command(daemon, &["message", &session])["message_id"]
+        .as_str()
+        .expect("the message id")
+        .to_owned();
+    (session, message)
+}
+
+fn delivered_at(daemon: &FullDaemon, message: &str) -> Value {
+    seed_command(daemon, &["message-state", message])["delivered_at"].clone()
+}
+
+/// The hook route's executions of envelope `id`.
+fn dispatches_of(home: &Path, id: &str) -> Vec<Value> {
+    json_lines(home, DISPATCHES)
+        .into_iter()
+        .filter(|record| record["envelope_id"] == json!(id) && record["executed"] == json!(true))
+        .collect()
+}
+
+/// The ms the first hook-route execution of envelope `id` was recorded at.
+fn first_dispatch_ms(home: &Path, id: &str) -> u64 {
+    dispatches_of(home, id)
+        .first()
+        .and_then(|record| record["ms"].as_u64())
+        .expect("the envelope was dispatched")
+}
+
+/// Waits until an inbox drain pass that started after `after_ms` has returned. The periodic
+/// drain runs once at the open and then every minute; a pass begun after a dispatch is the
+/// replay that would repeat an envelope whose processed mark was lost.
+fn a_drain_pass_after(home: &Path, after_ms: u64) -> bool {
+    wait_until(WAIT, || {
+        json_lines(home, DRAIN_PASSES).iter().any(|pass| {
+            pass["started_ms"]
+                .as_u64()
+                .is_some_and(|started| started > after_ms)
+        })
+    })
+}
+
+/// Whether a hook answer injects the probe message: it carries a receipt or the message text.
+fn injects_message(answer: &Option<(u16, Value)>) -> bool {
+    answer.as_ref().is_some_and(|(_, body)| {
+        !body[RECEIPT_FIELD].is_null() || body["hookSpecificOutput"].to_string().contains(CONTENT)
+    })
+}
+
+/// Ends the open generation's listener and waits for the replacement to open.
+fn replace_generation(daemon: &FullDaemon) {
+    let home = home_of(daemon);
+    std::fs::write(home.join(DROP_LISTENER), "").expect("ask the worker to end its listener");
+    let reopened = wait_until(WAIT, || {
+        boots(&home) >= 2 && admission_state(daemon).as_deref() == Some("open")
+    });
+    assert!(reopened, "the replacement generation opened");
+}
+
+/// A receipt the hook won marks its message delivered once: a repeated acknowledgement marks
+/// nothing more, in the same generation or in the replacement.
+#[test]
+fn a_won_receipt_marks_its_message_once_and_a_later_generation_marks_nothing() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start(Case {
+        directives: json!({"drop_listener": true}),
+        ..Case::default()
+    });
+    let home = home_of(&daemon);
+    assert!(wait_open(&daemon), "the generation opened");
+    let external = &provider_session_id();
+    let (_session, message) = session_with_message(&daemon, external);
+    let (answer, receipt) = deliver(&daemon, external);
+    let receipt = receipt.unwrap_or_else(|| panic!("the hook won a receipt: {answer:?}"));
+    let (second, _) = deliver(&daemon, external);
+    let marked = delivered_at(&daemon, &message);
+    assert!(
+        !marked.is_null(),
+        "the next hook's sweep marked the message delivered: {second:?}"
+    );
+    acknowledge(&home, &receipt);
+    deliver(&daemon, external);
+    assert_eq!(
+        delivered_at(&daemon, &message),
+        marked,
+        "a repeated acknowledgement marks nothing more"
+    );
+    replace_generation(&daemon);
+    acknowledge(&home, &receipt);
+    let (after, again) = deliver(&daemon, external);
+    assert_eq!(
+        delivered_at(&daemon, &message),
+        marked,
+        "the replacement generation marks nothing for the old receipt"
+    );
+    assert!(
+        again.is_none(),
+        "the delivered message is not delivered again: {after:?}"
+    );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+/// An acknowledgement written while the replacement's gate is shut stays in the inbox; after the
+/// open the first receipted hook's sweep consumes it and marks the message.
+#[test]
+fn a_receipt_acknowledged_while_gated_is_consumed_after_the_open() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start(Case {
+        directives: json!({
+            "drop_listener": true,
+            "hold": {"step": CLASSIFICATION, "boots": [2]},
+        }),
+        ..Case::default()
+    });
+    let home = home_of(&daemon);
+    assert!(wait_open(&daemon), "the first generation opened");
+    let external = &provider_session_id();
+    let (_session, message) = session_with_message(&daemon, external);
+    let id = envelope_id(now_ms());
+    let envelope = pre_tool_use(&daemon, external);
+    enqueue(&home, &id, &envelope);
+    let answer = post_hook(&daemon, &id, &envelope);
+    let receipt = answer
+        .as_ref()
+        .map(|(_, body)| body[RECEIPT_FIELD].clone())
+        .filter(|receipt| !receipt.is_null())
+        .unwrap_or_else(|| panic!("the hook won a receipt: {answer:?}"));
+    std::fs::write(home.join(DROP_LISTENER), "").expect("ask the worker to end its listener");
+    assert!(
+        wait_until(WAIT, || held(&home, 2, CLASSIFICATION).exists()),
+        "the replacement reached its held classification"
+    );
+    acknowledge(&home, &receipt);
+    let ack = inbox(&home).join(format!("{id}.json"));
+    let state = admission_state(&daemon);
+    let still_gated = gated(&post(&daemon, "/api/service-lifecycle/probe", &json!({})));
+    // A negative window: while the gate is shut neither the hook route's sweep nor the periodic
+    // drain, which starts at the open, can consume the acknowledgement, so a few seconds show
+    // that nothing else does.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let waiting = ack.exists();
+    let unmarked = delivered_at(&daemon, &message);
+    release(&home, 2, CLASSIFICATION);
+    assert!(
+        still_gated,
+        "the replacement's gate is shut while held: {state:?}"
+    );
+    assert!(
+        waiting,
+        "the acknowledgement waits in the inbox while gated"
+    );
+    assert!(
+        unmarked.is_null(),
+        "nothing marks the message while gated: {unmarked}"
+    );
+    assert!(wait_open(&daemon), "the replacement opened");
+    let (after_open, _) = deliver(&daemon, external);
+    assert!(
+        !injects_message(&after_open),
+        "the first hook after the open does not inject the acknowledged message again: \
+         {after_open:?}"
+    );
+    let marked = wait_until(WAIT, || !delivered_at(&daemon, &message).is_null());
+    assert!(
+        marked,
+        "the first hook after the open consumed the acknowledgement"
+    );
+    assert!(!ack.exists(), "the acknowledgement left the inbox");
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+/// A live hook the gate refuses after bind stays in the inbox, is left alone by the barrier's
+/// drain, and is dispatched exactly once after the open.
+#[test]
+fn a_hook_refused_at_ingress_after_bind_is_dispatched_once_after_the_open() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start(Case {
+        directives: json!({"hold": {"step": DRAIN}}),
+        ..Case::default()
+    });
+    let home = home_of(&daemon);
+    assert!(
+        wait_until(WAIT, || held(&home, 1, DRAIN).exists()),
+        "the generation reached its held barrier drain"
+    );
+    let id = envelope_id(now_ms());
+    let envelope = pre_tool_use(&daemon, "service-refused-hook");
+    enqueue(&home, &id, &envelope);
+    let refused = post_hook(&daemon, &id, &envelope);
+    release(&home, 1, DRAIN);
+    assert!(
+        gated(&refused),
+        "the live hook got the gate's 503: {refused:?}"
+    );
+    assert!(wait_open(&daemon), "the generation opened");
+    let dispatched = wait_until(WAIT, || !dispatches_of(&home, &id).is_empty());
+    assert!(dispatched, "the refused hook was dispatched after the open");
+    let first = first_dispatch_ms(&home, &id);
+    assert!(
+        a_drain_pass_after(&home, first),
+        "a periodic drain pass ran after the dispatch"
+    );
+    assert_eq!(
+        dispatches_of(&home, &id).len(),
+        1,
+        "the refused hook was dispatched exactly once, a later drain pass replaying nothing"
+    );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+/// A live wake to a session with no live channel reports `no_live_wake_channel` and leaves the
+/// message for the session's next hook, whose receipt marks it delivered.
+#[test]
+fn a_wake_with_no_live_channel_waits_for_the_next_hook_and_its_receipt() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start(Case::default());
+    let home = home_of(&daemon);
+    assert!(wait_open(&daemon), "the generation opened");
+    let external = &provider_session_id();
+    // A spawned agent's session: past the top-level no-terminal refusal to the SDK branch.
+    let session = seed_command(&daemon, &["session", external, "1"])["session_id"]
+        .as_str()
+        .expect("the session id")
+        .to_owned();
+    // The operator's own terminal sends: a seat with no definition admits only that sender.
+    let operator = seed_command(&daemon, &["session", &provider_session_id()])["session_id"]
+        .as_str()
+        .expect("the operator session id")
+        .to_owned();
+    let sent = post(
+        &daemon,
+        SEND_MESSAGE,
+        &json!({
+            "target": "session",
+            "target_id": session,
+            "from_session": operator,
+            "content": "service lifecycle probe",
+            "wake": true,
+        }),
+    );
+    let woken = wait_until(WAIT, || {
+        json_lines(&home, WAKES)
+            .iter()
+            .any(|wake| wake["session_id"] == json!(session))
+    });
+    let wakes = json_lines(&home, WAKES);
+    assert!(woken, "the send attempted a live wake: {sent:?}");
+    assert!(
+        wakes.iter().any(|wake| wake["session_id"] == json!(session)
+            && wake["delivered"] == json!(false)
+            && wake["error_code"] == json!("no_live_wake_channel")
+            && wake["error_message"]
+                == json!("No live wake channel is available for this session")),
+        "the wake found no live channel on the SDK branch: {wakes:?}"
+    );
+    let sdk = json_lines(&home, SDK_WAKES);
+    assert!(
+        sdk.iter()
+            .any(|wake| wake["session_id"] == json!(session) && wake["routed"] == json!(false)),
+        "the wake tried the SDK resume route and found none: {sdk:?}"
+    );
+    let (answer, receipt) = deliver(&daemon, external);
+    assert!(
+        receipt.is_some(),
+        "the next hook delivered the message with a receipt: {answer:?}"
+    );
+    deliver(&daemon, external);
+    let latest = seed_command(&daemon, &["latest-message", &session]);
+    assert!(
+        !latest["delivered_at"].is_null(),
+        "the receipt marked the woken message delivered: {latest}"
+    );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+/// The records of `name` for `session`.
+fn records_for(home: &Path, name: &str, session: &str) -> Vec<Value> {
+    json_lines(home, name)
+        .into_iter()
+        .filter(|record| record["session_id"] == json!(session))
+        .collect()
+}
+
+/// A live wake to a session whose managed terminal is a live pane on the worker's terminal host
+/// reaches the pane through the host once and records `live_wake_sent_at`; a second wake inside
+/// the debounce sends nothing and leaves the recorded time unchanged.
+#[test]
+fn a_wake_reaches_a_managed_terminal_once_and_records_its_live_wake() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start(Case {
+        seed_commands: vec![vec!["pane-session", PANE_SESSION]],
+        ..Case::default()
+    });
+    let home = home_of(&daemon);
+    assert!(wait_open(&daemon), "the generation opened");
+    let opened = wait_until(WAIT, || {
+        json_lines(&home, PANES)
+            .iter()
+            .any(|pane| pane["opened"] == json!(true) && pane["state"] == json!("live"))
+    });
+    let panes = json_lines(&home, PANES);
+    assert!(
+        opened,
+        "the worker opened a live pane on its terminal host: {panes:?}"
+    );
+    let session = panes
+        .iter()
+        .find_map(|pane| pane["session_id"].as_str())
+        .expect("the pane's session")
+        .to_owned();
+    let operator = seed_command(&daemon, &["session", &provider_session_id()])["session_id"]
+        .as_str()
+        .expect("the operator session id")
+        .to_owned();
+    let wake = || {
+        post(
+            &daemon,
+            SEND_MESSAGE,
+            &json!({
+                "target": "session",
+                "target_id": session,
+                "from_session": operator,
+                "content": CONTENT,
+                "wake": true,
+            }),
+        )
+    };
+    let live_wake = || seed_command(&daemon, &["live-wake", &session])["live_wake_sent_at"].clone();
+    let first = wake();
+    let sent = wait_until(WAIT, || {
+        !records_for(&home, TERMINAL_WAKES, &session).is_empty()
+    });
+    assert!(sent, "the wake was sent to the managed terminal: {first:?}");
+    let terminal = records_for(&home, TERMINAL_WAKES, &session);
+    assert!(
+        terminal.iter().all(|wake| wake["delivered"] == json!(true)),
+        "the terminal wake was delivered: {terminal:?}"
+    );
+    let recorded = wait_until(WAIT, || !live_wake().is_null());
+    assert!(recorded, "the delivered wake recorded live_wake_sent_at");
+    let stamp = live_wake();
+    let second = wake();
+    let attempted = wait_until(WAIT, || records_for(&home, WAKES, &session).len() >= 2);
+    let wakes = records_for(&home, WAKES, &session);
+    assert!(
+        attempted,
+        "the second send attempted a live wake: {second:?}"
+    );
+    assert_eq!(
+        wakes[1]["skipped"],
+        json!("debounced"),
+        "the second wake inside the debounce was skipped: {wakes:?}"
+    );
+    assert_eq!(
+        records_for(&home, TERMINAL_WAKES, &session).len(),
+        1,
+        "the managed terminal was sent one wake"
+    );
+    assert_eq!(live_wake(), stamp, "live_wake_sent_at was recorded once");
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+/// A Notification envelope, the shape a restart's residue takes.
+fn notification(home: &Path) -> Value {
+    json!({
+        "schema_version": 1,
+        "enqueued_at": "2026-11-28T00:00:00Z",
+        "critical": false,
+        "response_capability": "hook-response.v1",
+        "hook_type": "Notification",
+        "source": "claude",
+        "input_data": {"machine_id": machine_id(home), "message": "service lifecycle probe"},
+        "headers": {},
+    })
+}
+
+/// The respawn horizon: of two envelopes, the one stamped before the replacement's bind is
+/// drained by its barrier before the open, and the one stamped after is left for the open and
+/// dispatched exactly once then.
+#[test]
+fn the_replacement_barrier_drains_only_envelopes_from_before_its_bind() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start(Case {
+        directives: json!({
+            "fail_entry": "coordination_waits",
+            "hold": [
+                {"step": DRAIN, "boots": [2]},
+                {"step": CLASSIFICATION, "boots": [2]},
+            ],
+        }),
+        ..Case::default()
+    });
+    let home = home_of(&daemon);
+    let before = envelope_id(now_ms());
+    enqueue(&home, &before, &notification(&home));
+    assert!(
+        wait_until(WAIT, || held(&home, 2, DRAIN).exists()),
+        "the replacement reached its held barrier drain"
+    );
+    let after = envelope_id(now_ms());
+    enqueue(&home, &after, &notification(&home));
+    release(&home, 2, DRAIN);
+    assert!(
+        wait_until(WAIT, || held(&home, 2, CLASSIFICATION).exists()),
+        "the replacement's drain ended and its classification is held"
+    );
+    let drained_before = dispatches_of(&home, &before);
+    let drained_after = dispatches_of(&home, &after);
+    let state = admission_state(&daemon);
+    release(&home, 2, CLASSIFICATION);
+    assert_eq!(
+        state.as_deref(),
+        Some("pending"),
+        "the barrier ran before the open"
+    );
+    assert_eq!(
+        drained_before.len(),
+        1,
+        "the barrier drained the envelope from before the bind once: {drained_before:?}"
+    );
+    assert!(
+        drained_after.is_empty(),
+        "the barrier left the envelope from after the bind: {drained_after:?}"
+    );
+    assert!(wait_open(&daemon), "the replacement opened");
+    let dispatched = wait_until(WAIT, || !dispatches_of(&home, &after).is_empty());
+    assert!(
+        dispatched,
+        "the later envelope was dispatched after the open"
+    );
+    let first = first_dispatch_ms(&home, &after);
+    assert!(
+        a_drain_pass_after(&home, first),
+        "a periodic drain pass ran after the dispatch"
+    );
+    assert_eq!(
+        dispatches_of(&home, &after).len(),
+        1,
+        "dispatched exactly once"
+    );
+    assert_eq!(
+        dispatches_of(&home, &before).len(),
+        1,
+        "never dispatched again"
+    );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+const CHANNEL_TYPE: &str = "service_lifecycle_synthetic";
+const CHANNEL: &str = "service-lifecycle-inbound";
+const FETCHES: &str = "service-inbound-fetches.jsonl";
+const INBOUND_EVENTS: &str = "service-inbound-events.jsonl";
+const INBOUND_OPEN: &str = "communications_inbound_open";
+const RECEIVED: &str = "comms.message_received";
+
+/// Inbound communications wait for the open: the polling adapter fetches nothing and nothing is
+/// stored or fanned out while the barrier is held or in a generation sealed incomplete; the
+/// replacement fetches only once its inbound open has begun, and the one message it returns is
+/// stored once, and its one event fanned out once, through a later poll.
+#[test]
+fn inbound_polling_waits_for_the_open_and_stores_one_message() {
+    let Some(_url) = test_hub() else { return };
+    let daemon = start(Case {
+        directives: json!({
+            "inbound": {"channel_type": CHANNEL_TYPE},
+            "hold": {"step": DRAIN},
+        }),
+        park: json!({"step": CLASSIFICATION, "action": "raise", "once": true}),
+        seed_commands: vec![vec!["channel", CHANNEL_TYPE, CHANNEL]],
+        ..Case::default()
+    });
+    let home = home_of(&daemon);
+    let stored = |daemon: &FullDaemon| {
+        seed_command(daemon, &["inbound-state", CHANNEL])["stored"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let received = |home: &Path| {
+        json_lines(home, INBOUND_EVENTS)
+            .into_iter()
+            .filter(|event| event["event"] == json!(RECEIVED))
+            .count()
+    };
+    assert!(
+        wait_until(WAIT, || held(&home, 1, DRAIN).exists()),
+        "the generation reached its held barrier drain"
+    );
+    // A negative window: a started poller polls at once, so a fetch the held barrier failed to
+    // stop would be recorded within these seconds.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let while_held = json_lines(&home, FETCHES);
+    let stored_while_held = stored(&daemon);
+    let received_while_held = received(&home);
+    release(&home, 1, DRAIN);
+    assert!(
+        while_held.is_empty() && stored_while_held == 0 && received_while_held == 0,
+        "nothing was fetched, stored or fanned out while the barrier was held: \
+         {while_held:?}, {stored_while_held} stored, {received_while_held} event(s)"
+    );
+    let first = json_lines(&home, super::BOOTS)
+        .first()
+        .map(|boot| boot["pid"].clone())
+        .unwrap_or_default();
+    assert!(
+        wait_until(WAIT, || boots(&home) >= 2),
+        "the incomplete generation was replaced"
+    );
+    assert!(wait_open(&daemon), "the replacement opened");
+    let replacement = json_lines(&home, super::BOOTS)
+        .get(1)
+        .map(|boot| boot["pid"].clone())
+        .unwrap_or_default();
+    let fetched = wait_until(WAIT, || !json_lines(&home, FETCHES).is_empty());
+    assert!(fetched, "the replacement's adapter fetched after the open");
+    let opened_at = op_records(&home, INBOUND_OPEN)
+        .iter()
+        .filter(|record| record["pid"] == replacement)
+        .find_map(|record| record["started_ms"].as_u64());
+    let fetches = json_lines(&home, FETCHES);
+    assert!(
+        fetches.iter().all(|fetch| fetch["pid"] != first),
+        "the generation sealed incomplete never fetched: {fetches:?}"
+    );
+    assert!(
+        opened_at.is_some_and(|opened| fetches
+            .iter()
+            .all(|fetch| { fetch["ms"].as_u64().is_some_and(|ms| ms >= opened) })),
+        "every fetch came once the replacement's inbound open had begun at {opened_at:?}: \
+         {fetches:?}"
+    );
+    assert!(
+        wait_until(WAIT, || stored(&daemon) >= 1),
+        "the fetched message is stored"
+    );
+    // Settle on a later poll, so a duplicate the next fetch would store is counted.
+    let polled_again = wait_until(WAIT, || json_lines(&home, FETCHES).len() > fetches.len());
+    assert!(polled_again, "the adapter polled again after the store");
+    assert_eq!(stored(&daemon), 1, "the one fetched message is stored once");
+    assert_eq!(
+        received(&home),
+        1,
+        "the stored message's event is fanned out once: {:?}",
+        json_lines(&home, INBOUND_EVENTS)
+    );
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
