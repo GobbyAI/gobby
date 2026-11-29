@@ -8,6 +8,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[cfg(unix)]
+mod admin_lifecycle;
+
 #[path = "fixtures/host_process.rs"]
 mod host_process_fixture;
 

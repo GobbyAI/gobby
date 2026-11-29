@@ -11,6 +11,8 @@
 //! recording (the full-daemon leg owns those observers, a found line).
 
 mod adapters;
+#[cfg(unix)]
+mod admin_lifecycle;
 mod backend;
 mod compare;
 mod corpus;
