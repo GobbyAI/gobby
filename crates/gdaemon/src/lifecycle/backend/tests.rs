@@ -5,9 +5,10 @@ use crate::lifecycle::worker_channel::{
     WORKER_CHANNEL_FD_ENV, WORKER_CREDENTIAL_FD_ENV, WORKER_MARKER_ENV,
 };
 use crate::lifecycle::worker_handshake::{
-    ErrorBody, INIT_PHASES, ProtocolViolation, WorkerCallError, WorkerHandshake,
+    ErrorBody, INIT_PHASES, ProtocolViolation, UnknownOutcome, WorkerCallError, WorkerHandshake,
 };
-use crate::lifecycle::worker_phases::{WorkerStartError, public_refusal_reason};
+use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError, public_refusal_reason};
+use gobby_core::family::lifecycle::StartFailure;
 use gobby_core::schema::SchemaIdentityContract;
 use std::{collections::BTreeSet, sync::Mutex as StdMutex, time::Duration};
 use tokio::time::timeout;
@@ -642,6 +643,65 @@ fn handshake_refusal_text_is_unchanged() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn recovery_fatal(relaunch_could_clear: bool) -> WorkerStartError {
+    WorkerStartError::Recovery {
+        step: "worktree_delete_recovery",
+        cause: RecoveryFailure::Fatal(StartFailure {
+            family: "probe_family",
+            message: "probe".to_owned(),
+            relaunch_could_clear,
+        }),
+    }
+}
+
+/// A recovery call's error of any class, an incomplete barrier and a fatal failure a relaunch
+/// could clear each take the crash path: no sticky exit and no refused status.
+#[test]
+fn a_recovery_start_error_is_a_crash() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let errors = [
+        WorkerStartError::Recovery {
+            step: "hook_inbox_drain",
+            cause: RecoveryFailure::Call(WorkerCallError::Unknown(UnknownOutcome {
+                command: "invoke",
+                generation: 7,
+                operation_id: "7:1".to_owned(),
+            })),
+        },
+        WorkerStartError::Recovery {
+            step: "hook_inbox_drain",
+            cause: RecoveryFailure::Call(WorkerCallError::Protocol(ProtocolViolation::Malformed)),
+        },
+        WorkerStartError::Recovery {
+            step: "hook_barrier_classification",
+            cause: RecoveryFailure::BarrierIncomplete,
+        },
+        recovery_fatal(true),
+    ];
+    for error in &errors {
+        assert_eq!(
+            supervisor.handle_handshake_failure(error),
+            None,
+            "{error:?} respawns"
+        );
+        assert_eq!(refused_reason(&supervisor), None, "{error:?} never refuses");
+    }
+    Ok(())
+}
+
+/// A fatal recovery failure that no relaunch clears refuses the supervisor, with the failing
+/// family's name as the reason.
+#[test]
+fn a_fatal_recovery_failure_a_relaunch_cannot_clear_is_a_sticky_refusal() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let supervisor = rust_mode_supervisor(&home);
+    let exit = supervisor.handle_handshake_failure(&recovery_fatal(false));
+    assert_eq!(exit, Some(SupervisorExit::Refused));
+    assert_eq!(refused_reason(&supervisor).as_deref(), Some("probe_family"));
+    Ok(())
+}
+
 /// The Python default draws no generation and its child has no worker attachment, so no
 /// handshake and no phase runs.
 #[tokio::test]
@@ -1051,10 +1111,20 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
         ),
     )?;
     std::fs::set_permissions(&bootstrap, std::fs::Permissions::from_mode(0o600))?;
+    // The handshake bound is the production deadline, and it starts when the request is written.
+    // The worker reads its channel only after its imports, so the prelude imports the worker's
+    // modules, then touches the marker, then runs the runner as `-m gobby.runner` would. The test
+    // starts the handshake only once the marker exists, so interpreter start and imports spend
+    // the test's own bound instead of the handshake's.
+    let imported = home.path().join("imported");
+    let prelude = "import os, pathlib, runpy\n\
+                   import gobby.runner, gobby.worker.channel, gobby.worker.facade\n\
+                   pathlib.Path(os.environ['HANDSHAKE_TEST_IMPORTED_PATH']).touch()\n\
+                   runpy.run_module('gobby.runner', run_name='__main__', alter_sys=True)\n";
     let command = serde_json::to_string(&[
         python.display().to_string(),
-        "-m".to_owned(),
-        "gobby.runner".to_owned(),
+        "-c".to_owned(),
+        prelude.to_owned(),
     ])?;
     let mut config = BackendConfig::from_command_json(home.path(), Some(&command))?;
     config
@@ -1067,11 +1137,27 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
     ] {
         config.environment.insert(name.into(), value.into());
     }
+    config.environment.insert(
+        "HANDSHAKE_TEST_IMPORTED_PATH".into(),
+        imported.clone().into_os_string(),
+    );
     let mut child = BackendChild::spawn(&config, Some(&GenerationSource::default())).await?;
     assert!(
         child.worker.is_some(),
         "a Rust-mode spawn attaches the worker channel"
     );
+    timeout(Duration::from_secs(300), async {
+        while !imported.exists() {
+            if let Some(status) = child.child.try_wait()? {
+                anyhow::bail!("the worker exited with {status} before it finished its imports");
+            }
+            // test-quality: allow SLEEP_IN_TEST -- a poll interval inside a deadline loop; the marker is a file another process creates, which offers no event to await, and paused time would advance over the real interpreter start
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    })
+    .await
+    .context("the worker did not finish its imports within 300 s")??;
     let mut attachment = child.worker.take().expect("attached above");
     let supervisor = rust_mode_supervisor(&home);
     let handshake = supervisor

@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_image_none",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/image",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/image",
+    "query": {
+      "project_id": "207d4941-1912-54cd-b861-41517b76c9f8",
+      "path": "diagram.svg"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

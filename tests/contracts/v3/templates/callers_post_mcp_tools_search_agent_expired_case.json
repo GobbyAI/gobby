@@ -15,5 +15,8 @@
       "query": "synthetic"
     }
   },
+  "seed": [
+    {"project": {}}
+  ],
   "mask": []
 }

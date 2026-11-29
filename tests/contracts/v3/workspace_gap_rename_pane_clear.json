@@ -1,0 +1,116 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_rename_pane_clear",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:rename_workspace_item",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "rename_workspace_item",
+    "arguments": {
+      "ref": "47aaf3f8-3304-56a8-9e64-2e9ca62cbfee"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_rename_pane_clear.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "pane": {
+        "id": "47aaf3f8-3304-56a8-9e64-2e9ca62cbfee",
+        "tab_id": "a0acac3b-e323-565c-84f3-1d1453ebbbca",
+        "ref": 0,
+        "terminal_id": "00a58755-b693-58eb-a69e-4fe5facb0f92",
+        "owns_terminal": false,
+        "label": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "@ts:1@",
+        "role": null
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "workspaces",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "ref",
+        "name"
+      ],
+      "order": "set",
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "workspace_tabs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "workspace_id",
+        "position",
+        "title",
+        "layout"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "workspace_panes",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "tab_id",
+        "terminal_id",
+        "label"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "47aaf3f8-3304-56a8-9e64-2e9ca62cbfee"
+            },
+            "column": "label",
+            "before": "p0",
+            "after": null
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/pane/updated_at": "ts_rank"
+  },
+  "mask": []
+}

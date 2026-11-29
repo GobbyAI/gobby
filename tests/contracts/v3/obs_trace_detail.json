@@ -1,0 +1,76 @@
+{
+  "schema_version": 3,
+  "name": "obs_trace_detail",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "group": "traces",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/traces/{trace_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/traces/0b5e0000000000000000000000000d01",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_traces_spans.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "trace_id": "0b5e0000000000000000000000000d01",
+      "spans": [
+        {
+          "id": "0b5e00000000da01",
+          "trace_id": "0b5e0000000000000000000000000d01",
+          "span_id": "0b5e00000000da01",
+          "parent_id": null,
+          "name": "synthetic.root.alpha",
+          "kind": "INTERNAL",
+          "status": "OK",
+          "start_time_ns": 1763629200000000000,
+          "end_time_ns": 1763629200050000000,
+          "attributes_json": "{\"project_id\": \"0b5e0000-0000-4000-8000-000000000d0a\", \"session_id\": \"0b5e0000-0000-4000-8000-000000000d5a\"}",
+          "events_json": "[]"
+        },
+        {
+          "id": "0b5e00000000da02",
+          "trace_id": "0b5e0000000000000000000000000d01",
+          "span_id": "0b5e00000000da02",
+          "parent_id": "0b5e00000000da01",
+          "name": "synthetic.child.alpha",
+          "kind": "INTERNAL",
+          "status": "OK",
+          "start_time_ns": 1763629200010000000,
+          "end_time_ns": 1763629200040000000,
+          "attributes_json": "{\"project_id\": \"0b5e0000-0000-4000-8000-000000000d0a\", \"session_id\": \"0b5e0000-0000-4000-8000-000000000d5a\"}",
+          "events_json": "[{\"name\": \"synthetic.event\"}]"
+        }
+      ],
+      "root_span": {
+        "id": "0b5e00000000da01",
+        "trace_id": "0b5e0000000000000000000000000d01",
+        "span_id": "0b5e00000000da01",
+        "parent_id": null,
+        "name": "synthetic.root.alpha",
+        "kind": "INTERNAL",
+        "status": "OK",
+        "start_time_ns": 1763629200000000000,
+        "end_time_ns": 1763629200050000000,
+        "attributes_json": "{\"project_id\": \"0b5e0000-0000-4000-8000-000000000d0a\", \"session_id\": \"0b5e0000-0000-4000-8000-000000000d5a\"}",
+        "events_json": "[]"
+      }
+    }
+  },
+  "mask": []
+}

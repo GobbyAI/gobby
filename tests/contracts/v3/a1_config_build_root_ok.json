@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_build_root_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP PATCH /api/config/values",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/config/values",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "values": {
+        "agent_build.build_root": "@checkout@"
+      },
+      "unset": []
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "committed": true,
+      "revision": 2,
+      "changed_keys": [
+        "agent_build.build_root"
+      ],
+      "apply_status": "pending_restart",
+      "pending_restart_keys": [
+        "agent_build.build_root"
+      ],
+      "failed_live_keys": {}
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

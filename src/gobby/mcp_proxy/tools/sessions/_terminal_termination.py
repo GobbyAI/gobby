@@ -50,12 +50,15 @@ def register_terminate_terminal_tool(
                 raise TerminalTerminationError(
                     "forbidden", "Terminal termination requires authenticated request context"
                 ) from exc
-            if principal is not None:
+            if principal is False:
                 raise TerminalTerminationError(
-                    "forbidden",
-                    "Terminal termination is only available to a session or the local operator",
+                    "forbidden", "Terminal termination refuses a rejected credential"
                 )
             context = get_session_context()
+            if principal is not None and context is None:
+                raise TerminalTerminationError(
+                    "forbidden", "Terminal termination requires an agent credential's session"
+                )
             actor = (
                 OPERATOR_ACTOR if context is None else f"{SESSION_ACTOR_PREFIX}{context.session_id}"
             )

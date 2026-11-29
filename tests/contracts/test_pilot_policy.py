@@ -706,6 +706,76 @@ def test_refusal_only_rows_are_decided_by_the_grant_header_not_the_caller_kind(
     assert not refused, f"grantless session and run cases refused on refusal-only rows: {refused}"
 
 
+def test_refusal_only_row_sends_a_declared_expired_agent_run(tmp_path: Path) -> None:
+    policy = pilot_policy.load_policy()
+    rows = _refusal_only_rows(policy)
+    assert rows, "the policy lists no refusal-only row"
+    # The expired-run recipe presents the run token with the run and session headers.
+    headers = _headers("agent_run:caller", "")
+    refused: list[str] = []
+    for index, (method, route) in enumerate(rows):
+        case = _case("synthetic_expired_run", "agent_run_expired:caller", method, route)
+        outcome = _sent_or_refused(
+            tmp_path / str(index), case, headers=headers, body=_post_body(method)
+        )
+        if outcome != "sent":
+            refused.append(f"{method} {route}: {outcome}")
+    assert not refused, f"an expired agent run is refused on refusal-only rows: {refused}"
+    # The daemon refuses the presented expired token, so the kind is classed as refusing.
+    assert "agent_run_expired" in pilot_policy.REFUSING_KINDS, (
+        "the expired agent run is not a refusing kind"
+    )
+
+
+# The invalid runtime-grant forms: the operator bearer with a grant the daemon refuses.
+GRANT_FORMS = (
+    "grant_tampered",
+    "grant_wrong_deployment",
+    "grant_wrong_schema",
+    "grant_wrong_api_contract",
+    "grant_stale_epoch",
+    "grant_expired",
+    "grant_revoked",
+)
+GRANT_CONFIG_ROUTE = "/api/runtime/config"
+
+
+def _operator_send(tmp_path: Path, credential: str, *, grant: bool) -> str:
+    """Send the config route with the run's operator bearer, and a grant header when asked."""
+    run_root, operator = _run_root(tmp_path)
+    case = _case("synthetic_grant_form", credential, "GET", GRANT_CONFIG_ROUTE)
+    headers = {"Authorization": f"Bearer {operator}"}
+    if grant:
+        headers["X-Gobby-Runtime-Grant"] = secrets.token_urlsafe(48)
+    counting = _Counting()
+    transport = PolicyTransport(counting, case=case, run_root=run_root, origin=ORIGIN)
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        try:
+            client.get(f"{ORIGIN}{GRANT_CONFIG_ROUTE}", headers=headers)
+        except SendRefusedError:
+            return "refused" if not counting.requests else "other"
+    return "sent" if len(counting.requests) == 1 else "other"
+
+
+def test_an_invalid_grant_form_sends_the_operator_bearer_with_its_grant(tmp_path: Path) -> None:
+    assert _operator_send(tmp_path / "grant", "grant", grant=True) == "sent", (
+        "the grant credential is refused on the config route"
+    )
+    other = _operator_send(tmp_path / "garbage", "invalid:bearer_garbage", grant=True)
+    assert other == "refused", "another invalid form presents the operator bearer and a grant"
+    bare: list[str] = []
+    sent: list[str] = []
+    for form in GRANT_FORMS:
+        credential = f"invalid:{form}"
+        assert pilot_policy._declared_kind(credential) in pilot_policy.REFUSING_KINDS
+        if _operator_send(tmp_path / f"{form}-bare", credential, grant=False) != "refused":
+            bare.append(form)
+        if _operator_send(tmp_path / form, credential, grant=True) != "sent":
+            sent.append(form)
+    assert not bare, f"grant forms sent with the operator bearer and no grant: {bare}"
+    assert not sent, f"grant forms refused with the operator bearer and a grant: {sent}"
+
+
 def test_files_proxy_hop_header_is_a_listed_template_override(tmp_path: Path) -> None:
     case = _case(
         "synthetic_files_hop",
@@ -798,12 +868,13 @@ def test_mcp_path_refuses_non_operator_credential_and_selector_headers(
     _assert_refused(*_send(tmp_path, case, headers=headers, body=body), f"{detail} by {mode}")
 
 
-ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 8, "gobby_mnt_": 1}
+# No pilot case issues a maintenance role: the handshake refuses a maintenance token's execution,
+# which is bound already while the token is live.
+ROLE_CLASSES = {"gobby_agent_": 5, "gobby_ix_": 8, "gobby_mnt_": 0}
 HANDSHAKES = {
     "a1_runtime_handshake_operator_ok": "gobby_ix_",
     "a1_runtime_handshake_agent_run_ok": "gobby_agent_",
     "a1_runtime_handshake_tool_ok": "gobby_agent_",
-    "a1_runtime_handshake_maintenance_ok": "gobby_mnt_",
 }
 
 
@@ -851,11 +922,14 @@ def test_global_state_check_requires_isolation_and_tags() -> None:
         case("tasks_ops_reindex_tasks_all_projects", daemon="own"),
         case("hooks_fence_operator_unpinned"),
         case("hooks_fence_operator_mismatch", tags=["scope:peer-resolvable"]),
+        case("agents_http_cancel_foreign_machine"),
+        case("agents_http_cancel_foreign_machine", daemon="own"),
         case("gateway_rest_native_ok"),
     ]
     problems = pilot_scan.check_global_state("synthetic", cases=cases)
     flagged = sorted(line.split(":", 1)[0] for line in problems)
     assert flagged == [
+        "agents_http_cancel_foreign_machine",
         "gateway_rest_store_failure_inline",
         "hooks_fence_operator_unpinned",
         "tasks_mcp_list_cross_project_tasks_ok",

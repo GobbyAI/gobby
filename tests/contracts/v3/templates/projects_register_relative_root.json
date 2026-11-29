@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "projects_register_relative_root",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/projects/{project_id}/checkouts",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/81af15b2-f756-5f56-ad54-93ede5567e06/checkouts",
+    "query": {},
+    "headers": {},
+    "body": {
+      "root_path": "relative/corpus-dir"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

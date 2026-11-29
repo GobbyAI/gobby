@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_ledger_none",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/admin/usage/ledger",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage/ledger",
+    "query": {
+      "session_id": "0b5e0000-0000-4000-8000-0000000005f4"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

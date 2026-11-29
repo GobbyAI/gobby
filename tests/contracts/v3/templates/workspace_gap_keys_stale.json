@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_keys_stale",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-workspaces:send_pane_keys",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "send_pane_keys",
+    "arguments": {
+      "pane": "33ec0566-ff12-5985-908d-ecdc779d699c",
+      "keys": "c-c",
+      "literal": false,
+      "idempotency_key": "synthetic-keys-1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_keys_stale.sql"
+    }
+  ],
+  "mask": []
+}

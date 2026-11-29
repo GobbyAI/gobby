@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_tree_no_checkout",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/tree",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/tree",
+    "query": {
+      "project_id": "d0b28f86-e1f2-5fb9-9df9-33f1ed744f96"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    },
+    {
+      "sql": "files_hub_tree_no_checkout.sql"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "error": "CheckoutNotFoundError",
+        "message": "no checkout for machine 21000000-0000-4000-8000-000000000002 project d0b28f86-e1f2-5fb9-9df9-33f1ed744f96"
+      }
+    }
+  },
+  "mask": []
+}

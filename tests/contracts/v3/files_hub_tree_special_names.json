@@ -1,0 +1,112 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_tree_special_names",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/tree",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/tree",
+    "query": {
+      "project_id": "88b3d4be-6fc4-5a1b-a636-53ec915adc24"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files",
+      "dirty": {
+        "plain.txt": "control\n",
+        "line\nbreak.txt": "newline\n",
+        "tab\there.txt": "tab\n",
+        "quote\".txt": "quote\n",
+        "back\\slash.txt": "backslash\n",
+        "café.txt": "non-ascii\n"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": [
+      {
+        "name": "docs",
+        "path": "docs",
+        "is_dir": true
+      },
+      {
+        "name": "src",
+        "path": "src",
+        "is_dir": true
+      },
+      {
+        "name": ".gitignore",
+        "path": ".gitignore",
+        "is_dir": false,
+        "size": 6,
+        "extension": ""
+      },
+      {
+        "name": "alpha.txt",
+        "path": "alpha.txt",
+        "is_dir": false,
+        "size": 6,
+        "extension": ".txt"
+      },
+      {
+        "name": "archive.zip",
+        "path": "archive.zip",
+        "is_dir": false,
+        "size": 17,
+        "extension": ".zip"
+      },
+      {
+        "name": "diagram.svg",
+        "path": "diagram.svg",
+        "is_dir": false,
+        "size": 70,
+        "extension": ".svg"
+      },
+      {
+        "name": "notes.json",
+        "path": "notes.json",
+        "is_dir": false,
+        "size": 9,
+        "extension": ".json"
+      },
+      {
+        "name": "plain.txt",
+        "path": "plain.txt",
+        "is_dir": false,
+        "size": 8,
+        "extension": ".txt"
+      },
+      {
+        "name": "README.md",
+        "path": "README.md",
+        "is_dir": false,
+        "size": 14,
+        "extension": ".md"
+      },
+      {
+        "name": "Zeta.txt",
+        "path": "Zeta.txt",
+        "is_dir": false,
+        "size": 5,
+        "extension": ".txt"
+      }
+    ]
+  },
+  "mask": []
+}

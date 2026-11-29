@@ -91,6 +91,29 @@ def test_normalizer_vector(vector: dict[str, Any]) -> None:
 
 
 @pytest.mark.unit
+def test_normalizer_applies_to_list_index() -> None:
+    document = {"response": {"result": {"feedback_ids": ["first", "second"]}}}
+
+    normalized = normalizers_v3.normalize_document(
+        document, {"/response/result/feedback_ids/0": "alias"}, window=WINDOW
+    )
+
+    assert normalized == {"response": {"result": {"feedback_ids": ["@alias:1@", "second"]}}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("token", ["1", "missing"])
+def test_normalizer_rejects_unresolvable_list_index(token: str) -> None:
+    pointer = f"/feedback_ids/{token}"
+    message = f"normalizer pointer {pointer} matches nothing"
+
+    with pytest.raises(normalizers_v3.NormalizationError, match=re.escape(message)):
+        normalizers_v3.normalize_document(
+            {"feedback_ids": ["first"]}, {pointer: "alias"}, window=WINDOW
+        )
+
+
+@pytest.mark.unit
 def test_vectors_are_ordered_and_unique() -> None:
     ids = [vector["id"] for vector in VECTORS["vectors"]]
     assert ids == sorted(set(ids))
@@ -288,6 +311,23 @@ def test_db_delta_reports_one_changed_column_one_removed_row_and_one_added_row(
         "removed": [{"id": "beta", "note": "two"}],
         "changed": [{"key": {"id": "alpha"}, "column": "note", "before": "one", "after": "three"}],
     }
+
+
+@pytest.mark.unit
+def test_db_delta_refuses_a_selector_missing_from_a_recorded_change() -> None:
+    entry = {
+        "table": "probe_rows",
+        "key": ["id"],
+        "order": "set",
+        "normalizers": {"owner/name": "alias"},
+    }
+    before = [{"id": 1, "owner": {"name": "same"}, "note": "one"}]
+    after = [{"id": 1, "owner": {"name": "same"}, "note": "two"}]
+
+    with pytest.raises(
+        normalizers_v3.NormalizationError, match="normalizer pointer /owner/name matches nothing"
+    ):
+        recorder_v3.table_delta(before, after, entry, window=WINDOW)
 
 
 @pytest.mark.integration

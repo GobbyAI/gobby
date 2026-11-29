@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_terminate_session_unknown",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:0ea8394baaa9416e35e4848a3272a14ec3ab1b1c"
+  ],
+  "ledger_key": "MCP gobby-sessions:terminate_terminal",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "terminate_terminal",
+    "arguments": {
+      "reference": "0b5f0000-0000-4000-8000-00000000e404"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-terminal-caller"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Terminal or session '0b5f0000-0000-4000-8000-00000000e404' not found",
+    "error_code": "not_found"
+  },
+  "mask": []
+}

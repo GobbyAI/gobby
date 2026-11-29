@@ -64,7 +64,8 @@ This contract is private to the daemon and its worker. It is not a public API.
 - A stream that ends before a whole prefix or body arrives is end of stream. The Python worker
   closes the channel. The Rust client reports a channel error.
 - The Rust client waits at most 60 seconds for a `handshake` reply and at most 300 seconds for an
-  `initialize` or `invoke` reply. A reply that misses its deadline is a channel error.
+  `initialize` or `invoke` reply. A reply that misses its deadline is a channel error. A
+  recovery invoke has no reply deadline (see Recovery ops).
 - Each call makes one exchange. A channel error, an end of stream, a framing error, a reply over
   its limit or a missed deadline is an unknown outcome for that call (see Unknown outcome). The
   client never resends.
@@ -291,11 +292,15 @@ and it fails only the call that hit it.
 - `invoke` takes the body `{"op": <str>, "params": {...}}`. `params` defaults to `{}` and must
   have exactly the keys the op declares; any other key set is `invalid_request`.
 - The op table `OPS` is built from one `DomainOp(...)` line per op. Names are unique. R0
-  registers no op.
+  registered no op. R3 registers the recovery ops of `gobby.worker.recovery` (see Recovery
+  ops below).
 - Resolution is lazy: the `"module:qualname"` path is resolved on first invoke, so importing
   `ops.py` loads no module an op names.
 - Each parameter has a decoder: `Str`, `Int`, `Bool`, `Optional`, `IsoDatetime`,
-  `Literal`, `JsonObject`, `Anything`, `DataclassFields`. A value the decoder refuses is
+  `Literal`, `JsonObject`, `Anything`, `DataclassFields`, `StrArray`. `StrArray` takes a JSON
+  array whose every item is a string and decodes it to `tuple[str, ...]`; any other value,
+  an array holding a non-string included, is refused. It is written by hand in a
+  registration's `params` (`spec_for` never derives it). A value the decoder refuses is
   `invalid_request`. An `Int` outside the wire range is refused. A dataclass whose
   constructor or `__post_init__` raises any `Exception` is `invalid_request` too.
 - Sync and async functions are both allowed. A sync op runs inline on the worker loop and
@@ -316,6 +321,209 @@ slashes on POSIX; a set or
   recursion limit. The facade probes the canonical writer before it answers.
 - A worker op binds no caller and no daemon-owned execution. The caller-ownership facts
   below apply to every op.
+- Op signatures. The convention is that an op's parameters are keyword-only and named exactly
+  as its registration's `params` keys, and an op with no params takes none. The facade calls
+  `function(**decoded)`. The signature checker in `src/gobby/worker/ops.py` enforces less than
+  the convention: it faults only a positional-only parameter, a declared key the function
+  does not take as a named parameter (so a `**params` function cannot serve a declared key),
+  and a required parameter (one with no default) that the registration does not declare. A
+  positional-or-keyword parameter passes the checker. A fault is a registration fault, and
+  the call is `op_failed`.
+- Owner context. The facade binds the worker's runner as the owner with
+  `owner_scope(owner)` (`src/gobby/worker/gate.py`) around both the op call and the await of
+  its value, so an `async` op body runs inside the scope. An op reads the runner with
+  `current_owner()`, which raises `RuntimeError("no worker owner")` outside a scope; that
+  raise is an ordinary op exception, so the call is `op_failed`.
+
+### Recovery ops
+
+The recovery ops live in `src/gobby/worker/recovery.py` and are registered under the
+`recovery.` prefix. The Rust recovery driver (`crates/gdaemon/src/lifecycle/recovery/`)
+invokes them in order after every phase of a Rust-mode spawn has reported `ready`. Each op
+reads the runner from the owner context and calls the Python step it stands for. The op module
+imports every domain module at call time, so importing it loads no other gobby module.
+
+The hook barrier and readiness ops:
+
+| Op | Params | Result |
+|---|---|---|
+| `recovery.hook_inbox_drain` | `{restart_horizon_ms: Int}` | the drain's `HookInboxBarrierResult`: `replayed`, `timed_out`, `unresolved_run_ids`, `unresolved_session_ids`, `residue_hook_count`, `live_hook_count`, `receipt_count`, plus the `_type` tag of a dataclass result |
+| `recovery.hook_barrier_classification` | the drain's seven fields: `{replayed: Int, timed_out: Bool, unresolved_run_ids: StrArray, unresolved_session_ids: StrArray, residue_hook_count: Int, live_hook_count: Int, receipt_count: Int}` | `{settled, session_recovery_safe, excluded_session_ids, queued_run_ids, queued_session_ids}` |
+| `recovery.restart_recovery_ready` | `{failed_steps: StrArray}` | bool |
+
+- Drain. The op runs `runner_hook_replay.drain_restart_hook_inbox(runner,
+  restart_horizon_ms=...)`. The driver sends the restart horizon: the HTTP bind instant on a
+  whole start, and on a respawn the instant at which that spawn's phases finished. The driver
+  drops `_type` from the reply and requires the seven fields. With no HTTP app the result is
+  zero counts, `timed_out` false and empty id lists.
+- Classification. The driver sends the drain's seven fields unchanged, and sends the
+  classification only when the drain returned them. The op rebuilds the
+  `HookInboxBarrierResult` and runs `runner_hook_replay.classify_hook_replay_barrier` on it
+  unchanged. The reply always has all five keys; a reply that lacks a queued key is malformed.
+  Every id list is sorted.
+  - `settled`, `session_recovery_safe` and `excluded_session_ids` are the classification's
+    outcome.
+  - `queued_run_ids` and `queued_session_ids` are the queued set: the runs the classification
+    left active and unfenced, and the child session of each. The worker derives it by a
+    read-only re-read of the candidates the classification read: each unresolved run id, plus
+    the `agent_run_id` of each unresolved session it finds. A candidate that is missing,
+    terminal (`TERMINAL_AGENT_RUN_STATUSES`) or reconciliation-pending (fenced) is left out;
+    every other loaded run joins `queued_run_ids`, and its `child_session_id`, when it is a
+    non-empty string, joins `queued_session_ids`. Both lists are empty, with no re-read, when
+    the outcome is settled or is not session-recovery-safe. The re-read writes nothing; a read
+    that raises fails the op, and the fences the classification wrote are kept.
+  - A returned reply with `session_recovery_safe: false` fails the classification slot. The
+    barrier is complete only when the classification returned and `session_recovery_safe` is
+    true. A queued run does not make it incomplete, and `settled` is not read for it. A failed
+    drain or classification leaves the fail-closed outcome: unsettled, unsafe, nothing excluded
+    and nothing queued.
+- Readiness. `failed_steps` names the slots of this attempt that failed, in order, each by its
+  slot name. With an empty list the op sets `restart_recovery_ready` on the HTTP services
+  container, unless no container exists or shutdown is in progress, and logs `Restart
+  recovery complete`. It returns `true` only when this call set the flag. With a failed step
+  it leaves the flag unset, logs `Restart recovery failed; lifecycle admission remains closed
+  (failed steps: <names>)` at error level and returns `false`. The driver marks the
+  startup-progress row ready only when the reply is `true` and no slot of the attempt failed.
+  A reply that is not a JSON boolean is malformed.
+
+The session, handoff and wake ops run after the classification slot and before the readiness
+op, in this order. The driver builds their params from the classification's outcome and from
+one completeness value: the barrier is complete only when the classification returned and its
+`session_recovery_safe` is true (see Classification above). After a failed drain or
+classification the outcome is the fail-closed one: unsafe, nothing excluded and nothing queued.
+
+| Op | Params | Result |
+|---|---|---|
+| `recovery.restart_session_reconciliation` | `{restart_horizon_ms: Int, excluded_session_ids: StrArray, recovery_safe: Bool}` | array of the session ids the dispatcher idled |
+| `recovery.dead_handoff_resume` | `{barrier_complete: Bool, held_session_ids: StrArray}` | `null` |
+| `recovery.wake_replay_open` | `{held_session_ids: StrArray}` | `null` |
+
+- Session reconciliation. The op runs the worker's wake dispatcher's
+  `reconcile_restart_active_sessions` with the three params. The driver sends the restart
+  horizon the drain received and the outcome's `excluded_session_ids`. It sends
+  `recovery_safe = session_recovery_safe AND barrier_complete`. After a failed drain or
+  classification slot the params are fail-closed: `recovery_safe` false and no exclusions. A
+  classification that returned unsafe keeps its exclusions and sends `recovery_safe` false.
+  With `recovery_safe` false
+  the dispatcher idles nothing and does not keep the horizon for later wakes. The op logs the
+  count when it idled any session.
+- Turn-end idle hold. `held_session_ids` names the queued children: the outcome's
+  `queued_session_ids` after a complete barrier, and an empty list otherwise. The handoff op
+  and the wake op each set, when the list is not empty, a hold on the worker's wake dispatcher
+  that stands in for its turn-end idle reconcile. For a held session that reconcile returns
+  `held` and logs it instead of idling the session; every other session goes to the
+  dispatcher's own reconcile. The hold lasts for the worker's life, and a second hold on the
+  same dispatcher widens the held set instead of wrapping it again. It holds only the
+  turn-end half; the restart half is guarded by the session step's exclusions.
+- Dead handoff resume. The driver sends `barrier_complete`, the same completeness value the
+  session step's `recovery_safe` reads, and `held_session_ids`. After an incomplete barrier the
+  driver sends `barrier_complete` false with an empty list, and the op logs that it skipped and
+  returns without delivering any staged handoff and without setting a hold. After a complete
+  barrier it sets the hold and then redelivers the staged handoffs whose dispatch died.
+- Wake replay open. The driver never invokes the wake op after an incomplete barrier: it
+  withholds the slot, logs a warning on `gobby.lifecycle` that names it, and publishes it as
+  the attempt's position without counting it as succeeded, so no wake is delivered, acknowledged or removed in that attempt. The
+  completion-subscriber slot is withheld by the same rule. After a complete barrier the op sets
+  the hold, binds the wake replay coordinator to the worker's running loop and opens it. With
+  no coordinator it returns after the hold.
+
+- Barrier predicate. The driver computes one completeness value after the classification slot.
+  The barrier is complete when the classification returned and its `session_recovery_safe` is
+  true. The barrier-dependent params take that value as their completeness input: the session
+  op's `recovery_safe`, the agent-run op's `run_ids`, the `barrier_complete` of the monitor,
+  handoff and pipeline ops, and the handoff and pipeline holds. None reads `settled`, and none reads
+  the provenance alone. The wake and completion ops take no completeness input: the driver withholds
+  both slots after an incomplete barrier. A returned classification whose `session_recovery_safe` is
+  false fails the classification slot.
+  A queued run leaves the barrier complete. Its run is left out of the agent-run op, and its
+  child session is the only session that the holds keep from turn-end idling.
+
+The agent, sandbox, subscriber, monitor and pipeline ops run in declaration order after the
+barrier slots. The driver builds their params as described above.
+
+| Op | Params | Result |
+|---|---|---|
+| `recovery.agent_run_reconciliation` | `{run_ids: StrArray or null, excluded_run_ids: StrArray}` | int, the runs reconciled |
+| `recovery.sandbox_reaping` | `{}` | int, the orphaned sandbox runners reaped |
+| `recovery.completion_subscriber_recovery` | `{held_session_ids: StrArray}` | int, the subscriber notifications recovered |
+| `recovery.agent_lifecycle_monitor` | `{barrier_complete: Bool}` | `{completed, errors}` |
+| `recovery.pipeline_recovery` | `{barrier_complete: Bool, held_session_ids: StrArray}` | `{completed, errors}` |
+
+- Agent-run reconciliation. The driver sends `run_ids` as null only after a complete barrier.
+  The op then runs the startup pass over every active run except the runs in
+  `excluded_run_ids`, which are the queued runs, and that pass includes the managed-credential
+  half. After an incomplete barrier the driver sends `run_ids: []` and `excluded_run_ids: []`.
+  The op then reconciles no run and runs no credential half. With a non-empty list of ids, which only
+  the reclassification iteration below sends, the op reconciles those fenced runs and clears the
+  reconciliation fence of each run it resolved. An empty list reconciles nothing. The op returns
+  0 when the runner has no agent runner.
+- Sandbox reaping. The op reaps the orphaned sandbox runner processes. A failure is logged and
+  the op returns 0.
+- Completion subscribers. The driver invokes this op only after a complete barrier. With held
+  sessions, the op first holds their turn-end idle, then recovers the agent completion
+  subscribers and returns the count. A failure is logged and the op returns 0. The completion
+  and pipeline ops set the same hold on the same dispatcher as the handoff and wake ops above.
+- Lifecycle monitor. After a complete barrier the op runs the monitor's startup half only: the
+  stale pending cleanup, then the termination reconcile, each under its own guard. No loop task
+  starts. A cleanup failure is returned in `errors`, and a reconcile failure is logged only. With
+  no monitor, the op returns empty records. After an incomplete barrier it runs neither half and
+  returns `{"completed": [], "errors": [["Agent lifecycle monitor", "skipped: the hook replay barrier is incomplete"]]}`.
+  The driver logs that text and records the monitor step as failed on the startup row.
+- Pipeline recovery. After an incomplete barrier the op calls nothing and returns the skip
+  record `["Pipeline recovery", "skipped: the hook replay barrier is incomplete"]`. Resuming and
+  interrupting pipeline executions form one pass. A resumed pipeline can adopt an agent run that
+  is still fenced, so the pass waits for the next worker's complete barrier. After a complete
+  barrier the op holds the listed sessions first, then runs the pipeline recovery with a fresh
+  tracker and returns that tracker's completed names and errors.
+
+The construction-step ops take no barrier input. They run before the drain, in declaration
+order. Each stands for a step that construction runs in the full runner.
+
+| Op | Params | Result |
+|---|---|---|
+| `recovery.feedback_orphan_mark` | `{}` | int, the orphaned feedback runs marked interrupted |
+| `recovery.memory_dream_reconcile` | `{}` | `[str]`, the interrupted memory dream run ids |
+| `recovery.worktree_delete_recovery` | `{}` | `null` |
+
+- Feedback orphan mark. The op returns 0 without doing anything when the runner has no feedback
+  service or no cron executor, because construction already did the step or could not. Otherwise
+  it calls the helper that construction also uses. The orphaned-run mark and the feedback cron
+  registration run in one try, so a failed mark skips the registration. Any failure marks the
+  feedback review cron degraded, logs it and returns 0.
+- Memory dream reconcile. The op returns `[]` when the runner has no memory manager. Otherwise
+  it interrupts the memory dream runs that a dead daemon left running and returns their ids. A
+  failure marks the memory dream reconciliation degraded and returns `[]`.
+- Worktree delete recovery. The op starts the worktree delete recovery as its own task and
+  returns at once. The task recovers the worktree deletes that were left in progress, after a
+  short delay, beside the rest of the order.
+
+- Failed calls. An `op_failed` reply, or another error reply from the invoke set, fails that
+  slot, and the order goes on. A lost reply, a protocol violation (an undecodable reply
+  included), an oversized request or a missing credential ends the worker's start, and the
+  supervisor replaces the worker. An incomplete barrier also replaces the worker, once every
+  slot and the readiness op have run.
+- No deadline. A recovery invoke (`perform_recovery_invoke`,
+  `crates/gdaemon/src/lifecycle/worker_handshake.rs`) is awaited with no reply deadline,
+  because a recovery step may run longer than any command deadline. The 300-second deadline
+  of Transport and framing applies to every other `invoke`. The wait ends when the reply
+  arrives, when the channel is lost (an unknown outcome, so the worker is replaced), on
+  shutdown or on lease loss. Each reply stays under the 16 MiB invoke reply limit.
+- Reclassification iteration. The periodic pass over fenced runs is `reclassify_fenced_runs` in
+  `crates/gdaemon/src/lifecycle/recovery/driver.rs`. It runs outside the order and makes these
+  calls in sequence:
+  1. `recovery.fenced_run_ids` with `{}`, which lists the machine's fenced agent run ids. An
+     empty list returns 0 before any drain.
+  2. `recovery.hook_inbox_drain`, with the restart horizon of the running spawn.
+  3. `recovery.hook_barrier_classification`, with the drain's seven fields.
+  4. If the outcome is not `settled`, the iteration returns 0. A queued run makes the outcome
+     unsettled, so the iteration returns 0 while one exists.
+  5. `recovery.agent_run_reconciliation`, with the fenced ids as `run_ids` and `excluded_run_ids`
+     empty. The iteration returns the count that op reports.
+
+  The gate is `settled` alone, as in Python. A settled outcome with `session_recovery_safe`
+  false still reaches the agent-run op. The iteration sends no wake op, so it neither sets nor
+  releases a turn-end hold and it changes no degraded mark. An error from any call is returned
+  to the caller, and it fails no slot. No production caller schedules the iteration at this head.
 
 ## Caller-ownership facts
 

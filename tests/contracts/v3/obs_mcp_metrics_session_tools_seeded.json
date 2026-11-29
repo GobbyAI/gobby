@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_session_tools_seeded",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_session_tools",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_session_tools",
+    "arguments": {
+      "session_id": "0b5f0000-0000-4000-8000-000000000a61"
+    }
+  },
+  "seed": [
+    {
+      "sql": "obs_mcp_metrics_session_tools_seeded.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "session_id": "0b5f0000-0000-4000-8000-000000000a61",
+      "tools": [
+        {
+          "server_name": "synthetic-server-alpha",
+          "tool_name": "synthetic_tool_alpha",
+          "call_count": 3,
+          "success_count": 2,
+          "failure_count": 1,
+          "avg_latency_ms": 20.0,
+          "total_latency_ms": 60.0
+        },
+        {
+          "server_name": "synthetic-server-beta",
+          "tool_name": "synthetic_tool_gamma",
+          "call_count": 1,
+          "success_count": 1,
+          "failure_count": 0,
+          "avg_latency_ms": 5.0,
+          "total_latency_ms": 5.0
+        }
+      ],
+      "total_tools": 2,
+      "total_calls": 4
+    }
+  },
+  "mask": []
+}

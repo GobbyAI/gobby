@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_write_symlink_to_dotgit",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP POST /api/files/write",
+  "request": {
+    "method": "POST",
+    "path": "/api/files/write",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "b7822a91-3c3b-58a7-8f80-11b107b7c863",
+      "path": "git-link",
+      "content": "x"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    },
+    {
+      "files": {
+        "root": "checkout",
+        "entries": [
+          {
+            "path": "git-link",
+            "symlink": ".git/description"
+          }
+        ]
+      }
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Cannot write to .git directory"
+    }
+  },
+  "mask": []
+}

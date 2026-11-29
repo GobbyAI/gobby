@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_status_seeded",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "group": "feedback",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "HTTP GET /api/feedback/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_mcp_feedback_runs.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "backlog": 3,
+      "latest_run": {
+        "id": "0b5f0000-0000-4000-8000-000000000fc1",
+        "status": "failed",
+        "dry_run": false,
+        "window_start": "2026-08-01T12:03:00Z",
+        "window_end": "2026-08-01T12:03:00Z",
+        "rows_considered": 1,
+        "findings": null,
+        "actions": {
+          "review_attempts": [
+            {
+              "completed_at": "2026-08-01T13:01:00+00:00",
+              "error": "synthetic reviewer failure",
+              "phase": "launch",
+              "started_at": "2026-08-01T13:00:00+00:00",
+              "status": "failed"
+            }
+          ],
+          "reviewer_agent_run_id": null
+        },
+        "digest_md": null,
+        "error": "synthetic reviewer failure",
+        "created_at": "2026-08-01T15:00:00Z",
+        "completed_at": "2026-08-01T15:01:00Z"
+      },
+      "schedule": "@mask@"
+    }
+  },
+  "mask": [
+    "/response/body/schedule"
+  ]
+}

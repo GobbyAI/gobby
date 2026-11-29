@@ -26,7 +26,13 @@ import psycopg
 from psycopg import sql
 
 from tests.contracts import secret_dispositions
-from tests.contracts.normalizers_v3 import Window, json_form, normalize_images
+from tests.contracts.normalizers_v3 import (
+    NormalizationError,
+    Window,
+    json_form,
+    leaf_pointers,
+    normalize_images,
+)
 from tests.contracts.recorder_v3_redact import DENIED
 from tests.contracts.recorder_v3_support import RecorderError
 
@@ -160,10 +166,11 @@ def table_delta(
         *(pair[0] for pair in pairs),
         *(pair[1] for pair in pairs),
     ]
+    normalizers = entry.get("normalizers", {})
     normalized = normalize_images(
         images,
         order=entry["order"],
-        normalizers=entry.get("normalizers", {}),
+        normalizers=normalizers,
         window=window,
     )
     cut = len(added) + len(removed)
@@ -175,6 +182,7 @@ def table_delta(
         pairs, normalized_pairs, strict=True
     ):
         identity = {name: before_row[name] for name in key}
+        change_start = len(changed)
         for column in sorted(before_row):
             if column in denied and column not in key:
                 if raw_before.get(column) != raw_after.get(column):
@@ -188,6 +196,18 @@ def table_delta(
                         "after": after_row[column],
                     }
                 )
+        if normalizers and len(changed) > change_start:
+            # Self-replay rebuilds this row using only its key and the recorded changed columns.
+            replay_row = identity | {
+                change["column"]: change.get("before") for change in changed[change_start:]
+            }
+            recorded_pointers = set(leaf_pointers(replay_row))
+            for selector in normalizers:
+                if f"/{selector}" not in recorded_pointers:
+                    raise NormalizationError(
+                        f"normalizer pointer /{selector} matches nothing in a recorded "
+                        f"{entry['table']} change"
+                    )
     return {
         "added": [_deny(image, denied, key) for image in normalized[: len(added)]],
         "removed": [_deny(image, denied, key) for image in normalized[len(added) : cut]],

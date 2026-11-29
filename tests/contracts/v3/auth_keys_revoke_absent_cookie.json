@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_revoke_absent_cookie",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP DELETE /api/auth/keys/{key_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/auth/keys/00000000-0000-4000-8000-000000000000",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "40"
+    },
+    "body": {
+      "ok": false,
+      "error": "API key not found"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

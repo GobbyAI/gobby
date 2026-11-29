@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "projects_patch_unknown",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/projects/{project_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/projects/0b5f0000-0000-4000-8000-00000000a404",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "projects-unknown"
+    }
+  },
+  "mask": []
+}
