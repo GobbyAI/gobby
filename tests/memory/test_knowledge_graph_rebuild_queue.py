@@ -1421,3 +1421,132 @@ async def test_a_rebuild_cancelled_while_queued_leaves_the_lock_free_and_the_job
     assert extraction.overlaps == []
     for memory in (running, queued, waiting):
         assert _graph_row(temp_db, memory.id) == (True, 0, "completed")
+
+
+class ClearableExtraction(ScriptedExtraction):
+    """A scripted extraction whose graph clear is recorded and can be parked once."""
+
+    def __init__(self, park: Iterable[str] = (), *, park_clear: bool = False) -> None:
+        super().__init__(park=park)
+        self.clears: list[str | None] = []
+        self.clear_started = asyncio.Event()
+        self.clear_release = asyncio.Event()
+        if not park_clear:
+            self.clear_release.set()
+
+    async def clear_graph(self, project_id: str | None = None) -> dict[str, Any]:
+        self.clears.append(project_id)
+        self.clear_started.set()
+        await self.clear_release.wait()
+        return {"graph_cleared": True}
+
+    def release_all(self) -> None:
+        super().release_all()
+        self.clear_release.set()
+
+
+async def test_a_graph_clear_waits_for_the_background_extraction_in_flight(
+    temp_db: HubDatabase,
+) -> None:
+    """A clear that starts while the background pass extracts a memory leaves that memory pending.
+
+    Without the exclusion, the clear deletes the graph and requeues the row, then
+    the in-flight extraction marks it completed over the requeue, so the row
+    reports complete with no graph and the queue never restores it.
+    """
+    storage = LocalMemoryManager(temp_db)
+    in_flight = storage.create_memory("The background pass is extracting this", PERSONAL_PROJECT_ID)
+    storage.mark_pending_graph(in_flight.id)
+    extraction = ClearableExtraction(park=[in_flight.id])
+    lifecycle = _queue_lifecycle(storage, extraction)
+    service = _rebuild_service(LocalMemoryManager(temp_db), extraction, [in_flight])
+
+    queue_task = asyncio.create_task(lifecycle._process_pending_graph_memories(_QUEUE_CONFIG))
+    clear_task: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        await asyncio.wait_for(extraction.started[in_flight.id].wait(), timeout=_STEP_TIMEOUT)
+        clear_task = asyncio.create_task(
+            service.clear_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+        )
+        await _turn_loop()
+        clears_while_in_flight = list(extraction.clears)
+        extraction.release[in_flight.id].set()
+        done, _ = await asyncio.wait({queue_task, clear_task}, timeout=_STEP_TIMEOUT)
+    finally:
+        await _settle_test_tasks(extraction)
+
+    assert clears_while_in_flight == [], (
+        "the clear ran while the background extraction was in flight"
+    )
+    assert clear_task is not None
+    assert done == {queue_task, clear_task}
+    assert clear_task.result()["memories_marked_pending"] == 1
+    assert _graph_row(temp_db, in_flight.id) == (False, 0, "pending")
+
+
+async def test_a_graph_clear_waits_for_a_running_rebuild(temp_db: HubDatabase) -> None:
+    """A clear queues behind a rebuild, so the rebuild's state write cannot land over the requeue."""
+    storage = LocalMemoryManager(temp_db)
+    memory = storage.create_memory("The rebuild is extracting this", PERSONAL_PROJECT_ID)
+    extraction = ClearableExtraction(park=[memory.id])
+    service = _rebuild_service(storage, extraction, [memory])
+
+    rebuild_task = asyncio.create_task(
+        service.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+    )
+    clear_task: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        await asyncio.wait_for(extraction.started[memory.id].wait(), timeout=_STEP_TIMEOUT)
+        clear_task = asyncio.create_task(
+            service.clear_knowledge_graph(project_id=PERSONAL_PROJECT_ID)
+        )
+        await _turn_loop()
+        clears_while_rebuilding = list(extraction.clears)
+        extraction.release[memory.id].set()
+        done, _ = await asyncio.wait({rebuild_task, clear_task}, timeout=_STEP_TIMEOUT)
+    finally:
+        await _settle_test_tasks(extraction)
+
+    assert clears_while_rebuilding == [], "the clear ran while a rebuild worker was extracting"
+    assert clear_task is not None
+    assert done == {rebuild_task, clear_task}
+    _assert_clean_report(rebuild_task.result())
+    assert clear_task.result()["memories_marked_pending"] == 1
+    assert _graph_row(temp_db, memory.id) == (False, 0, "pending")
+
+
+async def test_a_cancelled_graph_clear_still_requeues_and_releases_the_exclusion(
+    temp_db: HubDatabase,
+) -> None:
+    """A clear cancelled after its graph delete starts still requeues, then frees the lock and pause."""
+    storage = LocalMemoryManager(temp_db)
+    memory = storage.create_memory("Its graph is being cleared", PERSONAL_PROJECT_ID)
+    storage.mark_graph_processed(memory.id)
+    extraction = ClearableExtraction(park_clear=True)
+    service = _rebuild_service(storage, extraction, [memory])
+    lifecycle = _queue_lifecycle(storage, extraction)
+
+    clear_task = asyncio.create_task(service.clear_knowledge_graph(project_id=PERSONAL_PROJECT_ID))
+    try:
+        await asyncio.wait_for(extraction.clear_started.wait(), timeout=_STEP_TIMEOUT)
+        clear_task.cancel()
+        await _turn_loop()
+        extraction.clear_release.set()
+        done, _ = await asyncio.wait({clear_task}, timeout=_STEP_TIMEOUT)
+        row_after_cancel = _graph_row(temp_db, memory.id)
+        processed_after = await asyncio.wait_for(
+            lifecycle._process_pending_graph_memories(_QUEUE_CONFIG), timeout=_STEP_TIMEOUT
+        )
+        later = await asyncio.wait_for(
+            service.rebuild_knowledge_graph(project_id=PERSONAL_PROJECT_ID), timeout=_STEP_TIMEOUT
+        )
+    finally:
+        await _settle_test_tasks(extraction)
+
+    assert done == {clear_task}
+    assert clear_task.cancelled()
+    assert row_after_cancel == (False, 0, "pending"), "the cancelled clear skipped its requeue"
+    assert processed_after == 1, "the cancelled clear left the background job paused"
+    assert (
+        later["status_counts"]["success"] + later["status_counts"]["deterministic_failure"] == 1
+    ), "the cancelled clear left the rebuild lock held"
