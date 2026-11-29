@@ -1,6 +1,7 @@
 //! The declared secret places of a response, against the Python rules they port.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
@@ -288,4 +289,70 @@ fn the_shared_policy_declares_the_challenge_proof_place() {
         json!(placeholder("challenge_proof"))
     );
     assert!(kept.contains("/body/proof"), "the proof place is not kept");
+}
+
+/// The DSN vectors both engines read (`tests/contracts/dsn_password_vectors.json`), each
+/// `{a}`, `{b}` and `{c}` filled with a value generated for this run.
+fn dsn_vectors() -> Vec<(String, String, Option<String>)> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/contracts/dsn_password_vectors.json");
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read DSN vectors")).expect("json");
+    let tokens = [
+        ("{a}", generated()),
+        ("{b}", generated()),
+        ("{c}", generated()),
+    ];
+    let fill = |template: &str| {
+        tokens
+            .iter()
+            .fold(template.to_owned(), |text, (name, token)| {
+                text.replace(name, token)
+            })
+    };
+    file["vectors"]
+        .as_array()
+        .expect("vectors")
+        .iter()
+        .map(|vector| {
+            (
+                vector["id"].as_str().expect("id").to_owned(),
+                fill(vector["dsn"].as_str().expect("dsn")),
+                vector["password"].as_str().map(fill),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_dsn_is_read_in_uri_form_only_behind_a_postgresql_scheme() {
+    for (id, dsn, password) in dsn_vectors() {
+        assert_eq!(
+            dsn_password(&dsn),
+            password,
+            "{id}: the DSN password is not read as libpq reads it"
+        );
+    }
+}
+
+#[test]
+fn an_echo_of_a_dsn_password_is_redacted() {
+    let written = placeholder("synthetic_password");
+    for (id, dsn, password) in dsn_vectors() {
+        let Some(password) = password else {
+            continue;
+        };
+        let response = json!({"body": {"dsn": dsn, "echo": format!("seen {password}")}});
+        let compared = redacted(&response, ROUTE);
+        assert_eq!(
+            compared["body"]["echo"],
+            json!(format!("seen {written}")),
+            "{id}: an echo of the DSN password is not redacted"
+        );
+        assert_eq!(
+            dsn_password(compared["body"]["dsn"].as_str().unwrap_or_default()),
+            Some(written.clone()),
+            "{id}: the DSN password is not written as its placeholder"
+        );
+    }
 }

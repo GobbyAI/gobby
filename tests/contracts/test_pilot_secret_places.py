@@ -7,6 +7,10 @@ from __future__ import annotations
 
 import json
 import secrets
+from pathlib import Path
+from typing import Any
+
+import pytest
 
 from tests.contracts import http_corpus, pilot_scan, recorder_v3_redact
 from tests.contracts.recorder_v3_redact import SecretRegistry, placeholder
@@ -175,4 +179,49 @@ def test_an_empty_declared_place_is_kept_from_name_redaction() -> None:
     assert "/body/password" in keep, "an empty declared place is name redacted"
     assert http_corpus.redact_secrets(answer, keep)["body"]["password"] == "", (
         "an empty declared place does not stay empty"
+    )
+
+
+DSN_VECTORS = json.loads(
+    (Path(__file__).resolve().parent / "dsn_password_vectors.json").read_text()
+)
+
+
+def _filled(template: str, tokens: dict[str, str]) -> str:
+    for name, token in tokens.items():
+        template = template.replace(f"{{{name}}}", token)
+    return template
+
+
+@pytest.mark.parametrize("vector", DSN_VECTORS["vectors"], ids=lambda vector: vector["id"])
+def test_a_dsn_is_read_in_uri_form_only_behind_a_postgresql_scheme(vector: dict[str, Any]) -> None:
+    tokens = {name: secrets.token_hex(16) for name in "abc"}
+    dsn = _filled(vector["dsn"], tokens)
+    expected = None if vector["password"] is None else _filled(vector["password"], tokens)
+    assert recorder_v3_redact.dsn_password(dsn) == expected, (
+        f"{vector['id']}: the DSN password is not read as libpq reads it"
+    )
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [vector for vector in DSN_VECTORS["vectors"] if vector["password"] is not None],
+    ids=lambda vector: vector["id"],
+)
+def test_an_echo_of_a_dsn_password_is_redacted(vector: dict[str, Any]) -> None:
+    route = "POST /api/synthetic/dsn"
+    tokens = {name: secrets.token_hex(16) for name in "abc"}
+    password = _filled(vector["password"], tokens)
+    fields = [{"route": route, "pointer": "/body/dsn#password", "kind": KIND}]
+    body = {"dsn": _filled(vector["dsn"], tokens), "echo": f"seen {password}"}
+    answer = {"status": 200, "headers": {}, "body": body}
+    registry = SecretRegistry()
+    recorder_v3_redact.capture_response_secrets(registry, answer, route=route, fields=fields)
+    assert password in _values(registry), f"{vector['id']}: the DSN password is not registered"
+    redacted = registry.redact(answer)
+    assert redacted["body"]["echo"] == f"seen {placeholder(KIND)}", (
+        f"{vector['id']}: an echo of the DSN password is not redacted"
+    )
+    assert recorder_v3_redact.dsn_password(redacted["body"]["dsn"]) == placeholder(KIND), (
+        f"{vector['id']}: the DSN password is not written as its placeholder"
     )
