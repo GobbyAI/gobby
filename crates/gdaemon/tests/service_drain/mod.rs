@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::{
-    FullDaemon, SeedContext, checkout_python, test_hub_url_or_skip,
+    FullDaemon, SeedContext, checkout_python, pid_alive, test_hub_url_or_skip,
 };
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
@@ -40,6 +40,7 @@ const PARKED: &str = "recovery-parked";
 const RELEASE: &str = "recovery-release";
 const DRAIN_LOG: &str = "recovery-drain.jsonl";
 const FRAMES: &str = "recovery-frames.jsonl";
+const HOOKS: &str = "recovery-hooks.jsonl";
 const CASE_FILE: &str = "recovery-case.json";
 /// How long a boot may take to open, and a park to be reached.
 const OPEN_WAIT: Duration = Duration::from_secs(240);
@@ -111,12 +112,18 @@ struct Drain {
     home: PathBuf,
     database_url: String,
     session_ids: Value,
+    external_ids: Value,
+    machine_id: Value,
+    /// Declared last, so the daemon is torn down before its binaries' directory is removed.
+    bin: NativeBin,
 }
 
 #[derive(Default)]
 struct Seeded {
     database_url: String,
     session_ids: Value,
+    external_ids: Value,
+    machine_id: Value,
 }
 
 fn python_command(script: &Path, home: &Path) -> Command {
@@ -163,13 +170,82 @@ fn run_seed(command: &str, database_url: &str, home: &Path, leg: Leg) -> Result<
     serde_json::from_str(last).map_err(|error| format!("the seed's output: {error}"))
 }
 
+/// The managed native binary directory a drain's daemon and CLI use: links to the gdaemon and
+/// gterm under test, stamped with that gdaemon's schema identity by the installer's own writer
+/// (`stamp_bytes(probe_identity(gdaemon))`, which `promote_workspace_binary_set` writes too). The
+/// restart's start proof checks the installed set against that stamp, so nothing depends on a
+/// stamp in the shared build directory. The directory is removed when the drain ends.
+struct NativeBin {
+    dir: PathBuf,
+}
+
+impl NativeBin {
+    fn create() -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| format!("the clock: {error}"))?
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("gobby-drain-bin-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("create {}: {error}", dir.display()))?;
+        let bin = Self { dir };
+        let built = Path::new(GDAEMON);
+        for name in ["gdaemon", "gterm"] {
+            let source = built.with_file_name(name);
+            std::os::unix::fs::symlink(&source, bin.dir.join(name))
+                .map_err(|error| format!("link {}: {error}", source.display()))?;
+        }
+        let stamp = "import sys\n\
+            from pathlib import Path\n\
+            from gobby.install.bin_set_coherence import write_atomic_bytes\n\
+            from gobby.storage.schema_identity_pin import probe_identity, stamp_bytes\n\
+            from gobby.utils.native_bin import IDENTITY_STAMP_NAME\n\
+            bin_dir = Path(sys.argv[1])\n\
+            identity = probe_identity(bin_dir / 'gdaemon')\n\
+            write_atomic_bytes(bin_dir / IDENTITY_STAMP_NAME, stamp_bytes(identity), mode=0o644)\n";
+        let repo = Path::new(REPO_ROOT);
+        let output = Command::new(checkout_python(repo))
+            .args(["-c", stamp])
+            .arg(&bin.dir)
+            .current_dir(repo)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &bin.dir)
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env("PYTHONPATH", repo.join("src"))
+            .output()
+            .map_err(|error| format!("stamp the native bin directory: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "stamp the native bin directory: {}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(bin)
+    }
+
+    fn gdaemon(&self) -> PathBuf {
+        self.dir.join("gdaemon")
+    }
+}
+
+impl Drop for NativeBin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Seeds `case`, then starts the daemon on `leg` with the park bootstrap. The start returns when
 /// the first worker booted, which is before its handshake.
 fn start(case: &Value, leg: Leg) -> Result<Drain, String> {
     let seeded = Arc::new(Mutex::new(Seeded::default()));
     let slot = Arc::clone(&seeded);
     let written = case.clone();
-    let mut builder = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+    let bin = NativeBin::create()?;
+    let gdaemon = bin.gdaemon();
+    let mut builder = FullDaemon::builder(&gdaemon, Path::new(REPO_ROOT))
         .backend_script(BOOTSTRAP)
         .ready_on_file(BOOTED)
         .seed(move |context: &SeedContext<'_>| {
@@ -180,6 +256,8 @@ fn start(case: &Value, leg: Leg) -> Result<Drain, String> {
             let mut seeded = slot.lock().map_err(|_| "the seed slot is poisoned")?;
             seeded.database_url = context.database_url.to_owned();
             seeded.session_ids = output["session_ids"].clone();
+            seeded.external_ids = output["external_ids"].clone();
+            seeded.machine_id = output["machine_id"].clone();
             Ok(key)
         });
     if leg == Leg::Rust {
@@ -195,6 +273,9 @@ fn start(case: &Value, leg: Leg) -> Result<Drain, String> {
         home,
         database_url: seeded.database_url.clone(),
         session_ids: seeded.session_ids.clone(),
+        external_ids: seeded.external_ids.clone(),
+        machine_id: seeded.machine_id.clone(),
+        bin,
     })
 }
 
@@ -320,11 +401,6 @@ impl Drain {
         }
     }
 
-    /// The gobby CLI against this daemon's home.
-    fn cli(&self, args: &[&str]) -> Result<Output, String> {
-        gobby_cli(&self.home, args)
-    }
-
     /// The admission generation `gdaemon.admission` reports.
     fn generation(&self) -> Option<u64> {
         self.health()?["gdaemon"]["admission"]["generation"].as_u64()
@@ -354,15 +430,17 @@ impl Drain {
 /// The gobby CLI against the daemon home `home`, with the isolated-home marker that lets it call
 /// the daemon's admin routes. Nothing is inherited from the test's environment. The daemon runs
 /// on an isolated run database, so the restart's start proof is told a linked-worktree source
-/// tree is deliberate.
-fn gobby_cli(home: &Path, args: &[&str]) -> Result<Output, String> {
+/// tree is deliberate. `bin_dir` is the drain's stamped native binary directory, the one the
+/// daemon runs from.
+fn gobby_cli(home: &Path, bin_dir: &Path, args: &[&str]) -> Result<Output, String> {
     let repo = Path::new(REPO_ROOT);
     Command::new(checkout_python(repo))
         .args(["-m", "gobby.cli"])
         .args(args)
         .current_dir(repo)
         .env_clear()
-        .env("PATH", cli_path())
+        .env("PATH", cli_path(bin_dir))
+        .env("GOBBY_NATIVE_BIN_DIR", bin_dir)
         .env("HOME", home)
         .env("GOBBY_HOME", home)
         .env("GOBBY_CONFIG", home.join("config.yaml"))
@@ -384,17 +462,15 @@ fn node_dir() -> Option<PathBuf> {
     found.parent().map(Path::to_path_buf)
 }
 
-/// The CLI's PATH: the host's node, for the restart proof's sandbox check; the directory of the
-/// gdaemon under test, the schema authority the proof's schema plan and preflight run; then the
-/// fixed system directories.
-fn cli_path() -> String {
+/// The CLI's PATH: the host's node, for the restart proof's sandbox check; the stamped directory
+/// of the gdaemon under test, the schema authority the proof's schema plan and preflight run;
+/// then the fixed system directories.
+fn cli_path(bin_dir: &Path) -> String {
     let mut dirs: Vec<String> = Vec::new();
     if let Some(node) = node_dir() {
         dirs.push(node.display().to_string());
     }
-    if let Some(gdaemon) = Path::new(GDAEMON).parent() {
-        dirs.push(gdaemon.display().to_string());
-    }
+    dirs.push(bin_dir.display().to_string());
     dirs.push("/usr/bin:/bin:/usr/sbin:/sbin".to_owned());
     dirs.join(":")
 }
@@ -438,6 +514,111 @@ fn start_ops(frames: &[Value], pid: u32) -> Vec<String> {
         .filter(|op| op.starts_with("services.start."))
         .map(str::to_owned)
         .collect()
+}
+
+/// The intent marker an HTTP stop or restart writes before Python's shutdown starts; its
+/// `timestamp` is the write time.
+const INTENT_MARKER: &str = "shutdown_intent_active.json";
+/// How long after the marker write gdaemon has observed the stop: it reads the marker on its 1 s
+/// lease heartbeat, and 0.5 s more covers scheduling. A frame read later than this was sent after
+/// gdaemon knew of the stop. The worker sets `stopping` up to 0.5 s after the admin route
+/// returns, so a frame can reach a stopping worker before this bound; plan section 2 answers that
+/// frame `worker_unusable`.
+const STOP_OBSERVED_WITHIN: f64 = 1.5;
+
+/// One admission sample read while a stop drains: the state `gdaemon.admission` reports and
+/// whether the worker still ran when it was read.
+#[derive(Debug)]
+struct Sample {
+    state: Option<String>,
+    worker_alive: bool,
+}
+
+impl Drain {
+    /// The intent marker's write time, once the marker exists.
+    fn intent_written_at(&self) -> Option<f64> {
+        let text = std::fs::read_to_string(self.home.join(INTENT_MARKER)).ok()?;
+        serde_json::from_str::<Value>(&text).ok()?["timestamp"].as_f64()
+    }
+
+    /// Waits for the intent marker and returns its write time.
+    fn wait_intent_written(&self) -> Result<f64, String> {
+        let mut written = None;
+        wait_until(PARK_WAIT, || {
+            written = self.intent_written_at();
+            written.is_some()
+        });
+        written.ok_or_else(|| format!("the stop wrote {INTENT_MARKER}{}", self.notes()))
+    }
+
+    /// Reads admission until gdaemon exits, while the worker drains and after it has exited.
+    /// Only answered reads are kept.
+    fn sample_until_exit(&mut self, worker: u32) -> Result<Vec<Sample>, String> {
+        let deadline = Instant::now() + EXIT_WAIT;
+        let mut samples = Vec::new();
+        loop {
+            if let Some(health) = self.health() {
+                samples.push(Sample {
+                    state: health["gdaemon"]["admission"]["state"]
+                        .as_str()
+                        .map(str::to_owned),
+                    worker_alive: pid_alive(worker),
+                });
+            }
+            match self.daemon.wait_exit(POLL) {
+                Ok(Some(_)) => return Ok(samples),
+                Ok(None) if Instant::now() < deadline => {}
+                Ok(None) => {
+                    return Err(format!(
+                        "gdaemon exited within {EXIT_WAIT:?} of the stop{}",
+                        self.notes()
+                    ));
+                }
+                Err(error) => return Err(format!("wait for gdaemon: {error}")),
+            }
+        }
+    }
+
+    /// The Stop hooks the worker's hook manager dispatched, by platform session id.
+    fn stop_hooks(&self) -> Vec<Value> {
+        json_lines(&self.home, HOOKS)
+            .into_iter()
+            .filter(|record| record["hook"] == json!("stop"))
+            .map(|record| record["session_id"].clone())
+            .collect()
+    }
+}
+
+/// The frame claims an HTTP stop must meet, given the marker write time `written_at`: no frame is
+/// read once gdaemon has observed the stop, and any frame that reached the stopping worker was
+/// answered without running its handler (`worker_unusable`), so it ran no start op.
+fn http_stop_frame_failures(frames: &[Value], written_at: f64) -> Vec<String> {
+    let bound = written_at + STOP_OBSERVED_WITHIN;
+    let mut failures = Vec::new();
+    let late: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| frame["at"].as_f64().is_some_and(|at| at > bound))
+        .collect();
+    if !late.is_empty() {
+        failures.push(format!(
+            "gdaemon sends no frame once it has observed the stop \
+             ({STOP_OBSERVED_WITHIN} s after the marker write at {written_at}): {late:?}"
+        ));
+    }
+    for frame in frames_while_stopping(frames) {
+        let answer = frames.iter().find(|answer| {
+            answer["answer"] == json!(true)
+                && answer["pid"] == frame["pid"]
+                && answer["seq"] == frame["seq"]
+        });
+        if answer.is_none_or(|answer| answer["handled"] != json!(false)) {
+            failures.push(format!(
+                "a frame that reached the stopping worker is answered worker_unusable and runs \
+                 nothing: {frame} answered {answer:?}"
+            ));
+        }
+    }
+    failures
 }
 
 /// Asserts no failure was collected, printing every one.

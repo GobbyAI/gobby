@@ -102,6 +102,8 @@ FRAMES = "recovery-frames.jsonl"
 RELEASE = "recovery-release"
 REQUESTS = "recovery-requests.jsonl"
 ROUTES_TARGET = ("gobby.servers._app_routes", "register_routes")
+HOOKS = "recovery-hooks.jsonl"
+STOP_HOOK_TARGET = ("gobby.hooks.event_handlers._agent", "AgentEventHandlerMixin.handle_stop")
 SHUTDOWN = "gobby.runner_lifecycle_shutdown"
 FRAME_TARGET = ("gobby.worker.channel", "_Serving.serve_frame")
 SIGNAL_TARGET = ("gobby.runner_maintenance.lifecycle", "setup_signal_handlers")
@@ -560,7 +562,11 @@ def _drain_park(home: Path, mode: str, release: bool) -> Callable[[Any], Any]:
 
 
 def _record_frames(home: Path) -> Callable[[Any], Any]:
-    """Append each frame the serve loop reads: its command, its op, and whether the stop began."""
+    """Append each frame the serve loop reads: its command, its op, whether the stop began and
+    when it arrived. Once the serve loop has answered it, append an ``answer`` record naming
+    whether the frame's handler ran; a frame refused once the stop began is answered
+    ``worker_unusable`` without it."""
+    arrived = [0]
 
     def wrap(original: Any) -> Any:
         @functools.wraps(original)
@@ -571,14 +577,30 @@ def _record_frames(home: Path) -> Callable[[Any], Any]:
                 envelope = None
             envelope = envelope if isinstance(envelope, dict) else {}
             body = envelope.get("body")
+            arrived[0] += 1
+            seq = arrived[0]
             record = {
                 "pid": os.getpid(),
+                "seq": seq,
+                "at": time.time(),
                 "command": envelope.get("command"),
                 "op": body.get("op") if isinstance(body, dict) else None,
                 "stopping": serving._stopping(),
             }
             _append(home, FRAMES, record)
-            await original(serving, handle, request)
+            handled = [False]
+
+            async def handled_by(frame: bytes) -> bytes:
+                handled[0] = True
+                reply: bytes = await handle(frame)
+                return reply
+
+            await original(serving, handled_by, request)
+            _append(
+                home,
+                FRAMES,
+                {"pid": os.getpid(), "seq": seq, "answer": True, "handled": handled[0]},
+            )
 
         return recorded
 
@@ -632,6 +654,21 @@ def _record_requests(home: Path, suffix: str) -> Callable[[Any], Any]:
     return wrap
 
 
+def _record_stop_hook(home: Path) -> Callable[[Any], Any]:
+    """Append each Stop hook the hook manager dispatches, with its platform session id."""
+
+    def wrap(original: Any) -> Any:
+        @functools.wraps(original)
+        def dispatched(handlers: Any, event: Any) -> Any:
+            session_id = event.metadata.get("_platform_session_id")
+            _append(home, HOOKS, {"pid": os.getpid(), "hook": "stop", "session_id": session_id})
+            return original(handlers, event)
+
+        return dispatched
+
+    return wrap
+
+
 class _RequestLog:
     """An ASGI middleware that records a matching request's arrival before the app runs it."""
 
@@ -653,6 +690,12 @@ def install_drain(home: Path, drain: dict[str, Any]) -> None:
     replace(*FRAME_TARGET, _record_frames(home))
     replace(*SIGNAL_TARGET, _record_signal(home))
     replace(*SHUTDOWN_TARGET, _record_shutdown(home))
+    replace(*STOP_HOOK_TARGET, _record_stop_hook(home))
+    path = drain.get("path")
+    if path:
+        # Directories the case puts ahead of the worker's PATH, such as the host's Node.js for
+        # a restart's sandbox preflight: test-side PATH configuration only.
+        os.environ["PATH"] = f"{path}{os.pathsep}{os.environ.get('PATH', '')}"
     requests = drain.get("requests")
     if requests is not None:
         replace(*ROUTES_TARGET, _record_requests(home, str(requests)))

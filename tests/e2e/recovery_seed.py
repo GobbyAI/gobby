@@ -69,6 +69,13 @@ def _machine_id() -> str:
     return machine_id
 
 
+def _home_machine_id() -> str | None:
+    """The temporary home's machine id, or None when it names none."""
+    from gobby.utils.machine_id import get_machine_id
+
+    return get_machine_id() or None
+
+
 def _external_id(case: dict[str, Any], label: str) -> str:
     return f"r3-{label}-{case['name']}"
 
@@ -892,6 +899,8 @@ def seed(db: Any, home: Path, case: dict[str, Any], leg: str) -> dict[str, Any]:
         "tables": case["tables"],
         "seeded": snapshot(db, home, case),
         "session_ids": session_ids,
+        "external_ids": {label: _external_id(case, label) for label in _session_labels(case)},
+        "machine_id": _home_machine_id(),
         "run_ids": _run_ids(case),
     }
 

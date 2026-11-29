@@ -78,7 +78,10 @@ fn parked_stop(drain: &mut Drain, late_marker: bool, failures: &mut Vec<String>)
         failures.push(failure);
         return None;
     }
-    let worker = drain.daemon.current_worker_pid()?;
+    let Some(worker) = drain.daemon.current_worker_pid() else {
+        failures.push("the served worker is gdaemon's child".to_owned());
+        return None;
+    };
     if let Err(error) = drain.daemon.request_stop() {
         failures.push(format!("request_stop: {error}"));
         return None;
