@@ -18,7 +18,8 @@
 // that tree. `duplicate_mod` names exactly this double inclusion.
 
 // Included again by path: the `http_replay` tree keeps this module private to its own binary.
-#[allow(clippy::duplicate_mod)]
+// The replay reads the loader alone, so the helpers the `http_replay` tree sends with go unused.
+#[allow(clippy::duplicate_mod, dead_code)]
 #[path = "http_replay/corpus_pilot.rs"]
 mod corpus_pilot;
 
@@ -31,6 +32,20 @@ mod normalize;
 #[allow(clippy::duplicate_mod)]
 #[path = "http_replay/corpus.rs"]
 mod corpus;
+
+/// The one item `corpus_pilot` reads from `http_replay/platform_http.rs`, whose own imports
+/// reach the rest of that tree. The definition is that file's, unchanged.
+mod platform_http {
+    use base64::alphabet::STANDARD;
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+
+    /// Base64 as Python's `base64.b64decode(text, validate=True)` reads it: the standard
+    /// alphabet with its padding required, and the unused bits of a last symbol not checked.
+    pub const PYTHON_BASE64: GeneralPurpose = GeneralPurpose::new(
+        &STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+}
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
