@@ -82,3 +82,89 @@ impl Drop for NativeTasks {
         self.cancel();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::time::Duration;
+
+    /// A gate a drop blocks its thread on until the test opens it.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gate {
+        fn block(&self) {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*open {
+                open = self
+                    .opened
+                    .wait(open)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// Reports that its drop started, then blocks it on the gate.
+    struct BlockingDrop {
+        entered: mpsc::Sender<()>,
+        gate: Arc<Gate>,
+    }
+
+    impl Drop for BlockingDrop {
+        fn drop(&mut self) {
+            let _ = self.entered.send(());
+            self.gate.block();
+        }
+    }
+
+    /// Opens the gate when the test ends, however it ends.
+    struct OpenOnDrop(Arc<Gate>);
+
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_task_whose_drop_blocks_does_not_block_a_later_cancel() {
+        let gate = Arc::new(Gate::default());
+        let _open = OpenOnDrop(Arc::clone(&gate));
+        let (entered, drop_started) = mpsc::channel();
+        let held = BlockingDrop {
+            entered,
+            gate: Arc::clone(&gate),
+        };
+        let mut tasks = NativeTasks::new();
+        tasks.spawn("held".to_owned(), async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        tasks.cancel();
+        drop_started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the cancelled task's drop started");
+        // The set's drop cancels again while that drop is held: it must return.
+        let (dropped, set_dropped) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(tasks);
+            let _ = dropped.send(());
+        });
+        let returned = set_dropped.recv_timeout(Duration::from_secs(2)).is_ok();
+        gate.open();
+        assert!(
+            returned,
+            "dropping the set while a cancelled task's drop is held returns at once"
+        );
+    }
+}

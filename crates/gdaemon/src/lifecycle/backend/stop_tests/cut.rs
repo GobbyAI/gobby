@@ -948,16 +948,24 @@ mod detach {
                         );
                         watchdog.gate.open();
                     });
-                    let mut acquired = false;
-                    while !acquired && std::time::Instant::now() < ceiling {
-                        acquired = next.try_acquire().await.unwrap_or(false);
-                        if !acquired {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                    // The lifetime's end is stamped beside the acquire loop, so a slow acquire
+                    // does not move it.
+                    let acquire = async {
+                        let mut acquired = false;
+                        while !acquired && std::time::Instant::now() < ceiling {
+                            acquired = next.try_acquire().await.unwrap_or(false);
+                            if !acquired {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                         }
-                    }
-                    let left = ceiling.saturating_duration_since(std::time::Instant::now());
-                    let ended = wait_until(left, || life.exited()).await;
-                    let ended_at = std::time::Instant::now();
+                        acquired
+                    };
+                    let exit_wait = async {
+                        let left = ceiling.saturating_duration_since(std::time::Instant::now());
+                        let ended = wait_until(left, || life.exited()).await;
+                        (ended, std::time::Instant::now())
+                    };
+                    let (acquired, (ended, ended_at)) = tokio::join!(acquire, exit_wait);
                     let lease_ok = match end {
                         Uncut::Signal => acquired,
                         Uncut::TakeOver => acquired && ended && next.heartbeat().await.is_ok(),
@@ -1004,10 +1012,13 @@ mod detach {
                 .map(|at| at.saturating_duration_since(seen.began))
                 .collect::<Vec<_>>()
         );
+        // The bound's end comes after `began` and no later than R4's line, so the detach is
+        // pinned from below by the earliest bound and from above by the line.
         let detached = warned_at(lines, DETACH_LINE);
         assert!(
             detached.len() == 1
-                && detached[0] >= outlived[0] + MARGIN
+                && detached[0] >= seen.began + bound + MARGIN
+                && detached[0] >= outlived[0]
                 && detached[0] <= outlived[0] + MARGIN + TOLERANCE,
             "the detach line is logged once, 250 ms past the bound: {:?} past the bound",
             detached
