@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+    "head:11cf329e9395f1ad030235b143954c2d2f55ff8c"
   ],
   "ledger_key": "CLI gobby stop",
   "invocation": {
@@ -17,8 +17,8 @@
   },
   "response": {
     "exit": 0,
-    "stdout": "",
-    "stderr": "stop_daemon called during test - skipping\n"
+    "stdout": "Stopping Gobby daemon...\n  + Daemon is not running\n",
+    "stderr": "stop_ui_server called during test - skipping\n"
   },
   "mask": []
 }

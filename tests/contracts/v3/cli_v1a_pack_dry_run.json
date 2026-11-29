@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:c235c2f102c3066d91008f4bdb2b85249d395561"
+    "head:11cf329e9395f1ad030235b143954c2d2f55ff8c"
   ],
   "ledger_key": "CLI gobby pack",
   "invocation": {
@@ -21,7 +21,7 @@
   },
   "response": {
     "exit": 0,
-    "stdout": "@mask@",
+    "stdout": "Pack contents (dry run):\n\n  gobby/bootstrap.yaml (@bytes:bootstrap@)\n  gobby/machine_id (36B)\n  gobby/files/ (0B, 0 files)\n  gobby/postgres/gobby.dump (created during pack)\n  gobby/postgres/metadata.json (created during pack)\n  gobby/postgres/SHA256SUMS (created during pack)\n\nSkipped (not found): .secret_kek, session_summaries/, services/, hooks/, certs/, scripts/\n\nEstimated size: @bytes:pack_total@ (before compression)\n",
     "stderr": ""
   },
   "side_effects": [
@@ -35,7 +35,5 @@
       "recorded": []
     }
   ],
-  "mask": [
-    "/response/stdout"
-  ]
+  "mask": []
 }

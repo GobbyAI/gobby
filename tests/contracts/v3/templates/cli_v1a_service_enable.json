@@ -12,7 +12,8 @@
       "enable"
     ],
     "stdin": null,
-    "sandbox": "stub"
+    "sandbox": "stub",
+    "reset_service_start": true
   },
   "side_effects": [
     {
