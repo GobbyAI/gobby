@@ -89,10 +89,14 @@ UNRECORDABLE = frozenset(
     }
 )
 # Each hub writer, the table its successful run changes and the part of the delta that shows it.
+# The recorder hides the wrapped key, its salt and the password hash, so those deltas show only
+# that a hidden row appeared or a hidden column changed, never its value.
 WRITERS = {
+    "CLI gobby auth credentials": ("users", "changed"),
     "CLI gobby init": ("projects", "added"),
     "CLI gobby secrets set": ("secrets", "added"),
     "CLI gobby secrets delete": ("secrets", "removed"),
+    "CLI gobby secrets rekey": ("secret_key_material", "added"),
     "CLI gobby ui mcp-unexpose": ("config_store", "changed"),
     "CLI gobby ui unexpose": ("config_store", "changed"),
 }
