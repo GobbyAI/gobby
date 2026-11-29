@@ -42,6 +42,11 @@ const DRAIN_LOG: &str = "recovery-drain.jsonl";
 const FRAMES: &str = "recovery-frames.jsonl";
 const HOOKS: &str = "recovery-hooks.jsonl";
 const CASE_FILE: &str = "recovery-case.json";
+/// gdaemon's routed daemon log under the test home, and the info line its stop drain writes
+/// once the worker is reaped, with the worker's pid, generation, exit code, signal and whether
+/// the leader was killed.
+const DAEMON_LOG: &str = "logs/daemon.log";
+const DRAINED_MESSAGE: &str = "stop drain: worker drained";
 /// How long a boot may take to open, and a park to be reached.
 const OPEN_WAIT: Duration = Duration::from_secs(240);
 const PARK_WAIT: Duration = Duration::from_secs(120);
@@ -371,6 +376,49 @@ impl Drain {
 
     fn frames(&self) -> Vec<Value> {
         json_lines(&self.home, FRAMES)
+    }
+
+    /// The `key=value` extras of each stop-drain line gdaemon wrote to the daemon log under
+    /// the test home for the worker `pid`, one list per line.
+    fn drained_lines(&self, pid: u32) -> Vec<Vec<(String, String)>> {
+        let log = std::fs::read_to_string(self.home.join(DAEMON_LOG)).unwrap_or_default();
+        let pid = pid.to_string();
+        log.lines()
+            .filter_map(|line| line.split_once(DRAINED_MESSAGE).map(|(_, rest)| rest))
+            .map(|rest| {
+                rest.split(" | ")
+                    .filter_map(|field| field.split_once('='))
+                    .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|fields| {
+                fields
+                    .iter()
+                    .any(|(key, value)| key == "pid" && *value == pid)
+            })
+            .collect()
+    }
+
+    /// Checks that gdaemon logged one stop-drain line for `worker`, carrying each of `wanted`.
+    fn drained_failures(&self, worker: u32, wanted: &[(&str, &str)]) -> Vec<String> {
+        let lines = self.drained_lines(worker);
+        let [fields] = lines.as_slice() else {
+            return vec![format!(
+                "gdaemon logged one \"{DRAINED_MESSAGE}\" line for worker {worker} in \
+                 {DAEMON_LOG}: {lines:?}"
+            )];
+        };
+        wanted
+            .iter()
+            .filter(|(key, value)| {
+                !fields
+                    .iter()
+                    .any(|(have, seen)| have == key && seen == value)
+            })
+            .map(|(key, value)| {
+                format!("the drained worker {worker} logged {key}={value}: {fields:?}")
+            })
+            .collect()
     }
 
     /// The drain events of one worker process, in order: `signal`, `shutdown` and `exit`.

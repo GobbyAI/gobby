@@ -70,6 +70,16 @@ fn run(drain: &mut Drain, point: &str, events: &[&str], failures: &mut Vec<Strin
             "admission stays unbound through the drain: {left:?}"
         ));
     }
+    // gdaemon's drain logs how the worker exited: killed by the SIGTERM's default action before
+    // READY, or a clean exit from the pre-bind shutdown. SIGKILL never reaches the leader.
+    let status = if events.is_empty() {
+        [("signal", "Some(15)"), ("code", "None")]
+    } else {
+        [("code", "Some(0)"), ("signal", "None")]
+    };
+    failures.extend(
+        drain.drained_failures(worker, &[status[0], status[1], ("leader_killed", "false")]),
+    );
     let recorded = drain.events_of(worker);
     if recorded != events {
         failures.push(format!(
