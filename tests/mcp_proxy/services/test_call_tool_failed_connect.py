@@ -444,7 +444,9 @@ async def test_the_lookup_reads_the_dispatched_definition_after_the_policy_check
 
 
 @pytest.mark.asyncio
-async def test_an_oauth_server_without_a_secret_store_keeps_its_reason() -> None:
+async def test_an_oauth_server_without_a_secret_store_keeps_its_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config = MCPServerConfig(
         name=SERVER_NAME,
         project_id="test-project",
@@ -459,12 +461,16 @@ async def test_an_oauth_server_without_a_secret_store_keeps_its_reason() -> None
         max_connection_retries=1,
         preconnect_servers=[SERVER_NAME],
     )
+    monkeypatch.setattr(manager._lazy_connector.retry_config, "initial_delay", 0.0)
+    proxy = ToolProxyService(mcp_manager=manager, validate_arguments=True)
 
+    answer = await proxy.call_tool(SERVER_NAME, TOOL_NAME, {"text": "hello"})
     try:
         startup = await manager.connect_all([config])
     finally:
         await manager.disconnect_all()
 
+    assert answer["error"] == f"{CONNECT_FAILED} after 2 attempts", answer["error"]
     assert startup == {config.id: False}
     # The reason is Gobby's own, so it is kept in full rather than reduced to its type.
     reason = "MCP OAuth requires a database-backed secret store"

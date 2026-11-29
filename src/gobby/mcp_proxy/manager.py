@@ -230,7 +230,7 @@ class MCPClientManager:
 
                 db = getattr(self.mcp_db_manager, "db", None)
                 if db is None:
-                    raise ValueError("MCP OAuth requires a database-backed secret store")
+                    raise MCPError("MCP OAuth requires a database-backed secret store")
                 return create_transport_connection(resolved_config, secret_store=SecretStore(db))
             return create_transport_connection(
                 resolved_config,
