@@ -27,9 +27,6 @@
     },
     {
       "sql": "cli_v2_plans.sql"
-    },
-    {
-      "sql": "cli_v2_checkout.sql"
     }
   ],
   "db_delta": [

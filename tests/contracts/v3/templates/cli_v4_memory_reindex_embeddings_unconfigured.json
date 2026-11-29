@@ -5,6 +5,7 @@
   "family": "cli_v4",
   "backend": "up",
   "credential": "operator",
+  "tags": ["known_bad_candidate:cli-memory-reindex-unconfigured-exits-zero"],
   "ledger_key": "CLI gobby memory reindex-embeddings",
   "invocation": {
     "argv": [

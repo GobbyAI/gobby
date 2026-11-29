@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_delete_own_machine",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby worktrees delete",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "delete",
+      "a3110000-0000-4000-8000-000000000003",
+      "--yes"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_daemon_owner.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_unassigned.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "branch_name"
+      ],
+      "columns": [
+        "branch_name",
+        "status"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

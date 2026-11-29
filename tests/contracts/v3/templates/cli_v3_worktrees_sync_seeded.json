@@ -35,6 +35,9 @@
     },
     {
       "sql": "cli_v3_worktree_sync_checkout.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_foreign_owner.sql"
     }
   ],
   "db_delta": [

@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 
 from tests.contracts import pilot_family, pilot_scan
+from tests.contracts.cli_golden_drift import stale_goldens
 from tests.contracts.cli_send_policy import check_cli_send
 from tests.contracts.v3_pins import CLI_V4
 from tests.fixtures.hub_guard import harness_database_name
@@ -64,6 +65,13 @@ WRITE_TABLES = {
     "skills remove": "skills",
 }
 FILE_WRITERS = {"memory backup", "skills init", "skills new"}
+# Cases whose CLI reports a failure yet exits 0, each with its known-bad tag.
+FALSE_SUCCESSES = {
+    "cli_v4_memory_reindex_embeddings_unconfigured": (
+        "known_bad_candidate:cli-memory-reindex-unconfigured-exits-zero"
+    ),
+    "cli_v4_skills_search_unknown_hub": "known_bad_candidate:cli-skills-search-hides-unknown-hub",
+}
 MEMORY_BASELINES = {
     "cli_v4_memory_dream_unsupported_prompt_syntax",
     "cli_v4_memory_dream_status_unsupported_prompt_syntax",
@@ -283,3 +291,21 @@ def test_v4_files_use_synthetic_definitions(v4_cases: list[dict[str, Any]]) -> N
     seeds = sorted((pilot_family.V3_DIR / "seeds").glob("cli_v4_*.sql"))
     paths = {*templates, *seeds, *pilot_family.family_files(v4_cases, (FAMILY,))}
     assert not (findings := pilot_scan.scan_dirs(sorted(paths))), findings
+
+
+def test_v4_error_reports_that_exit_zero_are_known_bad(v4_cases: list[dict[str, Any]]) -> None:
+    """A refusal the CLI reports while exiting 0 is pinned as Python behaves, tagged known bad."""
+    cases = {case["name"]: case for case in v4_cases}
+    assert not (missing := FALSE_SUCCESSES.keys() - cases.keys()), sorted(missing)
+    untagged = [
+        name
+        for name, tag in sorted(FALSE_SUCCESSES.items())
+        if cases[name]["response"]["exit"] != 0 or tag not in cases[name].get("tags", ())
+    ]
+    assert not untagged, f"V4 exit-0 refusals without their known-bad tag: {untagged}"
+
+
+def test_v4_goldens_match_their_templates(v4_cases: list[dict[str, Any]]) -> None:
+    """Every V4 template has a golden recorded from its current text."""
+    assert v4_cases, "V4 has no recordings"
+    assert not (stale := stale_goldens(FAMILY)), f"V4 goldens need a re-record: {stale}"

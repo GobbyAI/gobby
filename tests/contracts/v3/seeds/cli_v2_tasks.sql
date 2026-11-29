@@ -1,12 +1,13 @@
 -- The cli_v2 family project's task fixture. Every case that reads or writes tasks starts from it,
 -- so no case sees another case's writes: the project's expansion runs, plans and tasks are
 -- removed first (dependencies go with their tasks), then six synthetic tasks are seeded.
--- The CLI sandbox machine's checkout and code index rows, which cli_v2_checkout.sql and
--- cli_v2_code_index.sql add, are removed too.
+-- The plan fixture project's code index row, which cli_v2_code_index.sql adds for the isolated
+-- daemon's machine, is removed too; that machine's own checkouts stay.
 -- #1 is an epic with the child #2; #3 blocks #2; #4 is closed with the git fixture's commit
 -- linked; #5 is escalated; #6 stands alone.
-DELETE FROM project_checkouts WHERE machine_id = '5a4db0c5-0000-4000-8000-00000000c11a';
-DELETE FROM code_indexed_project_states WHERE machine_id = '5a4db0c5-0000-4000-8000-00000000c11a';
+DELETE FROM code_indexed_project_states
+WHERE machine_id = '21000000-0000-4000-8000-000000000002'
+  AND project_id = '5a4db0c5-0000-4000-8000-00000000c11b';
 DELETE FROM expansion_runs WHERE project_id = '00000000-0000-0000-0000-000000000e2e';
 DELETE FROM plans WHERE project_id = '00000000-0000-0000-0000-000000000e2e';
 DELETE FROM tasks WHERE project_id = '00000000-0000-0000-0000-000000000e2e';

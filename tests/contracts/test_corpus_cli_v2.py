@@ -23,6 +23,7 @@ from uuid import uuid4
 import pytest
 
 from tests.contracts import cli_send_policy, pilot_family, pilot_scan
+from tests.contracts.cli_golden_drift import stale_goldens
 from tests.contracts.cli_send_policy import CliSendRefusedError
 from tests.fixtures.hub_guard import harness_database_name
 
@@ -265,3 +266,8 @@ def test_cli_v2_files_name_no_bundled_definition_and_hold_no_refused_shape() -> 
     assert not findings, f"{FAMILY} files name bundled definitions: {findings}"
     hits = pilot_scan.scan_dirs(pilot_family.family_files(cases, (FAMILY,)))
     assert not hits, f"{FAMILY} files hold refused shapes: {hits}"
+
+
+def test_v2_goldens_match_their_templates() -> None:
+    assert pilot_family.family_cases(FAMILY), f"{FAMILY} has no recorded cases"
+    assert not (stale := stale_goldens(FAMILY)), f"{FAMILY} goldens need a re-record: {stale}"

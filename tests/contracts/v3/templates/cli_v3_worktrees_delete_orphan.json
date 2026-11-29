@@ -25,6 +25,9 @@
     },
     {
       "sql": "cli_v3_worktree_unassigned.sql"
+    },
+    {
+      "sql": "cli_v3_worktree_foreign_owner.sql"
     }
   ],
   "db_delta": [

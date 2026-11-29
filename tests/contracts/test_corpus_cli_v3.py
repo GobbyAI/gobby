@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from tests.contracts import cli_send_policy, pilot_family, pilot_scan
+from tests.contracts.cli_golden_drift import stale_goldens
 from tests.contracts.cli_send_policy import CliSendRefusedError
 from tests.fixtures.hub_guard import harness_database_name
 
@@ -45,14 +46,25 @@ REFUSAL_ONLY = {
     "sessions terminate-terminal",
 }
 DEFERRED_ROWS = {f"{KEY_PREFIX}{row} success path" for row in REFUSAL_ONLY} | {
-    "CLI gobby build-sweep success path",
     "CLI gobby sessions approve-dirty-paths",
-    "CLI gobby worktrees claim success path",
-    "CLI gobby worktrees delete success path",
-    "CLI gobby worktrees release success path",
-    "CLI gobby worktrees sync success path",
 }
-RESTORE_SUCCESS = "CLI gobby sessions restore success path"
+# The successes that need the sandboxed CLI to run as its isolated daemon's machine, each with
+# the effects its golden must record.
+MACHINE_SCOPED_SUCCESSES = {
+    "cli_v3_build_sweep_apply_aged": {"cli_files_write"},
+    "cli_v3_sessions_restore_archived": {"cli_files_write"},
+    "cli_v3_worktrees_claim_own_machine": {"worktrees"},
+    "cli_v3_worktrees_delete_own_machine": {"worktrees"},
+    "cli_v3_worktrees_release_own_machine": {"worktrees"},
+    "cli_v3_worktrees_sync_own_machine": {"worktrees"},
+}
+# The same worktree verbs against a worktree a foreign machine owns: the CLI's ownership refusal.
+FOREIGN_OWNER_REFUSALS = (
+    "cli_v3_worktrees_claim_seeded",
+    "cli_v3_worktrees_delete_orphan",
+    "cli_v3_worktrees_release_seeded",
+    "cli_v3_worktrees_sync_seeded",
+)
 LEGACY_CLONE_TAG = "known_bad_candidate:cli-clones-legacy-mcp-route"
 LEGACY_CLONE_ROWS = {"clones create", "clones delete", "clones merge", "clones sync"}
 WRITE_EFFECTS = {
@@ -249,10 +261,43 @@ def test_v3_files_pass_the_bundled_name_and_shape_checks() -> None:
     assert pilot_family.startup(FAMILY).get("synthetic_only") is True, (
         "V3 requires synthetic-only startup"
     )
-    assert _cannot_record() == DEFERRED_ROWS | {RESTORE_SUCCESS}, (
+    assert _cannot_record() == DEFERRED_ROWS, (
         "V3 family policy differs from the recorded deferral list"
     )
     assert not (findings := pilot_family.bundled_name_findings(cases, (FAMILY,))), findings
     assert not (findings := pilot_scan.scan_dirs(pilot_family.family_files(cases, (FAMILY,)))), (
         findings
     )
+
+
+def test_v3_machine_scoped_successes_record_their_effects() -> None:
+    cases = {case["name"]: case for case in pilot_family.family_cases(FAMILY)}
+    missing = sorted(MACHINE_SCOPED_SUCCESSES.keys() - cases.keys())
+    assert not missing, f"V3 machine-scoped success goldens missing: {missing}"
+    failed = [
+        name
+        for name, required in sorted(MACHINE_SCOPED_SUCCESSES.items())
+        if cases[name]["response"]["exit"] != 0
+        or not _records_required_effects(cases[name], required)
+        or any(tag.startswith("known_bad_candidate:") for tag in cases[name].get("tags", []))
+    ]
+    assert not failed, f"V3 machine-scoped successes without an exit-0 recorded effect: {failed}"
+
+
+def test_v3_foreign_owned_worktrees_record_the_ownership_refusal() -> None:
+    cases = {case["name"]: case for case in pilot_family.family_cases(FAMILY)}
+    stale = set(stale_goldens(FAMILY))
+    unrefused = [
+        name
+        for name in FOREIGN_OWNER_REFUSALS
+        if any(entry.startswith(f"{name}: ") for entry in stale)
+        or cases[name]["response"]["exit"] == 0
+        or "machine_ownership_mismatch" not in cases[name]["response"]["stderr"]
+    ]
+    assert not unrefused, (
+        f"V3 foreign-owned worktree goldens without a current refusal: {unrefused}"
+    )
+
+
+def test_v3_goldens_match_their_templates() -> None:
+    assert not (stale := stale_goldens(FAMILY)), f"V3 goldens need a re-record: {stale}"
