@@ -36,6 +36,7 @@
     },
     {
       "id": "catalog_src_inproc_merge_resolve_llm_service_unavailable",
+      "classification": "python_observed",
       "kind": "vector",
       "target": "merge_fault",
       "kwargs": {

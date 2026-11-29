@@ -7,7 +7,7 @@
   "credential": "operator",
   "group": "merge_offline",
   "tags": [
-    "head:64bcae026d1f10f9254c980e48071b97d323e872"
+    "head:478ff8ddcc595cbac4d8c4070015f5cfb4ecad96"
   ],
   "ledger_key": "MCP gobby-merge:merge_status",
   "invocation": {
@@ -65,8 +65,8 @@
           "resolution_id": "289189b5-5cc1-57d8-b5f9-936daa1acdde",
           "file_path": "README.md",
           "status": "pending",
-          "created_at": "@mask@",
-          "updated_at": "@mask@",
+          "created_at": "@pattern@",
+          "updated_at": "@pattern@",
           "ours_content": "Synthetic worktree.",
           "theirs_content": "Synthetic incoming.",
           "resolved_content": null
@@ -144,10 +144,17 @@
       "name": "pattern",
       "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
       "sample": "2026-01-01T00:00:00+00:00"
+    },
+    "/response/result/conflicts/0/created_at": {
+      "name": "pattern",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "2026-01-01T00:00:00+00:00"
+    },
+    "/response/result/conflicts/0/updated_at": {
+      "name": "pattern",
+      "pattern": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+[+]00:00",
+      "sample": "2026-01-01T00:00:00+00:00"
     }
   },
-  "mask": [
-    "/response/result/conflicts/0/created_at",
-    "/response/result/conflicts/0/updated_at"
-  ]
+  "mask": []
 }
