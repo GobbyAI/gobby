@@ -516,21 +516,28 @@ def test_startup_checkout_rejects_null_histories(
 
 
 def test_startup_checkout_refuses_a_linked_worktree(
-    repo: Path, startup_git: dict[str, object], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, startup_git: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    linked = repo / "linked"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "trunk")
+    git(repo, "commit", "--allow-empty", "-m", "Synthetic base")
+    linked = tmp_path / "linked"
     git(repo, "worktree", "add", "-b", "synthetic-linked", str(linked))
-    marker = (linked / ".git").read_text()
+    marker = (linked / ".git").read_bytes()
+    sentinel = repo / ".git/sentinel"
+    sentinel.write_bytes(b"synthetic linked-worktree sentinel\0")
 
     def forbid_build(*args: object, **kwargs: object) -> None:
         pytest.fail("Git initialization reached a linked worktree")
 
     monkeypatch.setattr(daemon_cases, "build_history", forbid_build)
     daemon = RecorderDaemon("http://127.0.0.1", 0, linked / "home", linked, 0)
-    with pytest.raises(RecorderError, match="startup checkout"):
+    with pytest.raises(RecorderError, match="own \\.git directory"):
         with daemon_cases.harness_startup(startup_git, linked) as (_, started):
             daemon_cases.with_fakes(daemon, started)
-    assert (linked / ".git").read_text() == marker
+    assert (linked / ".git").read_bytes() == marker
+    assert sentinel.read_bytes() == b"synthetic linked-worktree sentinel\0"
 
 
 def test_startup_checkout_refuses_dot_gobby_even_under_temp(
@@ -594,9 +601,91 @@ def test_startup_checkout_preserves_stub_trigger_files(
         (trigger / "marker").touch()
         git(repo, "add", "path-bin", "loopback-triggers")
         git(repo, "commit", "-m", "Launcher checkout")
+        subprocess.run([str(stub), "skip"], check=True, timeout=10)
+        stub_log = repo / "stub-calls.log"
+        log = stub_log.read_bytes()
+        assert log
         daemon_cases.with_fakes(daemon, started)
 
         assert stub_name in started.stub_names
         assert stub.is_file()
         assert (trigger / "marker").is_file()
+        assert stub_log.read_bytes() == log
+        assert "/stub-calls.log" in (repo / ".git/info/exclude").read_text().splitlines()
         assert git(repo, "status", "--porcelain") == ""
+
+
+def test_startup_checkout_refuses_untracked_residue_before_unlink(
+    repo: Path, startup_git: dict[str, object]
+) -> None:
+    tracked = repo / "launcher-only.txt"
+    tracked.write_bytes(b"tracked launcher file\n")
+    git(repo, "add", tracked.name)
+    git(repo, "commit", "-m", "Launcher checkout")
+    initial = git(repo, "rev-parse", "HEAD")
+    untracked = repo / "README.md"
+    untracked.write_bytes(b"untracked launcher file\n")
+    daemon = RecorderDaemon("http://127.0.0.1", 0, repo / "home", repo, 0)
+
+    with daemon_cases.harness_startup(startup_git, repo) as (_, started):
+        with pytest.raises(RecorderError, match="untracked.*README\\.md"):
+            daemon_cases.with_fakes(daemon, started)
+
+    assert git(repo, "rev-parse", "HEAD") == initial
+    assert tracked.read_bytes() == b"tracked launcher file\n"
+    assert untracked.read_bytes() == b"untracked launcher file\n"
+
+
+def test_startup_checkout_refuses_reseeding_after_the_case_starts(
+    repo: Path, startup_git: dict[str, object]
+) -> None:
+    daemon = RecorderDaemon("http://127.0.0.1", 0, repo / "home", repo, 0)
+    with daemon_cases.harness_startup(startup_git, repo) as (_, started):
+        seeded = daemon_cases.with_fakes(daemon, started)
+        case_boundary(seeded, [], None)
+        git(repo, "commit", "--allow-empty", "-m", "Case commit")
+        case_head = git(repo, "rev-parse", "HEAD")
+
+        with pytest.raises(RecorderError, match="already started"):
+            daemon_cases.with_fakes(daemon, started)
+
+    assert git(repo, "rev-parse", "HEAD") == case_head
+
+
+@pytest.mark.parametrize("name", ["outside", "other-repository", "run-evil"])
+def test_startup_file_guard_refuses_an_external_git_directory(tmp_path: Path, name: str) -> None:
+    root = tmp_path / "run"
+    root.mkdir()
+    outside = tmp_path / name
+    outside.mkdir()
+    if name == "other-repository":
+        git(outside, "init", "-b", "trunk")
+    else:
+        (outside / ".git").mkdir()
+    sentinel = outside / ".git/sentinel"
+    sentinel.write_bytes(b"external Git sentinel\0")
+    (root / "escape").symlink_to(outside)
+
+    with pytest.raises(RecorderError, match="invalid startup checkout file"):
+        daemon_cases._startup_file(root, "escape/.git/sentinel")
+
+    assert sentinel.read_bytes() == b"external Git sentinel\0"
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_disposable_startup_root_guard_refuses_the_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside: bool
+) -> None:
+    parent = tmp_path / "protected"
+    top = parent / "repo"
+    top.mkdir(parents=True)
+    git(top, "init", "-b", "trunk")
+    sentinel = top / ".git/sentinel"
+    sentinel.write_bytes(b"protected Git sentinel\0")
+    module = top / "tests/contracts/catalog/daemon_cases.py"
+    monkeypatch.setattr(daemon_cases, "__file__", str(module))
+
+    with pytest.raises(RecorderError, match="disposable temporary directory"):
+        daemon_cases._disposable_startup_root(top if inside else parent)
+
+    assert sentinel.read_bytes() == b"protected Git sentinel\0"
