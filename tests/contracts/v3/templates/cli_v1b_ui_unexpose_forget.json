@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_unexpose_forget",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby ui unexpose",
+  "invocation": {
+    "argv": [
+      "ui",
+      "unexpose",
+      "--forget"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_exposed.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "value"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

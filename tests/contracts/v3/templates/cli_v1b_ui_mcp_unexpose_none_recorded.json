@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_mcp_unexpose_none_recorded",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby ui mcp-unexpose",
+  "invocation": {
+    "argv": [
+      "ui",
+      "mcp-unexpose"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_reset.sql"
+    }
+  ],
+  "mask": []
+}

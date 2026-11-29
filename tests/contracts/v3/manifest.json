@@ -1203,9 +1203,10 @@
     "closure_nodefault": {"parity": "proxy", "origin": "python"},
     "gateway": {"parity": "proxy", "origin": "python"},
     "callers": {"parity": "proxy", "origin": "python"},
-    "cli_v1a": {"parity": "proxy", "origin": "python"}
+    "cli_v1a": {"parity": "proxy", "origin": "python"},
+    "cli_v1b": {"parity": "proxy", "origin": "python"}
   },
-  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "cli_v1a"],
+  "shared_families": ["tasks_http", "tasks_mcp", "hooks", "closure", "closure_nodefault", "gateway", "callers", "cli_v1a", "cli_v1b"],
   "startup": {
     "communications": {
       "config": {"communications.enabled": true},
@@ -1439,7 +1440,8 @@
       },
       "break_glass": true
     },
-    "cli_v1a": {"synthetic_only": true}
+    "cli_v1a": {"synthetic_only": true},
+    "cli_v1b": {"synthetic_only": true}
   },
   "groups": {
     "tasks_http": {

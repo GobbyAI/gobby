@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_uninstall_unconfirmed",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby uninstall",
+  "invocation": {
+    "argv": [
+      "uninstall",
+      "git-hooks"
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "mask": []
+}
