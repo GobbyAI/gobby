@@ -7,7 +7,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from gobby.mcp_proxy.tools.internal import InternalToolRegistry
-from gobby.sessions.transcript_paths import MISSING_TRANSCRIPT_PATH
 from gobby.storage.sessions import SessionManager
 from gobby.storage.sessions._constants import STATUS_LINE_MAX_LENGTH
 from gobby.storage.sessions._session_metadata_update import normalize_status_line
@@ -73,17 +72,13 @@ def register_status_line_tools(
             return _refused(str(error), "status_line_too_long")
         if text is not None and transcript_processor_resolver is not None:
             processor = transcript_processor_resolver()
-            flush = await processor.flush_session(caller.id) if processor is not None else None
-            has_transcript = caller.transcript_path not in (None, MISSING_TRANSCRIPT_PATH)
-            if (flush is None and has_transcript) or (
-                flush is not None
-                and not flush.flushed
-                and (has_transcript or flush.error != "session is not registered")
-            ):
-                return _refused(
-                    "Could not catch up the session transcript before setting its status line.",
-                    "status_line_transcript_unavailable",
-                )
+            if processor is not None:
+                flush = await processor.flush_session(caller.id)
+                if not flush.flushed and flush.error != "session is not registered":
+                    return _refused(
+                        "Could not catch up the session transcript before setting its status line.",
+                        "status_line_transcript_unavailable",
+                    )
 
         written = await asyncio.to_thread(session_manager.set_status_line, caller.id, text)
         if not written:

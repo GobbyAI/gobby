@@ -59,6 +59,7 @@ async def test_session_attention_resolves_the_detector_from_its_child_run() -> N
 
     assert detector is not None and detector.provider_id == "claude"
 
+
 APPROVAL_PROMPT = (
     "Tool call needs your approval.\n1. Allow / 2. Cancel\nPress Enter to approve this command\n"
 )
