@@ -383,8 +383,10 @@ capture are observed from the Rust code, not served from the recording.
 ## Voice masks
 
 The voice cases run with voice and speech-to-text enabled by the voice startup entry. The voice
-routes are grant-gated, and the grant carries the `audio_transcribe` capability only when both keys
-are on (`_audio_transcribe_enabled` in `src/gobby/runtime_grants/service.py`). The three HTTP voice cases present a runtime
+routes are grant-gated, and the grant carries the `audio_transcribe` capability when both keys are
+on, or when an OpenAI-compatible audio binding has transcription enabled
+(`_audio_transcribe_enabled` in `src/gobby/runtime_grants/service.py`). The corpus configures no
+such binding, so here the two keys decide it. The three HTTP voice cases present a runtime
 grant (`X-Gobby-Runtime-Grant`) that the daemon's own handshake issues for the recording machine and
 project. No speech engine is installed or downloaded for the corpus: nothing warms a model, so the
 warmup statuses are `idle`.
