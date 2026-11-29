@@ -7,7 +7,9 @@ import json
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -17,6 +19,7 @@ from gobby.mcp_proxy.tools.sessions import create_session_messages_registry
 from gobby.mcp_proxy.tools.sessions._status_line import register_status_line_tools
 from gobby.sessions.lifecycle import SessionLifecycleManager
 from gobby.sessions.processor import SessionMessageProcessor
+from gobby.sessions.processor_lifecycle import SessionFlushResult
 from gobby.sessions.transcript_index import discard_index_sidecar
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.sessions import SessionManager
@@ -27,6 +30,31 @@ from tests.storage.tasks.test_sweep_stale_claims import _make_session
 pytestmark = pytest.mark.unit
 
 STATUS_LINE_CAP = 120
+
+
+@pytest.mark.parametrize("processor_available", [False, True], ids=["disabled", "unregistered"])
+async def test_seat_can_set_status_without_an_active_transcript_consumer(
+    processor_available: bool,
+) -> None:
+    manager = MagicMock(spec=SessionManager)
+    manager.resolve_session_reference.return_value = "seat"
+    manager.get.return_value = SimpleNamespace(id="seat", transcript_path="/seat/transcript.jsonl")
+    manager.set_status_line.return_value = True
+    processor = None
+    if processor_available:
+        processor = MagicMock(spec=SessionMessageProcessor)
+        processor.flush_session.return_value = SessionFlushResult(
+            flushed=False, error="session is not registered"
+        )
+    registry = create_session_messages_registry(
+        session_manager=manager, transcript_processor_resolver=lambda: processor
+    )
+
+    with session_context_for_test("seat"):
+        result = await registry.call("set_status_line", {"status_line": "Waiting for input"})
+
+    assert result["success"] is True
+    manager.set_status_line.assert_called_once_with("seat", "Waiting for input")
 
 
 class _TestRegistry(InternalToolRegistry):

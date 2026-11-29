@@ -22,6 +22,7 @@ from gobby.servers.routes.attention import (
     AttentionAnswer,
     AttentionInjectionError,
     AttentionPane,
+    _resolve_prompt_detector,
     create_attention_router,
 )
 from gobby.storage.attention import AttentionState, AttentionStateManager
@@ -33,6 +34,30 @@ from tests.terminals.fakes import MachineOwnerRows
 
 DETECTION_REGISTRY = BundledDetectionRegistry()
 pytestmark = pytest.mark.unit
+
+
+async def test_session_attention_resolves_the_detector_from_its_child_run() -> None:
+    state = AttentionState(
+        entry_id="session:child",
+        run_id=None,
+        session_id="child",
+        attention_id="handoff",
+        state=None,
+        reason=None,
+        kind=None,
+        fingerprint=None,
+        payload={},
+        since=None,
+        seen_at=None,
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    row = SimpleNamespace(kind="run", source_id="run-id", session_id="child", provider="claude")
+    services = SimpleNamespace(attention_manager=MagicMock(), run_db=AsyncMock(return_value=[row]))
+    server = cast(HTTPServer, SimpleNamespace(services=services))
+
+    detector = await _resolve_prompt_detector(server, state, PromptDetector(DETECTION_REGISTRY))
+
+    assert detector is not None and detector.provider_id == "claude"
 
 APPROVAL_PROMPT = (
     "Tool call needs your approval.\n1. Allow / 2. Cancel\nPress Enter to approve this command\n"
