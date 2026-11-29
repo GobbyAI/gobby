@@ -75,7 +75,8 @@
             "--print",
             "Inspect the synthetic fixture."
           ],
-          "invalid_model": "Unsupported Antigravity model 'synthetic-unknown-model'. Supported models: claude-opus-4-6, claude-sonnet-4-6, gemini-3.1-pro, gemini-3.5-flash, gemini-3.6-flash, gemini-3.7-flash, gpt-oss-120b"
+          "invalid_model": "Unsupported Antigravity model 'synthetic-unknown-model'.",
+          "supported_models_listed": true
         }
       }
     },

@@ -49,6 +49,14 @@ EXPECTED: tuple[str, ...] = (
     "switch_lmstudio_missing_base",
     "decisions_malformed_reply",
     "decisions_log_state_redaction",
+    "generate_breaker_opens",
+    "generate_retry_after_breaker",
+    "generate_claude_usage",
+    "generate_agy_models",
+    "decisions_workers_choice",
+    "switch_start_journal_round_trip",
+    "switch_abort_running_staging",
+    "config_switch_mutation_blocked",
 )
 
 

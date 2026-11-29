@@ -196,8 +196,10 @@ class CurrentReplayGroup:
         return self.replay
 
     def close(self) -> None:
-        if self.replay is not None:
-            self.replay.close()
+        try:
+            if self.replay is not None:
+                self.replay.close()
+        finally:
             self.replay = None
             self.key = None
 

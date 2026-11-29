@@ -82,7 +82,13 @@ def generation_agy_model_refusal() -> dict[str, object]:
             )
         )
     except ValueError as error:
-        return {"default_argv": default, "invalid_model": str(error)}
+        message, separator, supported = str(error).partition(" Supported models: ")
+        assert separator and "claude-opus-4-6" in supported.split(", ")
+        return {
+            "default_argv": default,
+            "invalid_model": message,
+            "supported_models_listed": True,
+        }
     raise AssertionError("The adapter accepted an unknown model")
 
 

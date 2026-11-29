@@ -5,6 +5,7 @@ SURFACES = {
     "chat": "HTTP POST /api/llm/chat/completions",
     "vision": "HTTP POST /api/llm/vision/extract",
     "vision_status": "HTTP GET /api/llm/vision/status",
+    "vision_startup": "Daemon startup",
     "status": "HTTP GET /api/llm/status",
     "decisions": "MCP gobby-decisions:evaluate",
     "switch_status": "HTTP GET /api/embeddings/switch/status",
@@ -75,6 +76,7 @@ BEHAVIOUR = {
         "temp_mode_and_cleanup",
     ),
     "vision_status": ("claude_discovery", "claude_absent"),
+    "vision_startup": ("sweep",),
     "status": (
         "default_capabilities",
         "voice_disabled",
