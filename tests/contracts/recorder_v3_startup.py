@@ -327,16 +327,6 @@ def apply_pilot_startup(
         for arguments in servers:
             manager.upsert(**arguments)
     _apply_startup_sql(database, sql_files)
-    if "engines" in entry:
-        from tests.contracts.recorder_v3_engines import apply_engines
-
-        apply_engines(
-            entry["engines"],
-            database=database,
-            home=home,
-            project_root=project_root,
-            machine_id=machine_id,
-        )
 
 
 def apply_family_startup(
