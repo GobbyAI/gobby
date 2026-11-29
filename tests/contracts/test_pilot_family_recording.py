@@ -9,16 +9,17 @@ from __future__ import annotations
 
 import json
 import secrets
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.contracts import corpus_v3, pilot_replay, pilot_writer, recorder_v3
+from tests.contracts import corpus_v3, pilot_policy, pilot_replay, pilot_writer, recorder_v3
 from tests.contracts.pilot_format_cases import FAMILY, _case, _loads, _refused
 from tests.contracts.pilot_replay import RecordedCase, RecordHooks
+from tests.contracts.platform_secret_fields import platform_response_secret_fields
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3_redact import SecretRegistry
 
@@ -112,6 +113,7 @@ def test_family_flags_drive_the_shared_family_recorder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[tuple[str, Path, Path, bool]] = []
+    fields_seen: list[Sequence[Mapping[str, Any]] | None] = []
 
     def fake(
         family: str,
@@ -121,10 +123,12 @@ def test_family_flags_drive_the_shared_family_recorder(
         scratch: Path,
         reverse: bool,
         cases: Sequence[str] | None,
+        response_secret_fields: Sequence[Mapping[str, Any]] | None,
         edge: object,
     ) -> Any:
         assert cases is None, "a run without --cases named cases"
         calls.append((family, out, corpus_dir, reverse))
+        fields_seen.append(response_secret_fields)
         return pilot_replay.FamilyRecording()
 
     monkeypatch.setattr(pilot_replay, "record_family_to", fake)
@@ -134,6 +138,10 @@ def test_family_flags_drive_the_shared_family_recorder(
         (FAMILY, tmp_path / "a", recorder_v3.V3_DIR, False),
         (FAMILY, tmp_path / "b", recorder_v3.V3_DIR, True),
     ], "the family flags do not reach the shared-family recorder"
+    expected_fields = platform_response_secret_fields(pilot_policy.load_policy())
+    assert fields_seen == [expected_fields, expected_fields], (
+        "the recorder does not pass the platform response secret fields to the family recorder"
+    )
     with pytest.raises(SystemExit):
         recorder_v3.main(["--reverse", "--out", str(tmp_path / "c")])
     assert len(calls) == 2, "a reverse pass without a family was recorded"
