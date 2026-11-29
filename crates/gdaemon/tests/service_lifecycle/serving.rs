@@ -17,6 +17,9 @@ const WINDOW_EVIDENCE: &str = "service-503-window.json";
 const DEGRADED_PROBE: &str = "service-lifecycle-probe";
 const BARRIER_MARK: &str = "hook_replay_barrier";
 const CLASSIFICATION: &str = "hook_barrier_classification";
+const SHUTDOWN: &str = "/api/admin/shutdown";
+const RESTART: &str = "/api/admin/restart";
+const PROTECTED_RUNS: &str = "/api/admin/cron/protected-runs";
 /// The barrier drain, held in the replacement so the retained alarm can be observed.
 const HELD_STEP: &str = "hook_inbox_drain";
 const MONITORS: [&str; 2] = [
@@ -90,6 +93,10 @@ fn a_healthy_start_measures_the_write_refusal_window() {
     std::fs::write(home.join(WINDOW_EVIDENCE), evidence.to_string())
         .expect("write the window evidence");
     println!("service lifecycle 503 window: {evidence}");
+    assert!(
+        first_unbound.is_some(),
+        "the window starts at an observed unbound admission: {evidence}"
+    );
     assert!(
         first_refused.is_some(),
         "a write got the gate's 503 before the generation opened: {evidence}"
@@ -228,25 +235,62 @@ fn refused_for_an_earlier_worker(output: &std::process::Output) -> bool {
     !output.status.success() && text.contains("earlier supervisor") && text.contains("--force")
 }
 
-/// Whether no `/api/admin/{action}` request was served, every one the CLI sent getting the
-/// gate's 503, and the CLI took the signal path. The CLI sends the request only when the health
-/// probe answers healthy, which depends on where the failing generation is in its cycle.
-fn refused_then_signalled(calls: &[Value], action: &str) -> bool {
-    let path = json!(format!("/api/admin/{action}"));
+/// Whether no request to any of `paths` was served, every one the CLI sent getting the gate's
+/// 503, and the CLI took the signal path.
+fn refused_then_signalled(calls: &[Value], paths: &[&str]) -> bool {
     calls
         .iter()
-        .filter(|call| call["path"] == path)
+        .filter(|call| paths.iter().any(|path| call["path"] == json!(path)))
         .all(|call| call["status"] == json!(503) && call["gated"] == json!(true))
         && calls
             .iter()
             .any(|call| call["kind"] == json!("signal_stop"))
 }
 
+/// The index of the first CLI record matching `matches`.
+fn position(calls: &[Value], matches: impl Fn(&Value) -> bool) -> Option<usize> {
+    calls.iter().position(matches)
+}
+
+fn port_of(url: &str) -> u16 {
+    url.rsplit(':')
+        .next()
+        .and_then(|port| port.trim_end_matches('/').parse().ok())
+        .expect("the front door URL names its port")
+}
+
+/// Whether a connection to the front door is refused, as against answered or timed out.
+fn front_door_refuses(daemon: &gobby_test_support::full_daemon::FullDaemon) -> bool {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port_of(&daemon.front_door())));
+    matches!(
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2)),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// Whether `port` on the loopback address can be bound, so no process still listens on it.
+fn port_is_free(port: u64) -> bool {
+    u16::try_from(port)
+        .ok()
+        .is_some_and(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
+}
+
+/// The incomplete-generation count `gobby status` prints in its admission line.
+fn printed_incomplete(text: &str) -> Option<u64> {
+    let line = text
+        .lines()
+        .find(|line| line.contains("Worker admission"))?;
+    let (before, _) = line.split_once(" incomplete)")?;
+    before.rsplit(' ').next()?.parse().ok()
+}
+
 /// Seeds a home whose barrier fails in every generation and waits for two incomplete ones.
 fn repeating_sealed_barrier(
+    directives: Value,
     seed_commands: Vec<Vec<&'static str>>,
 ) -> (gobby_test_support::full_daemon::FullDaemon, Value) {
     let daemon = start(Case {
+        directives,
         park: raise_at_classification(false),
         seed_commands,
         ..Case::default()
@@ -262,16 +306,114 @@ fn repeating_sealed_barrier(
     (daemon, block)
 }
 
+/// Waits until the third worker is spawned and its generation is still unbound, the window in
+/// which the gate answers the protected-run probe itself.
+fn third_worker_unbound(daemon: &gobby_test_support::full_daemon::FullDaemon) -> Option<String> {
+    let home = home_of(daemon);
+    let mut state = None;
+    wait_until(WAIT, || {
+        state = admission_state(daemon);
+        boots(&home) >= 3 && state.as_deref() == Some("unbound")
+    });
+    state
+}
+
+/// Waits for the third worker's held barrier drain and returns `/api/health`'s answer there.
+fn third_worker_pending(
+    daemon: &gobby_test_support::full_daemon::FullDaemon,
+) -> Option<(u16, Value)> {
+    let home = home_of(daemon);
+    assert!(
+        wait_until(WAIT, || held(&home, 3, HELD_STEP).exists()),
+        "the third worker reached its held barrier drain"
+    );
+    get(daemon, "/api/health")
+}
+
+/// Asserts that the stop sent its shutdown request, which got the gate's 503, then took the
+/// signal path, that the daemon stopped on its SIGTERM with no kill, and that its front door now
+/// refuses connections.
+fn assert_stopped_on_the_signal_path(
+    daemon: &gobby_test_support::full_daemon::FullDaemon,
+    stop: &std::process::Output,
+) {
+    let text = output_text(stop);
+    assert!(stop.status.success(), "the stop completes: {text}");
+    let calls = json_lines(&home_of(daemon), CLI_LOG);
+    let shutdown = position(&calls, |call| {
+        call["path"] == json!(SHUTDOWN)
+            && call["status"] == json!(503)
+            && call["gated"] == json!(true)
+    });
+    let signalled = position(&calls, |call| call["kind"] == json!("signal_stop"));
+    assert!(
+        shutdown.is_some() && signalled.is_some() && shutdown < signalled,
+        "the shutdown request got the gate's 503, then the CLI took the signal path: \
+         {calls:?}\n{text}"
+    );
+    assert!(
+        refused_then_signalled(&calls, &[SHUTDOWN]),
+        "no shutdown request was served: {calls:?}"
+    );
+    assert!(
+        text.contains("Daemon stopped (") && !text.contains("Force killed"),
+        "the daemon stopped on its SIGTERM, with no kill: {text}"
+    );
+    // gdaemon is the harness's unreaped child, so its pid outlives it; the refused connection to
+    // its front door is the observable stop.
+    assert!(
+        front_door_refuses(daemon),
+        "the daemon is stopped: its front door refuses connections"
+    );
+}
+
 /// A barrier that fails in every generation is loud: `/api/health` and a gated write's 503 name
-/// the failing slot and the count, and `gobby status` prints them. Its fresh supervisor has never
+/// the failing slot and the count, and `gobby status` prints them. While a generation is unbound
+/// the gate answers the protected-run probe with its 503, and its fresh supervisor has never
 /// seen a worker it opened exit, so a plain `gobby stop` is refused with the earlier-worker
-/// explanation and the override; `gobby stop --force` then takes the signal path, any shutdown
-/// request it sends getting the gate's 503. Every write is refused throughout.
+/// explanation and the override. The third worker is then held at its barrier drain, bound and
+/// pending, so `/api/health` answers 200 and `gobby stop --force` sends its shutdown request,
+/// which gets the gate's 503 before the CLI takes the signal path and the daemon stops on its
+/// SIGTERM. Every write is refused throughout.
 #[test]
 fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_signal_path() {
     let Some(_url) = test_hub() else { return };
-    let (daemon, block) = repeating_sealed_barrier(Vec::new());
-    let home = home_of(&daemon);
+    let (daemon, _) = repeating_sealed_barrier(
+        json!({"hold": {"step": HELD_STEP, "boots": [3]}}),
+        Vec::new(),
+    );
+    let state = third_worker_unbound(&daemon);
+    assert_eq!(
+        state.as_deref(),
+        Some("unbound"),
+        "the third worker's generation is unbound"
+    );
+    let plain = gobby_cli(&daemon, &["stop"]);
+    assert!(
+        refused_for_an_earlier_worker(&plain),
+        "a plain gobby stop is refused for a possible earlier worker and names --force: {}",
+        output_text(&plain)
+    );
+    let write = probe_write(&daemon);
+    assert!(
+        gated(&write),
+        "the refused stop left the daemon gated: {write:?}"
+    );
+    let health = third_worker_pending(&daemon);
+    assert_eq!(
+        health.as_ref().map(|(status, _)| *status),
+        Some(200),
+        "the bound, pending generation forwards /api/health: {health:?}"
+    );
+    let block = health
+        .as_ref()
+        .map(|(_, body)| body["gdaemon"]["admission"].clone())
+        .unwrap_or_default();
+    assert_eq!(
+        block["state"],
+        json!("pending"),
+        "the held generation is pending: {block}"
+    );
     assert_eq!(
         block["failing_slot"],
         json!(CLASSIFICATION),
@@ -298,35 +440,42 @@ fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_s
             && text.contains(&format!("failing slot {CLASSIFICATION}")),
         "gobby status prints the admission block: {text}"
     );
-    let plain = gobby_cli(&daemon, &["stop"]);
     assert!(
-        refused_for_an_earlier_worker(&plain),
-        "a plain gobby stop is refused for a possible earlier worker and names --force: {}",
-        output_text(&plain)
-    );
-    let write = probe_write(&daemon);
-    assert!(
-        gated(&write),
-        "the refused stop left the daemon gated: {write:?}"
+        printed_incomplete(&text).unwrap_or(0) >= 2,
+        "gobby status prints the incomplete-generation count: {text}"
     );
     let forced = gobby_cli(&daemon, &["stop", "--force"]);
-    let text = output_text(&forced);
-    assert!(
-        forced.status.success(),
-        "gobby stop --force completes: {text}"
+    assert_stopped_on_the_signal_path(&daemon, &forced);
+    let report = daemon.teardown().expect("teardown");
+    assert!(!report.processes_alive_at_drop);
+}
+
+/// Once a generation is bound and pending, the gate forwards the protected-run probe and the
+/// bound worker answers it from storage, which holds every cron run, an earlier supervisor's
+/// included; so a plain `gobby stop` goes through: its shutdown request gets the gate's 503 and
+/// it stops the daemon on the signal path.
+#[test]
+fn a_bound_pending_worker_answers_the_protected_run_probe_so_a_plain_stop_goes_through() {
+    let Some(_url) = test_hub() else { return };
+    let (daemon, _) = repeating_sealed_barrier(
+        json!({"hold": {"step": HELD_STEP, "boots": [3]}}),
+        Vec::new(),
     );
-    let calls = json_lines(&home, CLI_LOG);
-    assert!(
-        refused_then_signalled(&calls, "shutdown"),
-        "the forced stop's shutdown was never served and it took the signal path: \
-         {calls:?}\n{text}"
+    let health = third_worker_pending(&daemon);
+    assert_eq!(
+        health.as_ref().map(|(status, _)| *status),
+        Some(200),
+        "the bound, pending generation forwards /api/health: {health:?}"
     );
-    // gdaemon is the harness's unreaped child, so its pid outlives it; the closed front door is
-    // the observable stop.
+    let plain = gobby_cli(&daemon, &["stop"]);
+    let calls = json_lines(&home_of(&daemon), CLI_LOG);
     assert!(
-        get(&daemon, "/api/health").is_none(),
-        "the daemon is stopped: its front door no longer answers"
+        calls
+            .iter()
+            .any(|call| call["path"] == json!(PROTECTED_RUNS) && call["status"] == json!(200)),
+        "the bound worker answered the protected-run probe: {calls:?}"
     );
+    assert_stopped_on_the_signal_path(&daemon, &plain);
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
 }
@@ -341,12 +490,20 @@ fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_s
 fn a_repeating_sealed_barrier_refuses_a_plain_restart_and_a_forced_restart_completes() {
     let Some(_url) = test_hub() else { return };
     // The restart's start half proves the managed sandbox only when a sandbox is enabled.
-    let (daemon, _) = repeating_sealed_barrier(vec![vec![
-        "config",
-        "agent_sandbox.enabled=false",
-        "web_chat_sandbox.enabled=false",
-    ]]);
+    let (daemon, _) = repeating_sealed_barrier(
+        Value::Null,
+        vec![vec![
+            "config",
+            "agent_sandbox.enabled=false",
+            "web_chat_sandbox.enabled=false",
+        ]],
+    );
     let home = home_of(&daemon);
+    let bootstrap = read_json(&home.join("bootstrap.yaml"));
+    let ports = [
+        bootstrap["daemon_port"].as_u64().unwrap_or(0),
+        bootstrap["websocket_port"].as_u64().unwrap_or(0),
+    ];
     let plain = gobby_cli(&daemon, &["restart"]);
     let plain_text = output_text(&plain);
     let plain_calls = json_lines(&home, CLI_LOG);
@@ -355,6 +512,7 @@ fn a_repeating_sealed_barrier_refuses_a_plain_restart_and_a_forced_restart_compl
     let text = output_text(&forced);
     let calls = json_lines(&home, CLI_LOG);
     let write_after_restart = probe_write(&daemon);
+    let freed = ports.map(port_is_free);
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
     assert!(
@@ -378,9 +536,14 @@ fn a_repeating_sealed_barrier_refuses_a_plain_restart_and_a_forced_restart_compl
     );
     let forced_calls = &calls[plain_calls.len()..];
     assert!(
-        refused_then_signalled(forced_calls, "restart"),
-        "the forced restart's request was never served and it took the signal path: \
-         {forced_calls:?}\n{text}"
+        refused_then_signalled(forced_calls, &[RESTART, SHUTDOWN]),
+        "the forced restart's restart and shutdown requests were never served and it took the \
+         signal path: {forced_calls:?}\n{text}"
+    );
+    assert_eq!(
+        freed,
+        [true, true],
+        "the stop freed the HTTP and WebSocket ports {ports:?}"
     );
     let order: Vec<&Value> = forced_calls
         .iter()
