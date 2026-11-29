@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_image_missing",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/image",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/image",
+    "query": {
+      "project_id": "ff7be225-ea09-5b8b-af33-a687bb873689",
+      "path": "absent.png"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

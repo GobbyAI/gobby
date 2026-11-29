@@ -1,0 +1,3 @@
+-- Synthetic rows of one case, with fixed ids.
+INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, locator, locator_key, host_epoch, title, rows, cols, project_id, attempt_started_at, created_at, updated_at)
+VALUES ('a1e8d4b3-ae58-5f58-9eb8-db06436fd4c9', 'native', 'gobby', 'live', 'synthetic-spawn-a1e8d4b3-ae58-5f58-9eb8-db06436fd4c9', '21000000-0000-4000-8000-000000000002', '{"host_terminal_id": "synthetic-host-a1e8d4b3-ae58-5f58-9eb8-db06436fd4c9"}', 'synthetic-host-a1e8d4b3-ae58-5f58-9eb8-db06436fd4c9', 'synthetic-stale-epoch', NULL, 24, 80, '4e1e28f1-a46d-571e-931d-e7ca042bcd75', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');

@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_tree_root",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/tree",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/tree",
+    "query": {
+      "project_id": "e184f5d3-4f32-5066-98bd-cd39172b4a66"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    },
+    {
+      "git": "files",
+      "dirty": {
+        "scratch.txt": "untracked\n",
+        "local.env": "IGNORED=1\n"
+      }
+    }
+  ],
+  "mask": []
+}

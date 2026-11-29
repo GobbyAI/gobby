@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_ledger_task",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/usage/ledger",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage/ledger",
+    "query": {
+      "task_id": "0b5e0000-0000-4000-8000-000000000711"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_usage_ledger_task.sql"
+    }
+  ],
+  "mask": []
+}

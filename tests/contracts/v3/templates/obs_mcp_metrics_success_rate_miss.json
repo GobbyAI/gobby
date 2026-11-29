@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_success_rate_miss",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-metrics:get_tool_success_rate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_tool_success_rate",
+    "arguments": {
+      "server_name": "synthetic-server-alpha",
+      "tool_name": "synthetic_tool_absent",
+      "project_id": "f6339aa2-a38a-565c-a1cb-f5e920678286"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

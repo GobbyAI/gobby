@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "projects_rebind_unknown",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/projects/{project_id}/checkouts/{machine_id}/rebind",
+  "request": {
+    "method": "POST",
+    "path": "/api/projects/0b5f0000-0000-4000-8000-00000000a404/checkouts/21000000-0000-4000-8000-000000000002/rebind",
+    "query": {},
+    "headers": {},
+    "body": {
+      "root_path": "relative/corpus-dir"
+    }
+  },
+  "mask": []
+}

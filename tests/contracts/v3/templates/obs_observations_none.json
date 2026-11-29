@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "obs_observations_none",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/observations/unmodeled",
+  "request": {
+    "method": "GET",
+    "path": "/api/observations/unmodeled",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

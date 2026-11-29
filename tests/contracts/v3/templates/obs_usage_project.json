@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_project",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage",
+    "query": {
+      "hours": "0",
+      "project_id": "edf3642d-7e73-5ea5-8141-d9a83c6dff0a"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_usage_project.sql"
+    }
+  ],
+  "mask": []
+}

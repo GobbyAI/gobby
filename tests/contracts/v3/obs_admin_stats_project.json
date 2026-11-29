@@ -1,0 +1,118 @@
+{
+  "schema_version": 3,
+  "name": "obs_admin_stats_project",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/admin/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/stats",
+    "query": {
+      "days": "0",
+      "project_id": "6ece07e7-a1da-55e6-863b-d1cfe18ba3d5"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_admin_stats_project.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "days": 0,
+      "hours": null,
+      "tasks": "@mask@",
+      "sessions": {
+        "active": 1,
+        "paused": 1,
+        "waiting": 0,
+        "idle": 0,
+        "awaiting_handoff": 0,
+        "total": 3,
+        "by_source": {
+          "claude": {
+            "active": 1,
+            "paused": 1
+          },
+          "codex": {
+            "expired": 1
+          }
+        }
+      },
+      "memory": {
+        "count": 2,
+        "by_type": {
+          "fact": 2
+        },
+        "recent_count": 0
+      },
+      "metrics": {
+        "tools": {
+          "total_calls": 6,
+          "unique_tools": 3,
+          "top_5": [
+            {
+              "name": "synthetic_tool_alpha",
+              "calls": 3
+            },
+            {
+              "name": "synthetic_tool_beta",
+              "calls": 2
+            },
+            {
+              "name": "synthetic_tool_gamma",
+              "calls": 1
+            }
+          ]
+        },
+        "rules": {
+          "block_count": 3,
+          "top_5": [
+            {
+              "name": "synthetic-rule-alpha",
+              "blocks": 2
+            },
+            {
+              "name": "synthetic-rule-beta",
+              "blocks": 1
+            }
+          ]
+        },
+        "skills": {
+          "total_searches": 1,
+          "total_invocations": 2,
+          "top_5": [
+            {
+              "name": "synthetic-skill-alpha",
+              "type": "skill_invoke",
+              "count": 2
+            },
+            {
+              "name": "synthetic-skill-alpha",
+              "type": "skill_search",
+              "count": 1
+            }
+          ]
+        }
+      }
+    }
+  },
+  "mask": [
+    "/response/body/tasks"
+  ]
+}
