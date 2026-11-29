@@ -294,7 +294,7 @@ impl BackendChild {
 /// on its own just as the grace ended, with a descendant left in the group, takes the delivered
 /// kill as a zombie and keeps its own status.
 pub(super) fn drain_killed_leader(sent: bool, past_grace: bool, status: ExitStatus) -> bool {
-    sent && past_grace
+    sent && past_grace && status.signal() == Some(libc::SIGKILL)
 }
 
 impl Drop for BackendChild {

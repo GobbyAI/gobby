@@ -1773,7 +1773,10 @@ fn a_drain_kill_ends_the_leader_only_when_the_leader_dies_of_it() {
     // The deadline edge: the leader exited on its own as the grace ended, and the kill was
     // delivered to the descendant it left, so the leader keeps its own status.
     assert!(!drain_killed_leader(true, true, exited));
-    assert!(!drain_killed_leader(false, true, killed), "no group took the kill");
+    assert!(
+        !drain_killed_leader(false, true, killed),
+        "no group took the kill"
+    );
     assert!(
         !drain_killed_leader(true, false, killed),
         "a leader reaped inside the grace was not running at the kill"
