@@ -7,7 +7,7 @@ import pytest
 from tests.contracts import pilot_family, pilot_policy
 from tests.contracts.catalog import corpus
 from tests.contracts.catalog.catalog_ai import llm_cases
-from tests.contracts.test_catalog_replay_ai import CASES, FAMILY, recorded_name
+from tests.contracts.catalog.catalog_ai.replay import CASES, FAMILY, recorded_name
 
 DEFERRED = {
     **{
