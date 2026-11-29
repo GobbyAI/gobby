@@ -11,8 +11,9 @@
 //! which already holds the placeholder, and a live answer, which holds the value, meet in one form.
 //! The kept places are then exactly Python's: a pointer field whose place is the kind's
 //! placeholder, or for a component selector holds it, or is present and empty; and a confined
-//! place that is exactly its placeholder. `redact_except` name-redacts every other `SECRET_KEYS`
-//! value, as the v2 rule does.
+//! place that is exactly its placeholder. `write_confined` writes a confined place that holds a
+//! value the run confines for its kind as that placeholder and refuses any other value there.
+//! `redact_except` name-redacts every other `SECRET_KEYS` value, as the v2 rule does.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -178,19 +179,91 @@ fn template_matches(template: &str, path: &str) -> bool {
 }
 
 /// The password of a DSN in URL or libpq keyword form (Python `dsn_password`), percent-decoded
-/// for the URL form.
+/// for the URL form and unquoted and unescaped for the keyword form.
 pub fn dsn_password(dsn: &str) -> Option<String> {
+    dsn_password_span(dsn).map(|(_, password)| password)
+}
+
+/// The text of a DSN's password as it is written in the DSN, with the password it reads as. The
+/// written text is the URL userinfo password, or the keyword value without its quotes.
+fn dsn_password_span(dsn: &str) -> Option<(String, String)> {
     if let Some((_, rest)) = dsn.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let (userinfo, _) = authority.rsplit_once('@')?;
         let (_, password) = userinfo.split_once(':')?;
         let decoded = percent_decode(password);
-        return (!decoded.is_empty()).then_some(decoded);
+        return (!decoded.is_empty()).then(|| (password.to_owned(), decoded));
     }
-    dsn.split_whitespace()
-        .find_map(|pair| pair.strip_prefix("password="))
-        .filter(|password| !password.is_empty())
-        .map(str::to_owned)
+    let (written, password) = conninfo_values(dsn)?
+        .into_iter()
+        .rfind(|(keyword, _, _)| keyword == PASSWORD_COMPONENT)
+        .map(|(_, written, password)| (written, password))?;
+    (!password.is_empty()).then_some((written, password))
+}
+
+/// Every `keyword = value` pair of a libpq keyword conninfo string, as `PQconninfoParse` reads
+/// it (psycopg `conninfo_to_dict`): whitespace may surround `=`; a value is a single-quoted
+/// string or a run of non-whitespace, and a backslash takes the next character literally. Each
+/// pair carries its keyword, the value's text inside any quotes, and the value it reads as. A
+/// string with a keyword without `=` or an unterminated quote has none. Unlike libpq, an unknown
+/// keyword is not refused, so its password is still read and written.
+fn conninfo_values(dsn: &str) -> Option<Vec<(String, String, String)>> {
+    let chars: Vec<char> = dsn.chars().collect();
+    let skip_space = |mut at: usize| {
+        while chars.get(at).is_some_and(|c| c.is_whitespace()) {
+            at += 1;
+        }
+        at
+    };
+    let mut pairs = Vec::new();
+    let mut at = skip_space(0);
+    while at < chars.len() {
+        let start = at;
+        while chars
+            .get(at)
+            .is_some_and(|c| *c != '=' && !c.is_whitespace())
+        {
+            at += 1;
+        }
+        let keyword: String = chars[start..at].iter().collect();
+        at = skip_space(at);
+        if chars.get(at) != Some(&'=') {
+            return None;
+        }
+        at = skip_space(at + 1);
+        let quoted = chars.get(at) == Some(&'\'');
+        if quoted {
+            at += 1;
+        }
+        let begin = at;
+        let mut value = String::new();
+        loop {
+            match chars.get(at) {
+                None if quoted => return None,
+                None => break,
+                Some('\'') if quoted => break,
+                Some(c) if !quoted && c.is_whitespace() => break,
+                Some('\\') => {
+                    at += 1;
+                    if let Some(next) = chars.get(at) {
+                        value.push(*next);
+                        at += 1;
+                    }
+                }
+                Some(c) => {
+                    value.push(*c);
+                    at += 1;
+                }
+            }
+        }
+        let written: String = chars[begin..at].iter().collect();
+        if quoted {
+            at += 1;
+        }
+        pairs.push((keyword, written, value));
+        at = skip_space(at);
+    }
+    Some(pairs)
 }
 
 fn percent_decode(text: &str) -> String {
@@ -216,19 +289,27 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The value a field registers from `response`: the whole string at its place, or the
-/// component it selects. A query field and an empty, absent or non-string place register none.
-fn registered_value(response: &Value, field: &Field) -> Option<String> {
+/// The forms of the value a field registers from `response`: the whole string at its place, or
+/// for a component selector the component as the place writes it and the value it reads as,
+/// written form first. A query field and an empty, absent or non-string place register none.
+fn registered_forms(response: &Value, field: &Field) -> Option<Vec<String>> {
     if field.query {
         return None;
     }
     let value = response.pointer(&field.pointer)?.as_str()?;
-    let found = match field.component.as_deref() {
-        None => Some(value.to_owned()),
-        Some(PASSWORD_COMPONENT) => dsn_password(value),
+    let (written, found) = match field.component.as_deref() {
+        None => Some((value.to_owned(), value.to_owned())),
+        Some(PASSWORD_COMPONENT) => dsn_password_span(value),
         Some(_) => None,
     }?;
-    (!found.is_empty() && found != placeholder(&field.kind)).then_some(found)
+    if found.is_empty() || found == placeholder(&field.kind) {
+        return None;
+    }
+    let mut forms = vec![written];
+    if forms[0] != found {
+        forms.push(found);
+    }
+    Some(forms)
 }
 
 /// Write every occurrence of `value` in the strings of `document` as `written`.
@@ -260,8 +341,10 @@ pub fn write_declared(
         .collect();
     let mut written = response.clone();
     for field in &fields {
-        if let Some(value) = registered_value(&written, field) {
-            replace_everywhere(&mut written, &value, &placeholder(&field.kind));
+        for value in registered_forms(&written, field).into_iter().flatten() {
+            if !value.is_empty() {
+                replace_everywhere(&mut written, &value, &placeholder(&field.kind));
+            }
         }
     }
     let mut kept = BTreeSet::new();
@@ -296,8 +379,27 @@ pub fn write_confined(
     declarations: &Declarations,
     held: &[(String, String)],
 ) -> Result<Value, ConfinedMismatch> {
-    let _ = (declarations, held);
-    Ok(response.clone())
+    let mut written = response.clone();
+    for (place, kind) in &declarations.confined {
+        let Some(value) = written.pointer_mut(place) else {
+            continue;
+        };
+        if value.is_null() || value.as_str() == Some("") {
+            continue;
+        }
+        let confined = value.as_str().is_some_and(|text| {
+            held.iter()
+                .any(|(held_kind, held_value)| held_kind == kind && held_value == text)
+        });
+        if !confined {
+            return Err(ConfinedMismatch {
+                kind: kind.clone(),
+                place: place.clone(),
+            });
+        }
+        *value = Value::String(placeholder(kind));
+    }
+    Ok(written)
 }
 
 /// `write_declared` for one case's response under the shared declarations.
