@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
+from cryptography.fernet import Fernet
 
 from gobby.identity import hash_password
 from gobby.storage.api_keys import ensure_local_api_key
@@ -36,6 +37,7 @@ from tests.contracts.recorder_v3_isolation import (
     require_provider_edge,
     start_isolated_daemon,
 )
+from tests.contracts.recorder_v3_redact import KEK_NAME
 from tests.contracts.recorder_v3_startup import apply_family_startup, daemon_variables
 from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
@@ -95,6 +97,11 @@ class RecorderDaemon:
 
     def operator_token(self) -> str:
         return e2e.daemon_token(self.home)
+
+    @property
+    def envelope_key(self) -> Path:
+        """The home's envelope key file, which a sealed CLI home bound to this daemon holds too."""
+        return self.home / KEK_NAME
 
 
 def _backend_port_is_free(port: int) -> bool:
@@ -159,10 +166,25 @@ def _lost_a_picked_port(error: e2e.DaemonHealthTimeoutError) -> bool:
     return exited and "failed to bind" in tail and ADDRESS_IN_USE in tail
 
 
+def _write_envelope_key(path: Path) -> None:
+    """Write a fresh synthetic Fernet key to ``path``, created at mode 0600 and never shown."""
+    path.unlink(missing_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(Fernet.generate_key())
+    path.chmod(0o600)
+
+
 def _write_home(home: Path, *, database_url: str, http_port: int, ws_port: int) -> Path:
-    """Write the isolated home the e2e config fixture writes; return the config path."""
+    """Write the isolated home the e2e config fixture writes; return the config path.
+
+    The home also holds the secret store's envelope key: a synthetic key generated for this home
+    at mode 0600, so each run's daemon wraps its data key with a key of its own, never one of the
+    account's real home. A sealed CLI home bound to this daemon holds the same key.
+    """
     home.mkdir(parents=True, exist_ok=True)
     (home / "machine_id").write_text(E2E_MACHINE_ID)
+    _write_envelope_key(home / KEK_NAME)
     log_dir = home / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     files_home = home / "files"

@@ -7,8 +7,10 @@
 //! the CLI to the operator daemon's default port. With no daemon named (the self-replay), the case
 //! is answered from its recording, as the HTTP stub target answers an HTTP case, and nothing runs.
 //!
-//! The bootstrap names the keys the shared `tests/contracts/cli_sealed_bootstrap.json` pins for
-//! both sandboxes: `bind_host`, `daemon_port`, `files_home` (the home's `files` directory, created
+//! The bootstrap is written owner-only (0600), since it holds the run database URL with its
+//! credentials, and names the keys the shared `tests/contracts/cli_sealed_bootstrap.json` pins for
+//! both sandboxes: `bind_host` (`127.0.0.1`, whatever loopback host the daemon URL names),
+//! `daemon_port`, `files_home` (the home's `files` directory, created
 //! with the home) and `database_url`, the replay target's run database
 //! ([`Transports::cli_database_url`]), whose name and hub user are aliased in the run's output as
 //! the Python recorder aliases them.
@@ -24,7 +26,9 @@
 //! The child runs in the CLI sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
 //! `PATH` whose external tools resolve to argv-capturing stubs, and the case's `timeout_s`, whose
 //! expiry kills the child's process group and comes back as a timed-out run. The home holds the
-//! checkout's own gdaemon at `.gobby/bin/gdaemon` and its isolated daemon's `machine_id`, and the
+//! checkout's own gdaemon at `.gobby/bin/gdaemon` and, as the same file, at `bin/gdaemon` (where
+//! the CLI's install check looks), its isolated daemon's `machine_id`, and, through
+//! [`run_sealed_with_envelope`], that daemon's envelope key as its own `.secret_kek`; and the
 //! checkout, its venv and the interpreter prefix are aliased in the run's output as
 //! `@root:checkout@`, `@root:venv@` and `@root:interpreter@`.
 //!
@@ -83,7 +87,8 @@ mod sealed_home_tests;
 
 use super::cli_sandbox::{
     ChildRelay, CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
-    invocation_timeout, run_with_timeout, stub_path, write_machine_id,
+    invocation_timeout, run_with_timeout, sealed_envelope_key, stub_path, write_machine_id,
+    write_private,
 };
 use super::cli_send_policy::{
     POLICY_PATH, RESET_SERVICE_START_KEY, SendRoots, case_document, check_cli_send, load_cli_policy,
@@ -131,8 +136,8 @@ pub(super) fn observe_cli(
 }
 
 /// The loopback host and port of a daemon URL `http(s)://<host>:<port>[/]`. The host must be a
-/// plain name or address, so it is written into the bootstrap file unquoted, and the port must be
-/// explicit and not the operator daemon's default.
+/// plain name or address, and the port must be explicit and not the operator daemon's default.
+/// The sealed bootstrap names the port; its `bind_host` is always [`SEALED_BIND_HOST`].
 fn daemon_endpoint(url: &str) -> Result<(&str, u16), DriverError> {
     let authority = url
         .strip_prefix("http://")
@@ -205,7 +210,7 @@ pub(super) fn run_sealed_through(
     database_url: Option<&str>,
     edge: &CliEdge,
 ) -> Result<CliRun, DriverError> {
-    sealed(case, binary, url, database_url, Some(edge))
+    sealed(case, binary, url, database_url, Some(edge), None)
 }
 
 /// Run the case's argv in a sealed home bound to the daemon at `url` and the replay target's run
@@ -222,40 +227,50 @@ pub(super) fn run_sealed_with_database(
     url: &str,
     database_url: Option<&str>,
 ) -> Result<CliRun, DriverError> {
-    sealed(case, binary, url, database_url, None)
+    sealed(case, binary, url, database_url, None, None)
 }
 
 /// Run the case as [`run_sealed_with_database`] does, with the replay target daemon's envelope key
-/// file `envelope_key`, the one key the sealed home is to hold as its own `.secret_kek`, so the
-/// CLI unwraps the secret store's data key its daemon wrapped.
+/// file `envelope_key`, which the sealed home holds as its own owner-only `.secret_kek` copy, so
+/// the CLI unwraps the secret store's data key its daemon wrapped. A key path that is a link, is
+/// no regular file or lies under the account's home is refused before anything is written.
 pub(super) fn run_sealed_with_envelope(
     case: &Case,
     binary: &Path,
     url: &str,
     database_url: Option<&str>,
-    _envelope_key: &Path,
+    envelope_key: &Path,
 ) -> Result<CliRun, DriverError> {
-    sealed(case, binary, url, database_url, None)
+    sealed(case, binary, url, database_url, None, Some(envelope_key))
 }
+
+/// The `bind_host` every sealed bootstrap names, the value the shared sealed bootstrap file pins,
+/// whatever loopback host the daemon URL names.
+const SEALED_BIND_HOST: &str = "127.0.0.1";
+
+/// The envelope key file a home's secret store loads.
+const ENVELOPE_KEY_NAME: &str = ".secret_kek";
 
 /// The `bootstrap.yaml` text of a sealed home: each key the shared sealed bootstrap file pins,
 /// its values written as YAML double-quoted scalars so no path or URL can change their shape.
-fn sealed_bootstrap(host: &str, port: u16, files_home: &Path, database_url: &str) -> String {
+fn sealed_bootstrap(port: u16, files_home: &Path, database_url: &str) -> String {
     let quoted = |text: &str| Value::String(text.to_owned()).to_string();
     format!(
-        "bind_host: {host}\ndaemon_port: {port}\nfiles_home: {}\ndatabase_url: {}\n",
+        "bind_host: {SEALED_BIND_HOST}\ndaemon_port: {port}\nfiles_home: {}\ndatabase_url: {}\n",
         quoted(&files_home.to_string_lossy()),
         quoted(database_url),
     )
 }
 
-/// The sealed run, through `edge` when given, else through a closed edge of its own.
+/// The sealed run, through `edge` when given, else through a closed edge of its own, with the
+/// home holding `envelope_key` as its own `.secret_kek` when one is given.
 fn sealed(
     case: &Case,
     binary: &Path,
     url: &str,
     database_url: Option<&str>,
     edge: Option<&CliEdge>,
+    envelope_key: Option<&Path>,
 ) -> Result<CliRun, DriverError> {
     let invocation = case
         .invocation
@@ -266,8 +281,12 @@ fn sealed(
         invocation_timeout(invocation).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let policy = load_cli_policy(Path::new(POLICY_PATH))
         .map_err(|error| shape(format!("{}: {error}", case.name)))?;
-    let (host, port) = daemon_endpoint(url)?;
+    let (_, port) = daemon_endpoint(url)?;
     let binary = resolved_binary(case, binary)?;
+    let envelope = envelope_key
+        .map(sealed_envelope_key)
+        .transpose()
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let sandbox = tempfile::Builder::new()
         .prefix("gobby-cli-sandbox-")
         .tempdir()
@@ -294,12 +313,16 @@ fn sealed(
             case.name
         ))
     })?;
-    std::fs::write(
-        home.join("bootstrap.yaml"),
-        sealed_bootstrap(host, port, &files_home, database_url),
+    // The bootstrap holds the run database URL with its credentials, so it is owner-only.
+    write_private(
+        &home.join("bootstrap.yaml"),
+        sealed_bootstrap(port, &files_home, database_url).as_bytes(),
     )
     .map_err(DriverError::Io)?;
     install_gdaemon(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    if let Some(envelope) = &envelope {
+        write_private(&home.join(ENVELOPE_KEY_NAME), envelope).map_err(DriverError::Io)?;
+    }
     write_machine_id(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     if invocation[RESET_SERVICE_START_KEY].as_bool() == Some(true) {
         for name in ["gobby.pid.lock", "gobby.pid.service-nonce"] {
