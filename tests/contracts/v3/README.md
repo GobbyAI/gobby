@@ -8,7 +8,7 @@ its `--out` directory. The manifest and the templates are committed by hand.
 
 ## Pilot families
 
-The ten pilot families are the manifest families that no landed case file belongs to. The
+The pilot families are the manifest families that no landed case file belongs to. The
 landed families (`config`, `mcp`, `ws`, `cli`, `communications` and `voice`) keep the sections
 below. The manifest key `shared_families` names the pilot families whose cases share one
 daemon per group, described under Daemon groups.
@@ -23,6 +23,13 @@ daemon per group, described under Daemon groups.
 - `a1_config`: the runtime config routes. Shared. Startup keys: `sql`.
 - `a1_publisher`: the config publisher at daemon start. Not shared, so each case runs in a daemon of its own. The family has no startup key; each case's group carries that case's `sql` file.
 - `a1_runtime`: the runtime grant routes, with managed challenge, issuance and rotation, signed requests and renewal. Shared. Startup keys: `definitions`.
+- `auth`: the sign-in routes (password login, sign-in links, logout and session status) and the API key routes (bootstrap, mint, list and revoke), with session cookies and browser sessions. Shared. No startup keys.
+- `obs`: the observability routes of the HTTP API: admin status, config, stats, usage and usage ledger, metrics, token timeseries, traces and unmodeled observations. Shared. No startup keys.
+- `obs_mcp`: the feedback review routes and tools, and the metrics tools (rule, tool, skill, session and usage metrics, retention and cleanup). Shared. Startup keys: `definitions`.
+- `projects`: the project routes (list, get, register, init, put, patch, delete, purge and checkouts) and the project tools of the hub and the stdio surface. Shared. Startup keys: `git_histories`.
+- `files_hub`: the files routes (tree, read, image, write, git status and diff, projects and user markdown) and the chat attachment routes (upload, content, delete and limits). Shared. Startup keys: `git_histories`.
+- `terminal_gap`: the terminal routes (list and get) and the session tools that capture output, send keys, send a wake, and terminate a terminal. Shared. Startup keys: `definitions`.
+- `workspace_gap`: the `gobby-workspaces` tools over workspaces, tabs, panes and nodes. Shared. No startup keys.
 
 `--pins` writes each family's pin module under `tests/contracts/v3_pins/`. `a1_config`,
 `a1_publisher` and `a1_runtime` share the `a1` module, and `closure_nodefault` shares the
@@ -51,6 +58,11 @@ The manifest declares these groups:
 - `policy_installed`, under `closure`, adds a synthetic rule from an installed source that sets `project_policy` at session start.
 - `policy_untrusted`, under `closure`, adds the same rule from a custom source.
 - `store_failure`, under `gateway`, has an empty entry. Its two cases are the inline store-failure cases, and it adds nothing to the family startup.
+- `feedback`, under `obs_mcp`, has an empty entry, so it adds nothing to the family startup.
+- `metrics_off`, under `obs`, sets the startup config key `telemetry.metrics_enabled` to `false`.
+- `prometheus_off`, under `obs`, sets the startup config key `telemetry.exporter.prometheus_enabled` to `false`.
+- `traces`, under `obs`, has an empty entry, so it adds nothing to the family startup.
+- `small_limit`, under `files_hub`, sets the startup config keys `chat.attachment_max_file_bytes` to `16` and `chat.attachment_max_total_bytes_per_message` to `320`.
 - The `a1_publisher` groups are `a1_publisher_empty_store_ok`, `a1_publisher_removed_key_dropped`, `a1_publisher_restart_key_ok`, `a1_publisher_stored_revision_ok`, `a1_publisher_stored_template_ok` and `a1_publisher_stored_value_ok`. Each is the group of the case of the same name, and adds that case's `sql` file.
 
 ## Recording a family
@@ -69,6 +81,13 @@ uv run python -m tests.contracts.recorder_v3 --family callers
 uv run python -m tests.contracts.recorder_v3 --family a1_config
 uv run python -m tests.contracts.recorder_v3 --family a1_publisher
 uv run python -m tests.contracts.recorder_v3 --family a1_runtime
+uv run python -m tests.contracts.recorder_v3 --family auth
+uv run python -m tests.contracts.recorder_v3 --family obs
+uv run python -m tests.contracts.recorder_v3 --family obs_mcp
+uv run python -m tests.contracts.recorder_v3 --family projects
+uv run python -m tests.contracts.recorder_v3 --family files_hub
+uv run python -m tests.contracts.recorder_v3 --family terminal_gap
+uv run python -m tests.contracts.recorder_v3 --family workspace_gap
 ```
 
 Before the corpus is written, a family is recorded twice into scratch directories outside the
@@ -192,9 +211,10 @@ A case's `seed` list holds one object per step, applied in order (`apply_seed` i
 - `principal`: a principal under a label, of kind `session`, `agent_run`, `tool` or `maintenance`. Its `project` key names the alias of the project it belongs to.
 - `git`: a named history from the startup's `git_histories`, built in the case checkout, with the linked worktrees and dirty files that the step names (`tests/contracts/recorder_v3_git.py`).
 - `team`: an admitted claim-flow team on a fresh task, with one principal per seat under its label (`tests/contracts/recorder_v3_team.py`).
+- `files`: a step with `root` and `entries`. The root is `files_home` (the files directory of the run home) or `checkout` (the seeded checkout). Each entry has a `path`, a `mode` and one payload of `text`, `base64` or `symlink`. Every entry is checked before the first is written, so a refused step writes nothing (`apply_files_seed` in `tests/contracts/recorder_v3_files_seed.py`).
 
 The `project`, `principal`, `git` and `team` seeds are applied when the case is prepared. The
-`http` and `sql` steps run in order. All seeds run after the daemon is ready and before the
+`http` and `sql` steps run in order, and the `files` steps are written last, in order. All seeds run after the daemon is ready and before the
 before-snapshots. Every seed id is derived from the case name. A case's project id is the same in every run, but
 its agent-run ids carry a per-run token, so they differ between runs (`recorder_v3_seeds.py`, and
 `run_token` in `recorder_v3_case.py`). Templates name principals by label, and the send path resolves the
