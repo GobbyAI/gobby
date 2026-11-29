@@ -128,10 +128,11 @@ def apply_run_startup(
 
     The fake agents go into the run root's ``path-bin``; the fixture MCP servers are installed,
     started and registered by ``recorder_v3_mcp_fixtures``. An entry with ``engines`` is applied
-    through the engine startup with run-unique store names. A switch that needs the LLM edge is
-    refused, so no embedding value is written without an edge to serve it.
+    through the engine startup with run-unique stores, issued for removal at exit. A switch that
+    needs the LLM edge is refused, so no embedding value is written without an edge to serve it.
     """
     from tests.contracts import recorder_v3_stores as stores
+    from tests.contracts.recorder_v3_engines import issue_stores
     from tests.contracts.recorder_v3_mcp_fixtures import MCP_FIXTURES_KEY, install_mcp_fixtures
     from tests.contracts.recorder_v3_startup import apply_family_startup
 
@@ -166,7 +167,7 @@ def apply_run_startup(
         )
     # With no edge switch on, the entry builder reads neither the edge URL nor the dimension.
     run_entry = stores.engine_startup_entry(
-        family, stores=stores.run_stores(stores.new_run_token()), edge_base_url="", embedding_dim=0
+        family, stores=issue_stores(), edge_base_url="", embedding_dim=0
     )
     stores.apply_engine_startup(
         run_entry,

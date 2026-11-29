@@ -42,6 +42,15 @@ logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _edge: LlmEdge | None = None
 _stores: list[RunStores] = []
+_cleanup_registered = False
+
+
+def _register_cleanup() -> None:
+    """Register the exit cleanup once; the caller holds the lock."""
+    global _cleanup_registered
+    if not _cleanup_registered:
+        atexit.register(_shutdown)
+        _cleanup_registered = True
 
 
 def shared_edge() -> LlmEdge:
@@ -52,8 +61,17 @@ def shared_edge() -> LlmEdge:
             edge = LlmEdge(dim=EDGE_EMBEDDING_DIM)
             edge.start()
             _edge = edge
-            atexit.register(_shutdown)
+            _register_cleanup()
         return _edge
+
+
+def issue_stores() -> RunStores:
+    """Fresh run-unique stores, removed from the test stack when the process exits."""
+    stores = run_stores(new_run_token())
+    with _lock:
+        _stores.append(stores)
+        _register_cleanup()
+    return stores
 
 
 def issued_stores() -> tuple[RunStores, ...]:
@@ -72,9 +90,7 @@ def apply_engines(
 ) -> RunStores:
     """Apply one daemon's ``engines`` switches on fresh run-unique stores, and return the stores."""
     edge = shared_edge()
-    stores = run_stores(new_run_token())
-    with _lock:
-        _stores.append(stores)
+    stores = issue_stores()
     entry = engine_startup_entry(
         {ENGINES_KEY: dict(switches)},
         stores=stores,
