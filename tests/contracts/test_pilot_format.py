@@ -318,6 +318,29 @@ def test_startup_keys_apply_and_inventory_holds(tmp_path: Path) -> None:
         assert "synthetic-probe-rule" in inventory.get("rules", []), "the declared rule is absent"
 
 
+def test_an_engines_startup_key_provisions_its_stores_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each provisioning mints fresh run stores and rewrites the config, so a second one replaces
+    the first."""
+    from tests.contracts import recorder_v3_engines
+
+    provisioned: list[Mapping[str, Any]] = []
+    monkeypatch.setattr(
+        recorder_v3_engines, "apply_engines", lambda switches, **_: provisioned.append(switches)
+    )
+    switches = {"memory": True}
+    with _migrated(tmp_path) as (database, _token):
+        recorder_v3_startup.apply_pilot_startup(
+            {"engines": switches},
+            database=database,
+            home=tmp_path / "home",
+            project_root=tmp_path / "project",
+            machine_id=str(uuid.uuid4()),
+        )
+    assert provisioned == [switches], f"one engines key provisioned {len(provisioned)} times"
+
+
 SEAT_BODY = {
     "name": "synthetic-probe-seat",
     "prompts": {"agent": "Synthetic seat."},
