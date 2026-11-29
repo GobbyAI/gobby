@@ -4,6 +4,7 @@
 //! join; the `Workspace` methods below own the cached inputs and the refetch
 //! bookkeeping around it.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use tokio::time::Instant;
 
 use crate::daemon::{Attention, Daemon, ProjectRow, RosterEntry, SidebarRows};
 use crate::ui::chrome::RowState;
+use crate::ui::text::sanitize_terminal_line;
 
 use super::{short_terminal_id, Backend, Pane, Workspace};
 
@@ -193,8 +195,10 @@ impl AgentEntry {
     /// The agent definition name; a seat the roster names no definition for runs `default`.
     pub fn definition_label(&self) -> String {
         self.agent_definition_name
-            .clone()
-            .unwrap_or_else(|| "default".to_string())
+            .as_deref()
+            .map(sanitize_terminal_line)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| "default".to_owned(), Cow::into_owned)
     }
 
     pub(crate) fn pane_title(&self, pane: Option<&Pane>) -> String {
@@ -204,11 +208,13 @@ impl AgentEntry {
             || !self.provider.trim().is_empty()
         {
             return pane
-                .and_then(|pane| pane.label.as_deref())
-                .filter(|label| !label.is_empty())
-                .map_or_else(|| self.definition_label(), str::to_owned);
+                .and_then(Pane::display_label)
+                .map_or_else(|| self.definition_label(), Cow::into_owned);
         }
-        pane.map_or_else(|| self.name.clone(), |pane| pane.display_name().to_owned())
+        pane.map_or_else(
+            || sanitize_terminal_line(&self.name).into_owned(),
+            |pane| pane.display_name().into_owned(),
+        )
     }
 
     /// `claude-fable-5.1-xhigh`: the display name (else the raw model) lowercased,
@@ -374,7 +380,7 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
                 terminal_id
             };
             let name = pane
-                .map(|pane| pane.display_name().to_owned())
+                .map(|pane| pane.display_name().into_owned())
                 .unwrap_or_else(|| short_terminal_id(anchor).to_string());
             let machine_id = [
                 entry.machine_id.as_deref(),

@@ -13,7 +13,7 @@ use crate::ui::pane_layout::PaneInfo;
 use crate::ui::sidebar::agents::{agent_name_parts, agent_reference};
 use crate::ui::sidebar_rows::TICKER_MIN_WINDOW;
 use crate::ui::status::state_dot;
-use crate::ui::text::{display_width, sanitize_terminal_line};
+use crate::ui::text::display_width;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::widgets::Borders;
@@ -124,9 +124,9 @@ pub fn pane_corners<W: WorkspaceView>(
 /// The pane header's name, including its session reference when available.
 pub fn pane_identity<W: WorkspaceView>(ws: &W, chrome: &Chrome, pane: &Pane) -> String {
     let Some(agent) = pane_agent(ws, pane) else {
-        return sanitize_terminal_line(pane.display_name());
+        return pane.display_name().into_owned();
     };
-    let title = sanitize_terminal_line(&agent.pane_title(Some(pane)));
+    let title = agent.pane_title(Some(pane));
     let reference = agent_reference(ws, chrome, agent);
     agent_name_parts(&reference, &title).concat()
 }
@@ -134,7 +134,7 @@ pub fn pane_identity<W: WorkspaceView>(ws: &W, chrome: &Chrome, pane: &Pane) -> 
 /// The current title without the session reference, for the rename input.
 pub(crate) fn pane_rename_title<W: WorkspaceView>(ws: &W, pane: &Pane) -> String {
     pane_agent(ws, pane).map_or_else(
-        || pane.display_name().to_owned(),
+        || pane.display_name().into_owned(),
         |agent| agent.pane_title(Some(pane)),
     )
 }

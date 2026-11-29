@@ -620,7 +620,7 @@ fn task_line(row: &SidebarRow) -> Option<(String, String)> {
 
 /// The agent's status line for line three when it holds no task. Each line
 /// break becomes a space. Other control characters are dropped before drawing.
-fn status_line(row: &SidebarRow) -> Option<String> {
+fn status_line(row: &SidebarRow) -> Option<Cow<'_, str>> {
     let printable = sanitize_terminal_line(row.status_line.as_deref()?);
     (!printable.is_empty()).then_some(printable)
 }

@@ -1076,7 +1076,7 @@ async fn an_alternate_screen_wheel_on_a_native_pane_on_the_proxy_is_refused() {
     // Lay the chrome out the way the loop will (one pane), so the wheel lands
     // on that pane's rectangle.
     let mut chrome = Chrome::dark();
-    chrome.open_pane(pane, workspace.pane(pane).display_name());
+    chrome.open_pane(pane, workspace.pane(pane).display_name().as_ref());
     chrome.compute_view(&workspace, Rect::new(0, 0, 96, 30));
     let inner = chrome.view.pane_infos[0].inner_rect;
     let (column, row) = (inner.x + 1, inner.y + 1);

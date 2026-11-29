@@ -259,7 +259,7 @@ pub(super) async fn handle_live_action(
                 if chrome.prefs.confirm_close {
                     chrome.dialog = Some(Dialog::ConfirmClose {
                         target: CloseTarget::Terminal(pane_id),
-                        title: workspace.pane(pane_id).display_name().to_owned(),
+                        title: workspace.pane(pane_id).display_name().into_owned(),
                         scope: CloseScope::Panes(1),
                     });
                     chrome.mode = Mode::ConfirmClose;
@@ -273,7 +273,7 @@ pub(super) async fn handle_live_action(
                 if let Some(pane_id) = chrome.focused_pane() {
                     chrome.dialog = Some(Dialog::ConfirmClose {
                         target: CloseTarget::Pane(pane_id),
-                        title: workspace.pane(pane_id).display_name().to_owned(),
+                        title: workspace.pane(pane_id).display_name().into_owned(),
                         scope: CloseScope::Panes(1),
                     });
                     chrome.mode = Mode::ConfirmClose;

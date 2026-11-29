@@ -33,7 +33,7 @@ pub fn terminal_rows<W: WorkspaceView>(ws: &W, chrome: &Chrome) -> Vec<SidebarRo
             let pane = ws.pane(pane_id);
             Some(SidebarRow {
                 id: format!("{TERMINAL_ROW}{terminal_id}"),
-                label: crate::ui::text::sanitize_terminal_line(pane.display_name()),
+                label: pane.display_name().into_owned(),
                 kind: RowKind::Terminal,
                 // Bare terminals have nothing assigned, and pane output never makes one active.
                 state: RowState::Blank,

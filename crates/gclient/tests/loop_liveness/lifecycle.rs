@@ -321,7 +321,7 @@ async fn a_held_adoption_step_keeps_the_window_live_and_rolls_back_on_refusal() 
     let mut chrome = action_chrome();
     for id in workspace.roster_terminal_ids() {
         let pane = workspace.pane_for_terminal(&id).expect("bare terminal");
-        chrome.open_pane(pane, workspace.pane(pane).display_name());
+        chrome.open_pane(pane, workspace.pane(pane).display_name().as_ref());
     }
     let original = chrome.active_tab().expect("bare tab").id.clone();
     assert!(chrome.active_tab().expect("bare tab").is_local());

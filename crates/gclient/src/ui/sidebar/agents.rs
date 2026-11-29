@@ -304,8 +304,7 @@ fn agent_candidate<W: WorkspaceView>(ws: &W, chrome: &Chrome, visible: Visible<'
     let Visible { agent, state, .. } = visible;
     let focused = chrome.focused_pane();
     let pane = ws.pane_for_terminal(&agent.terminal_id);
-    let title =
-        crate::ui::text::sanitize_terminal_line(&agent.pane_title(pane.map(|id| ws.pane(id))));
+    let title = agent.pane_title(pane.map(|id| ws.pane(id)));
     Candidate {
         row: SidebarRow {
             id: agent.entry_id.clone(),
