@@ -4,9 +4,10 @@ Every ledger row the V1B selector names has a recorded cli_v1b case. A group row
 case and a case that names an unknown subcommand. A leaf row runs (not only its ``--help``) with
 a refusal case, and with a success case unless the family policy file lists its success path as
 one the sandbox cannot record. ``auth key`` runs its own command when no subcommand is named, so
-it runs like a leaf too. A verb that writes the hub records the row it changed, no recorded
-output repeats a value the case typed on stdin, every case passes the CLI send policy and names no
-bundled definition, and the family's pin module lists its case files.
+it runs like a leaf too. A verb that writes the hub records the row it changed, a verb that
+writes files records the files it created, no recorded output repeats a value the case typed on
+stdin, every case passes the CLI send policy and names no bundled definition, every golden was
+recorded from its template's current text, and the family's pin module lists its case files.
 
 Each test first requires the family's recorded cases, so none passes on an absent corpus.
 """
@@ -79,7 +80,6 @@ UNRECORDABLE = frozenset(
         "CLI gobby auth key list",
         "CLI gobby auth key revoke",
         "CLI gobby auth login",
-        "CLI gobby install",
         "CLI gobby ui build",
         "CLI gobby ui dev",
         "CLI gobby ui expose",
@@ -90,16 +90,25 @@ UNRECORDABLE = frozenset(
 )
 # Each hub writer, the table its successful run changes and the part of the delta that shows it.
 # The recorder hides the wrapped key, its salt and the password hash, so those deltas show only
-# that a hidden row appeared or a hidden column changed, never its value.
+# that a hidden column changed, never its value. The sealed CLI home holds the family daemon's
+# envelope key, so a rekey re-wraps the envelope the daemon created instead of adding one.
 WRITERS = {
     "CLI gobby auth credentials": ("users", "changed"),
     "CLI gobby init": ("projects", "added"),
     "CLI gobby secrets set": ("secrets", "added"),
     "CLI gobby secrets delete": ("secrets", "removed"),
-    "CLI gobby secrets rekey": ("secret_key_material", "added"),
+    "CLI gobby secrets rekey": ("secret_key_material", "changed"),
     "CLI gobby ui mcp-unexpose": ("config_store", "changed"),
     "CLI gobby ui unexpose": ("config_store", "changed"),
 }
+# Each file writer, the CLI root its successful run writes under and the directory of the files
+# it creates there.
+FILE_WRITERS = {
+    "CLI gobby install": ("cwd", ".git/hooks/"),
+}
+REKEY = "CLI gobby secrets rekey"
+REWRAPPED_COLUMN = "wrapped_dek"
+RECORDED_FIELDS = ("db_delta", "side_effects")
 RUN_DATABASE_URL = "postgresql://cli:cli@127.0.0.1:5432/cli_v1b_probe"
 
 
@@ -135,6 +144,36 @@ def _output(case: Mapping[str, Any]) -> str:
     if not isinstance(response, Mapping):
         return ""
     return f"{response.get('stdout') or ''}\n{response.get('stderr') or ''}"
+
+
+def _created_files(case: Mapping[str, Any], root: str) -> list[str]:
+    """The paths a case's recorded CLI file capture under ``root`` shows as created."""
+    created: list[str] = []
+    for effect in case.get("side_effects", []) or []:
+        if not isinstance(effect, Mapping) or effect.get("channel") != "cli_files_write":
+            continue
+        match = effect.get("match")
+        if not isinstance(match, Mapping) or match.get("root") != root:
+            continue
+        for change in effect.get("recorded", []) or []:
+            if isinstance(change, Mapping) and change.get("change") == "created":
+                created.append(str(change.get("path")))
+    return created
+
+
+def _authored(golden: Mapping[str, Any]) -> dict[str, Any]:
+    """The template a golden was recorded from: the golden without what the run added."""
+    authored = {key: value for key, value in golden.items() if key != "response"}
+    for field in RECORDED_FIELDS:
+        if field in authored:
+            authored[field] = [
+                {key: value for key, value in entry.items() if key != "recorded"}
+                for entry in authored[field]
+            ]
+    tags = [tag for tag in authored.pop("tags", []) if not str(tag).startswith("head:")]
+    if tags:
+        authored["tags"] = tags
+    return authored
 
 
 def _runs(case: Mapping[str, Any]) -> bool:
@@ -221,6 +260,49 @@ def test_every_v1b_hub_writer_records_the_row_it_changed() -> None:
         )
     ]
     assert not missing, f"hub writers without a recorded change to their table: {missing}"
+
+
+def test_secrets_rekey_rewraps_the_daemon_envelope_in_place() -> None:
+    succeeded = [c for c in _cases() if c.get("ledger_key") == REKEY and _exit(c) == 0]
+    assert succeeded, f"no {REKEY} case succeeds"
+    for case in succeeded:
+        added = [row for _table, row in pilot_family.recorded_rows(case, "added")]
+        columns = [
+            row.get("column")
+            for name, row in pilot_family.recorded_rows(case, "changed")
+            if name == "secret_key_material"
+        ]
+        assert not added and columns == [REWRAPPED_COLUMN], (
+            f"{case['name']} adds {added} and changes {columns}, not the daemon's wrapped key alone"
+        )
+
+
+def test_every_v1b_file_writer_records_the_files_it_created() -> None:
+    cases = _cases()
+    missing = [
+        key
+        for key, (root, directory) in FILE_WRITERS.items()
+        if not any(
+            case.get("ledger_key") == key
+            and _exit(case) == 0
+            and any(path.startswith(directory) for path in _created_files(case, root))
+            for case in cases
+        )
+    ]
+    assert not missing, f"file writers without a recorded created file: {missing}"
+
+
+def test_every_cli_v1b_golden_is_recorded_from_its_current_template() -> None:
+    goldens = {str(case["name"]): case for case in _cases()}
+    stale: list[str] = []
+    for path in sorted((pilot_family.V3_DIR / "templates").glob(f"{PREFIX}*.json")):
+        template = json.loads(path.read_text(encoding="utf-8"))
+        golden = goldens.get(str(template.get("name")))
+        if golden is None:
+            stale.append(f"{template.get('name')}: no recorded golden")
+        elif _authored(golden) != template:
+            stale.append(f"{template.get('name')}: recorded from an older template")
+    assert not stale, f"cli_v1b goldens that need a re-record: {stale}"
 
 
 def test_no_cli_v1b_output_repeats_a_value_typed_on_stdin() -> None:

@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_install_git_hooks_installed",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby install",
+  "invocation": {
+    "argv": [
+      "install",
+      "git-hooks"
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "cwd",
+        "glob": ".git/hooks/*"
+      }
+    }
+  ],
+  "mask": []
+}

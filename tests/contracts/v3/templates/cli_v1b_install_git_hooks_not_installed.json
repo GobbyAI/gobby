@@ -11,8 +11,7 @@
       "install",
       "git-hooks"
     ],
-    "stdin": null,
-    "cwd": "git"
+    "stdin": null
   },
   "mask": []
 }
