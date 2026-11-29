@@ -23,6 +23,7 @@ from gobby.mcp_proxy.tools.sessions._transcripts import register_transcript_tool
 
 if TYPE_CHECKING:
     from gobby.config.app import DaemonConfig
+    from gobby.sessions.processor_types import ProcessorHost
     from gobby.sessions.transcript_reader import TranscriptReader
     from gobby.storage.sessions import SessionManager
     from gobby.storage.tasks import LocalTaskManager
@@ -34,7 +35,7 @@ def create_session_messages_registry(
     session_manager: SessionManager | None = None,
     llm_service_resolver: Callable[[], Any | None] | None = None,
     memory_manager_resolver: Callable[[], Any | None] | None = None,
-    transcript_processor: Any | None = None,
+    transcript_processor: ProcessorHost | None = None,
     startup_config: DaemonConfig | None = None,
     config_resolver: Callable[[], DaemonConfig | None] | None = None,
     db: Any | None = None,
@@ -46,6 +47,7 @@ def create_session_messages_registry(
     terminal_manager: Any | None = None,
     terminal_runtime_registry: Any | None = None,
     write_coordinator: Any | None = None,
+    transcript_processor_resolver: Callable[[], ProcessorHost | None] | None = None,
 ) -> InternalToolRegistry:
     """
     Create a sessions tool registry with session and message tools.
@@ -54,7 +56,8 @@ def create_session_messages_registry(
         session_manager: SessionManager instance for session CRUD
         llm_service_resolver: per-call resolver for the current LLM service (optional)
         memory_manager_resolver: per-call resolver for the current memory manager (optional)
-        transcript_processor: Transcript processor for handoff generation (optional)
+        transcript_processor: Fixed transcript processor for status overrides (optional)
+        transcript_processor_resolver: Per-call resolver for the current transcript processor
         startup_config: DaemonConfig fallback before runtime readiness
         config_resolver: per-operation current DaemonConfig resolver
         db: Database for dependency injection (optional)
@@ -100,7 +103,11 @@ def create_session_messages_registry(
 
     # --- Seat status line (a session sets only its own line) ---
     if session_manager is not None:
-        register_status_line_tools(registry, session_manager)
+        register_status_line_tools(
+            registry,
+            session_manager,
+            transcript_processor_resolver or (lambda: transcript_processor),
+        )
 
     # --- Operator claim hold (directed seat parking) ---
     if session_manager is not None and db is not None:

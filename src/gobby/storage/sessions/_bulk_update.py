@@ -224,6 +224,7 @@ class _BulkUpdateMixin:
         last_assistant_content: str | None = None,
         *,
         new_assistant_content: str | None = None,
+        refreshed_assistant_content: str | None = None,
     ) -> Session | None:
         """Update session stats columns.
 
@@ -234,6 +235,7 @@ class _BulkUpdateMixin:
             tool_call_count: Tool call count (optional)
             last_assistant_content: Historical text to seed an empty row (optional)
             new_assistant_content: Newly ingested assistant text, which clears an override
+            refreshed_assistant_content: Transcript text reread without clearing an override
 
         Returns:
             Updated session or None if not found
@@ -245,7 +247,10 @@ class _BulkUpdateMixin:
             values["turn_count"] = turn_count
         if tool_call_count is not None:
             values["tool_call_count"] = tool_call_count
-        if not values and last_assistant_content is None and new_assistant_content is None:
+        if not values and all(
+            text is None
+            for text in (last_assistant_content, new_assistant_content, refreshed_assistant_content)
+        ):
             return self.get(session_id)
 
         values["updated_at"] = utc_now()
@@ -268,6 +273,14 @@ class _BulkUpdateMixin:
                         AND (last_assistant_content IS DISTINCT FROM %s OR status_line IS NOT NULL)
                     """,
                     (new_assistant_content, session_id, new_assistant_content),
+                ).rowcount
+            elif refreshed_assistant_content is not None:
+                changed = conn.execute(
+                    """
+                    UPDATE sessions SET last_assistant_content = %s
+                    WHERE id = %s AND last_assistant_content IS DISTINCT FROM %s
+                    """,
+                    (refreshed_assistant_content, session_id, refreshed_assistant_content),
                 ).rowcount
             elif last_assistant_content is not None:
                 changed = conn.execute(

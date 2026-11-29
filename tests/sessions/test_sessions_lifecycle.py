@@ -721,7 +721,7 @@ class TestSessionLifecycleManager:
             message_count=3,
             turn_count=3,
             tool_call_count=0,
-            last_assistant_content="Third",
+            refreshed_assistant_content="Third",
         )
         assert session.turn_count == 3
         mock_generate.assert_awaited_once_with(
@@ -820,7 +820,7 @@ class TestSessionLifecycleManager:
             "message_count": 1,
             "turn_count": 1,
             "tool_call_count": 0,
-            "last_assistant_content": content,
+            "refreshed_assistant_content": content,
         }
 
     @pytest.mark.asyncio
@@ -892,14 +892,14 @@ class TestSessionLifecycleManager:
             message_count=4,
             turn_count=2,
             tool_call_count=1,
-            last_assistant_content="Done",
+            refreshed_assistant_content="Done",
         )
         stats_payload = manager.session_manager.update_stats.call_args.kwargs
         assert stats_payload == {
             "message_count": 4,
             "turn_count": 2,
             "tool_call_count": 1,
-            "last_assistant_content": "Done",
+            "refreshed_assistant_content": "Done",
         }
 
     @pytest.mark.asyncio
@@ -931,7 +931,7 @@ class TestSessionLifecycleManager:
                     "message_count": 3,
                     "turn_count": 1,
                     "tool_call_count": 4,
-                    "last_assistant_content": None,
+                    "refreshed_assistant_content": None,
                 },
             )
         ]

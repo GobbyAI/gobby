@@ -1322,7 +1322,10 @@ fn a_status_line_with_control_characters_draws_only_its_printable_text() {
         ..SidebarRow::default()
     };
     let line = row_third_line(&row, 64, &chrome);
-    assert_eq!(line_text(&line), "   [31mReviewing[0m the full Agents ticker");
+    assert_eq!(
+        line_text(&line),
+        "   [31mReviewing[0m the full Agents ticker"
+    );
     assert_no_control_characters(&line);
 }
 
@@ -1338,11 +1341,12 @@ fn a_long_status_line_with_control_characters_scrolls_without_drawing_them() {
         kind: RowKind::Agent,
         ..SidebarRow::default()
     };
-    assert!(row_travel(&row, 24) > 0);
+    let first = line_text(&row_third_line(&row, 24, &chrome));
     for ticker in [0, TICKER_STEP, (TICKER_PAUSE + 2) * TICKER_STEP] {
         chrome.ticker = ticker;
         assert_no_control_characters(&row_third_line(&row, 24, &chrome));
     }
+    assert_ne!(line_text(&row_third_line(&row, 24, &chrome)), first);
 }
 
 #[test]
@@ -1431,7 +1435,9 @@ fn an_agent_without_a_task_is_three_lines_with_the_status_on_line_three() {
 }
 
 #[test]
-fn the_status_under_a_task_sets_the_marquee_period() {
+fn the_status_under_a_task_has_its_own_marquee_period() {
+    let mut chrome = Chrome::dark();
+    chrome.view.title_travel = 100;
     let row = SidebarRow {
         definition: "synthetic".into(),
         task: Some(("#1".into(), "t".into())),
@@ -1439,8 +1445,13 @@ fn the_status_under_a_task_sets_the_marquee_period() {
         kind: RowKind::Agent,
         ..SidebarRow::default()
     };
-    // 23 cells less the 3-cell indent leaves 20 for a 45-cell status.
-    assert_eq!(row_travel(&row, 23), 25);
+    assert_eq!(row_travel(&row, 23), 0);
+    let first = line_text(&row_fourth_line(&row, 23, &chrome));
+    let travel = row.status_line.as_ref().unwrap().len() as u64 - 20;
+    chrome.ticker = (TICKER_PAUSE + travel) * TICKER_STEP;
+    assert_ne!(line_text(&row_fourth_line(&row, 23, &chrome)), first);
+    chrome.ticker = (2 * TICKER_PAUSE + travel) * TICKER_STEP;
+    assert_eq!(line_text(&row_fourth_line(&row, 23, &chrome)), first);
 }
 
 #[test]

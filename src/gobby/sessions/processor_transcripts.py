@@ -77,6 +77,7 @@ class ProcessorTranscriptMixin:
         records: Sequence[StatsRecord],
         *,
         publish_occupancy: bool = True,
+        live_assistant_text: bool = True,
     ) -> MessageStats:
         """Run fallible batch work and roll back processor-local state on failure."""
         messages = [record for record in records if isinstance(record, ParsedMessage)]
@@ -99,6 +100,7 @@ class ProcessorTranscriptMixin:
                 await self._run_db(self._accumulate_stats, session_id, records),
             )
             if self.session_manager:
+                assistant_text = latest_assistant_text(records)
                 await self._run_db(self.session_manager.touch, session_id)
                 await self._run_db(
                     self.session_manager.update_stats,
@@ -106,7 +108,8 @@ class ProcessorTranscriptMixin:
                     message_count=stats.get("message_count", 0),
                     turn_count=stats.get("turn_count", 0),
                     tool_call_count=stats.get("tool_call_count", 0),
-                    new_assistant_content=latest_assistant_text(records),
+                    new_assistant_content=assistant_text if live_assistant_text else None,
+                    refreshed_assistant_content=None if live_assistant_text else assistant_text,
                 )
             return stats
         except Exception:
@@ -231,6 +234,7 @@ class ProcessorTranscriptMixin:
         self._transcript_file_state[session_id] = current_state
         # A replaced or truncated transcript is history until a caught-up pass reads it again.
         was_caught_up = session_id in self._quota_caught_up
+        replay_boundary = self._mirror_start_offsets.get(session_id)
 
         if transcript_stat.st_size - last_offset > CATCHUP_CHUNK_BYTES:
             # History ingest will take several passes; publish live occupancy from
@@ -442,7 +446,13 @@ class ProcessorTranscriptMixin:
             # A pass that stops short of EOF carries historical occupancy; publishing
             # it would walk the live value backwards through past context epochs.
             stats = await self._process_parsed_batch(
-                session_id, stats_records, publish_occupancy=caught_up
+                session_id,
+                stats_records,
+                publish_occupancy=caught_up,
+                live_assistant_text=(
+                    was_caught_up
+                    or (replay_boundary is not None and last_offset >= replay_boundary)
+                ),
             )
         except Exception:
             if parser_state is not None:

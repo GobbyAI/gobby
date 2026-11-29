@@ -52,6 +52,9 @@ class BroadcastMixin:
     db_executor: DatabaseExecutor | None = None
     _attention_ordering: AttentionOrderingCoordinator | None = None
     _attention_metadata_store: AttentionMetadataStore | None = None
+    _attention_hint_task: asyncio.Task[None] | None = None
+    _attention_hint_pending = False
+    _terminal_shutdown_in_progress = False
 
     async def run_db(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Run daemon database work on the host's bounded DB executor."""
@@ -271,18 +274,10 @@ class BroadcastMixin:
         if not self.clients and self.native_publisher is None:
             return
         if event == "session_activity_line_changed":
-            ordering = self._attention_ordering
-            if ordering is not None:
-                # A child may appear as a managed run or an interactive session.
-                # Invalidate the roster without projecting an entry from the event.
-                await self.broadcast(
-                    {
-                        "type": "agent_event",
-                        "event": "attention_metadata_changed",
-                        "epoch": ordering.epoch,
-                        "seq": ordering.next_seq(),
-                    }
-                )
+            if self._attention_ordering is not None and not self._terminal_shutdown_in_progress:
+                self._attention_hint_pending = True
+                if self._attention_hint_task is None:
+                    self._attention_hint_task = asyncio.create_task(self._publish_attention_hint())
             return
         if "project_id" not in kwargs:
             project_id = await self._session_event_project_id(session_id)
@@ -296,6 +291,33 @@ class BroadcastMixin:
             **kwargs,
         }
         await self.broadcast(message)
+
+    async def _publish_attention_hint(self) -> None:
+        """Send one cursor-only roster invalidation after each window with changes."""
+        try:
+            while self._attention_hint_pending:
+                await asyncio.sleep(1.0)
+                self._attention_hint_pending = False
+                ordering = self._attention_ordering
+                if ordering is not None:
+                    await self.broadcast(
+                        {
+                            "type": "agent_event",
+                            "event": "attention_metadata_changed",
+                            "epoch": ordering.epoch,
+                            "seq": ordering.next_seq(),
+                        }
+                    )
+        finally:
+            self._attention_hint_task = None
+
+    async def _stop_attention_hint(self) -> None:
+        task = self._attention_hint_task
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._attention_hint_task = None
+        self._attention_hint_pending = False
 
     async def _session_event_project_id(self, session_id: str) -> str | None:
         """The project owning `session_id`, or None when it cannot be read.

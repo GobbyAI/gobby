@@ -314,9 +314,14 @@ class AttentionStateManager:
         rows = self.db.fetchall(
             """
             WITH eligible_runs AS MATERIALIZED (
-                SELECT id FROM agent_runs WHERE status IN ('queued', 'running', 'pending')
+                SELECT id, child_session_id FROM agent_runs
+                WHERE status IN ('queued', 'running', 'pending')
             ), eligible_sessions AS MATERIALIZED (
-                SELECT id FROM sessions WHERE status = ANY(%s)
+                SELECT seat.id FROM sessions seat
+                WHERE seat.status = ANY(%s)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM eligible_runs run WHERE run.child_session_id = seat.id
+                    )
             )
             SELECT
                 'run' AS roster_kind,

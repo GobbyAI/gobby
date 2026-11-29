@@ -544,7 +544,7 @@ fn list_scroll_clamps_to_the_last_page() {
 
 #[test]
 fn full_multiline_agent_message_scrolls_across_one_rendered_line() {
-    use crate::ui::sidebar_rows::{row_travel, TICKER_PAUSE, TICKER_STEP};
+    use crate::ui::sidebar_rows::{TICKER_PAUSE, TICKER_STEP};
 
     let mut chrome = current_project_chrome();
     let row = SidebarRow {
@@ -575,7 +575,9 @@ fn full_multiline_agent_message_scrolls_across_one_rendered_line() {
         screen(&terminal)
     };
     let at_start = draw(&chrome);
-    chrome.ticker = (TICKER_PAUSE + row_travel(&row, area.width) as u64) * TICKER_STEP;
+    let status_width = "Start next block finished".len() + " testing".len() * 80;
+    let status_budget = usize::from(area.width) - 3;
+    chrome.ticker = (TICKER_PAUSE + (status_width - status_budget) as u64) * TICKER_STEP;
     let at_end = draw(&chrome);
     assert!(at_start.contains("Start next block"), "{at_start}");
     assert!(at_end.contains("testing finished"), "{at_end}");

@@ -169,6 +169,7 @@ class ProcessorHost(Protocol):
         records: Sequence[StatsRecord],
         *,
         publish_occupancy: bool = True,
+        live_assistant_text: bool = True,
     ) -> MessageStats: ...
 
     async def _persist_ledger_batch(

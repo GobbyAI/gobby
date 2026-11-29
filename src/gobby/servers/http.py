@@ -339,6 +339,7 @@ class HTTPServer:
             cron_scheduler=services.cron_scheduler,
             mcp_manager_resolver=resolve_mcp_manager,
             transcript_reader=services.transcript_reader,
+            transcript_processor_resolver=lambda: self.message_processor,
             communications_manager=services.communications_manager,
             web_chat_session_registry=services.web_chat_session_registry,
             code_index=services.code_indexer,

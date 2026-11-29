@@ -363,6 +363,7 @@ class TestSessionRegistration:
             turn_count=1,
             tool_call_count=4,
             new_assistant_content=None,
+            refreshed_assistant_content=None,
         )
         render_call = render_messages.await_args
         assert render_call is not None
@@ -892,11 +893,18 @@ class TestProcessSession:
         original_process_batch = processor._process_parsed_batch
 
         async def recording_process_batch(
-            session_id: str, messages: list[ParsedMessage], *, publish_occupancy: bool = True
+            session_id: str,
+            messages: list[ParsedMessage],
+            *,
+            publish_occupancy: bool = True,
+            live_assistant_text: bool = True,
         ) -> MessageStats:
             batch_loops.append(asyncio.get_running_loop())
             return await original_process_batch(
-                session_id, messages, publish_occupancy=publish_occupancy
+                session_id,
+                messages,
+                publish_occupancy=publish_occupancy,
+                live_assistant_text=live_assistant_text,
             )
 
         with (
@@ -943,7 +951,11 @@ class TestProcessSession:
         batch_count = 0
 
         async def blocked_process_batch(
-            session_id: str, messages: list[ParsedMessage], *, publish_occupancy: bool = True
+            session_id: str,
+            messages: list[ParsedMessage],
+            *,
+            publish_occupancy: bool = True,
+            live_assistant_text: bool = True,
         ) -> MessageStats:
             nonlocal batch_count
             batch_count += 1
@@ -952,7 +964,10 @@ class TestProcessSession:
             batch_entered.set()
             await asyncio.wait_for(release_batch.wait(), timeout=1)
             return await original_process_batch(
-                session_id, messages, publish_occupancy=publish_occupancy
+                session_id,
+                messages,
+                publish_occupancy=publish_occupancy,
+                live_assistant_text=live_assistant_text,
             )
 
         with patch.object(processor, "_process_parsed_batch", side_effect=blocked_process_batch):
@@ -983,12 +998,19 @@ class TestProcessSession:
         original_process_batch = processor._process_parsed_batch
 
         async def blocked_process_batch(
-            session_id: str, messages: list[ParsedMessage], *, publish_occupancy: bool = True
+            session_id: str,
+            messages: list[ParsedMessage],
+            *,
+            publish_occupancy: bool = True,
+            live_assistant_text: bool = True,
         ) -> MessageStats:
             batch_entered.set()
             await asyncio.wait_for(release_batch.wait(), timeout=1)
             return await original_process_batch(
-                session_id, messages, publish_occupancy=publish_occupancy
+                session_id,
+                messages,
+                publish_occupancy=publish_occupancy,
+                live_assistant_text=live_assistant_text,
             )
 
         with patch.object(processor, "_process_parsed_batch", side_effect=blocked_process_batch):

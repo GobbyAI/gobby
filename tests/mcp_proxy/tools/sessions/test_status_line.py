@@ -53,8 +53,9 @@ def _stored(temp_db: HubDatabase, session_id: str) -> str | None:
     return status_line
 
 
+@pytest.mark.parametrize("clear_input", [None, " \x1b \u202e \x07 "])
 def test_seat_sets_and_clears_its_own_status_line(
-    temp_db: HubDatabase, sample_project: dict[str, Any]
+    temp_db: HubDatabase, sample_project: dict[str, Any], clear_input: str | None
 ) -> None:
     seat = _seat(temp_db, sample_project)
     set_tool = _registry(temp_db).get_tool("set_status_line")
@@ -62,7 +63,7 @@ def test_seat_sets_and_clears_its_own_status_line(
     with session_context_for_test(seat):
         set_result = asyncio.run(set_tool(status_line="Reviewing #25480"))
         stored = _stored(temp_db, seat)
-        cleared = asyncio.run(set_tool(status_line=None))
+        cleared = asyncio.run(set_tool(status_line=clear_input))
 
     assert (set_result["success"], set_result["session_id"]) == (True, seat)
     assert stored == "Reviewing #25480"

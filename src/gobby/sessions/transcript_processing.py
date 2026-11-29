@@ -349,7 +349,7 @@ class TranscriptProcessingMixin:
                 message_count=stats["message_count"],
                 turn_count=stats["turn_count"],
                 tool_call_count=stats["tool_call_count"],
-                last_assistant_content=latest_assistant_text(stats_records),
+                refreshed_assistant_content=latest_assistant_text(stats_records),
             )
         except (ValueError, KeyError, TypeError):
             logger.warning(
