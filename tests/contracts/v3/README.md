@@ -88,6 +88,13 @@ uv run python -m tests.contracts.recorder_v3 --family projects
 uv run python -m tests.contracts.recorder_v3 --family files_hub
 uv run python -m tests.contracts.recorder_v3 --family terminal_gap
 uv run python -m tests.contracts.recorder_v3 --family workspace_gap
+uv run python -m tests.contracts.recorder_v3 --family memory
+uv run python -m tests.contracts.recorder_v3 --family memory_engines
+uv run python -m tests.contracts.recorder_v3 --family chat_ws
+uv run python -m tests.contracts.recorder_v3 --family mux
+uv run python -m tests.contracts.recorder_v3 --family code_index
+uv run python -m tests.contracts.recorder_v3 --family comms_ext
+uv run python -m tests.contracts.recorder_v3 --family chat_history
 ```
 
 Before the corpus is written, a family is recorded twice into scratch directories outside the
@@ -156,6 +163,7 @@ The kinds, each named with its label:
 | `tool` | A tool token, with the execution id, session and project headers. |
 | `signed` | Signed request headers for the principal, over the request's method, path, query and body. |
 | `grant_for` | A run token and a runtime grant minted for the principal. |
+| `issued` | A bearer minted at send time from the family's issued token declaration of that label, with the run's own key for it. |
 
 ## Invalid forms
 
