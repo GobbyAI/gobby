@@ -655,6 +655,7 @@ class WorkspaceOps(WorkspacePaneIOMixin):
 
     async def _publish_pane_label(self, pane_id: str) -> None:
         """Publish the current pane row after an automatic label reset commits."""
+        # The runner broadcaster calls this helper, which stays out of the WS operation inventory.
         async with self._publish_fence:
             try:
                 target = await self._db(self._resolve, pane_id, None)

@@ -5,11 +5,13 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from threading import Lock
+from unicodedata import category
 from weakref import WeakKeyDictionary
 
 from gobby.storage.hub.protocol import HubDatabase
 
 _SESSION_PREFIX = re.compile(r"^(?:[\w.-]+)?#[0-9]+:")
+_LINE_WHITESPACE = "\t\n\v\f\r\x85\u2028\u2029"
 _observers: WeakKeyDictionary[HubDatabase, Callable[[str], None]] = WeakKeyDictionary()
 _observers_lock = Lock()
 
@@ -17,7 +19,12 @@ _observers_lock = Lock()
 def bare_pane_label(label: str | None) -> str | None:
     if label is None:
         return None
-    return _SESSION_PREFIX.sub("", label.strip(), count=1).strip() or None
+    flat = "".join(
+        " " if char in _LINE_WHITESPACE else char
+        for char in label.replace("\r\n", "\n")
+        if char in _LINE_WHITESPACE or category(char) not in ("Cc", "Cf")
+    )
+    return _SESSION_PREFIX.sub("", flat.strip(), count=1).strip() or None
 
 
 def set_pane_label_observer(db: HubDatabase, observer: Callable[[str], None]) -> None:

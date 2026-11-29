@@ -676,7 +676,7 @@ async def test_pane_rename_stores_bare_title_and_keeps_tab_title(harness: _Harne
         ("revive_after_expiry", True),
         ("displace_dead_holder", False),
         ("replace_after_normal_end", False),
-        ("replace_after_killed_cli", False),
+        ("replace_after_release_of_expired_holder", False),
         ("resume_older_session", False),
     ],
 )
@@ -699,11 +699,20 @@ async def test_pane_title_tracks_last_bound_session(
     workspace = await h.ops.workspace_create(OPERATOR, "seat-rebind")
     created = await h.ops.tab_create(OPERATOR, workspace.id, h.project_id, terminal_id=terminal.id)
     pane = created.panes[0]
-    await h.ops.pane_rename(OPERATOR, pane.id, "Field notes")
+    renamed = await h.ops.pane_rename(OPERATOR, pane.id, "Field\t\u202e\x1bnotes")
+    assert renamed.label == "Field notes"
 
-    if case in {"revive_after_expiry", "replace_after_killed_cli", "resume_older_session"}:
+    if case in {
+        "revive_after_expiry",
+        "replace_after_release_of_expired_holder",
+        "resume_older_session",
+    }:
         h.sessions.update_status(owner.id, "expired")
-    if case in {"revive_after_expiry", "replace_after_normal_end", "replace_after_killed_cli"}:
+    if case in {
+        "revive_after_expiry",
+        "replace_after_normal_end",
+        "replace_after_release_of_expired_holder",
+    }:
         assert h.terminals.release_session(terminal.id, owner.id) is not None
     resets: list[str] = []
     set_pane_label_observer(h.db, resets.append)

@@ -2429,6 +2429,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unicode-properties",
  "unicode-width",
  "uuid",
 ]
