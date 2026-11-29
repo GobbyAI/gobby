@@ -8,10 +8,17 @@
 //! door only. OPTIONS stays unclaimed, but a preflight asking about a claimed method is the
 //! front door's own CORS answer, which equals Python's recorded answer byte for byte. An
 //! upgrade on either path answers as it does without the mount, whatever its credential.
-//! The native mount relays every admitted request whole, as the fallback does, and gives one
-//! answer of its own: the MCP SDK's 413 for a body above 4 MiB, only for an API key or a
-//! class A cookie, whose refusals the front door adjudicates. Every other admitted caller
-//! relays even when oversize.
+//! The doors here hold no native runtime in their family context. On `/mcp` the native mount
+//! relays every admitted request whole, as the fallback does, and gives one answer of its
+//! own: the MCP SDK's 413 for a body above 4 MiB, only for an API key or a class A cookie,
+//! whose refusals the front door adjudicates. Every other admitted caller relays even when
+//! oversize. The cancel route is answered natively: a caller with no bound session gets
+//! Python's 409 for an unresolved wrapper caller session, with or without a native runtime,
+//! and that row is pinned here. With a bound session and a native runtime it answers 200
+//! `{"cancelled": <bool>}`, 422 for a body naming no call id, 400 for a body broken in
+//! transit and the SDK's 413 above 4 MiB. The 200 is pinned in `mcp_cancel.rs` and the
+//! surface's unit tests, the 422 in those unit tests; no test pins the 400 or the 413 yet.
+//! Only a bound caller with no native runtime is relayed.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -1140,7 +1147,8 @@ async fn the_compiled_default_answers_every_dormancy_row_byte_identically_to_no_
         dormant.push((label.to_string(), with_default));
         dormant_expected.push((label.to_string(), without.clone()));
         // The native mount refuses an agent bearer before Python: on `/mcp` that refusal is
-        // pinned by its own test, and on the cancel route nothing pins it yet. The native
+        // pinned by its own test, and on the cancel route the agent bearer's answers are
+        // pinned by the door test in `mcp_cancel.rs`. The native
         // preflight is the front door's own answer, pinned against Python's recording by
         // its own test.
         // Every other row relays as the fallback does, or is answered natively: a cancel

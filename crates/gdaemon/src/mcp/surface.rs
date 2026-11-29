@@ -198,9 +198,12 @@ async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body>
 
 /// Answers `POST /api/mcp/tools/cancel {call_id}`, a native route with no Python
 /// counterpart. A caller with no bound session has no cancel namespace and gets Python's
-/// answer to a wrapper call whose caller session does not resolve. A caller with one has
-/// `call_id` cancelled in that namespace (see [`Registry::cancel`]). With no native runtime
-/// in the family context, nothing is served natively, and the request is relayed.
+/// answer to a wrapper call whose caller session does not resolve, a 409 given before the
+/// family context is read, so it holds with or without a native runtime. A caller with a
+/// bound session has `call_id` cancelled in that namespace (see [`Registry::cancel`]), or a
+/// 422 for a body that names no call id, a 400 for a body that breaks in transit and the
+/// SDK's 413 above [`BODY_CAP`]. Only a caller with a bound session and no native runtime
+/// in the family context is relayed.
 async fn cancel(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
     let Some(scope) = Scope::of(request.extensions().get::<Admission>()) else {
         return session_required(request.headers());
