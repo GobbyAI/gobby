@@ -491,8 +491,48 @@ mod detach {
         runs: usize,
     }
 
+    /// How a held case reaches its stop.
+    struct Setup {
+        script: Value,
+        request: StopRequest,
+        /// A marker writer the case releases when it ends.
+        publish: Option<Arc<TestPublish>>,
+        /// Commits in spawn 1's crash backoff, not against the attached worker.
+        in_backoff: bool,
+        /// How long past the cut's T1 bound the case waits for T2's release.
+        allowance: Duration,
+    }
+
+    /// Releases the case's marker writer when the case ends, however it ends.
+    struct ReleaseOnDrop(Option<Arc<TestPublish>>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(publish) = &self.0 {
+                publish.release();
+            }
+        }
+    }
+
     async fn detach_case(hold: Hold) -> anyhow::Result<()> {
-        hub_case(async |hub| {
+        let setup = Setup {
+            script: free_script(),
+            request: signal_request(),
+            publish: None,
+            in_backoff: false,
+            allowance: Duration::from_secs(5),
+        };
+        held_case(hold, setup, assert_detached).await
+    }
+
+    /// Runs `setup`'s stop against a held lease with `hold`'s native running, then `check`s
+    /// what the case saw.
+    async fn held_case(
+        hold: Hold,
+        setup: Setup,
+        check: fn(&Lines, &Probe, &Detached),
+    ) -> anyhow::Result<()> {
+        hub_case(async move |hub| {
             let lines = logs();
             let mut lease = hub.lease()?;
             anyhow::ensure!(lease.try_acquire().await?, "the case acquires the lease");
@@ -503,20 +543,32 @@ mod detach {
             // Armed before the step can run, so a panic anywhere in the case opens the gate as
             // it unwinds and no held step outlives the case's runtime.
             let _release = OpenOnDrop(Arc::clone(&probe));
-            let mut supervisor = cut_supervisor(home, &probe, Some(lease), &free_script());
+            let _writer = ReleaseOnDrop(setup.publish.clone());
+            let mut supervisor = cut_supervisor(home, &probe, Some(lease), &setup.script);
+            if let Some(publish) = &setup.publish {
+                supervisor = supervisor.with_marker_publish(Arc::clone(publish) as _);
+            }
             let control = supervisor.stop_control();
             let ops = supervisor.worker_ops();
+            let mut status = supervisor.subscribe();
             let mut standby = hub.lease()?;
             let life = Lifetime::new();
             let (exit, observed) = life
                 .run(&mut supervisor, async {
-                    assert!(attached(&ops, home).await, "generation 1 attached");
+                    if setup.in_backoff {
+                        assert!(
+                            ready_ran(home, 1).await && backoff_entered(&mut status).await,
+                            "spawn 1 crashed into the backoff"
+                        );
+                    } else {
+                        assert!(attached(&ops, home).await, "generation 1 attached");
+                    }
                     assert!(
                         wait_until(ADMIT_WAIT, || probe.runs() == 1).await,
                         "the native step runs at the lease's start"
                     );
-                    let t0 = commit(&control, signal_request()).t0;
-                    let ceiling = cut_at(t0) + MARGIN + Duration::from_secs(5);
+                    let t0 = commit(&control, setup.request).t0;
+                    let ceiling = cut_at(t0) + MARGIN + setup.allowance;
                     // A drain that drops the step inline blocks this task's thread with it, so
                     // only another thread can open the gate; the case then fails, not hangs.
                     let watchdog = Arc::clone(&probe);
@@ -552,7 +604,7 @@ mod detach {
                 ended_at,
                 runs,
             };
-            assert_detached(&lines, &probe, &seen);
+            check(&lines, &probe, &seen);
             Ok(())
         })
         .await
@@ -601,5 +653,85 @@ mod detach {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_whose_cancellation_cleanup_blocks_is_detached() -> anyhow::Result<()> {
         detach_case(Hold::BlockDrop).await
+    }
+
+    /// The warn line each path logs when a pending marker turns a Restart into Stopped.
+    const PENDING_LINES: [&str; 2] = [
+        "stop marker still pending; not respawning",
+        "stop marker pending: file system stalled",
+    ];
+
+    /// A committed Restart whose marker writer stalls inside its renames: the stop ends the
+    /// lifetime, so it cuts the lease's periodic work then, under the same budget's bound.
+    fn stalled_restart(in_backoff: bool) -> Setup {
+        Setup {
+            script: if in_backoff {
+                crash_script()
+            } else {
+                free_script()
+            },
+            request: http_restart(false),
+            publish: Some(TestPublish::new(Write::HoldLock)),
+            in_backoff,
+            allowance: Duration::from_secs(20),
+        }
+    }
+
+    /// The cut starts when the pending marker decides the exit, so T1's bound is the later of
+    /// that decision and the budget's cut + 250 ms.
+    fn assert_stalled_restart_detached(lines: &Lines, probe: &Probe, seen: &Detached) {
+        let pending: Vec<_> = PENDING_LINES
+            .iter()
+            .flat_map(|line| warned_at(lines, line))
+            .collect();
+        assert_eq!(pending.len(), 1, "one pending-marker line: {pending:?}");
+        let bound = pending[0].max(std_at(cut_at(seen.t0)) + MARGIN);
+        assert!(probe.gate.entered(), "the step's drop blocked on its gate");
+        let t1 = warned_at(lines, T1_LINE);
+        assert!(
+            t1.len() == 1 && t1[0] >= pending[0] && t1[0] <= bound + TOLERANCE,
+            "the T1 line is logged once, by T1's bound: {:?} against it",
+            t1.iter()
+                .map(|at| at.saturating_duration_since(bound))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            seen.released_while_held,
+            "T2 released the lease while the step was still held on its gate"
+        );
+        assert!(seen.ended, "the lifetime ended: {:?}", seen.exit);
+        assert!(
+            seen.ended_at <= bound + TOLERANCE,
+            "the lifetime ended by T1's bound: took {:?} past it",
+            seen.ended_at.saturating_duration_since(bound)
+        );
+        assert_eq!(
+            seen.exit.as_ref().ok(),
+            Some(&SupervisorExit::Stopped),
+            "a pending marker stops although the committed intent was a restart: {:?}",
+            seen.exit
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_stopped_by_a_stalled_marker_at_w5_cuts_and_detaches_a_held_native()
+    -> anyhow::Result<()> {
+        held_case(
+            Hold::BlockDrop,
+            stalled_restart(false),
+            assert_stalled_restart_detached,
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_in_the_backoff_stopped_by_a_stalled_marker_cuts_and_detaches_a_held_native()
+    -> anyhow::Result<()> {
+        held_case(
+            Hold::BlockDrop,
+            stalled_restart(true),
+            assert_stalled_restart_detached,
+        )
+        .await
     }
 }
