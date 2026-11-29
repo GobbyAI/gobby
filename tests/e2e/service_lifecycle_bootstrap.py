@@ -15,7 +15,9 @@ through ``readiness_bootstrap.py``. It reads ``<home>/service-lifecycle.json``:
 - ``hold: [{"step": <recovery step>, "boots": [<n>, ...]}, ...]`` (or one such object) holds
   each step once in the n-th worker the supervisor spawned (counted from 1, by
   ``recovery-boots.jsonl``; default ``[1]``): it writes ``<home>/service-held-<n>-<step>`` and
-  waits for ``<home>/service-release-<n>-<step>``; every other call runs at once;
+  waits for ``<home>/service-release-<n>-<step>``; every other call runs at once. A hold with
+  ``"armed": <name>`` and no ``boots`` applies instead to every worker that starts once
+  ``<home>/<name>`` exists;
 - every hook envelope the worker marks processed appends ``{"pid", "envelope_id", "executed",
   "ms"}`` to ``<home>/service-dispatches.jsonl``: ``executed`` is true when the hook route marks
   the envelope it ran, with its response, and false for the inbox replay's own mark after that
@@ -478,7 +480,10 @@ def install(home: Path, patches: ExitStack) -> None:
         step = hold["step"]
         if step not in park.TARGETS:
             raise RuntimeError(f"no recovery park target for step {step!r}")
-        if boot not in hold.get("boots", [1]):
+        armed = hold.get("armed")
+        if armed is not None and not (home / str(armed)).exists():
+            continue
+        if (armed is None or "boots" in hold) and boot not in hold.get("boots", [1]):
             continue
         for module_name, qualified_name, _after in park.TARGETS[step]:
             park.replace(module_name, qualified_name, _held(home, boot, step))

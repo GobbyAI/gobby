@@ -20,6 +20,8 @@ const CLASSIFICATION: &str = "hook_barrier_classification";
 const SHUTDOWN: &str = "/api/admin/shutdown";
 const RESTART: &str = "/api/admin/restart";
 const PROTECTED_RUNS: &str = "/api/admin/cron/protected-runs";
+/// The file that arms the barrier drain hold for every worker started after it is written.
+const ARMED: &str = "service-hold-armed";
 /// The barrier drain, held in the replacement so the retained alarm can be observed.
 const HELD_STEP: &str = "hook_inbox_drain";
 const MONITORS: [&str; 2] = [
@@ -306,26 +308,33 @@ fn repeating_sealed_barrier(
     (daemon, block)
 }
 
-/// Waits until the third worker is spawned and its generation is still unbound, the window in
-/// which the gate answers the protected-run probe itself.
-fn third_worker_unbound(daemon: &gobby_test_support::full_daemon::FullDaemon) -> Option<String> {
-    let home = home_of(daemon);
+/// Waits until a respawned worker's generation is unbound, the window in which the gate answers
+/// the protected-run probe itself.
+fn a_worker_unbound(daemon: &gobby_test_support::full_daemon::FullDaemon) -> Option<String> {
     let mut state = None;
     wait_until(WAIT, || {
         state = admission_state(daemon);
-        boots(&home) >= 3 && state.as_deref() == Some("unbound")
+        state.as_deref() == Some("unbound")
     });
     state
 }
 
-/// Waits for the third worker's held barrier drain and returns `/api/health`'s answer there.
-fn third_worker_pending(
+/// The highest boot index a held marker may carry while the barrier keeps failing.
+const MAX_BOOTS: usize = 64;
+
+/// Arms the hold, waits for the first worker started after it to reach its held barrier drain,
+/// and returns `/api/health`'s answer there. Arming only after two incomplete generations keeps
+/// the count independent of which spawn the hold lands on.
+fn an_armed_worker_pending(
     daemon: &gobby_test_support::full_daemon::FullDaemon,
 ) -> Option<(u16, Value)> {
     let home = home_of(daemon);
+    std::fs::write(home.join(ARMED), "").expect("arm the barrier drain hold");
     assert!(
-        wait_until(WAIT, || held(&home, 3, HELD_STEP).exists()),
-        "the third worker reached its held barrier drain"
+        wait_until(WAIT, || {
+            (1..=MAX_BOOTS).any(|boot| held(&home, boot, HELD_STEP).exists())
+        }),
+        "a worker started after the arming reached its held barrier drain"
     );
     get(daemon, "/api/health")
 }
@@ -371,7 +380,7 @@ fn assert_stopped_on_the_signal_path(
 /// the failing slot and the count, and `gobby status` prints them. While a generation is unbound
 /// the gate answers the protected-run probe with its 503, and its fresh supervisor has never
 /// seen a worker it opened exit, so a plain `gobby stop` is refused with the earlier-worker
-/// explanation and the override. The third worker is then held at its barrier drain, bound and
+/// explanation and the override. The next worker is then held at its barrier drain, bound and
 /// pending, so `/api/health` answers 200 and `gobby stop --force` sends its shutdown request,
 /// which gets the gate's 503 before the CLI takes the signal path and the daemon stops on its
 /// SIGTERM. Every write is refused throughout.
@@ -379,14 +388,14 @@ fn assert_stopped_on_the_signal_path(
 fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_signal_path() {
     let Some(_url) = test_hub() else { return };
     let (daemon, _) = repeating_sealed_barrier(
-        json!({"hold": {"step": HELD_STEP, "boots": [3]}}),
+        json!({"hold": {"step": HELD_STEP, "armed": ARMED}}),
         Vec::new(),
     );
-    let state = third_worker_unbound(&daemon);
+    let state = a_worker_unbound(&daemon);
     assert_eq!(
         state.as_deref(),
         Some("unbound"),
-        "the third worker's generation is unbound"
+        "a respawned worker's generation is unbound"
     );
     let plain = gobby_cli(&daemon, &["stop"]);
     assert!(
@@ -399,7 +408,7 @@ fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_s
         gated(&write),
         "the refused stop left the daemon gated: {write:?}"
     );
-    let health = third_worker_pending(&daemon);
+    let health = an_armed_worker_pending(&daemon);
     assert_eq!(
         health.as_ref().map(|(status, _)| *status),
         Some(200),
@@ -458,10 +467,10 @@ fn a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_stop_takes_the_s
 fn a_bound_pending_worker_answers_the_protected_run_probe_so_a_plain_stop_goes_through() {
     let Some(_url) = test_hub() else { return };
     let (daemon, _) = repeating_sealed_barrier(
-        json!({"hold": {"step": HELD_STEP, "boots": [3]}}),
+        json!({"hold": {"step": HELD_STEP, "armed": ARMED}}),
         Vec::new(),
     );
-    let health = third_worker_pending(&daemon);
+    let health = an_armed_worker_pending(&daemon);
     assert_eq!(
         health.as_ref().map(|(status, _)| *status),
         Some(200),
