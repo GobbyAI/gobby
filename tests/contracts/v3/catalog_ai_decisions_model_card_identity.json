@@ -1,0 +1,99 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_model_card_identity",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_dec_model_card",
+  "tags": [
+    "head:677cb50be6cbe1098004ef0a15843cf255aab529"
+  ],
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic decision"
+      },
+      "questions": {
+        "selection": {
+          "type": "choice",
+          "instructions": "Choose the supported value.",
+          "criteria": {
+            "accept": "Matches the fixture.",
+            "reject": "Differs from the fixture."
+          }
+        }
+      }
+    }
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "answers": {
+        "selection": {
+          "type": "choice",
+          "success": true,
+          "answer": {
+            "choice": "accept",
+            "probabilities": {
+              "accept": 0.9,
+              "reject": 0.1
+            },
+            "confidence": 0.9
+          },
+          "response_model": "synthetic-decision-response",
+          "backend_identity": "sha256:b174182cc9ee08e689ecaef43926066cc523c7c6a8ba0ae9ebedf668b07cba03"
+        }
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "decision"
+        ],
+        "order": "request"
+      },
+      "recorded": [
+        {
+          "fake": "decision",
+          "method": "GET",
+          "path": "/v1/models",
+          "query": {},
+          "content_type": null,
+          "body": null
+        },
+        {
+          "fake": "decision",
+          "method": "POST",
+          "path": "/v1/systemone",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "model": "synthetic-decision-model",
+            "state": {
+              "fixture": "synthetic decision"
+            },
+            "questions": {
+              "selection": {
+                "type": "choice",
+                "instructions": "Choose the supported value.",
+                "criteria": {
+                  "accept": "Matches the fixture.",
+                  "reject": "Differs from the fixture."
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "family": "catalog_ai",
+  "cases": [
+    {
+      "id": "vision_claude_upload",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.vision_targets:claude_upload",
+      "expect": {
+        "result": {
+          "request": {
+            "messages": [
+              {
+                "type": "user",
+                "message": {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Describe the synthetic fixture.\n\nPlease describe this image in detail, focusing on the key visual elements and any text visible."
+                    },
+                    {
+                      "type": "image",
+                      "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "sha256": "f3ec9e14b9c085b55edc96155f7bd26b6fdeda2462f02af4e0279d8319b365e3",
+                        "byte_length": 68
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "model": "synthetic-vision-model",
+            "system_prompt": "You are a vision assistant that describes images in detail."
+          },
+          "description": "A synthetic square."
+        }
+      }
+    },
+    {
+      "id": "vision_codex_responses",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.vision_targets:codex_responses",
+      "expect": {
+        "result": {
+          "started": 1,
+          "thread": {
+            "model": "synthetic-vision-model",
+            "approval_policy": "never",
+            "sandbox": "read-only",
+            "ephemeral": true
+          },
+          "turn": {
+            "thread": "synthetic-thread",
+            "prompt": "Describe the synthetic fixture.",
+            "images": [
+              {
+                "name": "shape.png",
+                "sha256": "f3ec9e14b9c085b55edc96155f7bd26b6fdeda2462f02af4e0279d8319b365e3",
+                "byte_length": 68
+              }
+            ]
+          },
+          "result": {
+            "text": "A synthetic square.",
+            "capability": "vision_extract",
+            "provider": "endpoint:synthetic-vision",
+            "model": "synthetic-vision-model",
+            "ocr_text": null
+          }
+        }
+      }
+    },
+    {
+      "id": "vision_hostile_filename",
+      "kind": "vector",
+      "classification": "python_observed",
+      "target": "tests.contracts.catalog.catalog_ai.vision_targets:hostile_filename",
+      "expect": {
+        "result": {
+          "refusal": "synthetic-vision-upload: the multipart part 1 file name has a parent segment"
+        }
+      }
+    },
+    {
+      "id": "vision_temp_mode_and_cleanup",
+      "kind": "vector",
+      "target": "tests.contracts.catalog.catalog_ai.vision_targets:temp_mode_and_cleanup",
+      "expect": {
+        "result": {
+          "uploads": [
+            {
+              "file_mode": "0o600",
+              "directory_mode": "0o700",
+              "suffix": ".png",
+              "image_bytes_match": true,
+              "removed": true
+            },
+            {
+              "file_mode": "0o600",
+              "directory_mode": "0o700",
+              "suffix": ".png",
+              "image_bytes_match": true,
+              "removed": true
+            }
+          ],
+          "success": {
+            "status": 200,
+            "body": {
+              "text": "A synthetic square.",
+              "description": "A synthetic square.",
+              "ocr_text": null,
+              "bytes": 68,
+              "content_type": "image/png",
+              "capability": "vision_extract",
+              "provider": "endpoint:synthetic-vision",
+              "model": "synthetic-vision-model"
+            }
+          },
+          "refused": {
+            "status": 400,
+            "body": {
+              "detail": "Synthetic input rejected."
+            }
+          }
+        }
+      }
+    }
+  ]
+}

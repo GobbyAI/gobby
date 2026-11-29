@@ -10,10 +10,112 @@
       "item": "Daemon case: catalog_ai_embeddings_ollama_not_found_reload, an Ollama-recognised endpoint answering model not found and the daemon reloading",
       "reason": "Python recognises Ollama only by loopback port 11434 (cli/services.py:307-310, ai/embeddings.py:334), and a fake on that port can capture the host's own Ollama traffic; the in-process case embeddings_ollama_not_found_reload (catalog/catalog_ai) is the evidence",
       "owner": "Rust AI chunk: keep the not-found reload covered by a unit test at the provider seam"
+    },
+    {
+      "item": "Daemon case: catalog_ai_chat_claude_tool_callback",
+      "reason": "The static executable stub cannot drive the SDK's in-process MCP callback; the in-process case chat_claude_tool_callback exercises its registered tool handler.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_chat_droid_tool_callback",
+      "reason": "The static executable stub cannot dial the runtime-assigned MCP listener with its authorization header; the in-process case chat_droid_tool_callback exercises the tool dispatch.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_vision_claude_upload",
+      "reason": "The vision adapter uses a stateful SDK exchange (src/gobby/ai/vision.py:117–129), while executable stubs print fixed argv-selected stdout and exit (tests/contracts/catalog/fakes/stubs.py:84–109). The in-process case vision_claude_upload records the SDK image message and returned description.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_vision_codex_responses",
+      "reason": "The vision adapter starts a thread and streams a turn over app-server stdio (src/gobby/ai/vision.py:180–206), which the static executable stub cannot exchange (tests/contracts/catalog/fakes/stubs.py:84–109). The in-process case vision_codex_responses records thread and turn inputs and the mapped result.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_vision_hostile_filename",
+      "reason": "The multipart send policy refuses parent segments in filenames before the request is sent (tests/contracts/pilot_policy_multipart.py:81–98). The in-process case vision_hostile_filename records that refusal as python_observed.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_vision_temp_mode_and_cleanup",
+      "reason": "The route creates a random temporary file and removes it before returning (src/gobby/servers/routes/llm.py:403–462, 486–521). The in-process case vision_temp_mode_and_cleanup observes file and directory modes during extraction and verifies removal after success and input rejection.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon startup: catalog_ai_vision_startup_sweep",
+      "reason": "Catalog startup cannot pin one daemon's TMPDIR and seed files outside the project checkout before startup; the in-process case vision_startup_sweep exercises the startup sweep with a confined temp directory.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_switch_start_lmstudio_missing_base",
+      "reason": "The missing api_base falls back to localhost:1234, which could reach the host's LM Studio. The in-process case switch_lmstudio_missing_base records the default URL and the connection refusal through a mock transport.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_decisions_malformed_reply",
+      "reason": "The loopback reply fake serializes every response as JSON. The in-process case decisions_malformed_reply injects the raw non-JSON reply.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_decisions_log_state_redaction",
+      "reason": "The provider capture contains wire traffic and no decision telemetry. The in-process case decisions_log_state_redaction checks the debug log and the long-context request header.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_generate_breaker_opens",
+      "reason": "The seed runner refuses an HTTP 500. The evidence drives eight provider failures and the open breaker without waiting for it to reset. In-process evidence is generate_breaker_opens.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_generate_retry_after_breaker",
+      "reason": "The seed runner refuses an HTTP 500 and the static CLI stub cannot answer the SDK's generated control IDs. The evidence supplies the provider retry_after exception directly. In-process evidence is generate_retry_after_breaker.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_generate_claude_usage",
+      "reason": "The static executable stub cannot answer the SDK control exchange's generated IDs. The evidence records the SDK result through the adapter. In-process evidence is generate_claude_usage.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_generate_agy_models",
+      "reason": "The explicit installed-model path requires a real provider model identifier. The evidence checks the default argv and refusal of a synthetic unrecognized model. In-process evidence is generate_agy_models.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_decisions_workers_choice",
+      "reason": "The endpoint config accepts only its two production model identifiers. The evidence checks the Workers AI response envelope with a synthetic model. In-process evidence is decisions_workers_choice.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_switch_start_journal_round_trip",
+      "reason": "The status HTTP response exposes no journal dimensions or physical names. The evidence reads the full lifecycle journal at the store seam. In-process evidence is switch_start_journal_round_trip.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_config_switch_mutation_blocked",
+      "reason": "The values PATCH and document replacement routes reject the journal guard's structural embedding keys at managed-activation validation. The in-process case config_switch_mutation_blocked exercises the active-journal refusal at the config mutation seam.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_switch_abort_running_staging",
+      "reason": "A held provider reply is released after the answer, so it cannot drive cooperative cleanup while the abort request waits. The in-process case switch_abort_running_staging drives the abort event and duplicate resume through a controlled runner.",
+      "owner": "Rust AI chunk"
     }
   ],
-  "admits": ["POST /api/embeddings"],
+  "admits": [
+    "POST /api/embeddings",
+    "POST /api/llm/generate",
+    "POST /api/llm/chat/completions",
+    "POST /api/llm/vision/extract",
+    "GET /api/llm/status",
+    "GET /api/llm/vision/status"
+  ],
   "routes": {
+    "embedding_switch": [
+      {"method": "POST", "route": "/api/embeddings/switch/start"},
+      {"method": "POST", "route": "/api/embeddings/switch/resume"},
+      {"method": "POST", "route": "/api/embeddings/switch/abort"}
+    ],
     "providers": [
       {"method": "GET", "route": "/api/providers"},
       {"method": "GET", "route": "/api/providers/{provider}/usage"}
@@ -22,6 +124,9 @@
   "tools": {
     "embedding_seed": [
       {"server": "gobby-memory", "tool": "search_memories"}
+    ],
+    "decisions": [
+      {"server": "gobby-decisions", "tool": "evaluate"}
     ]
   }
 }

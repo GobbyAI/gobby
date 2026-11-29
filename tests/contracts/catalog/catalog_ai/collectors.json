@@ -56,7 +56,32 @@
                 "input_modalities": null,
                 "supports_tools": null,
                 "provenance": {
+                  "aliases": {
+                    "source_key": "bundled",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
                   "available": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "bundled",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
                     "source_key": "agy_models_cli",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -76,33 +101,8 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "default_effort": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "display_name": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "canonical_model": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "context_length": {
-                    "source_key": "bundled",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
                   "supported_efforts": {
                     "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "aliases": {
-                    "source_key": "bundled",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   }
@@ -126,7 +126,32 @@
                 "input_modalities": null,
                 "supports_tools": null,
                 "provenance": {
+                  "aliases": {
+                    "source_key": "bundled",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
                   "available": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "bundled",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "default_effort": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
                     "source_key": "agy_models_cli",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -146,33 +171,8 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "default_effort": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "display_name": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "canonical_model": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "context_length": {
-                    "source_key": "bundled",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
                   "supported_efforts": {
                     "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "aliases": {
-                    "source_key": "bundled",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   }
@@ -194,7 +194,27 @@
                 "input_modalities": null,
                 "supports_tools": null,
                 "provenance": {
+                  "aliases": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
                   "available": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "context_length": {
+                    "source_key": "bundled",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
                     "source_key": "agy_models_cli",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -210,26 +230,6 @@
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "reasoning": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "display_name": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "canonical_model": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "context_length": {
-                    "source_key": "bundled",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "aliases": {
                     "source_key": "agy_models_cli",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -252,7 +252,22 @@
                 "input_modalities": null,
                 "supports_tools": null,
                 "provenance": {
+                  "aliases": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
                   "available": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "canonical_model": {
+                    "source_key": "agy_models_cli",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
                     "source_key": "agy_models_cli",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -268,21 +283,6 @@
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "reasoning": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "display_name": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "canonical_model": {
-                    "source_key": "agy_models_cli",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "aliases": {
                     "source_key": "agy_models_cli",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -413,17 +413,12 @@
                 ],
                 "supports_tools": null,
                 "provenance": {
-                  "display_name": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                  "aliases": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "available": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "hidden": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -433,32 +428,22 @@
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "is_default": {
-                    "source_key": "model-config",
-                    "source_url": "https://code.claude.com/docs/en/model-config.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "aliases": {
-                    "source_key": "model-config",
-                    "source_url": "https://code.claude.com/docs/en/model-config.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
                   "context_length": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "max_output_tokens": {
+                  "default_effort": {
+                    "source_key": "effort-docs",
+                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "latency_class": {
+                  "hidden": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -468,12 +453,27 @@
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "supported_efforts": {
-                    "source_key": "effort-docs",
-                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                  "is_default": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "default_effort": {
+                  "latency_class": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "max_output_tokens": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
                     "source_key": "effort-docs",
                     "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -510,17 +510,12 @@
                 ],
                 "supports_tools": null,
                 "provenance": {
-                  "display_name": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                  "aliases": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "available": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "hidden": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -530,32 +525,22 @@
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "is_default": {
-                    "source_key": "model-config",
-                    "source_url": "https://code.claude.com/docs/en/model-config.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "aliases": {
-                    "source_key": "model-config",
-                    "source_url": "https://code.claude.com/docs/en/model-config.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
                   "context_length": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "max_output_tokens": {
+                  "default_effort": {
+                    "source_key": "effort-docs",
+                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "latency_class": {
+                  "hidden": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -565,12 +550,27 @@
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "supported_efforts": {
-                    "source_key": "effort-docs",
-                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                  "is_default": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "default_effort": {
+                  "latency_class": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "max_output_tokens": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
                     "source_key": "effort-docs",
                     "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -605,17 +605,12 @@
                 ],
                 "supports_tools": null,
                 "provenance": {
-                  "display_name": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                  "aliases": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "available": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "hidden": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -625,32 +620,22 @@
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "is_default": {
-                    "source_key": "model-config",
-                    "source_url": "https://code.claude.com/docs/en/model-config.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "aliases": {
-                    "source_key": "model-config",
-                    "source_url": "https://code.claude.com/docs/en/model-config.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
                   "context_length": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "max_output_tokens": {
+                  "default_effort": {
+                    "source_key": "effort-docs",
+                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "latency_class": {
+                  "hidden": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -660,12 +645,27 @@
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "supported_efforts": {
-                    "source_key": "effort-docs",
-                    "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
+                  "is_default": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "default_effort": {
+                  "latency_class": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "max_output_tokens": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
                     "source_key": "effort-docs",
                     "source_url": "https://platform.claude.com/docs/en/build-with-claude/effort.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -694,17 +694,12 @@
                 ],
                 "supports_tools": null,
                 "provenance": {
-                  "display_name": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                  "aliases": {
+                    "source_key": "model-config",
+                    "source_url": "https://code.claude.com/docs/en/model-config.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "available": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "hidden": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -714,7 +709,22 @@
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
+                  "context_length": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
+                    "source_key": "models-overview",
+                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "input_modalities": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -724,12 +734,7 @@
                     "source_url": "https://code.claude.com/docs/en/model-config.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "aliases": {
-                    "source_key": "model-config",
-                    "source_url": "https://code.claude.com/docs/en/model-config.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "context_length": {
+                  "latency_class": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -739,12 +744,7 @@
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "latency_class": {
-                    "source_key": "models-overview",
-                    "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "input_modalities": {
+                  "reasoning": {
                     "source_key": "models-overview",
                     "source_url": "https://platform.claude.com/docs/en/about-claude/models/overview.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -932,6 +932,11 @@
                 ],
                 "supports_tools": null,
                 "provenance": {
+                  "aliases": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
                   "available": {
                     "source_key": "app-server-model-list",
                     "source_url": null,
@@ -947,26 +952,6 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "supported_efforts": {
-                    "source_key": "app-server-model-list",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "aliases": {
-                    "source_key": "app-server-model-list",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "hidden": {
-                    "source_key": "app-server-model-list",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "is_default": {
-                    "source_key": "app-server-model-list",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
                   "default_effort": {
                     "source_key": "app-server-model-list",
                     "source_url": null,
@@ -977,12 +962,27 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
+                  "hidden": {
                     "source_key": "app-server-model-list",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "input_modalities": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
                     "source_key": "app-server-model-list",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1009,32 +1009,17 @@
                 ],
                 "supports_tools": null,
                 "provenance": {
+                  "aliases": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
                   "available": {
                     "source_key": "app-server-model-list",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "canonical_model": {
-                    "source_key": "app-server-model-list",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "supported_efforts": {
-                    "source_key": "app-server-model-list",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "aliases": {
-                    "source_key": "app-server-model-list",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "hidden": {
-                    "source_key": "app-server-model-list",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "is_default": {
                     "source_key": "app-server-model-list",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1049,12 +1034,27 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
+                  "hidden": {
                     "source_key": "app-server-model-list",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "input_modalities": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "is_default": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "reasoning": {
+                    "source_key": "app-server-model-list",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "supported_efforts": {
                     "source_key": "app-server-model-list",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1165,7 +1165,7 @@
                 "input_modalities": null,
                 "supports_tools": null,
                 "provenance": {
-                  "display_name": {
+                  "aliases": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1175,17 +1175,22 @@
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "hidden": {
-                    "source_key": "factory-models",
-                    "source_url": "https://docs.factory.ai/models.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
                   "canonical_model": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
+                  "default_effort": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1195,17 +1200,12 @@
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "aliases": {
+                  "reasoning": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "supported_efforts": {
-                    "source_key": "factory-models",
-                    "source_url": "https://docs.factory.ai/models.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "default_effort": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1232,7 +1232,7 @@
                 "input_modalities": null,
                 "supports_tools": null,
                 "provenance": {
-                  "display_name": {
+                  "aliases": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1242,17 +1242,22 @@
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "hidden": {
-                    "source_key": "factory-models",
-                    "source_url": "https://docs.factory.ai/models.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
                   "canonical_model": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
+                  "default_effort": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1262,17 +1267,12 @@
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "aliases": {
+                  "reasoning": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "supported_efforts": {
-                    "source_key": "factory-models",
-                    "source_url": "https://docs.factory.ai/models.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "default_effort": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1298,7 +1298,7 @@
                 "input_modalities": null,
                 "supports_tools": null,
                 "provenance": {
-                  "display_name": {
+                  "aliases": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1308,17 +1308,22 @@
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "hidden": {
-                    "source_key": "factory-models",
-                    "source_url": "https://docs.factory.ai/models.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
                   "canonical_model": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
+                  "default_effort": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "factory-models",
+                    "source_url": "https://docs.factory.ai/models.md",
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1328,17 +1333,12 @@
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "aliases": {
+                  "reasoning": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "supported_efforts": {
-                    "source_key": "factory-models",
-                    "source_url": "https://docs.factory.ai/models.md",
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "default_effort": {
                     "source_key": "factory-models",
                     "source_url": "https://docs.factory.ai/models.md",
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1454,12 +1454,7 @@
                 "input_modalities": null,
                 "supports_tools": null,
                 "provenance": {
-                  "display_name": {
-                    "source_key": "local-model-discovery",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "context_length": {
+                  "aliases": {
                     "source_key": "local-model-discovery",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1469,17 +1464,22 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "hidden": {
-                    "source_key": "local-model-discovery",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
                   "canonical_model": {
                     "source_key": "local-model-discovery",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
+                  "context_length": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
                     "source_key": "local-model-discovery",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1489,7 +1489,7 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "aliases": {
+                  "reasoning": {
                     "source_key": "local-model-discovery",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1512,22 +1512,12 @@
                 "input_modalities": null,
                 "supports_tools": null,
                 "provenance": {
-                  "display_name": {
+                  "aliases": {
                     "source_key": "local-model-discovery",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "context_length": {
-                    "source_key": "models-cache",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "available": {
-                    "source_key": "local-model-discovery",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "hidden": {
                     "source_key": "local-model-discovery",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1537,7 +1527,17 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
+                  "context_length": {
+                    "source_key": "models-cache",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
                     "source_key": "local-model-discovery",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1547,7 +1547,7 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "aliases": {
+                  "reasoning": {
                     "source_key": "local-model-discovery",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1570,22 +1570,12 @@
                 "input_modalities": null,
                 "supports_tools": null,
                 "provenance": {
-                  "display_name": {
+                  "aliases": {
                     "source_key": "local-model-discovery",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "context_length": {
-                    "source_key": "models-cache",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
                   "available": {
-                    "source_key": "local-model-discovery",
-                    "source_url": null,
-                    "observed_at": "2026-08-04T12:00:00+00:00"
-                  },
-                  "hidden": {
                     "source_key": "local-model-discovery",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1595,7 +1585,17 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "reasoning": {
+                  "context_length": {
+                    "source_key": "models-cache",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "display_name": {
+                    "source_key": "local-model-discovery",
+                    "source_url": null,
+                    "observed_at": "2026-08-04T12:00:00+00:00"
+                  },
+                  "hidden": {
                     "source_key": "local-model-discovery",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
@@ -1605,7 +1605,7 @@
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"
                   },
-                  "aliases": {
+                  "reasoning": {
                     "source_key": "local-model-discovery",
                     "source_url": null,
                     "observed_at": "2026-08-04T12:00:00+00:00"

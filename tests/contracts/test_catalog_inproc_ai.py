@@ -6,6 +6,8 @@ tests/contracts/catalog/catalog_ai/, replayed in process.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from tests.contracts.catalog import corpus
@@ -41,11 +43,44 @@ EXPECTED: tuple[str, ...] = (
     "quota_alerts_sink_failure",
     "embeddings_lmstudio_cli_missing_reason",
     "embeddings_ollama_not_found_reload",
+    "chat_claude_tool_callback",
+    "chat_droid_tool_callback",
+    "vision_startup_sweep",
+    "switch_lmstudio_missing_base",
+    "decisions_malformed_reply",
+    "decisions_log_state_redaction",
+    "generate_breaker_opens",
+    "generate_retry_after_breaker",
+    "generate_claude_usage",
+    "generate_agy_models",
+    "decisions_workers_choice",
+    "switch_start_journal_round_trip",
+    "switch_abort_running_staging",
+    "config_switch_mutation_blocked",
+    "vision_claude_upload",
+    "vision_codex_responses",
+    "vision_hostile_filename",
+    "vision_temp_mode_and_cleanup",
 )
 
 
 def test_inproc_has_cases() -> None:
     assert CASES, "the catalog_ai family has no recorded in-process case"
+
+
+def test_family_policy_records_binary_seed_replay_debt() -> None:
+    policy = Path(__file__).parent / "catalog" / FAMILY / "family-policy.md"
+    assert (
+        "Rust seed loader must accept content_base64 file seeds "
+        "(tests/contracts/recorder_v3_seeds.py, key content_base64)"
+    ) in policy.read_text(encoding="utf-8")
+
+
+def test_family_policy_records_request_order_replay_debt() -> None:
+    policy = Path(__file__).parent / "catalog" / FAMILY / "family-policy.md"
+    assert 'Rust replay must honour provider_loopback match order "request"' in policy.read_text(
+        encoding="utf-8"
+    )
 
 
 @pytest.mark.parametrize("case_id", EXPECTED)

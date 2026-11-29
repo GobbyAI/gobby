@@ -51,6 +51,98 @@ PROOF_SHAPE_PINS = {
     ("tests/contracts/comms/edge/teams.json", "/routes/0/body/keys/0/n"): (
         "65d77d62b015eec21694341a2da40b5b510482088e48d26209fca7e2db0263e3"
     ),
+    (
+        "tests/contracts/v3/catalog_ai_decisions_box.json",
+        "/seed/1/file/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/catalog_ai_decisions_box.json",
+        "/seed/2/file/content_base64",
+    ): "f6f080eff0aa9036287c6a5e5c9b1aba0fa929d7a6cec4e113c2d335214a3e32",
+    (
+        "tests/contracts/v3/catalog_ai_decisions_box.json",
+        "/side_effects/0/recorded/0/body/questions/logo/instructions/1/image_url/url",
+    ): "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
+    (
+        "tests/contracts/v3/catalog_ai_decisions_box.json",
+        "/side_effects/0/recorded/0/body/questions/button/instructions/1/image_url/url",
+    ): "2ff9ee26df9ee8261f72c295f9c017d5360a6cf82957076290158e877cb93284",
+    (
+        "tests/contracts/v3/templates/catalog_ai_decisions_box.json",
+        "/seed/1/file/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/templates/catalog_ai_decisions_box.json",
+        "/seed/2/file/content_base64",
+    ): "f6f080eff0aa9036287c6a5e5c9b1aba0fa929d7a6cec4e113c2d335214a3e32",
+    (
+        "tests/contracts/v3/catalog_ai_decisions_box_dimensions.json",
+        "/seed/1/file/content_base64",
+    ): "c7028342c20f062c4969f4da52b33ca80611843ecfc308d30f412ada4094fc9d",
+    (
+        "tests/contracts/v3/templates/catalog_ai_decisions_box_dimensions.json",
+        "/seed/1/file/content_base64",
+    ): "c7028342c20f062c4969f4da52b33ca80611843ecfc308d30f412ada4094fc9d",
+    (
+        "tests/contracts/v3/catalog_ai_vision_local_upload.json",
+        "/seed/1/file/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/catalog_ai_vision_local_upload.json",
+        "/request/multipart/0/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/catalog_ai_vision_local_upload.json",
+        "/side_effects/0/recorded/1/body/messages/1/content/0/image_url/url",
+    ): "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
+    (
+        "tests/contracts/v3/templates/catalog_ai_vision_local_upload.json",
+        "/seed/1/file/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/templates/catalog_ai_vision_local_upload.json",
+        "/request/multipart/0/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/catalog_ai_vision_error_mapping.json",
+        "/seed/1/file/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/catalog_ai_vision_error_mapping.json",
+        "/request/multipart/0/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/catalog_ai_vision_error_mapping.json",
+        "/side_effects/0/recorded/1/body/messages/1/content/0/image_url/url",
+    ): "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
+    (
+        "tests/contracts/v3/templates/catalog_ai_vision_error_mapping.json",
+        "/seed/1/file/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/templates/catalog_ai_vision_error_mapping.json",
+        "/request/multipart/0/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/catalog_ai_vision_invalid_description.json",
+        "/seed/1/file/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/catalog_ai_vision_invalid_description.json",
+        "/request/multipart/0/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/catalog_ai_vision_invalid_description.json",
+        "/side_effects/0/recorded/1/body/messages/1/content/0/image_url/url",
+    ): "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
+    (
+        "tests/contracts/v3/templates/catalog_ai_vision_invalid_description.json",
+        "/seed/1/file/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+    (
+        "tests/contracts/v3/templates/catalog_ai_vision_invalid_description.json",
+        "/request/multipart/0/content_base64",
+    ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
 }
 ROUTE_COUNTS = {
     "tasks_http": 17,
@@ -636,7 +728,9 @@ def test_refusal_only_grant_status_row_refuses_admitting_credential(tmp_path: Pa
         "reason": "synthetic row",
         "read": [],
     }
-    policy = {**pilot_policy.load_policy(), "grant_status": [status_row]}
+    pilot = pilot_policy.load_policy()
+    kept = [row for row in pilot["grant_status"] if row["route"] != status_row["route"]]
+    policy = {**pilot, "grant_status": [*kept, status_row]}
     admitting = _case("synthetic_status", "grant_for:holder", "GET", "/api/embeddings/status")
     counting, error = _send(tmp_path / "grant", admitting, policy=policy)
     _assert_refused(counting, error, "an admitting grant on a refusal-only row")

@@ -1690,6 +1690,82 @@
     "catalog_ai_providers_usage_no_reporter_persisted.json",
     "catalog_ai_providers_usage_no_reporter_empty.json",
     "catalog_ai_providers_usage_transient_failure.json",
+    "catalog_ai_generate_all_unavailable.json",
+    "catalog_ai_generate_unknown_binding.json",
+    "catalog_ai_generate_partial_routing.json",
+    "catalog_ai_generate_cwd_validation.json",
+    "catalog_ai_generate_invalid_images.json",
+    "catalog_ai_chat_invalid_request_id.json",
+    "catalog_ai_status_default_capabilities.json",
+    "catalog_ai_status_voice_disabled.json",
+    "catalog_ai_status_stt_disabled.json",
+    "catalog_ai_switch_status_empty.json",
+    "catalog_ai_switch_resume_empty_or_running.json",
+    "catalog_ai_decisions_unconfigured.json",
+    "catalog_ai_decisions_invalid_requests.json",
+    "catalog_ai_generate_local_success.json",
+    "catalog_ai_generate_explicit_binding.json",
+    "catalog_ai_generate_candidate_list.json",
+    "catalog_ai_generate_structured_reasoning.json",
+    "catalog_ai_generate_candidate_fallback.json",
+    "catalog_ai_generate_prompt_echo_fallback.json",
+    "catalog_ai_generate_blank_output.json",
+    "catalog_ai_generate_provider_failure.json",
+    "catalog_ai_generate_usage.json",
+    "catalog_ai_generate_timeout_caps.json",
+    "catalog_ai_decisions_response_version_identity.json",
+    "catalog_ai_decisions_openrouter_choice.json",
+    "catalog_ai_decisions_retry_429.json",
+    "catalog_ai_decisions_retry_503.json",
+    "catalog_ai_decisions_nonretry_413.json",
+    "catalog_ai_decisions_nonretry_400.json",
+    "catalog_ai_decisions_invalid_answers.json",
+    "catalog_ai_decisions_truncation.json",
+    "catalog_ai_decisions_endpoint_timeout.json",
+    "catalog_ai_decisions_caller_timeout.json",
+    "catalog_ai_decisions_request_capture.json",
+    "catalog_ai_generate_system_alias_default_profile.json",
+    "catalog_ai_generate_profile_candidate_combinations.json",
+    "catalog_ai_chat_missing_session.json",
+    "catalog_ai_decisions_model_card_identity.json",
+    "catalog_ai_decisions_noul.json",
+    "catalog_ai_decisions_score.json",
+    "catalog_ai_decisions_shared_choice_noul.json",
+    "catalog_ai_decisions_equal_endpoints.json",
+    "catalog_ai_decisions_unrouted_type.json",
+    "catalog_ai_decisions_type_routing.json",
+    "catalog_ai_decisions_partial_success.json",
+    "catalog_ai_decisions_all_failed.json",
+    "catalog_ai_decisions_cooldown.json",
+    "catalog_ai_decisions_request_limits.json",
+    "catalog_ai_decisions_utf8_byte_limit.json",
+    "catalog_ai_decisions_long_context.json",
+    "catalog_ai_decisions_transport_failure.json",
+    "catalog_ai_decisions_box.json",
+    "catalog_ai_decisions_box_dimensions.json",
+    "catalog_ai_decisions_invalid_box_image.json",
+    "catalog_ai_status_endpoint_capabilities.json",
+    "catalog_ai_status_decision_routes.json",
+    "catalog_ai_status_openai_audio_config.json",
+    "catalog_ai_vision_local_upload.json",
+    "catalog_ai_vision_error_mapping.json",
+    "catalog_ai_vision_invalid_description.json",
+    "catalog_ai_vision_unavailable.json",
+    "catalog_ai_vision_unproven_provider.json",
+    "catalog_ai_vision_upload_limit.json",
+    "catalog_ai_vision_upload_limit_accepts_exact_size.json",
+    "catalog_ai_vision_status_claude_discovery.json",
+    "catalog_ai_vision_status_claude_absent.json",
+    "catalog_ai_status_whisper_availability.json",
+    "catalog_ai_switch_status_idle_error.json",
+    "catalog_ai_switch_start_active_conflict.json",
+    "catalog_ai_switch_abort_persisted_staging.json",
+    "catalog_ai_status_live_config.json",
+    "catalog_ai_switch_start_vllm_multiple_models.json",
+    "catalog_ai_switch_start_vllm_missing_model.json",
+    "catalog_ai_switch_start_vllm_dimension_mismatch.json",
+    "catalog_ai_switch_start_provider_detection.json",
+    "catalog_ai_switch_start_vllm_detect_and_start.json",
     "a1_config_build_root_ok.json",
     "a1_config_effective_ok.json",
     "a1_config_generation_activate_ok.json",
@@ -2972,6 +3048,852 @@
       }
     },
     "catalog_ai": {
+      "llm_baseline": {},
+      "llm_binary_images": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0,
+          "ai.decisions.wire_api": "openrouter-decisions",
+          "ai.generation.endpoints.synthetic-vision.api_base": "@loopback:vision@/v1",
+          "ai.generation.endpoints.synthetic-vision.model": "synthetic-vision-model",
+          "ai.generation.endpoints.synthetic-vision.input_modalities": ["text","image"],
+          "ai.generation.endpoints.synthetic-vision-error.api_base": "@loopback:vision-error@/v1",
+          "ai.generation.endpoints.synthetic-vision-error.model": "synthetic-vision-model",
+          "ai.generation.endpoints.synthetic-vision-error.input_modalities": ["text","image"],
+          "ai.generation.endpoints.synthetic-vision-sentinel.api_base": "@loopback:vision-sentinel@/v1",
+          "ai.generation.endpoints.synthetic-vision-sentinel.model": "synthetic-vision-model",
+          "ai.generation.endpoints.synthetic-vision-sentinel.input_modalities": ["text","image"]
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/alpha/decisions","body":{"model":"synthetic-decision-response","answers":{"logo":{"type":"box","box":{"top":0.1,"bottom":0.4,"left":0.2,"right":0.6},"confidence":0.95},"button":{"type":"box","box":{"top":0.5,"bottom":0.9,"left":0.05,"right":0.3},"confidence":0.8}},"usage":{"input_tokens":42,"output_tokens":10}}}
+          ]},
+          "vision": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"data":[{"id":"synthetic-vision-model"}]}},
+            {"method":"POST","path":"/v1/chat/completions","body":{"id":"synthetic-vision","object":"chat.completion","model":"synthetic-vision-model","choices":[{"index":0,"message":{"role":"assistant","content":"A synthetic square."},"finish_reason":"stop"}]}}
+          ]},
+          "vision-error": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"data":[{"id":"synthetic-vision-model"}]}},
+            {"method":"POST","path":"/v1/chat/completions","status":400,"body":{"error":{"message":"Synthetic provider failure.","type":"invalid_request_error"}}}
+          ]},
+          "vision-sentinel": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"data":[{"id":"synthetic-vision-model"}]}},
+            {"method":"POST","path":"/v1/chat/completions","body":{"id":"synthetic-vision","object":"chat.completion","model":"synthetic-vision-model","choices":[{"index":0,"message":{"role":"assistant","content":"Image description failed: synthetic provider sentinel"},"finish_reason":"stop"}]}}
+          ]}
+        }
+      },
+      "llm_voice_disabled": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "voice.enabled": false
+        }
+      },
+      "llm_stt_disabled": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "voice.enabled": true,
+          "voice.stt_enabled": false
+        }
+      },
+      "llm_vision_limit": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "chat.attachment_max_file_bytes": 9,
+          "chat.attachment_max_total_bytes_per_message": 9,
+          "ai.generation.endpoints.synthetic-vision.api_base": "@loopback:vision@/v1",
+          "ai.generation.endpoints.synthetic-vision.model": "synthetic-vision-model",
+          "ai.generation.endpoints.synthetic-vision.input_modalities": ["text","image"]
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "vision": {
+            "replies": [
+              {"method":"GET","path":"/v1/models","body":{"data":[{"id":"synthetic-vision-model"}]}},
+              {"method":"POST","path":"/v1/chat/completions","body":{"id":"synthetic-vision","object":"chat.completion","model":"synthetic-vision-model","choices":[{"index":0,"message":{"role":"assistant","content":"A synthetic square."},"finish_reason":"stop"}]}}
+            ]
+          }
+        }
+      },
+      "llm_vision_cli": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.generation.endpoints.synthetic-vision.api_base": "@loopback:vision@/v1",
+          "ai.generation.endpoints.synthetic-vision.model": "synthetic-vision-model",
+          "ai.generation.endpoints.synthetic-vision.input_modalities": ["text","image"]
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "vision": {
+            "replies": [
+              {"method":"GET","path":"/v1/models","body":{"data":[{"id":"synthetic-vision-model"}]}}
+            ]
+          }
+        },
+        "stubs": [{"name":"claude","replies":[{"argv":["--version"],"stdout":"2.1.50 (Claude Code)\n","exit_code":0}]}]
+      },
+      "llm_status_whisper": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "voice.enabled": true,
+          "voice.stt_enabled": true
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          }
+        }
+      },
+      "llm_qdrant": {
+        "qdrant": {},
+        "config": {"mcp.tool_embeddings.scoped_payload_version":4},
+        "loopback_fakes": {}
+      },
+      "llm_switch_dimension": {
+        "qdrant": {},
+        "config": {
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:switch@/v1",
+          "ai.embeddings.model": "synthetic-switch-model",
+          "ai.embeddings.dim": 2
+        },
+        "loopback_fakes": {
+          "switch": {
+            "replies": [
+              {"method":"GET","path":"/v1/models","body":{"object":"list","data":[{"id":"synthetic-switch-model","owned_by":"vllm"}]}},
+              {"method":"POST","path":"/v1/embeddings","body":{"data":[{"index":0,"embedding":[0.25,0.5]}]}}
+            ]
+          }
+        }
+      },
+      "llm_switch_multiple": {
+        "qdrant": {},
+        "config": {
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:switch@/v1",
+          "ai.embeddings.model": "synthetic-switch-model",
+          "ai.embeddings.dim": 2
+        },
+        "loopback_fakes": {
+          "switch": {
+            "replies": [
+              {"method":"GET","path":"/v1/models","body":{"object":"list","data":[{"id":"synthetic-switch-model","owned_by":"vllm"},{"id":"synthetic-second-model","owned_by":"vllm"}]}},
+              {"method":"POST","path":"/v1/embeddings","body":{"data":[{"index":0,"embedding":[0.25,0.5]}]}}
+            ]
+          }
+        }
+      },
+      "llm_switch_single": {
+        "qdrant": {},
+        "config": {
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:switch@/v1",
+          "ai.embeddings.model": "synthetic-switch-model",
+          "ai.embeddings.dim": 1024
+        },
+        "loopback_fakes": {
+          "switch": {
+            "replies": [
+              {"method":"GET","path":"/v1/models","body":{"object":"list","data":[{"id":"synthetic-switch-model","owned_by":"vllm"}]}},
+              {"method":"POST","path":"/v1/embeddings","body":{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]}},
+              {"method":"POST","path":"/v1/embeddings","body":{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]},"hold":true}
+            ]
+          }
+        }
+      },
+      "llm_dec_model_card": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0,
+          "ai.decisions.identity_contract": "model_card"
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "replies": [
+              {"method":"GET","path":"/v1/models","body":{"data":[{"id":"synthetic-decision-model","run_path":"synthetic-run","base_model":"synthetic-base-model","lora_config":null,"dtype":"float32","temperature":0}]}},
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          }
+        }
+      },
+      "llm_dec_noul": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"binary":{"type":"noul","noul":0.75}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          }
+        }
+      },
+      "llm_dec_score": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"ranking":{"type":"score","legend":{"0":"Low","1":"High"},"probabilities":{"0":0.25,"1":0.75},"score":0.75,"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          }
+        }
+      },
+      "llm_dec_shared": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9},"binary":{"type":"noul","noul":0.75}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          }
+        }
+      },
+      "llm_dec_equal": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0,
+          "ai.decisions.overrides.choice.api_base": "@loopback:decision@",
+          "ai.decisions.overrides.choice.model": "synthetic-decision-model",
+          "ai.decisions.overrides.choice.timeout_seconds": 4,
+          "ai.decisions.overrides.choice.failure_cooldown_seconds": 0,
+          "ai.decisions.overrides.noul.api_base": "@loopback:decision@",
+          "ai.decisions.overrides.noul.model": "synthetic-decision-model",
+          "ai.decisions.overrides.noul.timeout_seconds": 4,
+          "ai.decisions.overrides.noul.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9},"binary":{"type":"noul","noul":0.75}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          }
+        }
+      },
+      "llm_dec_split": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0,
+          "ai.decisions.overrides.score.api_base": "@loopback:score@",
+          "ai.decisions.overrides.score.model": "synthetic-score-model",
+          "ai.decisions.overrides.score.timeout_seconds": 4,
+          "ai.decisions.overrides.noul.api_base": "@loopback:noul@",
+          "ai.decisions.overrides.noul.model": "synthetic-noul-model",
+          "ai.decisions.overrides.noul.timeout_seconds": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          },
+          "noul": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"binary":{"type":"noul","noul":0.75}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          },
+          "score": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"ranking":{"type":"score","legend":{"0":"Low","1":"High"},"probabilities":{"0":0.25,"1":0.75},"score":0.75,"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          }
+        }
+      },
+      "llm_dec_partial": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0,
+          "ai.decisions.overrides.score.api_base": "@loopback:rejection@",
+          "ai.decisions.overrides.score.model": "synthetic-score-model",
+          "ai.decisions.overrides.score.timeout_seconds": 4,
+          "ai.decisions.overrides.score.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          },
+          "rejection": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"error":"Synthetic refusal."},"status":400}
+            ]
+          }
+        }
+      },
+      "llm_dec_cooldown": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 12
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"error":"Synthetic refusal."},"status":413}
+            ]
+          }
+        }
+      },
+      "llm_dec_limits": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0,
+          "ai.decisions.max_input_tokens": 256,
+          "ai.decisions.max_request_bytes": 1027
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          }
+        }
+      },
+      "llm_dec_long_context": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0,
+          "ai.decisions.long_context": true
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "replies": [
+              {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+            ]
+          }
+        }
+      },
+      "llm_dec_transport_failure": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          },
+          "decision": {
+            "down_until_stub": {"name":"lms","argv":["synthetic-trigger"]},
+            "replies": [
+            ]
+          }
+        },
+        "stubs": [{"name":"lms","replies":[{"argv":["synthetic-trigger"],"exit_code":0}]}]
+      },
+      "llm_status_audio": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "voice.enabled": true,
+          "voice.stt_enabled": false
+        },
+        "sql": ["catalog_ai_status_audio.sql"],
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+              {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+              {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+              {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+              {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+            ]
+          }
+        }
+      },
+      "llm_wire": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.generation.endpoints.synthetic-answer.api_base": "@loopback:answer@/v1",
+          "ai.generation.endpoints.synthetic-answer.model": "synthetic-answer-model",
+          "ai.generation.endpoints.synthetic-answer.tool_chat": true,
+          "ai.generation.endpoints.synthetic-answer.input_modalities": ["text", "image"],
+          "ai.generation.endpoints.synthetic-bad.api_base": "@loopback:bad@/v1",
+          "ai.generation.endpoints.synthetic-bad.model": "synthetic-bad-model",
+          "ai.generation.endpoints.synthetic-blank.api_base": "@loopback:blank@/v1",
+          "ai.generation.endpoints.synthetic-blank.model": "synthetic-blank-model",
+          "ai.generation.endpoints.synthetic-echo.api_base": "@loopback:echo@/v1",
+          "ai.generation.endpoints.synthetic-echo.model": "synthetic-echo-model"
+        },
+        "sql": ["catalog_ai_generate_profile_defaults.sql"],
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "answer": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"object":"list","data":[{"id":"synthetic-answer-model","object":"model","owned_by":"synthetic"}]}},
+            {"method":"POST","path":"/v1/chat/completions","body":{"id":"synthetic-completion","object":"chat.completion","model":"synthetic-answer-model","choices":[{"index":0,"message":{"role":"assistant","content":"The synthetic fixture is ready."},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":6,"total_tokens":13}}}
+          ]},
+          "bad": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"object":"list","data":[{"id":"synthetic-bad-model","object":"model","owned_by":"synthetic"}]}},
+            {"method":"POST","path":"/v1/chat/completions","status":500,"body":{"error":{"message":"Synthetic provider failure."}}}
+          ]},
+          "blank": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"object":"list","data":[{"id":"synthetic-blank-model","object":"model","owned_by":"synthetic"}]}},
+            {"method":"POST","path":"/v1/chat/completions","body":{"id":"synthetic-completion","object":"chat.completion","model":"synthetic-blank-model","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}}
+          ]},
+          "echo": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"object":"list","data":[{"id":"synthetic-echo-model","object":"model","owned_by":"synthetic"}]}},
+            {"method":"POST","path":"/v1/chat/completions","body":{"id":"synthetic-completion","object":"chat.completion","model":"synthetic-echo-model","choices":[{"index":0,"message":{"role":"assistant","content":"Describe the synthetic fixture."},"finish_reason":"stop"}]}}
+          ]}
+        }
+      },
+      "llm_held_timeout": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.generation.endpoints.synthetic-held.api_base": "@loopback:held@/v1",
+          "ai.generation.endpoints.synthetic-held.model": "synthetic-held-model"
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "held": {"replies": [
+            {"method":"GET","path":"/v1/models","body":{"object":"list","data":[{"id":"synthetic-held-model","object":"model","owned_by":"synthetic"}]}},
+            {"method":"POST","path":"/v1/chat/completions","hold":true,"body":{"id":"synthetic-completion","object":"chat.completion","model":"synthetic-held-model","choices":[{"index":0,"message":{"role":"assistant","content":"The synthetic fixture is ready."},"finish_reason":"stop"}]}}
+          ]}
+        }
+      },
+      "llm_dec_response_version_identity": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0,
+          "ai.decisions.identity_contract": "response_version"
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+          ]}
+        }
+      },
+      "llm_dec_openrouter_choice": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0,
+          "ai.decisions.wire_api": "openrouter-decisions"
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/alpha/decisions","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+          ]}
+        }
+      },
+      "llm_dec_retry_429": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/v1/systemone","status":429,"body":{"error":"Synthetic decision error."}}
+          ]}
+        }
+      },
+      "llm_dec_retry_503": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/v1/systemone","status":503,"body":{"error":"Synthetic decision error."}}
+          ]}
+        }
+      },
+      "llm_dec_nonretry_413": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/v1/systemone","status":413,"body":{"error":"Synthetic decision error."}}
+          ]}
+        }
+      },
+      "llm_dec_nonretry_400": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/v1/systemone","status":400,"body":{"error":"Synthetic decision error."}}
+          ]}
+        }
+      },
+      "llm_dec_invalid_answers": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.1,"reject":0.9},"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+          ]}
+        }
+      },
+      "llm_dec_truncation": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/v1/systemone","body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9}},"usage":{"output_tokens":10}}}
+          ]}
+        }
+      },
+      "llm_dec_endpoint_timeout": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 1,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/v1/systemone","hold":true,"body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+          ]}
+        }
+      },
+      "llm_dec_caller_timeout": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.decisions.api_base": "@loopback:decision@",
+          "ai.decisions.model": "synthetic-decision-model",
+          "ai.decisions.timeout_seconds": 4,
+          "ai.decisions.failure_cooldown_seconds": 0
+        },
+        "loopback_fakes": {
+          "vectors": {"replies": [
+            {"method":"GET","path":"/","body":{"title":"qdrant","version":"1.19.0"}},
+            {"method":"GET","path":"/collections/memories/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/memories","body":{"result":true,"status":"ok","time":0}},
+            {"method":"GET","path":"/collections/tool_embeddings/exists","body":{"result":{"exists":false},"status":"ok","time":0}},
+            {"method":"PUT","path":"/collections/tool_embeddings","body":{"result":true,"status":"ok","time":0}},
+            {"method":"POST","path":"/collections/memories/points/count","body":{"result":{"count":0},"status":"ok","time":0}}
+          ]},
+          "decision": {"replies": [
+            {"method":"POST","path":"/v1/systemone","hold":true,"body":{"model":"synthetic-decision-response","answers":{"selection":{"type":"choice","choice":"accept","probabilities":{"accept":0.9,"reject":0.1},"confidence":0.9}},"usage":{"input_tokens":42,"output_tokens":10}}}
+          ]}
+        }
+      },
       "embed_one": {
         "config": {
           "databases.qdrant.url": "@loopback:vectors@",

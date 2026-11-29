@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_decisions_transport_failure",
+  "kind": "mcp",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_dec_transport_failure",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "MCP gobby-decisions:evaluate",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-decisions",
+    "tool": "evaluate",
+    "arguments": {
+      "state": {
+        "fixture": "synthetic decision"
+      },
+      "questions": {
+        "selection": {
+          "type": "choice",
+          "instructions": "Choose the supported value.",
+          "criteria": {
+            "accept": "Matches the fixture.",
+            "reject": "Differs from the fixture."
+          }
+        }
+      }
+    }
+  },
+  "response": {
+    "success": false,
+    "reason": "transport",
+    "detail": "ConnectError",
+    "error": "transport: ConnectError",
+    "answers": {
+      "selection": {
+        "type": "choice",
+        "success": false,
+        "reason": "transport",
+        "detail": "ConnectError"
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "decision"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

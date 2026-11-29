@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_start_active_conflict",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings/switch/start",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/start",
+    "query": {},
+    "headers": {},
+    "body": {
+      "catalog_key": "qwen3-0.6b-q8",
+      "provider": "openai-compatible"
+    }
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_switch_idle_staging.sql"
+    }
+  ],
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Embedding switch already active (run_id=2048-0a1b2c3d, phase=staging). Use --status, --resume, or --abort."
+    }
+  },
+  "mask": []
+}

@@ -41,7 +41,10 @@ async def _outcome(
         validated = validate_snapshot(snapshot, sources)
     except Exception as error:
         return {"calls": plain(calls), "raised": raised(error)}
-    return {"calls": plain(calls), "snapshot": plain(validated.to_dict())}
+    document = validated.to_dict()
+    for model in document["models"]:
+        model["provenance"] = dict(sorted(model["provenance"].items()))
+    return {"calls": plain(calls), "snapshot": plain(document)}
 
 
 async def collect_agy(

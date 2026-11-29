@@ -793,11 +793,18 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
 
 
 def _check_provider_loopback(match: Mapping[str, Any], file_name: str) -> None:
-    """A ``provider_loopback`` effect lists the loopback fakes whose requests it captures."""
+    """A ``provider_loopback`` effect lists the loopback fakes whose requests it captures. Its
+    optional ``order`` is ``"request"``: the capture is sorted by request content, for a case
+    whose requests reach the fakes concurrently."""
     fakes = match.get("fakes")
     named = isinstance(fakes, list) and all(isinstance(fake, str) and fake for fake in fakes)
     if not named or not fakes:
         raise CorpusError(f"{file_name}: a provider_loopback side effect needs a fakes list")
+    if "order" in match and match["order"] != "request":
+        raise CorpusError(
+            f'{file_name}: a provider_loopback side effect\'s order is absent or "request",'
+            f" not {match['order']!r}"
+        )
 
 
 def _check_git_delta(match: Mapping[str, Any], file_name: str) -> None:

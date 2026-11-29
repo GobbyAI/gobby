@@ -1264,6 +1264,144 @@
       "pointer": "/routes/0/body/keys/0/n",
       "sha256": "65d77d62b015eec21694341a2da40b5b510482088e48d26209fca7e2db0263e3",
       "reason": "the modulus of a fixture JWKS public key"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_decisions_box.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_decisions_box.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "f6f080eff0aa9036287c6a5e5c9b1aba0fa929d7a6cec4e113c2d335214a3e32",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_decisions_box.json",
+      "pointer": "/side_effects/0/recorded/0/body/questions/logo/instructions/1/image_url/url",
+      "sha256": "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_decisions_box.json",
+      "pointer": "/side_effects/0/recorded/0/body/questions/button/instructions/1/image_url/url",
+      "sha256": "2ff9ee26df9ee8261f72c295f9c017d5360a6cf82957076290158e877cb93284",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_decisions_box.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_decisions_box.json",
+      "pointer": "/seed/2/file/content_base64",
+      "sha256": "f6f080eff0aa9036287c6a5e5c9b1aba0fa929d7a6cec4e113c2d335214a3e32",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_decisions_box_dimensions.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "c7028342c20f062c4969f4da52b33ca80611843ecfc308d30f412ada4094fc9d",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_decisions_box_dimensions.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "c7028342c20f062c4969f4da52b33ca80611843ecfc308d30f412ada4094fc9d",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_vision_local_upload.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_vision_local_upload.json",
+      "pointer": "/request/multipart/0/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_vision_local_upload.json",
+      "pointer": "/side_effects/0/recorded/1/body/messages/1/content/0/image_url/url",
+      "sha256": "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_vision_local_upload.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_vision_local_upload.json",
+      "pointer": "/request/multipart/0/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_vision_error_mapping.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_vision_error_mapping.json",
+      "pointer": "/request/multipart/0/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_vision_error_mapping.json",
+      "pointer": "/side_effects/0/recorded/1/body/messages/1/content/0/image_url/url",
+      "sha256": "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_vision_error_mapping.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_vision_error_mapping.json",
+      "pointer": "/request/multipart/0/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_vision_invalid_description.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_vision_invalid_description.json",
+      "pointer": "/request/multipart/0/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/catalog_ai_vision_invalid_description.json",
+      "pointer": "/side_effects/0/recorded/1/body/messages/1/content/0/image_url/url",
+      "sha256": "58b01db52addce15ac93e3a4f3c54b6323aac6219db9538c67c911459a83f1cf",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_vision_invalid_description.json",
+      "pointer": "/seed/1/file/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
+    },
+    {
+      "file": "tests/contracts/v3/templates/catalog_ai_vision_invalid_description.json",
+      "pointer": "/request/multipart/0/content_base64",
+      "sha256": "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
+      "reason": "synthetic test image (content_base64 file seed / its wire data URL); not a credential"
     }
   ],
   "after_pass_observation": {

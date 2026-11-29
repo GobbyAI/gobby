@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_vision_upload_limit",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant",
+  "group": "llm_vision_limit",
+  "tags": [
+    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+  ],
+  "ledger_key": "HTTP POST /api/llm/vision/extract",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/vision/extract",
+    "query": {},
+    "headers": {},
+    "multipart": [
+      {
+        "name": "file",
+        "filename": "fixture.png",
+        "content_type": "text/plain",
+        "content_base64": "c3ludGhldGljIQ=="
+      },
+      {
+        "name": "provider",
+        "value": "endpoint:synthetic-vision"
+      },
+      {
+        "name": "model",
+        "value": "synthetic-vision-model"
+      }
+    ]
+  },
+  "response": {
+    "status": 413,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Image exceeds 9 byte limit"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "vision"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}
