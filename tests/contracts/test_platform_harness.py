@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
+import hmac
 import json
 import secrets
 import uuid
@@ -212,9 +214,11 @@ def _wire(
     root: Path,
     *,
     keys: Mapping[str, pilot_signing.SignerKey] | None = None,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[list[httpx.Request], str | None]:
     """Send an http case through the recorder's sender and the policy transport, signing with
-    ``keys`` when given, as a recording run's pool does.
+    ``keys`` when given, as a recording run's pool does. ``families`` replaces the family files
+    on disk.
 
     Returns every request the policy admitted, with its body read, and the refusal, if any.
     """
@@ -230,6 +234,7 @@ def _wire(
         run_root=root,
         transport=httpx.MockTransport(answer),
         policy=_probe_policy(),
+        families=families,
         keys=keys,
     )
     try:
@@ -291,6 +296,38 @@ def test_a_multipart_body_reaches_the_wire_through_a_pool_holding_the_run_keys(
     assert b'name="file"; filename="note.txt"' in body, "the file part is not sent"
     assert b"hello probe" in body, "the file part's bytes are not sent"
     assert b'name="purpose"' in body and b"chat" in body, "the form field is not sent"
+
+
+def test_a_signed_header_on_a_multipart_route_signs_the_bytes_on_the_wire(tmp_path: Path) -> None:
+    # No committed signed family sends multipart, so a synthetic family signs the probe route.
+    declaration = {
+        "route": f"POST {PROBE_ROUTE}",
+        "header": "X-Probe-Signature",
+        "timestamp_header": "X-Probe-Timestamp",
+        "kind": "hmac_sha256",
+        "signs": "v0:{timestamp}:{body}",
+        "value": "v0={signature}",
+        "encoding": "hex",
+        "secret": "probe_signing_secret",
+    }
+    families = {
+        "platform_probe": {"family": "platform_probe", "signed_headers": {"probe": declaration}}
+    }
+    keys = pilot_signing.generate_keys({"probe": declaration})
+    case = {
+        **_body_case("platform_probe_multipart", multipart=MULTIPART),
+        "family": "platform_probe",
+    }
+    sent, refusal = _wire(case, tmp_path, keys=keys, families=families)
+    assert refusal is None and len(sent) == 1, f"the signed multipart send is refused: {refusal}"
+    request = sent[0]
+    body = request.content
+    stamp = request.headers.get("X-Probe-Timestamp", "")
+    expected = hmac.new(keys["probe"].signing, f"v0:{stamp}:".encode() + body, hashlib.sha256)
+    assert b"hello probe" in body, "the multipart file part is not on the wire"
+    assert request.headers.get("X-Probe-Signature") == f"v0={expected.hexdigest()}", (
+        "the signature does not verify over the multipart bytes the daemon receives"
+    )
 
 
 def test_a_raw_request_body_reaches_the_wire_through_the_policy(tmp_path: Path) -> None:
