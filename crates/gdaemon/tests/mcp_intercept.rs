@@ -1851,6 +1851,259 @@ async fn ascii_control_characters_in_a_wait_refusal_or_flattened_failure_print_a
 }
 
 #[tokio::test]
+async fn a_flattened_list_or_dict_failure_escapes_unassigned_code_points_as_pythons_str_does() {
+    // Unassigned code points, in the Basic Multilingual Plane, a supplementary plane, and a
+    // supplementary-plane noncharacter, fail `str.isprintable()`, so `repr()` escapes them.
+    // A wait refusal never carries one: `float()` refuses the text, so it is not refused.
+    let (observed, wanted) = flattened_failures(&[(
+        json!({"error": ["\u{378}", "\u{e0080}"], "hint": {"k\u{378}": "\u{1ffff}"}}),
+        "Error: ['\\u0378', '\\U000e0080']\n\n{'k\\u0378': '\\U0001ffff'}",
+    )])
+    .await;
+    assert_eq!(observed, wanted);
+}
+
+#[tokio::test]
+async fn assigned_letters_and_astral_symbols_in_a_flattened_failure_print_as_pythons_str_does() {
+    let (observed, wanted) = flattened_failures(&[(
+        json!({"error": ["\u{377}", "\u{1f600}"], "hint": {"k\u{377}": "\u{1f600}"}}),
+        "Error: ['\u{377}', '\u{1f600}']\n\n{'k\u{377}': '\u{1f600}'}",
+    )])
+    .await;
+    assert_eq!(observed, wanted);
+}
+
+/// A 30-digit integer: beyond both 64-bit ranges, so serde_json holds it as a float.
+const BEYOND_64_BITS: &str = "123456789012345678901234567890";
+
+/// The `tools/call` of `call_tool` written as text: request id `id` and the wrapper
+/// `arguments` text for a call to `tool`, so a literal reaches the door as written.
+fn raw_call(id: &str, tool: &str, arguments: &str) -> Probe {
+    raw_wrapper(
+        id,
+        &format!(
+            r#"{{"server_name": "{SERVER}", "tool_name": "{tool}", "session_id": "{CALLER_REF}", "arguments": {arguments}}}"#
+        ),
+    )
+}
+
+/// The `tools/call` of `call_tool` with request id `id` and the wrapper parameters text.
+fn raw_wrapper(id: &str, parameters: &str) -> Probe {
+    Probe::post(&Value::Null).raw(
+        format!(
+            r#"{{"jsonrpc": "2.0", "id": {id}, "method": "tools/call", "params": {{"name": "call_tool", "arguments": {parameters}}}}}"#
+        )
+        .as_bytes(),
+    )
+}
+
+/// The SDK reads a request with Python's JSON parser, which builds an exact `int` for every
+/// integer literal: `-0` is the integer 0, and an integer past 64 bits keeps every digit
+/// (read-only probe of the worktree's `/mcp` SDK app over hand-written bodies). serde_json holds
+/// both as floats, so a native answer would spell them as floats, refuse a wait timeout of
+/// `-0` as `-0.0` (Python's refusal text is `0`, stdio_proxy.py:542-550), or hand the
+/// handler a rounded value. Each such request relays whole, with nothing dispatched: in the
+/// wrapper's arguments, in a JSON-object string of them (Python's pre-parse), in a nested
+/// route's string arguments, and in the request id the answer echoes.
+#[tokio::test]
+async fn an_integer_literal_python_reads_exactly_relays_with_nothing_dispatched() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let wait = wait_tool();
+    let big = BEYOND_64_BITS;
+    let rows = [
+        ("wait timeout -0", raw_call("2", wait, r#"{"timeout": -0}"#)),
+        (
+            "wait timeout past 64 bits",
+            raw_call("3", wait, &format!(r#"{{"timeout": {big}}}"#)),
+        ),
+        (
+            "negative wait timeout past 64 bits",
+            raw_call("4", wait, &format!(r#"{{"timeout": -{big}}}"#)),
+        ),
+        ("argument -0", raw_call("5", "native_echo", r#"{"n": -0}"#)),
+        (
+            "argument past 64 bits",
+            raw_call("6", "native_echo", &format!(r#"{{"n": {big}}}"#)),
+        ),
+        (
+            "nested argument -0",
+            raw_call("7", "native_echo", r#"{"outer": [{"n": -0}]}"#),
+        ),
+        (
+            "a JSON-object string carrying -0",
+            raw_call("8", "native_echo", r#""{\"n\": -0}""#),
+        ),
+        (
+            "a nested route's string arguments carrying -0",
+            raw_wrapper(
+                "9",
+                &format!(
+                    r#"{{"session_id": "{CALLER_REF}", "arguments": {{"server_name": "{SERVER}", "tool_name": "native_echo", "arguments": "{{\"n\": -0}}"}}}}"#
+                ),
+            ),
+        ),
+        ("request id -0", raw_call("-0", "native_echo", "{}")),
+        (
+            "request id past 64 bits",
+            raw_call(big, "native_echo", "{}"),
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (label, probe) in rows {
+        let (body, passes, calls, relayed, _) = serve(&gateway, &door, &probe).await;
+        observed.push((label, body, passes.len(), calls, relayed));
+        wanted.push((label, probe.relayed(), 0, vec![], 1));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A float literal reads as the same float in Python and serde_json, and a string that
+/// spells an integer is a string, so each is served natively: `-0.0` is refused as Python
+/// prints it, `1e30` is capped (stdio_proxy.py:542-550, wait_tools.py:131-153), and the
+/// strings reach the handler unchanged.
+#[tokio::test]
+async fn a_float_literal_or_a_string_spelling_an_integer_is_served_natively() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let wait = wait_tool();
+    let big = BEYOND_64_BITS;
+    let capped = "{\n  \"output\": \"done\",\n  \"_mcp_metadata\": {\n    \"requested_timeout_seconds\": 1e+30,\n    \"effective_timeout_seconds\": 300.0,\n    \"wait_timeout_capped_by_mcp_wrapper\": true\n  }\n}";
+    let rows = [
+        (
+            raw_call("2", wait, r#"{"timeout": -0.0}"#),
+            native(2, "Error: Invalid wait timeout: -0.0", true),
+            1,
+            vec![],
+        ),
+        (
+            raw_call("3", wait, r#"{"timeout": 1e30}"#),
+            native(3, capped, false),
+            1,
+            vec![dispatched(wait, json!({"timeout": 300.0}))],
+        ),
+        (
+            raw_call("4", "native_echo", r#"{"n": "-0"}"#),
+            native(4, ECHO_TEXT, false),
+            1,
+            vec![dispatched("native_echo", json!({"n": "-0"}))],
+        ),
+        (
+            raw_call("5", "native_echo", &format!(r#"{{"n": "{big}"}}"#)),
+            native(5, ECHO_TEXT, false),
+            1,
+            vec![dispatched("native_echo", json!({"n": big}))],
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (probe, body, passes, calls) in rows {
+        let (answer, seen_passes, seen, relayed, _) = serve(&gateway, &door, &probe).await;
+        observed.push((answer, seen_passes.len(), seen, relayed));
+        wanted.push((body, passes, calls, 0));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A wait timeout given as null falls back to `timeout_seconds` for the refusal, as
+/// Python's wrapper reads it (`arg_map.get("timeout")`, then `timeout_seconds`,
+/// stdio_proxy.py:537-550): one that is not positive is refused after the policy pass, with
+/// nothing dispatched.
+#[tokio::test]
+async fn a_null_wait_timeout_falls_back_to_timeout_seconds_for_the_refusal() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let wait = wait_tool();
+    let rows = [
+        (
+            json!({"timeout": null, "timeout_seconds": -1}),
+            native(2, "Error: Invalid wait timeout: -1", true),
+        ),
+        (
+            json!({"timeout": null, "timeout_seconds": 0}),
+            native(3, "Error: Invalid wait timeout: 0", true),
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, (arguments, body)) in (2..).zip(rows) {
+        let probe = Probe::call(id, wait, arguments.clone());
+        let (answer, passes, seen, relayed, _) = serve(&gateway, &door, &probe).await;
+        observed.push((arguments.clone(), answer, passes.len(), seen, relayed));
+        wanted.push((arguments, body, 1, vec![], 0));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A null wait timeout beside a positive `timeout_seconds` is dispatched unchanged and
+/// never capped: Python's client guard reads the `timeout` key once it is present, null
+/// included, and waits the wrapper limit (wait_tools.py:131-153).
+#[tokio::test]
+async fn a_null_wait_timeout_beside_a_positive_timeout_seconds_is_dispatched_unchanged() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let wait = wait_tool();
+    let done = "{\n  \"output\": \"done\"\n}";
+    let rows = [
+        json!({"timeout": null, "timeout_seconds": 5}),
+        json!({"timeout": null, "timeout_seconds": 900}),
+        json!({"timeout": null}),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, arguments) in (2..).zip(rows) {
+        let probe = Probe::call(id, wait, arguments.clone());
+        let (answer, passes, seen, relayed, _) = serve(&gateway, &door, &probe).await;
+        observed.push((answer, passes.len(), seen, relayed));
+        wanted.push((
+            native(id, done, false),
+            1,
+            vec![dispatched(wait, arguments)],
+            0,
+        ));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A stalled wait with a null timeout and a short `timeout_seconds` is guarded for the
+/// wrapper limit plus its grace, not for `timeout_seconds`: Python's client guard reads the
+/// present `timeout` key, null included, as the limit (wait_tools.py:131-147). The request
+/// does no socket I/O, so the clock is paused.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_wait_with_a_null_timeout_is_guarded_for_the_wrapper_limit() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let wait = wait_tool();
+    let timed_out = format!(
+        "{{\n  \"completed\": false,\n  \"timeout_seconds\": 300.0,\n  \"effective_timeout_seconds\": 300.0,\n  \"mcp_wrapper_timeout\": true,\n  \"background_call_continues\": true,\n  \"tool_name\": \"{wait}\"\n}}"
+    );
+    let arguments = json!({"timeout": null, "timeout_seconds": 5, "stall": true});
+    let probe = Probe::call(2, wait, arguments.clone());
+    let held = gateway.ensure_entry(api_key_owner("key-1"));
+    let peer = PEER.parse().expect("a fixture peer");
+    let started = tokio::time::Instant::now();
+    let response = tokio::time::timeout(
+        Duration::from_secs(306),
+        door.handle(probe.build(), peer, false),
+    )
+    .await
+    .expect("the native wait guard should answer within 305 seconds");
+    let elapsed = started.elapsed();
+    let body = response.into_body().collect().await.expect("SSE body");
+    let text = String::from_utf8(body.to_bytes().to_vec()).expect("UTF-8 SSE");
+    assert_eq!(
+        (held, elapsed, text, take(&gateway.dispatched)),
+        (
+            true,
+            Duration::from_secs(305),
+            native(2, &timed_out, false),
+            vec![dispatched(wait, arguments)]
+        )
+    );
+}
+
+#[tokio::test]
 async fn a_panicking_tool_gets_pythons_wrapper_answer_with_or_without_the_wait_guard() {
     let gateway = Gateway::new().await;
     gateway.ensure_entry(api_key_owner("key-1"));

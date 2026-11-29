@@ -1895,6 +1895,43 @@ fn a_call_pythons_argument_check_refuses_answers_pythons_guidance_and_dispatches
     );
 }
 
+/// The argument check's refusal lists its errors with Python's list repr
+/// (schema_guidance.py:78-85), which escapes every character `str.isprintable()` refuses,
+/// unassigned code points included, so an unknown parameter named with one prints escaped
+/// (argument_validation.py:168-181; read-only probe of the worktree's Python).
+#[test]
+fn an_unknown_parameter_named_with_an_unassigned_code_point_prints_escaped_as_python_does() {
+    let rows = [
+        (
+            json!({"start": 1, "end": 2, "\u{378}": 3}),
+            r#"["Unknown parameter '͸'. Valid parameters: ['start', 'end']"]"#,
+        ),
+        (
+            json!({"start": 1, "end": 2, "\u{e0080}": 3}),
+            r#"["Unknown parameter '\U000e0080'. Valid parameters: ['start', 'end']"]"#,
+        ),
+    ];
+    let run = lease_database();
+    let store = Arc::new(RecordingStore::default());
+    let (observed, wanted) = metrics_runtime().block_on(async {
+        let gateway = metrics_gateway(&run, Arc::clone(&store)).await;
+        let door = gateway.door("key-1");
+        let mut observed = Vec::new();
+        let mut wanted = Vec::new();
+        for (id, (arguments, errors)) in (2..).zip(rows) {
+            assert!(gateway.ensure_entry(api_key_owner("key-1")));
+            let answer = send(&door, &native_call(id, TYPED, "ranged", arguments)).await;
+            observed.push((answer.body, gateway.effects().dispatched));
+            wanted.push((
+                failure_sse(id, &prevalidation_text(errors, RANGED_SCHEMA_TEXT)),
+                0,
+            ));
+        }
+        (observed, wanted)
+    });
+    assert_eq!(observed, wanted);
+}
+
 /// A tool that raises a message Python's classifier reads as an argument error gets the
 /// except path's schema guidance (tool_execution.py:743-783): the message as its error, the
 /// default hint, and the tool's input schema as get_tool_schema gives it
