@@ -1,6 +1,7 @@
 //! The native `/mcp` gateway: per-tool backend routing and the policy seam
 //! every Native dispatch passes through (docs/contracts/internal-mcp.md).
 
+mod argument_check;
 pub mod call_tool;
 pub mod caller_sessions;
 pub mod cancel;
@@ -12,6 +13,7 @@ pub mod intercept;
 pub mod leases;
 mod listed_servers;
 mod metrics;
+mod py_text;
 pub mod routing;
 pub mod runtime;
 pub mod session;

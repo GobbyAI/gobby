@@ -38,6 +38,7 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 
+use super::argument_check;
 use super::call_tool::{self, ClientGuard};
 use super::discovery;
 use super::dispatch::{
@@ -395,29 +396,43 @@ async fn dispatch(
     }
 }
 
-/// The tool's result, or Python's except-path payload for its error.
+/// The tool's result, or Python's except-path payload for its error. Python checks the
+/// arguments before the dispatch whose finally block records metrics, and answers a
+/// refusal from there (tool_execution.py:499-545, 691-723). So Python's own check and then
+/// the registry's schema check run first, and a refusal of either records nothing; from
+/// the dispatch on, every outcome is recorded, a handler's own refusal included.
 async fn invoke(
     registry: &ToolRegistry,
     server: &str,
     tool: &str,
     context: ToolContext,
-    arguments: Value,
+    mut arguments: Value,
     metrics_pool: Option<&Pool>,
 ) -> Value {
+    if let (Some(registered), Value::Object(map)) = (registry.tool(server, tool), &mut arguments)
+        && argument_check::applies(registered.input_schema())
+    {
+        let schema = registered.input_schema();
+        argument_check::inject(
+            map,
+            schema,
+            context.session_id.as_deref(),
+            context.project_id.as_deref(),
+        );
+        let errors = argument_check::check(map, schema);
+        if !errors.is_empty() {
+            return argument_check::refusal(server, tool, errors, schema);
+        }
+    }
+    if let Err(ToolError::InvalidArguments(message)) = registry.check(server, tool, &arguments) {
+        return invalid_arguments(registry, server, tool, message);
+    }
     let recorder = metrics_pool.and_then(|pool| Recorder::new(pool, &context));
     let started = Instant::now();
     let result = AssertUnwindSafe(registry.call(server, tool, context, arguments))
         .catch_unwind()
         .await;
-    // Python checks the arguments against the input schema before the dispatch that
-    // records metrics and answers from there (tool_execution.py:499-545), so the
-    // registry's schema refusal records nothing. A handler's own refusal still counts.
-    let refused_by_schema = matches!(
-        &result,
-        Ok(Err(ToolError::InvalidArguments(message)))
-            if is_schema_refusal(message, server, tool)
-    );
-    if let Some(recorder) = recorder.filter(|_| !refused_by_schema) {
+    if let Some(recorder) = recorder {
         let success = result.as_ref().is_ok_and(Result::is_ok);
         recorder
             .record(server, tool, success, started.elapsed())
@@ -456,17 +471,6 @@ async fn invoke(
         }
         Err(ToolError::Failed { code, message }) => failed(server, tool, &code, message),
     }
-}
-
-/// Whether an InvalidArguments message is the registry's schema refusal, which it
-/// spells `<server>/<tool>: <errors>` before the handler runs. The registry has no
-/// distinct error for it, so its spelling is the only signal.
-fn is_schema_refusal(message: &str, server: &str, tool: &str) -> bool {
-    message
-        .strip_prefix(server)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .and_then(|rest| rest.strip_prefix(tool))
-        .is_some_and(|rest| rest.starts_with(": "))
 }
 
 /// Python's schema guidance for an argument error (schema_guidance.py:68-96), with the

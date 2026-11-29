@@ -274,20 +274,23 @@ impl ToolRegistry {
             .map(|&position| &server.tools[position])
     }
 
-    pub async fn call(
+    /// The registered tool once `arguments` pass its input schema: the check
+    /// [`Self::call`] runs before the handler. An unknown tool is
+    /// [`ToolError::UnknownTool`], and a refusal is [`ToolError::InvalidArguments`]
+    /// spelled `<server>/<tool>: <errors>`.
+    pub fn check(
         &self,
         server: &str,
         tool: &str,
-        context: ToolContext,
-        arguments: Value,
-    ) -> Result<Value, ToolError> {
+        arguments: &Value,
+    ) -> Result<&RegisteredTool, ToolError> {
         let registered = self
             .tool(server, tool)
             .ok_or_else(|| ToolError::UnknownTool {
                 server: server.into(),
                 tool: tool.into(),
             })?;
-        if let Err(errors) = registered.validator.validate(&arguments) {
+        if let Err(errors) = registered.validator.validate(arguments) {
             let message = errors
                 .map(|error| format!("{}: {error}", error.instance_path))
                 .collect::<Vec<_>>()
@@ -296,6 +299,17 @@ impl ToolRegistry {
                 "{server}/{tool}: {message}"
             )));
         }
+        Ok(registered)
+    }
+
+    pub async fn call(
+        &self,
+        server: &str,
+        tool: &str,
+        context: ToolContext,
+        arguments: Value,
+    ) -> Result<Value, ToolError> {
+        let registered = self.check(server, tool, &arguments)?;
         (registered.definition.handler)(context, arguments).await
     }
 }

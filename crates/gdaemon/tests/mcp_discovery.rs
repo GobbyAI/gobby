@@ -85,9 +85,9 @@ impl ToolFamily for Family {
             .map(|(name, description, brief)| {
                 let dispatched = Arc::clone(&self.dispatched);
                 if *name == "native_only" {
-                    // A typed input with no required field: the registry's schema check
-                    // refuses a non-boolean flag before the handler runs, and the brief
-                    // stays the description's first sentence.
+                    // A typed input with no required field and no declared property: Python's
+                    // argument check refuses every argument before the handler runs, and the
+                    // brief stays the description's first sentence.
                     return ToolDefinition::new(
                         name,
                         description,
@@ -112,6 +112,18 @@ impl ToolFamily for Family {
                                 );
                                 Ok(json!({"success": true}))
                             }
+                        },
+                    );
+                }
+                if *name == "bounded" {
+                    // Two required integers, each bounded to 0..=255 by its schema, which
+                    // only the registry's schema check enforces.
+                    return ToolDefinition::new(
+                        name,
+                        description,
+                        move |_ctx: ToolContext, _range: std::ops::Range<u8>| {
+                            *dispatched.lock().expect("dispatches") += 1;
+                            async move { Ok(json!({"success": true})) }
                         },
                     );
                 }
@@ -202,7 +214,10 @@ fn registry(dispatched: &Shared<usize>) -> ToolRegistry {
         family(
             TYPED,
             "Fixture typed server",
-            vec![("ranged", "Ranged. Detail.", None)],
+            vec![
+                ("ranged", "Ranged. Detail.", None),
+                ("bounded", "Bounded. Detail.", None),
+            ],
         ),
     ])
     .expect("the fixture families compose")
@@ -1358,10 +1373,10 @@ fn only_native_dispatches_with_a_project_write_an_aggregate_and_event() {
     );
 }
 
-/// Python checks a call's arguments against the tool's input schema before the dispatch
-/// that records metrics, and answers INVALID_ARGUMENTS from there
-/// (tool_execution.py:499-543), so a project-bound Native call its schema refuses writes no
-/// tool_metrics count and no tool_call event. The answer is the registry's refusal.
+/// The registry's own schema check also runs before the dispatch that records metrics, so a
+/// project-bound Native call that passes Python's type-only check
+/// (argument_validation.py:168-199) but breaks a bound only the input schema states writes
+/// no tool_metrics count and no tool_call event. The answer is the registry's refusal.
 #[test]
 fn a_native_call_its_input_schema_refuses_writes_no_metrics() {
     let run = lease_database();
@@ -1392,10 +1407,10 @@ fn a_native_call_its_input_schema_refuses_writes_no_metrics() {
             2,
             "call_tool",
             json!({
-                "server_name": MIXED,
-                "tool_name": "native_only",
+                "server_name": TYPED,
+                "tool_name": "bounded",
                 "session_id": CALLER_REF,
-                "arguments": {"flag": "not a boolean"},
+                "arguments": {"start": 1, "end": 300},
             }),
         );
         let answer = send(&door, &refused).await;
@@ -1514,7 +1529,7 @@ fn a_native_call_its_handler_refuses_writes_a_failure_count_and_event() {
 
 /// The gateway's answer to [`a_native_call_its_input_schema_refuses_writes_no_metrics`]: the
 /// registry's schema message, flattened with the tool's input schema.
-const SCHEMA_REFUSAL_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"Error: fixture-mixed/native_only: /flag: \"not a boolean\" is not of type \"boolean\"\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{\n  \"type\": \"object\",\n  \"additionalProperties\": {\n    \"type\": \"boolean\"\n  }\n}","type":"text"}],"isError":true}}"#;
+const SCHEMA_REFUSAL_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"Error: fixture-typed/bounded: /end: 300 is greater than the maximum of 255\n\nReview the schema for the accepted arguments.\n\nCorrect schema:\n{\n  \"type\": \"object\",\n  \"properties\": {\n    \"start\": {\n      \"type\": \"integer\",\n      \"format\": \"uint8\",\n      \"minimum\": 0,\n      \"maximum\": 255\n    },\n    \"end\": {\n      \"type\": \"integer\",\n      \"format\": \"uint8\",\n      \"minimum\": 0,\n      \"maximum\": 255\n    }\n  },\n  \"required\": [\n    \"start\",\n    \"end\"\n  ]\n}","type":"text"}],"isError":true}}"#;
 
 /// A multi-threaded tokio runtime for a hub-backed test.
 fn metrics_runtime() -> tokio::runtime::Runtime {
