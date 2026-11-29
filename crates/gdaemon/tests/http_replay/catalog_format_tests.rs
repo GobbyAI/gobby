@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::corpus::parse_case;
 use super::corpus_pilot::multipart_body;
-use super::pilot_format_tests::case;
+use super::pilot_format_tests::{case, reorder_seed};
 
 /// `case` with `side_effects` placed between `response` and `mask`, as the key order requires.
 fn case_with_side_effects(name: &str, side_effects: Value) -> Value {

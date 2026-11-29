@@ -10,7 +10,7 @@ use super::corpus::CorpusError;
 use super::platform_http::PYTHON_BASE64;
 
 /// Schema 3 keys in the order the loader requires (Python `V3_KEY_ORDER`).
-pub const V3_KEY_ORDER: [&str; 23] = [
+pub const V3_KEY_ORDER: [&str; 24] = [
     "schema_version",
     "name",
     "kind",

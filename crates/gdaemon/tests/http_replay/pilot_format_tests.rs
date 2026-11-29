@@ -732,7 +732,7 @@ fn a_later_seed_step_cannot_capture_into_a_bound_placeholder() {
 }
 
 /// Put `seed` after `request`, where the key order holds it.
-fn reorder_seed(object: Map<String, Value>) -> Value {
+pub(super) fn reorder_seed(object: Map<String, Value>) -> Value {
     let mut ordered = Map::new();
     for (key, value) in &object {
         if key == "seed" {
