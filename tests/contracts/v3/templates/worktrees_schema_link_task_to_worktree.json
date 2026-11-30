@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_link_task_to_worktree",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-worktrees",
+      "tool_name": "link_task_to_worktree",
+      "project_id": "f8275bc7-dd59-5f97-97de-b707ed49b8f5"
+    }
+  },
+  "mask": []
+}

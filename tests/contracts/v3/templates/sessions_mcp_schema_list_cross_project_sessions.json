@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_list_cross_project_sessions",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-hub",
+      "tool_name": "list_cross_project_sessions",
+      "project_id": "76b1284c-557d-5eb7-a244-60df0fbec54c"
+    }
+  },
+  "mask": []
+}

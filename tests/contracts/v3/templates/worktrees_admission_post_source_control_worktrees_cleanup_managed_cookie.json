@@ -1,0 +1,90 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_admission_post_source_control_worktrees_cleanup_managed_cookie",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP POST /api/source-control/worktrees/cleanup",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/worktrees/cleanup",
+    "query": {
+      "project_id": "70ab2a0c-bf71-5eda-af98-a1ddd6dc0114",
+      "hours": "24"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_admission_post_source_control_worktrees_cleanup_managed_cookie/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_admission_post_source_control_worktrees_cleanup_managed_cookie.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

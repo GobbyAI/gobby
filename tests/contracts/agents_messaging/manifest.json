@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "layer": "agents_messaging",
+  "case_kinds": [
+    "delivery",
+    "wake",
+    "composer",
+    "node",
+    "batch",
+    "replay",
+    "team"
+  ],
+  "step_ops": {
+    "delivery": [
+      "send",
+      "send_message",
+      "send_daemon_notice",
+      "wake_committed"
+    ],
+    "wake": [
+      "dispatch_live_wake",
+      "run_composer_retry"
+    ],
+    "composer": [
+      "dispatch_live_wake",
+      "release_focus_hold"
+    ],
+    "node": [
+      "dispatch_live_wake"
+    ],
+    "batch": [
+      "dispatch_live_wakes"
+    ],
+    "replay": [
+      "on_status_transition",
+      "open",
+      "request_replay",
+      "close"
+    ],
+    "team": [
+      "admit_team",
+      "get_team",
+      "check_runbook_seats"
+    ],
+    "seed": [
+      "seed_session",
+      "set_session_status",
+      "seed_terminal",
+      "seed_agent_run",
+      "seed_message",
+      "mark_read",
+      "set_variable",
+      "report_composer",
+      "report_pane",
+      "set_focus",
+      "set_foreground",
+      "advance_clock",
+      "start_team_execution",
+      "close_task"
+    ]
+  },
+  "collaborators": [
+    "wake_dispatcher",
+    "terminal_runtime",
+    "native_batch_sender",
+    "web_chat_registry",
+    "sdk_resumer",
+    "activity_probe",
+    "lease_registry",
+    "node_client",
+    "attention_store",
+    "launcher",
+    "code_index"
+  ],
+  "team_pipeline": {
+    "name": "synthetic-team-pipeline",
+    "steps": [
+      "admit",
+      "synthetic-seat"
+    ]
+  },
+  "references": {
+    "coordination_waits": "agents_completion",
+    "completion_waits": "agents_completion",
+    "turn_lifecycle": "turn_attention"
+  },
+  "not_recorded": {
+    "waits": "coordination and completion waits are recorded once, in agents_completion; this family names them and records none",
+    "message_admission": "send validation, reads, attachments and recipient admission over MCP are recorded in agents_mcp",
+    "concurrent_wakes": "the composer lock is recorded in single-order outcomes only"
+  },
+  "platform_record": {
+    "macos": "recorded and replayed on macOS arm64",
+    "linux": "not run for this commit; the replay uses no macOS-only path",
+    "windows-x64": "not run for this commit",
+    "windows-arm64": "not run for this commit"
+  }
+}

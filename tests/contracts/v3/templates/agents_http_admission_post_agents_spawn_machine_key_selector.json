@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_spawn_machine_key_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/agents/spawn",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "1b347d63-be48-53f3-a275-00ee97c64b18"
+    },
+    "body": {
+      "task_id": "15b5bbcd-6077-5753-8acc-01c4ca39d3dd",
+      "web_chat": true,
+      "claim": false,
+      "prompt": "Synthetic prompt."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_agents_spawn_machine_key_selector.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "source",
+        "status",
+        "project_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

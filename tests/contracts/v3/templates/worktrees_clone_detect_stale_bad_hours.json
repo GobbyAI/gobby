@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_clone_detect_stale_bad_hours",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-clones:detect_stale_clones",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-clones",
+    "tool": "detect_stale_clones",
+    "arguments": {
+      "hours": "soon"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

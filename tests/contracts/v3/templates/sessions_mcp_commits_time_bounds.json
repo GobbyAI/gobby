@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_commits_time_bounds",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "debt:sessions.mcp-get-session-commits.unified-time-bounds"
+  ],
+  "ledger_key": "MCP gobby-sessions:get_session_commits",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_session_commits",
+    "arguments": {
+      "session_id": "61eba0dd-cb3e-58b0-829c-34320b8dfe95"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base"
+    },
+    {
+      "sql": "sessions_mcp_commits_time_bounds.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,84 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_wait_headless_run",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-agents:wait_for_coordination",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "wait_for_coordination",
+    "arguments": {
+      "owner_session": "@session_id:owner@",
+      "statuses": [
+        "expired"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "default",
+        "source": "droid"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "owner",
+        "agent": "default"
+      }
+    },
+    {
+      "sql": "agents_mcp_wait_headless_run.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "wait_for_coordination ends the turn to wait, and this droid agent run is headless: the CLI exits when the turn yields, so the wake payload would have no process to resume.",
+    "error_code": "headless_agent_run",
+    "retry_guidance": "Do not call a wait_for_* tool again in this run. Send the other session a durable message with gobby-agents:send_message, keep working in this turn, and read any reply from a later tool result."
+  },
+  "db_delta": [
+    {
+      "table": "coordination_waits",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "waiter_session_id",
+        "owner_session_id",
+        "condition_key",
+        "coordination_key",
+        "statuses",
+        "outcome"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "waiter_session_id": "uuid_ordinal",
+        "owner_session_id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

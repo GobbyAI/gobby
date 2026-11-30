@@ -23,6 +23,17 @@ from pathlib import Path
 TARGET_LIMIT_SECONDS = 600.0
 TOTAL_LIMIT_SECONDS = 1800.0
 TARGETS = ("tasks_http", "tasks_mcp", "hooks_closure", "gateway", "callers", "a1")
+# The sessions, agents and worktree corpora's replay targets: a second set with the same limits,
+# checked apart from the pilot's six by passing it to junit_files and check_times. main() still
+# gates only the pilot's six; no script entry point reads this set yet.
+SESSIONS_AGENTS_TARGETS = (
+    "sessions_http",
+    "sessions_mcp",
+    "agents_http",
+    "agents_mcp",
+    "worktrees",
+    "worktrees_http",
+)
 
 
 @dataclass(frozen=True)
@@ -35,9 +46,10 @@ class TargetTime:
     problem: str | None = None
 
 
-def junit_files(scratch: Path) -> list[Path]:
-    """The six junit files the replay targets write into ``scratch``, in target order."""
-    return [scratch / f"pilot-{target}.xml" for target in TARGETS]
+def junit_files(scratch: Path, targets: Sequence[str] = TARGETS) -> list[Path]:
+    """The junit files the replay ``targets`` (the pilot's six by default) write into
+    ``scratch``, in target order."""
+    return [scratch / f"pilot-{target}.xml" for target in targets]
 
 
 def read_time(path: Path) -> TargetTime:

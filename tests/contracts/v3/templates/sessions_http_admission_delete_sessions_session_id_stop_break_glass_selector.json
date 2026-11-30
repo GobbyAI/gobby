@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_delete_sessions_session_id_stop_break_glass_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "ledger_key": "HTTP DELETE /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/sessions/0dd4560e-92ce-5dc3-a4d3-7394c6d872a9/stop",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "0dd4560e-92ce-5dc3-a4d3-7394c6d872a9"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_delete_sessions_session_id_stop_break_glass_selector.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_stop_signals",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "source",
+        "reason",
+        "acknowledged_at"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ]
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

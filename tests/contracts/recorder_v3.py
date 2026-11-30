@@ -94,6 +94,7 @@ from tests.contracts.recorder_v3_support import (
     recorded_db_delta,
     recorder_credential_headers,
     refuse_pending_captures,
+    seed_sql_path,
     send_mcp_rest,
     with_captured_headers,
 )
@@ -200,7 +201,7 @@ def apply_seed(
         if dispatch_step is not None and dispatch_step(step):
             continue
         if "sql" in step:
-            text = (seed_dir / step["sql"]).read_text()
+            text = seed_sql_path(step["sql"], seed_dir=seed_dir).read_text()
             try:
                 with psycopg.connect(run.url) as connection:
                     connection.execute(text)

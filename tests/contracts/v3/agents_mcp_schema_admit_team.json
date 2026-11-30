@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_admit_team",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "admit_team",
+      "project_id": "70d94609-93d5-55e9-bed5-843f9173b48e"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"admit_team\",\n    \"description\": \"Admit a single-use team for one open task. Call it only from a team pipeline's 'admit' mcp step; launch the team with run_pipeline, since a direct call is refused with team_caller_invalid. Under the project landing lock it creates the task's branch and worktree from the integration branch, both named task-<seq>-<title-slug>; it accepts no branch or tree name. A re-run of the same execution returns the same team. A replacement execution passes team_id, the admitting execution id, and must name the same task. Refuses team_exists while the task has a live team tree. checkout_mode=none admits a treeless team with no branch or tree; its seats run in the main checkout, and a re-admit for the task joins it. Returns the team plus task_id, branch, worktree and project_path for the seat steps. Pass the seat guard's resolved tab_title to bind later team seats to that tab.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task\": {\n          \"type\": \"string\"\n        },\n        \"team_id\": {\n          \"type\": \"string\"\n        },\n        \"parent_team_id\": {\n          \"type\": \"string\"\n        },\n        \"reviewer_agent\": {\n          \"type\": \"string\"\n        },\n        \"checkout_mode\": {\n          \"type\": \"string\",\n          \"default\": \"worktree\"\n        },\n        \"tab_title\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"task\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "admit_team",
+          "description": "Admit a single-use team for one open task. Call it only from a team pipeline's 'admit' mcp step; launch the team with run_pipeline, since a direct call is refused with team_caller_invalid. Under the project landing lock it creates the task's branch and worktree from the integration branch, both named task-<seq>-<title-slug>; it accepts no branch or tree name. A re-run of the same execution returns the same team. A replacement execution passes team_id, the admitting execution id, and must name the same task. Refuses team_exists while the task has a live team tree. checkout_mode=none admits a treeless team with no branch or tree; its seats run in the main checkout, and a re-admit for the task joins it. Returns the team plus task_id, branch, worktree and project_path for the seat steps. Pass the seat guard's resolved tab_title to bind later team seats to that tab.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task": {
+                "type": "string"
+              },
+              "team_id": {
+                "type": "string"
+              },
+              "parent_team_id": {
+                "type": "string"
+              },
+              "reviewer_agent": {
+                "type": "string"
+              },
+              "checkout_mode": {
+                "type": "string",
+                "default": "worktree"
+              },
+              "tab_title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "task"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

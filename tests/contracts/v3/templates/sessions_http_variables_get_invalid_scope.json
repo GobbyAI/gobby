@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_variables_get_invalid_scope",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/variables/get",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/5752f2ba-3844-5637-9831-45d58da8f588/variables/get",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic_flag",
+      "scope": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_variables_get_invalid_scope.sql"
+    }
+  ],
+  "mask": []
+}

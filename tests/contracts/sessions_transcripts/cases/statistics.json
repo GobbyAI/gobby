@@ -1,0 +1,79 @@
+{
+  "cases": [
+    {
+      "id": "statistics_claude_golden_path",
+      "kind": "statistics",
+      "provenance": "provider_fixture",
+      "fixture": "claude-golden-path",
+      "expect": {
+        "counted_records": 21,
+        "stats": {
+          "message_count": 21,
+          "turn_count": 2,
+          "tool_call_count": 9,
+          "last_assistant_content": "Compacting."
+        }
+      }
+    },
+    {
+      "id": "statistics_codex_golden_path",
+      "kind": "statistics",
+      "provenance": "provider_fixture",
+      "fixture": "codex-golden-path",
+      "expect": {
+        "counted_records": 16,
+        "stats": {
+          "message_count": 16,
+          "turn_count": 2,
+          "tool_call_count": 4,
+          "last_assistant_content": "Compacting."
+        }
+      }
+    },
+    {
+      "id": "statistics_droid_golden_path",
+      "kind": "statistics",
+      "provenance": "provider_fixture",
+      "fixture": "droid-golden-path",
+      "expect": {
+        "counted_records": 21,
+        "stats": {
+          "message_count": 21,
+          "turn_count": 2,
+          "tool_call_count": 9,
+          "last_assistant_content": "Compacting."
+        }
+      }
+    },
+    {
+      "id": "statistics_grok_golden_path",
+      "kind": "statistics",
+      "provenance": "provider_fixture",
+      "fixture": "grok-golden-path",
+      "expect": {
+        "counted_records": 23,
+        "stats": {
+          "message_count": 21,
+          "turn_count": 2,
+          "tool_call_count": 9,
+          "last_assistant_content": "Compacting."
+        }
+      }
+    },
+    {
+      "id": "statistics_agy_print_tool_calls",
+      "kind": "statistics",
+      "provenance": "provider_fixture",
+      "fixture": "agy-print-tool-calls",
+      "expect": {
+        "counted_records": 11,
+        "stats": {
+          "message_count": 3,
+          "turn_count": 1,
+          "tool_call_count": 4,
+          "last_assistant_content": null
+        }
+      }
+    }
+  ]
+}

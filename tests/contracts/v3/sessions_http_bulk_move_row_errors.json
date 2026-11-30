@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_bulk_move_row_errors",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35",
+    "debt:sessions.http-bulk-move.typed-row-errors",
+    "known_bad_candidate:sessions-bulk-move-malformed-id-not-found"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/bulk-move",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/bulk-move",
+    "query": {},
+    "headers": {},
+    "body": {
+      "session_ids": [
+        "06eebc83-82c0-5a8e-8317-a11627b39b19",
+        "c22e1669-aa02-59b6-80a0-cf67b818c11c",
+        "synthetic-not-a-uuid"
+      ],
+      "target_project_id": "a6af09dc-98a3-5458-a920-bd60ba4fcde5"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_bulk_move_row_errors.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "moved": 1,
+      "errors": [
+        "Session c22e1669-aa02-59b6-80a0-cf67b818c11c not found",
+        "Session synthetic-not-a-uuid not found"
+      ],
+      "total": 3
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

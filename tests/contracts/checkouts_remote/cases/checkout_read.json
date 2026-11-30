@@ -1,0 +1,540 @@
+{
+  "cases": [
+    {
+      "id": "read-files-sends-one-files-query",
+      "kind": "checkout_read",
+      "provenance": "synthetic",
+      "description": "A path_facts read of a node-origin delivery sends one files query from a worker thread and leaves the delivery open.",
+      "input": {
+        "reads": [
+          {
+            "kind": "files",
+            "paths": [
+              "README.md"
+            ],
+            "read_limit": 64
+          }
+        ],
+        "script": {
+          "command": "checkout.read",
+          "result": {
+            "root": "/node-only/synthetic-node/checkout",
+            "project_id": "synthetic-node-project",
+            "home": "/node-only/synthetic-node/home",
+            "temp_dir": "/node-only/synthetic-node/tmp",
+            "files": [
+              {
+                "path": "README.md",
+                "resolved": "/node-only/synthetic-node/checkout/README.md",
+                "kind": "file",
+                "checkout_root": "/node-only/synthetic-node/checkout",
+                "git_common_dir": "/node-only/synthetic-node/checkout/.git",
+                "project_root": "/node-only/synthetic-node/checkout",
+                "project_id": "synthetic-node-project",
+                "data": "c3ludGhldGljIHJlYWRtZQo=",
+                "truncated": false
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "reads": [
+            {
+              "answer": {
+                "root": "/node-only/synthetic-node/checkout",
+                "files": [
+                  {
+                    "path": "README.md",
+                    "kind": "file",
+                    "truncated": false,
+                    "data": "synthetic readme\n"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "delivery": {
+          "latched": null
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "checkout.read",
+            "payload": {
+              "cwd": "/node-only/@remote-machine@/checkout",
+              "query": {
+                "kind": "files",
+                "paths": [
+                  "README.md"
+                ],
+                "read_limit": 64
+              }
+            },
+            "timeout_ms": 5000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "read-git-sends-one-git-query",
+      "kind": "checkout_read",
+      "provenance": "synthetic",
+      "description": "A run_git_async read on the daemon loop sends one git query carrying the call's arguments and returns the node's output.",
+      "input": {
+        "args": [
+          "rev-parse",
+          "--abbrev-ref",
+          "HEAD"
+        ],
+        "script": {
+          "command": "checkout.read",
+          "result": {
+            "git": {
+              "timed_out": false,
+              "truncated": false,
+              "exit_code": 0,
+              "stdout": "c3ludGhldGljL3RydW5rCg==",
+              "stderr": ""
+            }
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "reads": [
+            {
+              "answer": {
+                "args": [
+                  "git",
+                  "rev-parse",
+                  "--abbrev-ref",
+                  "HEAD"
+                ],
+                "returncode": 0,
+                "stdout": "synthetic/trunk\n",
+                "stderr": ""
+              }
+            }
+          ]
+        },
+        "delivery": {
+          "latched": null
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "checkout.read",
+            "payload": {
+              "cwd": "/node-only/@remote-machine@/checkout",
+              "query": {
+                "kind": "git",
+                "args": [
+                  "rev-parse",
+                  "--abbrev-ref",
+                  "HEAD"
+                ],
+                "stdin": null,
+                "timeout_ms": 5000
+              }
+            },
+            "timeout_ms": 5000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "read-budget-cut-entry-is-asked-again",
+      "kind": "checkout_read",
+      "provenance": "synthetic",
+      "description": "An entry the shared reply budget cut is not memoized and is asked again, alone, in a second files query.",
+      "input": {
+        "reads": [
+          {
+            "kind": "files",
+            "paths": [
+              "first.txt",
+              "second.txt"
+            ],
+            "read_limit": 8
+          }
+        ],
+        "script": {
+          "command": "checkout.read",
+          "results": [
+            {
+              "root": "/node-only/synthetic-node/checkout",
+              "project_id": "synthetic-node-project",
+              "home": "/node-only/synthetic-node/home",
+              "temp_dir": "/node-only/synthetic-node/tmp",
+              "files": [
+                {
+                  "path": "first.txt",
+                  "resolved": "/node-only/synthetic-node/checkout/first.txt",
+                  "kind": "file",
+                  "checkout_root": "/node-only/synthetic-node/checkout",
+                  "git_common_dir": "/node-only/synthetic-node/checkout/.git",
+                  "project_root": "/node-only/synthetic-node/checkout",
+                  "project_id": "synthetic-node-project",
+                  "data": "MTIzNDU2Nzg=",
+                  "truncated": true
+                },
+                {
+                  "path": "second.txt",
+                  "resolved": "/node-only/synthetic-node/checkout/second.txt",
+                  "kind": "file",
+                  "checkout_root": "/node-only/synthetic-node/checkout",
+                  "git_common_dir": "/node-only/synthetic-node/checkout/.git",
+                  "project_root": "/node-only/synthetic-node/checkout",
+                  "project_id": "synthetic-node-project",
+                  "data": "YWJj",
+                  "truncated": true
+                }
+              ]
+            },
+            {
+              "root": "/node-only/synthetic-node/checkout",
+              "project_id": "synthetic-node-project",
+              "home": "/node-only/synthetic-node/home",
+              "temp_dir": "/node-only/synthetic-node/tmp",
+              "files": [
+                {
+                  "path": "second.txt",
+                  "resolved": "/node-only/synthetic-node/checkout/second.txt",
+                  "kind": "file",
+                  "checkout_root": "/node-only/synthetic-node/checkout",
+                  "git_common_dir": "/node-only/synthetic-node/checkout/.git",
+                  "project_root": "/node-only/synthetic-node/checkout",
+                  "project_id": "synthetic-node-project",
+                  "data": "YWJjZGVmZ2g=",
+                  "truncated": true
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "result": {
+          "reads": [
+            {
+              "answer": {
+                "root": "/node-only/synthetic-node/checkout",
+                "files": [
+                  {
+                    "path": "first.txt",
+                    "kind": "file",
+                    "truncated": true,
+                    "data": "12345678"
+                  },
+                  {
+                    "path": "second.txt",
+                    "kind": "file",
+                    "truncated": true,
+                    "data": "abcdefgh"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "delivery": {
+          "latched": null
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "checkout.read",
+            "payload": {
+              "cwd": "/node-only/@remote-machine@/checkout",
+              "query": {
+                "kind": "files",
+                "paths": [
+                  "first.txt",
+                  "second.txt"
+                ],
+                "read_limit": 8
+              }
+            },
+            "timeout_ms": 5000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "checkout.read",
+            "payload": {
+              "cwd": "/node-only/@remote-machine@/checkout",
+              "query": {
+                "kind": "files",
+                "paths": [
+                  "second.txt"
+                ],
+                "read_limit": 8
+              }
+            },
+            "timeout_ms": 5000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "read-node-code-latches-the-delivery",
+      "kind": "checkout_read",
+      "provenance": "synthetic",
+      "description": "A node code on the first read latches the delivery, so the second read is refused with that code and sends nothing.",
+      "input": {
+        "reads": [
+          {
+            "kind": "git",
+            "args": [
+              "status",
+              "--porcelain"
+            ]
+          },
+          {
+            "kind": "git",
+            "args": [
+              "log",
+              "-1"
+            ]
+          }
+        ],
+        "script": {
+          "command": "checkout.read",
+          "code": "node_offline",
+          "stage": "none"
+        }
+      },
+      "expect": {
+        "result": {
+          "reads": [
+            {
+              "unavailable": "node_offline"
+            },
+            {
+              "unavailable": "node_offline"
+            }
+          ]
+        },
+        "error": {
+          "type": "CheckoutReadUnavailable",
+          "message": "checkout_read_unavailable: node_offline (machine @remote-machine@)"
+        },
+        "delivery": {
+          "latched": "node_offline"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "checkout.read",
+            "payload": {
+              "cwd": "/node-only/@remote-machine@/checkout",
+              "query": {
+                "kind": "git",
+                "args": [
+                  "status",
+                  "--porcelain"
+                ],
+                "stdin": null,
+                "timeout_ms": 5000
+              }
+            },
+            "timeout_ms": 5000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "read-per-request-code-does-not-latch",
+      "kind": "checkout_read",
+      "provenance": "synthetic",
+      "description": "A per-request code (outside) refuses each read but never latches, so the next read is still sent.",
+      "input": {
+        "reads": [
+          {
+            "kind": "git",
+            "args": [
+              "status",
+              "--porcelain"
+            ]
+          },
+          {
+            "kind": "git",
+            "args": [
+              "log",
+              "-1"
+            ]
+          }
+        ],
+        "script": {
+          "command": "checkout.read",
+          "code": "outside",
+          "stage": "none"
+        }
+      },
+      "expect": {
+        "result": {
+          "reads": [
+            {
+              "unavailable": "outside"
+            },
+            {
+              "unavailable": "outside"
+            }
+          ]
+        },
+        "error": {
+          "type": "CheckoutReadUnavailable",
+          "message": "checkout_read_unavailable: outside (machine @remote-machine@)"
+        },
+        "delivery": {
+          "latched": null
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "checkout.read",
+            "payload": {
+              "cwd": "/node-only/@remote-machine@/checkout",
+              "query": {
+                "kind": "git",
+                "args": [
+                  "status",
+                  "--porcelain"
+                ],
+                "stdin": null,
+                "timeout_ms": 5000
+              }
+            },
+            "timeout_ms": 5000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "checkout.read",
+            "payload": {
+              "cwd": "/node-only/@remote-machine@/checkout",
+              "query": {
+                "kind": "git",
+                "args": [
+                  "log",
+                  "-1"
+                ],
+                "stdin": null,
+                "timeout_ms": 5000
+              }
+            },
+            "timeout_ms": 5000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "read-latched-delivery-sends-no-frame",
+      "kind": "checkout_read",
+      "provenance": "synthetic",
+      "description": "A delivery already latched on a code refuses the next read with that code and sends no frame.",
+      "input": {
+        "latched": "node_offline",
+        "reads": [
+          {
+            "kind": "git",
+            "args": [
+              "status",
+              "--porcelain"
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "reads": [
+            {
+              "unavailable": "node_offline"
+            }
+          ]
+        },
+        "error": {
+          "type": "CheckoutReadUnavailable",
+          "message": "checkout_read_unavailable: node_offline (machine @remote-machine@)"
+        },
+        "delivery": {
+          "latched": "node_offline"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

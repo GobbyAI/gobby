@@ -1,0 +1,220 @@
+{
+  "cases": [
+    {
+      "id": "expire_already_expired",
+      "kind": "expire",
+      "operation": "route",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "status": "expired"
+        }
+      ],
+      "expect": {
+        "route": {
+          "status": "already_expired",
+          "session_id": "@synthetic-seat@"
+        },
+        "terminal_calls": [],
+        "terminals": {},
+        "state": {
+          "synthetic-seat": {
+            "status": "expired",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    },
+    {
+      "id": "expire_without_terminal",
+      "kind": "expire",
+      "operation": "route",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude"
+        }
+      ],
+      "expect": {
+        "route": {
+          "status": "expired",
+          "session_id": "@synthetic-seat@",
+          "terminal_killed": false
+        },
+        "terminal_calls": [],
+        "terminals": {},
+        "state": {
+          "synthetic-seat": {
+            "status": "expired",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    },
+    {
+      "id": "expire_tracked_terminal_killed",
+      "kind": "expire",
+      "operation": "tracked",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "route": {
+          "status": "expired",
+          "session_id": "@synthetic-seat@",
+          "terminal_killed": true
+        },
+        "terminal_calls": [
+          {
+            "method": "terminate",
+            "pane": "synthetic-pane",
+            "grace_seconds": 1.0
+          }
+        ],
+        "terminals": {
+          "synthetic-pane": "exited"
+        },
+        "state": {
+          "synthetic-seat": {
+            "status": "expired",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    },
+    {
+      "id": "expire_tracked_kill_failure_no_fallback",
+      "kind": "expire",
+      "operation": "tracked",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "terminal_context": {
+            "parent_pid": 4194360,
+            "parent_create_time": 1.0,
+            "parent_name": "synthetic-cli"
+          }
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt",
+          "terminate_error": "synthetic terminate failure"
+        }
+      },
+      "expect": {
+        "route": {
+          "status": "expired",
+          "session_id": "@synthetic-seat@",
+          "terminal_killed": false
+        },
+        "terminal_calls": [
+          {
+            "method": "terminate",
+            "pane": "synthetic-pane",
+            "grace_seconds": 1.0
+          }
+        ],
+        "terminals": {
+          "synthetic-pane": "live"
+        },
+        "state": {
+          "synthetic-seat": {
+            "status": "expired",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    },
+    {
+      "id": "expire_untracked_identity_mismatch",
+      "kind": "expire",
+      "operation": "untracked",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "terminal_context": {
+            "parent_pid": 4194370,
+            "parent_create_time": 1.0,
+            "parent_name": "synthetic-cli"
+          }
+        }
+      ],
+      "expect": {
+        "route": {
+          "status": "expired",
+          "session_id": "@synthetic-seat@",
+          "terminal_killed": false
+        },
+        "terminal_calls": [],
+        "terminals": {},
+        "state": {
+          "synthetic-seat": {
+            "status": "expired",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_messages_machine_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/d5c8a646-5276-5942-b135-5e3ce7015d0a/messages",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "d5c8a646-5276-5942-b135-5e3ce7015d0a"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "synthetic/transcript.jsonl": "{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic question.\"}}\n{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000002\", \"parentUuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:05.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic follow-up.\"}}\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_messages_machine_key_selector.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_release_composer_own",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-sessions:release_composer",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "release_composer",
+    "arguments": {
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "mask": []
+}

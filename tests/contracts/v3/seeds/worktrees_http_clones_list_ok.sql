@@ -1,0 +1,2 @@
+-- One active clone row on the case's linked candidate tree.
+INSERT INTO clones (id, project_id, machine_id, branch_name, clone_path, base_branch, status, created_at, updated_at) SELECT 'a604046f-72c5-5c17-bc67-204576c9cb85', c.project_id, c.machine_id, 'synthetic-candidate', regexp_replace(c.root_path, '/\.gobby-home/projects/[^/]+$', '') || '/.gobby-home/.gobby/clones/worktrees_http_clones_list_ok/synthetic-candidate', 'trunk', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z' FROM project_checkouts c WHERE c.project_id = 'b60e426a-f5d9-5bec-9cfe-59c2aa4fbb2a';

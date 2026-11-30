@@ -1,0 +1,2 @@
+-- One message from the sender principal to the caller.
+INSERT INTO inter_session_messages (id, from_session, to_session, content, priority, sent_at, message_type) VALUES ('e232de88-80cf-5d14-88e8-c4b058e94ce0', (SELECT id FROM sessions WHERE external_id = 'agents_mcp_list_messages_inbox/sender'), (SELECT id FROM sessions WHERE external_id = 'agents_mcp_list_messages_inbox/caller'), 'Synthetic message.', 'normal', '2026-01-01T00:00:00+00:00', 'message');
