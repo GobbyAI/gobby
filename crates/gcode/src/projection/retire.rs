@@ -4,8 +4,10 @@
 
 use std::collections::BTreeSet;
 
+use anyhow::Context as _;
 use postgres::GenericClient;
 
+use crate::db;
 use crate::graph::code_graph::CodeGraph;
 
 #[cfg(test)]
@@ -30,22 +32,81 @@ pub(crate) struct RetireReport {
     pub(crate) file_node_deleted: bool,
 }
 
-/// Decides which of `graph_hashes` to delete given the `referenced` content hashes.
+/// Decides which of `graph_hashes` to delete given the `referenced` content hashes. A path
+/// with no graph version needs no work, so its plan is empty.
 pub(crate) fn plan_retirement(
-    _graph_hashes: &[String],
-    _referenced: &BTreeSet<String>,
+    graph_hashes: &[String],
+    referenced: &BTreeSet<String>,
 ) -> RetirePlan {
-    RetirePlan::default()
+    let retired_hashes: Vec<String> = graph_hashes
+        .iter()
+        .filter(|hash| !referenced.contains(*hash))
+        .cloned()
+        .collect();
+    let delete_file_node = !graph_hashes.is_empty() && retired_hashes.len() == graph_hashes.len();
+    RetirePlan {
+        retired_hashes,
+        delete_file_node,
+    }
 }
 
 /// Deletes from the graph every version of `path` in `project` that no selector on any
 /// machine and no pin references, resetting each one's `graph_synced`. The caller holds the
 /// exclusive lock for the path or the exclusive project lock, so no selector moves meanwhile.
 pub(crate) fn retire_unreferenced_path_versions(
-    _graph: &mut CodeGraph<'_>,
-    _conn: &mut impl GenericClient,
-    _project: &str,
-    _path: &str,
+    graph: &mut CodeGraph<'_>,
+    conn: &mut impl GenericClient,
+    project: &str,
+    path: &str,
 ) -> anyhow::Result<RetireReport> {
-    Ok(RetireReport::default())
+    let graph_hashes = graph.path_version_hashes(path)?;
+    if graph_hashes.is_empty() {
+        return Ok(RetireReport::default());
+    }
+    let project_param = db::id_param(project)?;
+    let plan = plan_retirement(
+        &graph_hashes,
+        &referenced_hashes(conn, &project_param, path)?,
+    );
+    for hash in &plan.retired_hashes {
+        // The row stops claiming a graph copy before the copy goes, so a failure between the
+        // two leaves the version pending rather than marked projected with nothing behind it.
+        conn.execute(
+            "UPDATE code_indexed_files
+             SET graph_synced = false, graph_sync_attempted_at = NULL
+             WHERE project_id = $1 AND file_path = $2 AND content_hash = $3",
+            &[&project_param, &path, hash],
+        )
+        .with_context(|| format!("reset graph_synced of retired version {path}@{hash}"))?;
+        graph.delete_content_version(path, hash)?;
+    }
+    if plan.delete_file_node {
+        graph.delete_bare_file_node(path)?;
+    }
+    Ok(RetireReport {
+        retired_hashes: plan.retired_hashes,
+        file_node_deleted: plan.delete_file_node,
+    })
+}
+
+/// The content hashes of `path` that a selector on any machine or a pin naming `project` as
+/// its source or its overlay still references.
+fn referenced_hashes(
+    conn: &mut impl GenericClient,
+    project: &uuid::Uuid,
+    path: &str,
+) -> anyhow::Result<BTreeSet<String>> {
+    Ok(conn
+        .query(
+            "SELECT content_hash FROM code_indexed_file_states
+             WHERE project_id = $1 AND file_path = $2
+             UNION
+             SELECT content_hash FROM code_overlay_pins
+             WHERE (source_project_id = $1 OR overlay_project_id = $1) AND file_path = $2",
+            &[project, &path],
+        )
+        .with_context(|| format!("read the references of {path}"))?
+        .iter()
+        .filter_map(|row| row.get::<_, Option<String>>(0))
+        .collect())
 }

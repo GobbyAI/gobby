@@ -35,7 +35,7 @@ pub(crate) use deletion::{
 };
 pub(in crate::graph::code_graph) use mutation::{import_graph_items, partition_call_graph_items};
 
-use deletion::delete_bare_file_node_query;
+use deletion::{delete_bare_file_node_query, path_version_hashes_query};
 use inheritance::partition_inheritance_graph_items;
 use mutation::{SyncFileMutation, definition_graph_symbols, new_sync_token};
 use support::execute_write_query;
@@ -180,6 +180,25 @@ impl<'a> CodeGraph<'a> {
     pub fn sync_no_fact_file(&mut self, file_path: &str, content_hash: &str) -> anyhow::Result<()> {
         let sync_token = new_sync_token(file_path);
         self.delete_stale_file_graph(file_path, content_hash, &sync_token)?;
+        self.delete_bare_file_node(file_path)
+    }
+
+    /// The distinct content hashes of `file_path`'s graph versions, in the order the graph
+    /// returns them.
+    pub(crate) fn path_version_hashes(&mut self, file_path: &str) -> anyhow::Result<Vec<String>> {
+        let crate::graph::typed_query::TypedQuery { cypher, params } =
+            path_version_hashes_query(self.project_id, file_path)?;
+        Ok(self
+            .client
+            .query(&cypher, Some(params))?
+            .iter()
+            .filter_map(|row| row.get("h").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Delete `file_path`'s file node only when no DEFINES or IMPORTS edge anchors to it.
+    pub(crate) fn delete_bare_file_node(&mut self, file_path: &str) -> anyhow::Result<()> {
         execute_write_query(
             self.client,
             delete_bare_file_node_query(self.project_id, file_path)?,

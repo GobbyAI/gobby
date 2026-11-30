@@ -414,6 +414,22 @@ pub(crate) fn count_file_projection_nodes_query(
     )
 }
 
+/// The content hashes of one path's graph versions, read from its file node's DEFINES and
+/// IMPORTS edges so the read stays anchored on that one node.
+pub(crate) fn path_version_hashes_query(
+    project_id: &str,
+    file_path: &str,
+) -> anyhow::Result<TypedQuery> {
+    typed_query(
+        "MATCH (f:CodeFile {project: $project, path: $file_path})-[r:DEFINES|IMPORTS]->()
+         RETURN DISTINCT r.content_hash AS h",
+        [
+            ("project", TypedValue::String(project_id.to_string())),
+            ("file_path", TypedValue::String(file_path.to_string())),
+        ],
+    )
+}
+
 /// Remove the file node only when no facts anchor to it any more. A file node
 /// still holding DEFINES/IMPORTS edges (e.g. another machine's content hash)
 /// must survive a no-fact sync from this machine.
