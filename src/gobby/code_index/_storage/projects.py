@@ -183,9 +183,10 @@ class CodeIndexProjectStorageMixin:
         """Delete a shared indexed project row; the FK chain cascades its content.
 
         Refuses (``projects == 0``, nothing deleted) when the id has come back alive: a
-        machine selects it again, or a registry row now owns it. Its overlay pins go in the
-        same transaction as the row, on every machine: they have no foreign key to it, and
-        left behind they keep the parent's pinned versions referenced.
+        machine selects it again, or a registry row now owns it. Its overlay pins and pin
+        gaps go in the same transaction as the row, on every machine and only when the row
+        was deleted: neither table has a foreign key to it, and pins left behind keep the
+        parent's pinned versions referenced.
         """
         counted = {
             "files": "SELECT COUNT(*) AS cnt FROM code_indexed_files WHERE project_id = %s",
@@ -198,6 +199,7 @@ class CodeIndexProjectStorageMixin:
         }
         counts = dict.fromkeys(counted, 0)
         counts["pins"] = 0
+        counts["pin_gaps"] = 0
         counts["projects"] = 0
 
         def _write(conn: Transaction) -> None:
@@ -223,6 +225,11 @@ class CodeIndexProjectStorageMixin:
                 (project_id,),
             )
             counts["pins"] = pins.rowcount
+            gaps = conn.execute(
+                "DELETE FROM code_overlay_pin_gaps WHERE overlay_project_id = %s",
+                (project_id,),
+            )
+            counts["pin_gaps"] = gaps.rowcount
 
         with self.db.transaction() as conn:
             _write(conn)
