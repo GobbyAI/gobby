@@ -631,3 +631,32 @@ def test_a_torn_down_pool_owner_leaves_its_semaphore_names_unlinked(
     finally:
         for name in names:
             _unlink_semaphore(name)
+
+
+def test_a_parent_that_outlives_the_kill_is_reported(
+    started: list[psutil.Process], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tree member still alive at the end of the reap window fails the teardown."""
+    owner = _spawn("import time; time.sleep(30)")
+    started.append(psutil.Process(owner.pid))
+    real_kill, real_terminate = psutil.Process.kill, psutil.Process.terminate
+
+    def unless_owner(
+        signal_it: Callable[[psutil.Process], None],
+    ) -> Callable[[psutil.Process], None]:
+        def send(process: psutil.Process) -> None:
+            if process.pid != owner.pid:
+                signal_it(process)
+
+        return send
+
+    monkeypatch.setattr(psutil.Process, "kill", unless_owner(real_kill))
+    monkeypatch.setattr(psutil.Process, "terminate", unless_owner(real_terminate))
+    try:
+        began = time.monotonic()
+        with pytest.raises(RuntimeError, match=str(owner.pid)):
+            e2e.terminate_process_tree(owner.pid, timeout=0.2)
+        assert time.monotonic() - began < 0.2 + 1.0 + 0.5, "the teardown outran its budget"
+    finally:
+        owner.kill()
+        owner.wait()

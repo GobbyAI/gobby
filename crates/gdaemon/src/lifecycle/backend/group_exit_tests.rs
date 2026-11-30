@@ -66,6 +66,82 @@ async fn an_exited_leader_keeps_its_group_id_while_a_member_lives() -> anyhow::R
     Ok(())
 }
 
+/// The leader exits at once and leaves a group member that marks its survival 2 s later, past
+/// the group wait, unless it is killed first.
+const LEADER_LEAVES_A_MEMBER: &str = r#"h="$GOBBY_HOME"
+( sleep 2; : > "$h/survived" ) &
+: > "$h/started"
+exit 0
+"#;
+
+/// The leader idles until it is killed; a group member finishes its work 0.5 s after it starts.
+const LEADER_LIVES_WITH_A_FINISHING_MEMBER: &str = r#"h="$GOBBY_HOME"
+( sleep 0.5; : > "$h/finished" ) &
+: > "$h/started"
+exec sleep 60
+"#;
+
+async fn wait_for_file(path: &std::path::Path) -> anyhow::Result<String> {
+    Ok(timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                break text;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?)
+}
+
+/// Once the leader is reaped, its group ID no longer belongs to the backend, so ending the group
+/// neither probes nor signals it, and the backend keeps no group to signal later.
+#[tokio::test]
+async fn a_reaped_leader_s_group_is_left_alone() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let command = serde_json::to_string(&["/bin/sh", "-c", LEADER_LEAVES_A_MEMBER])?;
+    let config = BackendConfig::from_command_json(home.path(), Some(&command))?;
+    let mut backend = BackendChild::spawn(&config, None).await?;
+    wait_for_file(&home.path().join("started")).await?;
+    timeout(Duration::from_secs(10), backend.child.wait()).await??;
+    let ended = group_exit::end_group_then_reap(
+        &mut backend.child,
+        &mut backend.group,
+        group_exit::GROUP_EXIT_WAIT,
+    );
+    timeout(Duration::from_secs(10), ended).await??;
+    assert!(
+        backend.group.is_none(),
+        "the backend still holds the group ID"
+    );
+    let survived = timeout(
+        Duration::from_secs(5),
+        wait_for_file(&home.path().join("survived")),
+    )
+    .await;
+    assert!(
+        survived.is_ok(),
+        "the group of a reaped leader was signalled"
+    );
+    Ok(())
+}
+
+/// Dropping a backend whose leader still runs gives the rest of its group the bounded wait, so a
+/// member that exits on its own within it finishes its work instead of being killed.
+#[tokio::test]
+async fn a_dropped_backend_lets_its_group_finish_before_it_is_killed() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let command = serde_json::to_string(&["/bin/sh", "-c", LEADER_LIVES_WITH_A_FINISHING_MEMBER])?;
+    let config = BackendConfig::from_command_json(home.path(), Some(&command))?;
+    let backend = BackendChild::spawn(&config, None).await?;
+    wait_for_file(&home.path().join("started")).await?;
+    drop(backend);
+    assert!(
+        home.path().join("finished").exists(),
+        "dropping the backend killed the group member before it could finish"
+    );
+    Ok(())
+}
+
 /// A leader that exits unexpectedly leaves its group a bounded wait to empty, so a member that
 /// exits on its own within it finishes its work instead of being killed.
 #[tokio::test]
