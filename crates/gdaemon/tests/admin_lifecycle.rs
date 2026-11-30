@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use gobby_daemon as daemon;
 mod admission_fixes;
+mod blockers;
 mod marker_oracle;
 mod restart;
 mod shutdown;

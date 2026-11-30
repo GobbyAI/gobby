@@ -16,6 +16,7 @@ use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
 use crate::startup::family::row_backend;
 
 pub mod admission;
+pub mod blockers;
 pub mod bodies;
 pub mod handlers;
 pub mod handoff_guard;
