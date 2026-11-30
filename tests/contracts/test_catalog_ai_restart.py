@@ -100,6 +100,21 @@ def test_loader_names_the_case_for_a_bad_restart_step(
         _load(tmp_path, step)
 
 
+def test_restart_refuses_a_pilot_prepared_case_before_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _case([{RESTART: PROVIDER}])
+    case["daemon"] = "own"
+    case["credential"] = "operator_cookie"
+    wait = Mock(side_effect=AssertionError("restart reached the hold wait"))
+    monkeypatch.setattr(daemon_restart, "wait_held", wait)
+    run = recorder_v3.RunDatabase("synthetic", "unused", "unused")
+    daemon = CatalogRecorderDaemon("http://127.0.0.1:10001", 10002, tmp_path, tmp_path, 101)
+    with pytest.raises(recorder_v3.RecorderError, match=rf"{RESTART}.*pilot.prepared"):
+        recorder_v3._run_case(run, daemon, case, operator={}, scratch=tmp_path)
+    wait.assert_not_called()
+
+
 @pytest.mark.parametrize("source", ["provider", "qdrant"])
 def test_case_waits_drops_then_rebinds_for_later_seeds_answer_and_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
