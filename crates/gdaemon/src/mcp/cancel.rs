@@ -19,6 +19,10 @@
 //! namespace is touched, and [`Registry::sweeper`] drops them, with every emptied
 //! namespace, every [`SWEEP_EVERY`].
 //!
+//! A namespace never keeps a call id itself. Every id it retains, Running, tombstoned or
+//! Completed, is held as the SHA-256 digest of the id, so what a namespace retains depends
+//! on how many ids it holds and never on their length.
+//!
 //! [`CallEntry`] is the call entry a scoped route binds: it resolves the caller context,
 //! runs the policy pass of a Native call, admits the call, and only then invokes the Native
 //! handler or sends the call upstream.
@@ -33,6 +37,7 @@ use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::dispatch::{CallContext, CanonicalCall};
@@ -101,16 +106,27 @@ impl Refused {
     }
 }
 
+/// The fixed-size identity a namespace keeps for a call id: the id's SHA-256 digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CallKey([u8; 32]);
+
+impl CallKey {
+    /// The identity of `call_id`.
+    fn of(call_id: &str) -> Self {
+        Self(Sha256::digest(call_id.as_bytes()).into())
+    }
+}
+
 /// The registration of one admitted call. Dropping it, on any exit, retires the call id to
 /// a Completed marker.
 pub struct Running {
-    registration: Option<(Arc<Registry>, Scope, String)>,
+    registration: Option<(Arc<Registry>, Scope, CallKey)>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some((registry, scope, call_id)) = self.registration.take() {
-            registry.retire(&scope, call_id);
+        if let Some((registry, scope, key)) = self.registration.take() {
+            registry.retire(&scope, key);
         }
     }
 }
@@ -123,12 +139,13 @@ enum Mark {
 }
 
 /// One namespace: its Running ids, and its tombstones and Completed markers in the order
-/// they were made, which is also the order they expire in.
+/// they were made, which is also the order they expire in, each id held by its
+/// [`CallKey`].
 #[derive(Default)]
 struct Bucket {
-    running: HashSet<String>,
-    marks: HashMap<String, (Mark, Instant)>,
-    order: VecDeque<String>,
+    running: HashSet<CallKey>,
+    marks: HashMap<CallKey, (Mark, Instant)>,
+    order: VecDeque<CallKey>,
 }
 
 impl Bucket {
@@ -148,22 +165,22 @@ impl Bucket {
         }
     }
 
-    /// The live mark of `call_id` at `now`, read without changing anything.
-    fn live(&self, call_id: &str, now: Instant) -> Option<Mark> {
+    /// The live mark of `key` at `now`, read without changing anything.
+    fn live(&self, key: &CallKey, now: Instant) -> Option<Mark> {
         self.marks
-            .get(call_id)
+            .get(key)
             .filter(|(_, made)| now.duration_since(*made) < RETENTION)
             .map(|(mark, _)| *mark)
     }
 
-    /// Marks `call_id`, which holds no mark, at `now`, evicting the oldest marks past the
+    /// Marks `key`, which holds no mark, at `now`, evicting the oldest marks past the
     /// bound.
-    fn mark(&mut self, call_id: String, mark: Mark, now: Instant) {
-        if self.marks.contains_key(&call_id) {
+    fn mark(&mut self, key: CallKey, mark: Mark, now: Instant) {
+        if self.marks.contains_key(&key) {
             return;
         }
-        self.marks.insert(call_id.clone(), (mark, now));
-        self.order.push_back(call_id);
+        self.marks.insert(key, (mark, now));
+        self.order.push_back(key);
         while self.marks.len() > PER_SCOPE {
             match self.order.pop_front() {
                 Some(oldest) => {
@@ -221,29 +238,30 @@ impl Registry {
         let (Some(scope), Some(call_id)) = (scope, call_id) else {
             return Ok(Running { registration: None });
         };
+        let key = CallKey::of(call_id);
         self.with_bucket(scope, |bucket, _| {
-            if bucket.running.contains(call_id) {
+            if bucket.running.contains(&key) {
                 return Err(Refused::DuplicateCallId);
             }
-            match bucket.marks.get(call_id).map(|(mark, _)| *mark) {
+            match bucket.marks.get(&key).map(|(mark, _)| *mark) {
                 Some(Mark::Tombstone) => Err(Refused::Cancelled),
                 Some(Mark::Completed) => Err(Refused::DuplicateCallId),
                 None => {
-                    bucket.running.insert(call_id.to_owned());
+                    bucket.running.insert(key);
                     Ok(())
                 }
             }
         })?;
         Ok(Running {
-            registration: Some((Arc::clone(self), scope.clone(), call_id.to_owned())),
+            registration: Some((Arc::clone(self), scope.clone(), key)),
         })
     }
 
-    /// Retires the Running id `call_id` of `scope` to a Completed marker.
-    fn retire(&self, scope: &Scope, call_id: String) {
+    /// Retires the Running id `key` of `scope` to a Completed marker.
+    fn retire(&self, scope: &Scope, key: CallKey) {
         self.with_bucket(scope, |bucket, now| {
-            if bucket.running.remove(&call_id) {
-                bucket.mark(call_id, Mark::Completed, now);
+            if bucket.running.remove(&key) {
+                bucket.mark(key, Mark::Completed, now);
             }
         });
     }
@@ -253,15 +271,16 @@ impl Registry {
     /// true. A Running id is never interrupted and a Completed id leaves no tombstone; both
     /// answer false and are left as they are.
     pub fn cancel(&self, scope: &Scope, call_id: &str) -> bool {
+        let key = CallKey::of(call_id);
         self.with_bucket(scope, |bucket, now| {
-            if bucket.running.contains(call_id) {
+            if bucket.running.contains(&key) {
                 return false;
             }
-            match bucket.marks.get(call_id).map(|(mark, _)| *mark) {
+            match bucket.marks.get(&key).map(|(mark, _)| *mark) {
                 Some(Mark::Tombstone) => true,
                 Some(Mark::Completed) => false,
                 None => {
-                    bucket.mark(call_id.to_owned(), Mark::Tombstone, now);
+                    bucket.mark(key, Mark::Tombstone, now);
                     true
                 }
             }
@@ -275,9 +294,10 @@ impl Registry {
         let Some(scope) = scope else {
             return false;
         };
+        let key = CallKey::of(call_id);
         let now = Instant::now();
         self.namespaces().get(scope).is_some_and(|bucket| {
-            !bucket.running.contains(call_id) && bucket.live(call_id, now) == Some(Mark::Tombstone)
+            !bucket.running.contains(&key) && bucket.live(&key, now) == Some(Mark::Tombstone)
         })
     }
 
@@ -288,19 +308,18 @@ impl Registry {
             bucket
                 .marks
                 .keys()
-                .filter(|call_id| bucket.live(call_id, now).is_some())
+                .filter(|key| bucket.live(key, now).is_some())
                 .count()
         })
     }
 
-    /// How many bytes `scope` retains for the call ids it remembers: its Running ids, its
-    /// tombstones and Completed markers, and their expiry order, expired or not.
+    /// How many bytes `scope` retains for the call ids it remembers: one digest for each
+    /// of its Running ids, its tombstones and Completed markers, and their expiry order,
+    /// expired or not.
     pub fn retained_id_bytes(&self, scope: &Scope) -> usize {
         self.namespaces().get(scope).map_or(0, |bucket| {
-            let running: usize = bucket.running.iter().map(String::len).sum();
-            let marks: usize = bucket.marks.keys().map(String::len).sum();
-            let order: usize = bucket.order.iter().map(String::len).sum();
-            running + marks + order
+            let held = bucket.running.len() + bucket.marks.len() + bucket.order.len();
+            held * std::mem::size_of::<CallKey>()
         })
     }
 
