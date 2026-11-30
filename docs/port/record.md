@@ -2361,6 +2361,10 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 #### Debt not to port
 
 <!-- gport:kept debt:R6 -->
+- DR6-5 `_lease.py:40` and `exception_handlers.py`. A failed Python lease blocker read answers HTTP 500 or 503 without a lifecycle error code. Rust answers the typed 503 and commits no stop.
+- DR6-6 `runner_maintenance/lifecycle.py:50-75`, `_lifecycle.py:213-218, 334-343` and `_lease.py:49-55`. Python logs marker-write exceptions at debug level and can still answer HTTP 200 `restarting`, `shutting_down` or `handoff: accepted`. If a later step fails after a successful write, restart answers HTTP 200 `status: error` and shutdown answers HTTP 500 `Shutdown failed to initiate`. The written marker remains. Rust commits the stop synchronously and lets W1 write the committed request marker under its 0.4 s bound. W1 logs marker failure and the stop goes ahead without HOLD. A released reservation leaves the files alone (E2, G1). At W5 the existing exit reader consumes a fresh plain-stop active marker and leaves its history record. Python reads the marker during drain, at SIGTERM and so before W5.
+- DR6-14 `_lifecycle.py:256-262`. A missing runner silently skips the restart cron check. Rust answers the typed 503 when the protected-runs port cannot answer.
+- DR6-16 `_lifecycle.py:334-343` and `handoff_shutdown.py`. A guard SQL failure reaches the restart route's generic HTTP 200 `status: error` handler. Rust answers the typed 503 and stops nothing.
 <!-- gport:end debt:R6 -->
 
 ### CP-RUNNER-REVIEW: Checkpoint review: the Rust runner
@@ -5592,11 +5596,13 @@ Contract of the SEAM-FAMILY chunk (#25950), as built on its branch. The frozen t
 ### R6
 
 <!-- gport:kept found:R6 -->
+- R6 admission registers `AdminLifecycleFamily` first in the frozen `crates/gdaemon/src/front_door/registry.rs`. The family claims only three exact POST rows and follows the compiled runner default. Under Python it keeps the proxy answers.
 - From R0: docs/port/map-v2.md:610 (the R6 goal) says a break_glass write failure is logged and startup continues, the defect at src/gobby/runner.py:466-469. The goal must change to refuse startup.
 - R6 (no-worker 404): `crates/gdaemon/src/front_door/routes.rs` and `crates/gdaemon/src/front_door/mod.rs` (both frozen) send a request no route claims through `ProxyClient::forwards`: the worker form proxies or splices it as before, and the no-worker form answers `health::not_found`, Python's 404 `{"detail":"Not Found"}` with no Retry-After, logging the method and path (never the query) on `gobby.daemon`. In routes.rs that is the `lookup == None` arm, the claim-false arm and `proxy_fallback`; in mod.rs the upgrade branch. A family routed `Proxy` and Compare's proxied leg keep `try_forward`'s down 503, and so does native `/api/health`. This changes R2's line above for fall-through: an unclaimed no-worker request answers 404, not the down 503. No UI catch-all exists in crates; AUTH's catch-all, when it lands, claims first by specificity. No other frozen file changes.
 - R6 to CP-PREDELETE-CUT (gobby#22918 ruling, 2026-11-25): in the no-worker form, a row routed `Proxy` and native `/api/health` keep the down 503, because they name a backend that is absent. Three paths reach it: the ungated `RouteBackend::Proxy` arm at `crates/gdaemon/src/front_door/routes.rs:149-151`; `HealthFamily`'s default backend `Proxy` at `crates/gcore/src/route_family.rs:125-127`; and native health's `proxy::forward` at `crates/gdaemon/src/front_door/health.rs:120`. CP-PREDELETE-CUT, which leaves no worker, decides health's native answer and the Proxy rows' answer then.
 - From R6 commit 36: the map's "a remote break-glass" oracle item is native-only. The v3 recorder's client is loopback and A18 bars a recorder change for a non-loopback peer, so the case is the native test `remote_break_glass_answers_missing_auth` (commit 37) and no `admin_*` v3 case records it.
 - From R6 commit 36: the map's "the restart cases recorded here carry both rows" does not hold. The v3 recorder snapshots each case's `db_delta` tables around the request (`tests/contracts/recorder_v3.py`, `_run_case`), while Python sends HOLD later in the stop (`src/gobby/runner_lifecycle_shutdown.py:858`) and BACK after the next start (`src/gobby/runner_lifecycle.py:84`), so the recorded restart cases carry the marker and the answer only. The full-daemon suite (commits 57-58) asserts BACK against Python's own `send_daemon_notice`; the HOLD row and its order are R5's (R5 commit 14).
+- Seven bullet-41 tests live in the library module `crates/gdaemon/src/lifecycle/backend/stop_tests/admin_lifecycle/supervisor_races.rs` because they need crate-private supervisor internals.
 <!-- gport:end found:R6 -->
 
 ### CP-RUNNER-REVIEW

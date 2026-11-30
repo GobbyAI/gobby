@@ -23,6 +23,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["ws"] }
+form_urlencoded = "1"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 base64 = "0.22"

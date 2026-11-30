@@ -5,6 +5,7 @@
 //! deadline and the marker slot, and a signal stop writes none. W2 sends SIGTERM whatever the
 //! write's outcome and waits for the leader up to the worker deadline, while the exchange drains
 //! beside it, so a call in flight still gets the worker's reply. W3 sweeps the group and reaps.
+//! W4 releases a restart's handoff guard and parks a stop's guard for lease teardown.
 //! W5 reads the marker as the base loop does; an HTTP stop then follows its committed intent, a
 //! signal stop the marker read at exit.
 //!
@@ -22,11 +23,13 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{BackendChild, BackendStatus, BackendSupervisor, Pulse, SupervisorExit};
+use crate::admin_lifecycle::handlers::RestartTicket;
+use crate::admin_lifecycle::ports::HandoffGuard;
 use crate::lifecycle::shutdown_intent::{
     Intent, IntentMarker, MarkerIntent, MarkerSlot, Published, close_slot, open_slot,
     publish_intent,
 };
-use crate::lifecycle::stop::budget::{MARKER_IO, StopBudget};
+use crate::lifecycle::stop::budget::{MARKER_IO, StopBudget, T3_GUARD};
 use crate::lifecycle::stop::control::{
     CommittedStop, MarkerSpec, StopIntent, StopRequest, StopRequests,
 };
@@ -136,6 +139,8 @@ impl BackendSupervisor {
             request,
             budget,
             stop_id,
+            ticket,
+            handoff_guard,
         } = stop;
         // W0: `begin` fenced the generation; its exchange driver drains through W2 and W3.
         let exchange = self.take_for_stop();
@@ -160,9 +165,20 @@ impl BackendSupervisor {
         // The slot closes before a failed SIGTERM ends the stop, so no late writer renames
         // after it.
         let pending = request.marker.is_some() && self.close_marker_slot(stop_id);
-        let signalled = signalled?;
         let reap_end = budget.reap_end(sigterm_at);
-        drain_from_sigterm(backend, exchange, signalled, budget, sigterm_at, pulse).await?;
+        let reaped = match signalled {
+            Ok(signalled) => {
+                drain_from_sigterm(backend, exchange, signalled, budget, sigterm_at, pulse).await
+            }
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = reaped {
+            // Teardown follows a failed reap. Keep the fence through its lease release.
+            if let Some(guard) = handoff_guard {
+                self.stop.park_handoff_guard(guard);
+            }
+            return Err(error);
+        }
         // The worker is reaped: no caller reaches its generation any more.
         self.wait.send_replace(None);
         if let Some(driver) = self.recovery_driver() {
@@ -172,6 +188,12 @@ impl BackendSupervisor {
             self.end_taken_generation(generation);
         }
         self.state.send_replace(BackendStatus::Stopped);
+        pulse
+            .through(
+                None,
+                self.finish_handoff_guard(request.intent, handoff_guard, budget),
+            )
+            .await;
         phase("handoff_released");
         // W5: a writer still inside its renames at reap_end never respawns, so a late rename
         // cannot reach a later generation.
@@ -191,7 +213,7 @@ impl BackendSupervisor {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         let read = pulse.through(None, markers.after_exit(now)).await?;
         phase("marker_read");
-        Ok(stop_end(&request, read, requests))
+        Ok(stop_end(&request, read, requests, ticket))
     }
 
     /// A committed stop with no worker alive (a crash backoff, a childless lifetime): W1's
@@ -208,6 +230,8 @@ impl BackendSupervisor {
             request,
             budget,
             stop_id,
+            handoff_guard,
+            ..
         } = stop;
         // The lease's native groups outlive a crashed worker, so a Stop cuts them here too.
         if request.intent == StopIntent::Stop {
@@ -231,10 +255,45 @@ impl BackendSupervisor {
                 tracing::warn!(target: "gobby.daemon", "stop marker pending: file system stalled");
             }
         }
+        pulse
+            .through(
+                None,
+                self.finish_handoff_guard(request.intent, handoff_guard, budget),
+            )
+            .await;
         match request.intent {
             StopIntent::Restart if !pending => None,
             StopIntent::Stop if request.drain_terminals => Some(SupervisorExit::StopTerminals),
             _ => Some(SupervisorExit::Stopped),
+        }
+    }
+
+    async fn finish_handoff_guard(
+        &self,
+        intent: StopIntent,
+        guard: Option<HandoffGuard>,
+        budget: StopBudget,
+    ) {
+        if let Some(guard) = guard {
+            match intent {
+                StopIntent::Restart => {
+                    release_handoff_guard(guard, (Instant::now() + T3_GUARD).min(budget.teardown))
+                        .await;
+                }
+                StopIntent::Stop => self.stop.park_handoff_guard(guard),
+            }
+        }
+    }
+
+    pub(super) async fn release_parked_handoff_guard(&self) {
+        if let Some(guard) = self.stop.take_handoff_guard() {
+            let deadline = Instant::now() + T3_GUARD;
+            let deadline = self
+                .stop
+                .exit_intent()
+                .borrow()
+                .map_or(deadline, |budget| deadline.min(budget.teardown));
+            release_handoff_guard(guard, deadline).await;
         }
     }
 
@@ -376,6 +435,15 @@ impl BackendSupervisor {
     }
 }
 
+async fn release_handoff_guard(guard: HandoffGuard, deadline: Instant) {
+    if !matches!(
+        timeout_at(deadline, guard.release(deadline)).await,
+        Ok(Ok(()))
+    ) {
+        tracing::warn!(target: "gobby.daemon", "handoff guard lost before release");
+    }
+}
+
 /// The wall-clock second now, as markers stamp it.
 fn wall_seconds() -> Result<f64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64())
@@ -434,7 +502,12 @@ async fn end_worker(
 /// W5's outcome. An HTTP stop follows its committed intent; a signal stop follows the marker
 /// read at exit, where a restart marker stops too (J13a). A restart finishes its generation, so
 /// admission reopens for the next one.
-fn stop_end(request: &StopRequest, read: Option<Intent>, requests: &mut StopRequests) -> StopEnd {
+fn stop_end(
+    request: &StopRequest,
+    read: Option<Intent>,
+    requests: &mut StopRequests,
+    ticket: Option<RestartTicket>,
+) -> StopEnd {
     let terminals = matches!(read, Some(Intent::StopTerminals | Intent::RestartTerminals));
     if request.marker.is_none() {
         return StopEnd::Exit(if terminals {
@@ -453,6 +526,7 @@ fn stop_end(request: &StopRequest, read: Option<Intent>, requests: &mut StopRequ
     }
     match request.intent {
         StopIntent::Restart => {
+            drop(ticket);
             requests.finish_generation();
             StopEnd::Respawn
         }

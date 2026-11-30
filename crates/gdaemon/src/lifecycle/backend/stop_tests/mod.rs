@@ -22,6 +22,7 @@ use crate::lifecycle::stop::budget;
 use crate::lifecycle::stop::control::{MarkerSpec, StopControl, StopIntent, StopRequest};
 use crate::lifecycle::worker_ops::WorkerOps;
 
+mod admin_lifecycle;
 mod cut;
 mod exchange;
 mod generation;

@@ -595,7 +595,15 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .iter()
         .map(|family| family.name())
         .collect();
-    assert_eq!(selected, ["health", "startup_progress", "terminal_ws"]);
+    assert_eq!(
+        selected,
+        [
+            "admin_lifecycle",
+            "health",
+            "startup_progress",
+            "terminal_ws"
+        ]
+    );
 
     let mut ranked: Vec<(u8, usize, &str)> = FAMILIES
         .iter()
@@ -644,7 +652,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .map(str::trim)
         .filter(|line| line.starts_with('&'))
         .collect();
-    assert_eq!(entries.len(), 3, "one family per line in FAMILIES");
+    assert_eq!(entries.len(), 4, "one family per line in FAMILIES");
     let mut sorted = entries.clone();
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
@@ -653,7 +661,15 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
 #[test]
 fn families_list_holds_no_surface() {
     let names: Vec<&str> = FAMILIES.iter().map(|family| family.name()).collect();
-    assert_eq!(names, ["health", "startup_progress", "terminal_ws"]);
+    assert_eq!(
+        names,
+        [
+            "admin_lifecycle",
+            "health",
+            "startup_progress",
+            "terminal_ws"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1124,7 +1140,12 @@ fn activation_plan_excludes_surfaces() {
     let names: Vec<&str> = resolved.iter().map(|(name, _)| *name).collect();
     assert_eq!(
         names,
-        ["health", "startup_progress", "terminal_ws"],
+        [
+            "admin_lifecycle",
+            "health",
+            "startup_progress",
+            "terminal_ws"
+        ],
         "no surface is activated"
     );
 

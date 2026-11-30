@@ -16,6 +16,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::budget::{self, StopBudget};
+use crate::admin_lifecycle::handlers::RestartTicket;
+use crate::admin_lifecycle::ports::HandoffGuard;
 use crate::lifecycle::shutdown_intent::{MarkerIntent, MarkerSlot};
 use crate::lifecycle::worker_ops::StopFlag;
 
@@ -50,6 +52,8 @@ pub struct CommittedStop {
     pub budget: StopBudget,
     /// The marker slot's id for this stop; W1 opens the slot with it.
     pub stop_id: u64,
+    pub(crate) ticket: Option<RestartTicket>,
+    pub(crate) handoff_guard: Option<HandoffGuard>,
 }
 
 /// Why no reservation was taken or committed.
@@ -75,6 +79,7 @@ struct Inner {
     started: watch::Sender<bool>,
     requests: mpsc::Sender<CommittedStop>,
     exit_intent: watch::Sender<Option<StopBudget>>,
+    handoff_guard: Mutex<Option<HandoffGuard>>,
     marker_slot: Arc<MarkerSlot>,
     stop_ids: AtomicU64,
     /// Each budget's worker wait from SIGTERM.
@@ -97,6 +102,8 @@ pub struct StopReservation {
     budget: StopBudget,
     control: StopControl,
     committed: bool,
+    ticket: Option<RestartTicket>,
+    handoff_guard: Option<HandoffGuard>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -116,6 +123,7 @@ impl StopControl {
             started: watch::channel(false).0,
             requests,
             exit_intent: watch::channel(None).0,
+            handoff_guard: Mutex::new(None),
             marker_slot: Arc::new(MarkerSlot::new()),
             stop_ids: AtomicU64::new(0),
             worker_wait,
@@ -167,12 +175,22 @@ impl StopControl {
             },
             control: self.clone(),
             committed: false,
+            ticket: None,
+            handoff_guard: None,
         })
     }
 
     /// Some(budget) from a committed stop until its generation finishes.
     pub fn exit_intent(&self) -> watch::Receiver<Option<StopBudget>> {
         self.0.exit_intent.subscribe()
+    }
+
+    pub(crate) fn park_handoff_guard(&self, guard: HandoffGuard) {
+        *lock(&self.0.handoff_guard) = Some(guard);
+    }
+
+    pub(crate) fn take_handoff_guard(&self) -> Option<HandoffGuard> {
+        lock(&self.0.handoff_guard).take()
     }
 
     /// The marker slot W1 writes through.
@@ -182,6 +200,17 @@ impl StopControl {
 }
 
 impl StopReservation {
+    /// Carries a restart's admission ticket to the supervisor's generation end.
+    pub(crate) fn with_ticket(mut self, ticket: RestartTicket) -> Self {
+        self.ticket = Some(ticket);
+        self
+    }
+
+    pub(crate) fn with_guard(mut self, guard: HandoffGuard) -> Self {
+        self.handoff_guard = Some(guard);
+        self
+    }
+
     pub fn budget(&self) -> StopBudget {
         self.budget
     }
@@ -198,6 +227,8 @@ impl StopReservation {
             request,
             budget: self.budget,
             stop_id,
+            ticket: self.ticket.take(),
+            handoff_guard: self.handoff_guard.take(),
         };
         if inner.requests.try_send(committed).is_err() {
             drop(reserved);
