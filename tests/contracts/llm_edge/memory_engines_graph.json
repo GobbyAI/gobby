@@ -1,0 +1,28 @@
+{
+  "completions": [
+    {
+      "route": "entity_extraction",
+      "marker": "You are a deterministic JSON entity extraction function.",
+      "pages": [
+        {"entities": [{"entity": "Qdrant", "entity_type": "tool"}, {"entity": "FalkorDB", "entity_type": "tool"}, {"entity": "PostgreSQL", "entity_type": "tool"}]},
+        {"entities": [{"entity": "Redis", "entity_type": "tool"}, {"entity": "SQLite", "entity_type": "tool"}]},
+        {"entities": [{"entity": "Lisbon", "entity_type": "place"}, {"entity": "Porto", "entity_type": "place"}, {"entity": "Braga", "entity_type": "place"}]},
+        {"entities": [{"entity": "Faro", "entity_type": "place"}, {"entity": "Coimbra", "entity_type": "place"}]}
+      ]
+    },
+    {
+      "route": "relation_extraction",
+      "marker": "Respond with valid JSON.",
+      "pages": [
+        {"relations": [{"source": "FalkorDB", "relationship": "STORES_GRAPH_FOR", "destination": "Qdrant"}, {"source": "PostgreSQL", "relationship": "BACKS", "destination": "Qdrant"}]},
+        {"relations": [{"source": "Redis", "relationship": "CACHES", "destination": "SQLite"}]},
+        {"relations": [{"source": "Porto", "relationship": 7, "destination": "Braga"}, "Lisbon is south of Porto"]},
+        {"relations": [{"source": "Faro", "relationship": "SOUTH_OF", "destination": "Coimbra"}]}
+      ]
+    }
+  ],
+  "embeddings": [
+    {"axis": 0, "texts": ["Qdrant", "FalkorDB", "PostgreSQL", "Redis", "SQLite"]},
+    {"axis": 1, "texts": ["Lisbon", "Porto", "Braga", "Faro", "Coimbra"]}
+  ]
+}

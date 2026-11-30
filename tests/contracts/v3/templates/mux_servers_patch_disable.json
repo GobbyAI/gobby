@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_patch_disable",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PATCH /api/mcp/servers/{name}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/mcp/servers/mux-stdio",
+    "query": {},
+    "headers": {},
+    "body": {"enabled": false, "scope": "global"}
+  },
+  "mask": []
+}

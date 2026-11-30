@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_reindex_embeddings",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "reindex_embeddings",
+      "project_id": "53330521-1c45-5699-a3e2-ed3224611be8"
+    }
+  },
+  "mask": []
+}

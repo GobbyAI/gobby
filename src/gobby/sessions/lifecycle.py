@@ -22,6 +22,10 @@ from gobby.config.features import KnowledgeGraphQueueConfig
 from gobby.config.persistence import MemoryDreamConfig
 from gobby.config.runtime import RuntimeActiveBundle
 from gobby.config.sessions import SessionLifecycleConfig
+from gobby.memory.services.knowledge_graph.rebuild import (
+    background_graph_extraction,
+    finish_before_release,
+)
 from gobby.sessions.handoff_shutdown import HANDOFF_IN_FLIGHT_MINUTES
 from gobby.sessions.transcript_processing import TranscriptProcessingMixin
 from gobby.storage.codex_thread_hosts import prune_thread_hosts
@@ -84,7 +88,17 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
         **kwargs: Any,
     ) -> T:
         """Run memory DB work on the memory manager's bounded executor when available."""
-        run_db = getattr(self.memory_manager, "run_db", None)
+        return await self._run_db_on(self.memory_manager, func, *args, **kwargs)
+
+    @staticmethod
+    async def _run_db_on(
+        memory_manager: Any,
+        func: Callable[..., T],
+        *args: Any,
+        **kwargs: Any,
+    ) -> T:
+        """Run memory DB work on this memory manager's bounded executor when available."""
+        run_db = getattr(memory_manager, "run_db", None)
         if callable(run_db):
             result = run_db(func, *args, **kwargs)
             if inspect.isawaitable(result):
@@ -236,74 +250,123 @@ class SessionLifecycleManager(TranscriptProcessingMixin):
         """Process queued memories for KG extraction.
 
         Runs on a slow cadence (default 30 min). Processes memories
-        sequentially to avoid bursty LLM calls.
+        sequentially to avoid bursty LLM calls. The pass resolves the memory
+        manager and its graph service once, so a services bundle replaced mid-pass
+        changes nothing until the next pass.
         """
-        if not self.memory_manager:
+        memory_manager = self.memory_manager
+        if not memory_manager:
             return 0
 
-        kg_service = getattr(self.memory_manager, "kg_service", None)
+        kg_service = getattr(memory_manager, "kg_service", None)
         if not kg_service:
             return 0
 
-        pending = await self._run_memory_db(
-            self.memory_manager.get_pending_graph_memories,
+        pending = await self._run_db_on(
+            memory_manager,
+            memory_manager.get_pending_graph_memories,
             limit=config.batch_size,
         )
         if not pending:
             return 0
 
         processed = 0
-        max_deterministic_attempts = config.max_deterministic_attempts
         for memory in pending:
-            try:
-                result = await kg_service.add_to_graph(
-                    memory.content,
-                    memory_id=memory.id,
-                    project_id=memory.project_id,
-                    is_global=memory.is_global,
-                )
-            except Exception as e:
-                logger.warning("KG processing failed for memory %s: %s", memory.id, e)
+            # While a rebuild runs the pass stops and leaves the rest of the batch
+            # pending. A rebuild starting after this point waits for this memory.
+            # The batch may be stale by now: a rebuild that finished since the
+            # selection left the row completed, so the row is read again first.
+            with background_graph_extraction() as allowed:
+                if not allowed:
+                    break
                 try:
-                    await self._run_memory_db(
-                        self.memory_manager.record_graph_failure,
-                        memory.id,
-                        deterministic=False,
-                        max_attempts=max_deterministic_attempts,
+                    still_pending = await self._run_db_on(
+                        memory_manager, memory_manager.is_graph_pending, memory.id
                     )
-                except Exception as record_error:
+                except Exception as e:
                     logger.warning(
-                        "Failed to persist KG retry state for memory %s: %s",
+                        "KG pending check failed for memory %s; leaving it for a later pass: %s",
                         memory.id,
-                        record_error,
+                        e,
                     )
-                continue
-
-            try:
-                if result.status in ("success", "noop_no_entities"):
-                    await self._run_memory_db(self.memory_manager.mark_graph_processed, memory.id)
+                    continue
+                if not still_pending:
+                    continue
+                if await self._process_graph_memory(
+                    memory_manager, kg_service, memory, config.max_deterministic_attempts
+                ):
                     processed += 1
-                else:
-                    deterministic = result.status == "deterministic_failure"
-                    queue_status = await self._run_memory_db(
-                        self.memory_manager.record_graph_failure,
-                        memory.id,
-                        deterministic=deterministic,
-                        max_attempts=max_deterministic_attempts,
-                    )
-                    if queue_status == "failed":
-                        logger.error(
-                            "KG processing permanently failed for memory %s after %s attempts",
-                            memory.id,
-                            max_deterministic_attempts,
-                        )
-            except Exception as e:
-                logger.warning("Failed to persist KG state for memory %s: %s", memory.id, e)
 
         if processed > 0:
             logger.debug("Processed %s memories for knowledge graph", processed)
 
         return processed
+
+    async def _process_graph_memory(
+        self,
+        memory_manager: Any,
+        kg_service: Any,
+        memory: Any,
+        max_deterministic_attempts: int,
+    ) -> bool:
+        """Extract one memory and persist its queue state; True when completed.
+
+        Each state write lands before this returns, even when the pass is
+        cancelled meanwhile, so a waiting rebuild never starts under a write
+        that could overwrite the state its extraction leaves.
+        """
+        try:
+            result = await kg_service.add_to_graph(
+                memory.content,
+                memory_id=memory.id,
+                project_id=memory.project_id,
+                is_global=memory.is_global,
+            )
+        except Exception as e:
+            logger.warning("KG processing failed for memory %s: %s", memory.id, e)
+            try:
+                await finish_before_release(
+                    self._run_db_on(
+                        memory_manager,
+                        memory_manager.record_graph_failure,
+                        memory.id,
+                        deterministic=False,
+                        max_attempts=max_deterministic_attempts,
+                    )
+                )
+            except Exception as record_error:
+                logger.warning(
+                    "Failed to persist KG retry state for memory %s: %s",
+                    memory.id,
+                    record_error,
+                )
+            return False
+
+        try:
+            if result.status in ("success", "noop_no_entities"):
+                await finish_before_release(
+                    self._run_db_on(memory_manager, memory_manager.mark_graph_processed, memory.id)
+                )
+                return True
+            deterministic = result.status == "deterministic_failure"
+            queue_status = await finish_before_release(
+                self._run_db_on(
+                    memory_manager,
+                    memory_manager.record_graph_failure,
+                    memory.id,
+                    deterministic=deterministic,
+                    max_attempts=max_deterministic_attempts,
+                )
+            )
+            if queue_status == "failed":
+                logger.error(
+                    "KG processing permanently failed for memory %s after %s attempts",
+                    memory.id,
+                    max_deterministic_attempts,
+                )
+        except Exception as e:
+            logger.warning("Failed to persist KG state for memory %s: %s", memory.id, e)
+        return False
 
     async def _expire_stale_sessions(self, config: SessionLifecycleConfig) -> int:
         """Run the full session expiry pipeline, including zero-message cleanup."""

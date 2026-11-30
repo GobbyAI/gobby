@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_api_memories_reconcile_none",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/memories/reconcile",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/reconcile",
+    "query": {
+      "dry_run": "maybe"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -336,7 +336,7 @@ class SlackAdapter(BaseChannelAdapter):
                     }
                     messages.append(
                         CommsMessage(
-                            id=ts or f"slack_msg_{time.time()}",
+                            id="",
                             channel_id="",
                             direction="inbound",
                             content=text,
@@ -354,25 +354,32 @@ class SlackAdapter(BaseChannelAdapter):
                 item = event.get("item", {})
                 external_username = event.get("username") or event.get("user_name") or user
 
-                if item.get("type") == "message":
+                if item.get("type") == "message" and user != self._bot_user_id:
                     channel = item.get("channel")
                     ts = item.get("ts")
 
                     if channel and reaction and ts and user:
+                        event_id = payload_dict.get("event_id")
+                        if isinstance(event_id, str) and event_id:
+                            reaction_id = f"reaction-event:added:{event_id}"
+                        else:
+                            reaction_id = f"reaction:added:{channel}:{ts}:{user}:{reaction}"
                         metadata = {
                             **event,
                             "platform_channel_id": channel,
                             "external_username": external_username,
+                            "reaction_target_message_id": str(ts),
+                            "reaction_action": "added",
                         }
                         messages.append(
                             CommsMessage(
-                                id=f"slack_rxn_{ts}_{time.time()}",
+                                id="",
                                 channel_id="",
                                 direction="inbound",
                                 content=reaction,
                                 created_at=utc_now(),
                                 identity_id=user,
-                                platform_message_id=ts,  # ID of message being reacted to
+                                platform_message_id=reaction_id,
                                 content_type="reaction",
                                 metadata_json=metadata,
                             )

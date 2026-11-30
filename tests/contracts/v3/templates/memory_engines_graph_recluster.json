@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_graph_recluster",
+  "kind": "mcp",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-memory:recluster_knowledge_graph_entities",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "recluster_knowledge_graph_entities",
+    "arguments": {"project_id": "e86c6eee-231a-53fa-9617-b1dcea347960"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller", "agent": "synthetic-memory-seat"}},
+    {"sql": "memory_engines_graph_queue_settled.sql"},
+    {"sql": "memory_engines_graph_recluster.sql"},
+    {"http": {"method": "POST", "path": "/api/memories/graph/rebuild", "credential": "operator", "query": {"project_id": "e86c6eee-231a-53fa-9617-b1dcea347960"}}}
+  ],
+  "side_effects": [
+    {"channel": "llm_edge", "match": {"script": "memory_engines_graph.json"}}
+  ],
+  "mask": []
+}

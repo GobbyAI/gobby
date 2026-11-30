@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_webhook_url_verification",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:fb49a774c0bf53d5935b8042094840f479258357"
+  ],
+  "ledger_key": "HTTP POST /api/comms/webhooks/{channel_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/webhooks/corpus-slack",
+    "query": {},
+    "headers": {},
+    "body": {
+      "type": "url_verification",
+      "challenge": "corpus-signed-challenge"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8"
+    },
+    "body": "corpus-signed-challenge"
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      },
+      "recorded": []
+    },
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "communications_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

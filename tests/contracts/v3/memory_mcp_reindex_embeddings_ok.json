@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_reindex_embeddings_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp_reindex",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:reindex_embeddings",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "reindex_embeddings",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "total_memories": 0,
+      "embeddings_generated": 0,
+      "skipped": false
+    }
+  },
+  "mask": []
+}

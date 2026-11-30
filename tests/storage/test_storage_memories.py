@@ -619,6 +619,19 @@ def test_terminal_poison_memory_does_not_starve_newer_pending_memory(memory_mana
     assert [memory.id for memory in pending] == [newer.id]
 
 
+def test_graph_pending_check_follows_the_row_state(memory_manager: LocalMemoryManager) -> None:
+    """A stale queue batch sees a row that a rebuild completed meanwhile as no longer pending."""
+    memory = memory_manager.create_memory("Pending, then completed", PERSONAL_PROJECT_ID)
+    memory_manager.mark_pending_graph(memory.id)
+    pending_before = memory_manager.is_graph_pending(memory.id)
+
+    memory_manager.mark_graph_processed(memory.id)
+
+    assert pending_before is True
+    assert memory_manager.is_graph_pending(memory.id) is False
+    assert memory_manager.is_graph_pending(UNKNOWN_MEMORY_ID) is False
+
+
 def test_transient_graph_failure_stays_pending_without_consuming_attempt(
     memory_manager, db
 ) -> None:

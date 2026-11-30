@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_dream_dry_run_invalid",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /memory/dream",
+  "request": {
+    "method": "POST",
+    "path": "/memory/dream",
+    "query": {},
+    "headers": {},
+    "body": {
+      "dry_run": "maybe"
+    }
+  },
+  "mask": []
+}

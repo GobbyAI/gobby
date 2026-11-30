@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "memory_demote_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.http-demote.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP POST /api/memories/{memory_id}/demote",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/79c6163b-8ce2-5da1-a528-f087aa496892/demote",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_demote_internal_error.sql"
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "corpus fault: corpus_refuse_demote_write refuses the write\nCONTEXT:  PL/pgSQL function corpus_refuse_demote_write() line 3 at RAISE"
+    }
+  },
+  "mask": []
+}

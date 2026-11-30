@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_densify_knowledge_graph_cooccurrence_no_graph",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "no_graph",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:densify_knowledge_graph_cooccurrence",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "densify_knowledge_graph_cooccurrence",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Knowledge graph service not available"
+  },
+  "mask": []
+}

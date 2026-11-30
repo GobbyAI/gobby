@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "chat_history_delete_local",
+  "kind": "http",
+  "family": "chat_history",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:cb19879fc1cf47a7819efacdba01b167d1a356eb"
+  ],
+  "ledger_key": "HTTP DELETE /api/chat/{conversation_id}/messages",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/chat/corpus-chat-delete/messages",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "chat_history_delete_local.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "deleted": 2
+    }
+  },
+  "db_delta": [
+    {
+      "table": "chat_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "conversation_id",
+        "role",
+        "content",
+        "seq"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a1201",
+            "conversation_id": "corpus-chat-delete",
+            "role": "user",
+            "content": "corpus delete one",
+            "seq": 1
+          },
+          {
+            "id": "c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a1202",
+            "conversation_id": "corpus-chat-delete",
+            "role": "agent",
+            "content": "corpus delete two",
+            "seq": 2
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

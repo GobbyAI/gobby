@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_review_task_memories_closed_by_caller",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:review_task_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "review_task_memories",
+    "arguments": {
+      "task_id": "#1",
+      "changes_summary": "Synthetic corpus change summary.",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_review_task_memories_closed_by_caller.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "task_id": "b0ae1234-b575-5d74-bb85-92099ea5a031",
+      "task_ref": "#1",
+      "source_task_id": "b0ae1234-b575-5d74-bb85-92099ea5a031",
+      "candidate_count": 0,
+      "candidates": [],
+      "pending_reviews_complete": true,
+      "pending_reviews": []
+    }
+  },
+  "mask": []
+}

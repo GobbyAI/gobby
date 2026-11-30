@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "mux_bridge_tool_timeouts",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/bridge/tool-timeouts",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/bridge/tool-timeouts",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "tool_timeouts": {}
+    }
+  },
+  "mask": []
+}

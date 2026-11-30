@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_memory_dream_decisions",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "memory_dream_decisions",
+      "project_id": "1bb9b857-eb09-53bc-b7ac-ec291f58f1fe"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"memory_dream_decisions\",\n    \"description\": \"Read a page of proposed Dream decisions, effective actions, snapshots and outcomes.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"run_id\": {\n          \"type\": \"string\"\n        },\n        \"offset\": {\n          \"type\": \"integer\",\n          \"default\": 0\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 50\n        }\n      },\n      \"required\": [\n        \"run_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "memory_dream_decisions",
+          "description": "Read a page of proposed Dream decisions, effective actions, snapshots and outcomes.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "type": "string"
+              },
+              "offset": {
+                "type": "integer",
+                "default": 0
+              },
+              "limit": {
+                "type": "integer",
+                "default": 50
+              }
+            },
+            "required": [
+              "run_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

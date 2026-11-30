@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_memory_dream_decisions_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:memory_dream_decisions",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "memory_dream_decisions",
+    "arguments": {
+      "run_id": "6575c6e4-bf8e-5160-b6b4-14501718ee1d"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_memory_dream_decisions_ok.sql"
+    }
+  ],
+  "mask": []
+}

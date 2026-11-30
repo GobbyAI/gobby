@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from fastapi.encoders import jsonable_encoder
+
 from gobby.mcp_proxy.manager import MCPClientManager
 from gobby.utils.json_helpers import json_dumps
 
@@ -73,7 +75,12 @@ class HandlerMixin:
                 "server_name": mcp_name,
                 "tool_name": tool_name,
             }
-        return await self.mcp_manager.call_tool(server_id, tool_name=tool_name, arguments=args)
+        result = await self.mcp_manager.call_tool(server_id, tool_name=tool_name, arguments=args)
+        # POST /api/mcp/tools/call is annotated dict[str, Any], so FastAPI serializes
+        # its result through the response field rather than jsonable_encoder; for an
+        # MCP CallToolResult both produce the same JSON, so the frame's result equals
+        # the REST result field.
+        return jsonable_encoder(result)
 
     async def _handle_tool_call(self, websocket: Any, data: dict[str, Any]) -> None:
         """

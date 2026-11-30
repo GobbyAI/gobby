@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "code_index_prune_invalid_retention",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b75893981d02eb5e27cc93b8c656f112ea55a317"
+  ],
+  "ledger_key": "HTTP POST /api/code-index/prune",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/prune",
+    "query": {},
+    "headers": {},
+    "body": {
+      "retention_days": 0
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "greater_than_equal",
+          "loc": [
+            "body",
+            "retention_days"
+          ],
+          "msg": "Input should be greater than or equal to 1",
+          "input": 0,
+          "ctx": {
+            "ge": 1
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

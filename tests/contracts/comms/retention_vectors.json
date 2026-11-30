@@ -1,0 +1,323 @@
+{
+  "vectors": [
+    {
+      "name": "cleanup_loop_runs_each_retention_step_once_per_cycle",
+      "kind": "loop",
+      "source": "tests/communications/test_communications_maintenance.py::test_cleanup_comms_messages_loop",
+      "input": {
+        "retention_days": 30,
+        "interval_seconds": 123,
+        "cycles": [
+          {
+            "messages": {
+              "deleted": 5,
+              "local_paths": [
+                "storage/first.txt",
+                "storage/second.txt"
+              ]
+            },
+            "mailbox_deleted": 3,
+            "paths_deleted": 2,
+            "old_files_deleted": 4
+          }
+        ]
+      },
+      "observed": {
+        "calls": [
+          {
+            "op": "delete_messages_before",
+            "cutoff": "@CUTOFF:1@",
+            "limit": 500
+          },
+          {
+            "op": "delete_paths",
+            "paths": [
+              "storage/first.txt",
+              "storage/second.txt"
+            ]
+          },
+          {
+            "op": "delete_delivered_before",
+            "cutoff": "@CUTOFF:1@",
+            "limit": 500
+          },
+          {
+            "op": "cleanup_old",
+            "days": 30,
+            "limit": 500
+          },
+          {
+            "op": "sleep",
+            "seconds": 123
+          }
+        ],
+        "logs": [
+          {
+            "level": "INFO",
+            "message": "Comms message cleanup: removed 5 old messages"
+          },
+          {
+            "level": "INFO",
+            "message": "Comms attachment cleanup: removed 2 files for retained messages"
+          },
+          {
+            "level": "INFO",
+            "message": "Mailbox message cleanup: removed 3 old delivered messages"
+          },
+          {
+            "level": "INFO",
+            "message": "Comms attachment cleanup: removed 4 old local files"
+          }
+        ],
+        "cutoff_age_days": [
+          30
+        ]
+      }
+    },
+    {
+      "name": "cleanup_loop_store_error_is_logged_and_the_next_cycle_runs",
+      "kind": "loop",
+      "source": "tests/communications/test_cleanup.py::test_cleanup_handles_db_error_gracefully",
+      "input": {
+        "retention_days": 30,
+        "interval_seconds": 86400,
+        "cycles": [
+          {
+            "messages": {
+              "error": "DB locked"
+            },
+            "mailbox_deleted": 0,
+            "paths_deleted": 0,
+            "old_files_deleted": 0
+          },
+          {
+            "messages": {
+              "deleted": 3,
+              "local_paths": []
+            },
+            "mailbox_deleted": 0,
+            "paths_deleted": 0,
+            "old_files_deleted": 0
+          }
+        ]
+      },
+      "observed": {
+        "calls": [
+          {
+            "op": "delete_messages_before",
+            "cutoff": "@CUTOFF:1@",
+            "limit": 500
+          },
+          {
+            "op": "sleep",
+            "seconds": 86400
+          },
+          {
+            "op": "delete_messages_before",
+            "cutoff": "@CUTOFF:2@",
+            "limit": 500
+          },
+          {
+            "op": "delete_paths",
+            "paths": []
+          },
+          {
+            "op": "delete_delivered_before",
+            "cutoff": "@CUTOFF:2@",
+            "limit": 500
+          },
+          {
+            "op": "cleanup_old",
+            "days": 30,
+            "limit": 500
+          },
+          {
+            "op": "sleep",
+            "seconds": 86400
+          }
+        ],
+        "logs": [
+          {
+            "level": "ERROR",
+            "message": "Error in comms message cleanup loop: DB locked"
+          },
+          {
+            "level": "INFO",
+            "message": "Comms message cleanup: removed 3 old messages"
+          }
+        ],
+        "cutoff_age_days": [
+          30,
+          30
+        ]
+      }
+    },
+    {
+      "name": "message_delete_returns_the_local_attachment_paths",
+      "kind": "store",
+      "source": "tests/communications/test_communications_attachments.py::test_attachment_cascade_on_message_delete",
+      "input": {
+        "cutoff": "2025-01-01T00:00:00+00:00",
+        "limit": 500,
+        "messages": [
+          {
+            "label": "outbound",
+            "direction": "outbound",
+            "created_at": "2024-01-01T00:00:00+00:00",
+            "attachments": [
+              {
+                "label": "cascade",
+                "machine": "local",
+                "local_path": "storage/cascade.txt"
+              }
+            ]
+          }
+        ]
+      },
+      "observed": {
+        "deleted_count": 1,
+        "local_paths": [
+          "storage/cascade.txt"
+        ],
+        "remaining_messages": [],
+        "remaining_attachments": []
+      }
+    },
+    {
+      "name": "message_delete_returns_only_managed_attachment_paths",
+      "kind": "store",
+      "source": "tests/communications/test_communications_attachments.py::test_message_cleanup_returns_only_managed_attachment_paths",
+      "input": {
+        "cutoff": "2025-01-01T00:00:00+00:00",
+        "limit": 500,
+        "messages": [
+          {
+            "label": "outbound",
+            "direction": "outbound",
+            "created_at": "2024-01-01T00:00:00+00:00",
+            "attachments": [
+              {
+                "label": "caller-owned",
+                "machine": "local",
+                "local_path": null
+              }
+            ]
+          },
+          {
+            "label": "inbound",
+            "direction": "inbound",
+            "created_at": "2024-01-01T00:00:00+00:00",
+            "attachments": [
+              {
+                "label": "managed",
+                "machine": "local",
+                "local_path": "storage/inbound.txt"
+              }
+            ]
+          }
+        ]
+      },
+      "observed": {
+        "deleted_count": 2,
+        "local_paths": [
+          "storage/inbound.txt"
+        ],
+        "remaining_messages": [],
+        "remaining_attachments": []
+      }
+    },
+    {
+      "name": "message_delete_keeps_messages_with_another_machines_attachment",
+      "kind": "store",
+      "source": "tests/communications/test_communications_attachments.py::test_attachment_crud_and_message_cleanup_are_machine_scoped",
+      "input": {
+        "cutoff": "2025-01-01T00:00:00+00:00",
+        "limit": 500,
+        "messages": [
+          {
+            "label": "outbound",
+            "direction": "outbound",
+            "created_at": "2024-01-01T00:00:00+00:00",
+            "attachments": [
+              {
+                "label": "local",
+                "machine": "local",
+                "local_path": "storage/local.txt"
+              },
+              {
+                "label": "remote",
+                "machine": "remote",
+                "local_path": "storage/remote.txt"
+              }
+            ]
+          }
+        ]
+      },
+      "observed": {
+        "deleted_count": 0,
+        "local_paths": [],
+        "remaining_messages": [
+          "outbound"
+        ],
+        "remaining_attachments": [
+          "local",
+          "remote"
+        ]
+      }
+    },
+    {
+      "name": "delete_paths_only_unlinks_files_in_the_storage_directory",
+      "kind": "files",
+      "source": "tests/communications/test_communications_attachments.py::test_delete_paths_only_unlinks_files_in_storage_directory",
+      "input": {
+        "op": "delete_paths",
+        "files": [
+          {
+            "path": "storage/stored.txt",
+            "age_days": 0
+          },
+          {
+            "path": "outside/outside.txt",
+            "age_days": 0
+          }
+        ],
+        "paths": [
+          "storage/stored.txt",
+          "outside/outside.txt"
+        ]
+      },
+      "observed": {
+        "removed": 1,
+        "remaining_files": [
+          "outside/outside.txt"
+        ]
+      }
+    },
+    {
+      "name": "cleanup_old_removes_files_older_than_the_retention_days",
+      "kind": "files",
+      "source": "tests/communications/test_communications_attachments.py::test_cleanup_old",
+      "input": {
+        "op": "cleanup_old",
+        "files": [
+          {
+            "path": "storage/old_file.txt",
+            "age_days": 60
+          },
+          {
+            "path": "storage/new_file.txt",
+            "age_days": 0
+          }
+        ],
+        "days": 30,
+        "limit": 500
+      },
+      "observed": {
+        "removed": 1,
+        "remaining_files": [
+          "storage/new_file.txt"
+        ]
+      }
+    }
+  ]
+}

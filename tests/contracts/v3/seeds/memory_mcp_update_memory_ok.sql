@@ -1,0 +1,2 @@
+-- One live memory of the case project, whose tags the case replaces.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('9ceda0ef-5564-5ad4-9ef2-92714e8bdbba', '022fb328-aa03-5dcd-87e3-92ad7b370828', false, 'fact', 'Corpus memory for the memory_mcp_update_memory_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

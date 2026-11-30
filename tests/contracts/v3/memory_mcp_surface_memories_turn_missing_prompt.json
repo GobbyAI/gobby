@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_surface_memories_turn_missing_prompt",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:surface_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "surface_memories",
+    "arguments": {
+      "text": "",
+      "trigger": "turn",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_surface_memories_turn_missing_prompt.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-memory/tools/create_memory",
+        "credential": "session:caller",
+        "body": {
+          "content": "Corpus memory the surface fallback finds.",
+          "rationale": "Recorded by the memory corpus."
+        }
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "trigger": "turn",
+      "count": 1,
+      "memories": [
+        {
+          "id": "314f92a7-c918-54ed-8753-49905baf400c",
+          "type": "fact",
+          "search_via": "semantic|keyword",
+          "updated_at": "@ts@",
+          "content": "Corpus memory the surface fallback finds.",
+          "rationale": "Recorded by the memory corpus."
+        }
+      ],
+      "reshow_after_injections": 5
+    }
+  },
+  "normalizers": {
+    "/response/result/memories/0/updated_at": "timestamp"
+  },
+  "mask": []
+}

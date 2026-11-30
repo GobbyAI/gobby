@@ -12,6 +12,7 @@ from mcp.client import Transport
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from gobby.mcp_proxy.bundled import prefers_offline_npx, resolve_runtime_stdio_args
+from gobby.mcp_proxy.models import MCPError
 from gobby.mcp_proxy.transports.base import OwnerTaskTransportConnection
 from gobby.utils.child_supervisor import supervised_argv
 from gobby.utils.env import expand_env_mapping, expand_env_variables
@@ -78,7 +79,7 @@ class StdioTransportConnection(OwnerTaskTransportConnection):
     async def _open_transport(self, stack: AsyncExitStack) -> Transport:
         """Build the subprocess transport; the owner task enters and exits it."""
         if self.config.command is None:
-            raise RuntimeError("Command is required for stdio transport")
+            raise MCPError("Command is required for stdio transport")
 
         # Expand ${VAR} patterns in args and env values
         runtime_args = resolve_runtime_stdio_args(self.config.runtime_hook, self.config.args)

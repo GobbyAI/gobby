@@ -466,12 +466,14 @@ def replay_case(
         response_secret_fields=response_secret_fields,
     )
     text = json.dumps(collected.response, sort_keys=True)
-    hits = len(daemon.registry.remaining_hits(text)) + len(pilot_scan.find_shapes(text))
+    # Each remaining value is named by its registered kind or its shape, never by the value.
+    hits = [f"registered {kind}" for kind in daemon.registry.remaining_hits(text)]
+    hits.extend(pilot_scan.find_shapes(text))
     pointers = _differing_pointers(collected.response, case.get("response"))
     if hits or pointers:
         raise ReplayMismatchError(
-            f"{case.get('name')}: {hits} secret-shaped value(s) remain after redaction; "
-            f"the answer differs at {pointers[:20]}"
+            f"{case.get('name')}: {len(hits)} secret-shaped value(s) remain after redaction "
+            f"{hits}; the answer differs at {pointers[:20]}"
         )
     for part, replayed in (
         ("db_delta", collected.db_delta),

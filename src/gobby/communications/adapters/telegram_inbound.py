@@ -186,7 +186,7 @@ def _telegram_reaction_message(payload: Mapping[str, Any]) -> CommsMessage | Non
     username = actor.get("username") or actor.get("title") or str(raw_user_id)
     conversation_type = chat.get("type")
     return CommsMessage(
-        id=str(uuid.uuid4()),
+        id="",
         channel_id="",
         direction="inbound",
         content=content,
@@ -242,7 +242,7 @@ def _telegram_reaction_count_message(payload: Mapping[str, Any]) -> CommsMessage
     event_id = str(update_id) if isinstance(update_id, int) else str(uuid.uuid4())
     conversation_type = chat.get("type")
     return CommsMessage(
-        id=str(uuid.uuid4()),
+        id="",
         channel_id="",
         direction="inbound",
         content=str(counts[0]["value"]),
@@ -414,7 +414,7 @@ def parse_telegram_update(
         )
     return [
         CommsMessage(
-            id=str(uuid.uuid4()),
+            id="",
             channel_id="",  # Will be set by the orchestrator
             direction="inbound",
             content=content,

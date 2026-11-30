@@ -1,0 +1,126 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_add_channel_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "session:admin",
+  "tags": [
+    "head:17b8ea0e0734ae705da886d2110fb7e95084f342"
+  ],
+  "ledger_key": "MCP gobby-communications:add_channel",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "add_channel",
+    "arguments": {
+      "channel_type": "slack",
+      "name": "corpus-slack-added",
+      "config": {
+        "bot_token": "$secret:corpus_slack_bot_token",
+        "signing_secret": "$secret:corpus_slack_signing_secret",
+        "default_destination": "C0CORPUS0002"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "admin",
+        "agent": "synthetic-comms-admin"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "channel_id": "@uuid:1@",
+      "active": true,
+      "init_error": null,
+      "channel": {
+        "id": "@uuid:1@",
+        "channel_type": "slack",
+        "name": "corpus-slack-added",
+        "enabled": true,
+        "config_json": {
+          "bot_token": "$secret:corpus_slack_bot_token",
+          "signing_secret": "$secret:corpus_slack_signing_secret",
+          "default_destination": "C0CORPUS0002"
+        },
+        "created_at": "@ts:1@",
+        "updated_at": "@ts:1@",
+        "active": true,
+        "init_error": null,
+        "retry_pending": false,
+        "retry_attempts": 0,
+        "next_retry_at": null
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_channels",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_type",
+        "name",
+        "enabled",
+        "config_json"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "channel_type": "slack",
+            "name": "corpus-slack-added",
+            "enabled": true,
+            "config_json": "@denied@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      },
+      "recorded": [
+        {
+          "host": "slack.com",
+          "method": "POST",
+          "path": "/api/auth.test",
+          "semantic": {
+            "destination": "",
+            "text": "",
+            "filename": "",
+            "payload_sha256": ""
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/result/channel_id": "uuid_ordinal",
+    "/response/result/channel/id": "uuid_ordinal",
+    "/response/result/channel/created_at": "ts_rank",
+    "/response/result/channel/updated_at": "ts_rank"
+  },
+  "mask": []
+}

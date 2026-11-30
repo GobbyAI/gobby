@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "memory_create_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "seeded",
+  "ledger_key": "HTTP POST /api/memories",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "Corpus memory written by the create case.",
+      "rationale": "Recorded by the memory corpus.",
+      "project_id": "00000000-0000-0000-0000-000000000e2e"
+    }
+  },
+  "normalizers": {
+    "/response/body/created_at": "timestamp",
+    "/response/body/updated_at": "timestamp"
+  },
+  "mask": []
+}

@@ -1,0 +1,156 @@
+{
+  "session": "codex_server_request_approval",
+  "client": "codex",
+  "argv": [
+    "codex",
+    "app-server"
+  ],
+  "env": {
+    "GOBBY_HOOKS_DISABLED": "@MASKED@"
+  },
+  "lines": [
+    {
+      "dir": "stdin",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "id": 1,
+        "params": {
+          "clientInfo": {
+            "name": "gobby-daemon",
+            "title": "Gobby Daemon",
+            "version": "0.1.0"
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "userAgent": "agent-wire-fake/1.0"
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "thread/start",
+        "id": 2,
+        "params": {
+          "cwd": "@ROOT@/work"
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "thread": {
+            "id": "thread-1",
+            "preview": "",
+            "modelProvider": "openai",
+            "createdAt": 0
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "turn/start",
+        "id": 3,
+        "params": {
+          "threadId": "thread-1",
+          "input": [
+            {
+              "type": "text",
+              "text": "agent wire prompt"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "turn": {
+            "id": "turn-1",
+            "status": "inProgress",
+            "items": []
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+          "threadId": "thread-1",
+          "turnId": "turn-1",
+          "itemId": "item-1",
+          "command": "ls"
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "result": {
+          "decision": "accept"
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "item/agentMessage/delta",
+        "params": {
+          "threadId": "thread-1",
+          "turnId": "turn-1",
+          "itemId": "item-1",
+          "delta": "hello"
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "turn/completed",
+        "params": {
+          "threadId": "thread-1",
+          "turn": {
+            "id": "turn-1",
+            "status": "completed",
+            "items": []
+          }
+        }
+      }
+    }
+  ],
+  "exit": 0
+}
