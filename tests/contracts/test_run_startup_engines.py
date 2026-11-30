@@ -3,6 +3,7 @@ switch embeds at the recording process's shared LLM edge."""
 
 from pathlib import Path
 
+import httpx
 import pytest
 
 from gobby.config.embedding_keys import AI_EMBEDDING_API_BASE_KEY
@@ -85,7 +86,9 @@ QDRANT_IDLE_CLOSE_SECONDS = 4.7
 
 def test_the_store_cleanup_client_drops_idle_connections_before_the_store_closes_them() -> None:
     with recorder_v3_engines.store_cleanup_client("http://127.0.0.1:1") as client:
-        expiry = client._transport._pool._keepalive_expiry
+        transport = client._transport
+        assert isinstance(transport, httpx.HTTPTransport), "the cleanup client is not pooled"
+        expiry = transport._pool._keepalive_expiry
     assert expiry is not None, "the cleanup client keeps idle connections with no expiry"
     assert expiry < QDRANT_IDLE_CLOSE_SECONDS, (
         f"the cleanup client keeps idle connections {expiry} s, past the store's idle close"
