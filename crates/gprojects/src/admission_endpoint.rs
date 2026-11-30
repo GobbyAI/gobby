@@ -14,8 +14,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
 use gobby_core::admission::{
     ADMISSION_UNAVAILABLE, Admission, BROWSER_PROJECT_MISMATCH, Caller, ClassBLookup,
-    NODE_ADMISSION_PATH,
-    NodeAdmissionAuthority, NodeAdmissionRequest, NodeCredentialKind, Refusal,
+    NODE_ADMISSION_PATH, NodeAdmissionAuthority, NodeAdmissionRequest, NodeCredentialKind, Refusal,
     browser_route_allowed, of,
 };
 use gobby_core::route_family::{Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
