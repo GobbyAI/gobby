@@ -181,6 +181,10 @@ def shutdown_transcript_evidence_pool(*, timeout: float = POOL_EXIT_TIMEOUT_SECO
             worker.join(max(0.0, reap_deadline - monotonic()))
         except (OSError, ValueError):
             logger.debug("Transcript evidence pool worker reap failed", exc_info=True)
+    # With its workers gone the drain ends at once and stops the tracker, which unlinks the
+    # pool's named semaphores. A process killed after an early return would leak them.
+    if not done.wait(max(0.0, reap_deadline - monotonic())):
+        logger.info("Transcript evidence pool drain did not finish within the reap budget")
 
 
 __all__ = [
