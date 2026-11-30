@@ -1,6 +1,7 @@
 //! The Projects route family: `/api/projects`, `/api/files` and `/api/chat/attachments`.
 
 pub mod inventory;
+pub mod node_admission;
 mod scope;
 pub mod services;
 

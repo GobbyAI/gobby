@@ -6,10 +6,10 @@ use std::borrow::Cow;
 
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
-use gobby_core::admission::Refusal;
+use gobby_core::admission::{Refusal, query_pairs, selectors_match};
 use serde_json::Value;
 
-use super::browser::{BrowserSession, selectors_match};
+use super::browser::BrowserSession;
 use super::cookie::{latin1, py_strip};
 
 const SESSION_MISMATCH: &str = "Browser session mismatch";
@@ -152,44 +152,4 @@ fn utf32(bytes: &[u8], read: fn([u8; 4]) -> u32) -> Option<String> {
         .chunks_exact(4)
         .map(|quad| char::from_u32(read([quad[0], quad[1], quad[2], quad[3]])))
         .collect()
-}
-
-/// Starlette's `QueryParams`: `parse_qsl(query, keep_blank_values=True)`, which splits on
-/// `&`, skips empty pairs, reads `+` as a space and percent-decodes names and values as
-/// UTF-8 with replacement.
-fn query_pairs(query: &str) -> Vec<(String, String)> {
-    query
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            (unquote_plus(name), unquote_plus(value))
-        })
-        .collect()
-}
-
-fn unquote_plus(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == b'%'
-            && let Some(&[high, low]) = bytes.get(index + 1..index + 3)
-            && let (Some(high), Some(low)) = (hex_value(high), hex_value(low))
-        {
-            out.push(high * 16 + low);
-            index += 3;
-            continue;
-        }
-        out.push(if byte == b'+' { b' ' } else { byte });
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_value(digit: u8) -> Option<u8> {
-    char::from(digit)
-        .to_digit(16)
-        .and_then(|value| u8::try_from(value).ok())
 }

@@ -20,13 +20,13 @@ use gobby_core::route_family::BoxFut;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rand::rngs::OsRng;
-use serde_json::Value;
 use sha2::Sha256;
 
 pub use super::confine::confine;
 pub use super::cookie::BROWSER_COOKIE_PREFIX;
 use super::cookie::session_cookie;
 use super::is_protected;
+pub use gobby_core::admission::selectors_match;
 
 /// How long a minted session stays valid, in seconds.
 pub const SESSION_SECONDS: f64 = 3600.0;
@@ -283,36 +283,6 @@ pub fn route_allowed(method: &Method, path: &str) -> bool {
 /// alone, whatever the method.
 pub fn upgrade_allowed(path: &str) -> bool {
     path == "/ws"
-}
-
-/// Python's `browser_selectors_match`, with the session keys checked whenever a session
-/// is given: every project and session selector at any depth must equal the claim.
-pub fn selectors_match(body: &Value, project_id: &str, session_id: Option<&str>) -> bool {
-    let mut pending = vec![body];
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::Object(map) => {
-                for (key, item) in map {
-                    let key = key.as_str();
-                    if matches!(key, "project_id" | "projectId")
-                        && item.as_str() != Some(project_id)
-                    {
-                        return false;
-                    }
-                    if let Some(session) = session_id
-                        && matches!(key, "session_id" | "sessionId" | "conversation_id")
-                        && item.as_str() != Some(session)
-                    {
-                        return false;
-                    }
-                    pending.push(item);
-                }
-            }
-            Value::Array(items) => pending.extend(items),
-            _ => {}
-        }
-    }
-    true
 }
 
 /// Whether the capability behind a class B session is still live, read on every request.

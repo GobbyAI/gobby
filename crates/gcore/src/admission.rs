@@ -16,6 +16,15 @@ use serde::Serialize;
 
 use crate::route_family::BoxFut;
 
+mod node;
+mod selectors;
+
+pub use node::{
+    NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport, NodeAdmitted, NodeCredential,
+    NodeCredentialKind, NodeTransportError,
+};
+pub use selectors::{query_pairs, selectors_match};
+
 /// Python's login guidance, the message for a refusal with no code or with one of the
 /// codes `missing_auth`, `invalid_token` and `session_invalid`.
 pub const LOGIN_GUIDANCE: &str = "Authentication required. CLI clients need an API key in \

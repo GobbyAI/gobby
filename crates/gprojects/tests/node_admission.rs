@@ -13,8 +13,8 @@ use std::time::Duration;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use gobby_core::admission::{
-    NodeAdmissionRequest, NodeAdmissionTransport, NodeAdmitted, NodeCredential,
-    NodeCredentialKind, NodeTransportError, Refusal,
+    NodeAdmissionRequest, NodeAdmissionTransport, NodeAdmitted, NodeCredential, NodeCredentialKind,
+    NodeTransportError, Refusal,
 };
 use gobby_core::route_family::BoxFut;
 use gobby_projects::inventory::ROUTES;
@@ -99,11 +99,7 @@ impl NodeAdmissionTransport for Scripted {
     fn admit<'a>(&'a self, _request: &'a NodeAdmissionRequest) -> BoxFut<'a, Reply> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let next = self
-                .replies
-                .lock()
-                .expect("the script lock")
-                .pop_front();
+            let next = self.replies.lock().expect("the script lock").pop_front();
             next.unwrap_or(Err(NodeTransportError::Unavailable))
         })
     }
@@ -307,7 +303,10 @@ async fn undecodable_hub_4xx_refuses_as_unavailable() {
     for answer in [
         raw(400, "not json"),
         reply(403, &json!({"code": "browser_authority_refused"})),
-        reply(403, &json!({"error": "refused", "code": "a_code_the_hub_never_sends"})),
+        reply(
+            403,
+            &json!({"error": "refused", "code": "a_code_the_hub_never_sends"}),
+        ),
     ] {
         let transport = Scripted::one(answer);
         let home = FilesHome::default();
@@ -627,14 +626,15 @@ async fn a_hub_that_stopped_answering_gets_no_cached_admission() {
     )
     .await;
     assert_served(first, &home);
+    let later = FilesHome::default();
     let second = decide(
         &transport,
         NodeCredentialKind::ApiKey,
         &Inbound::default(),
-        &home,
+        &later,
     )
     .await;
-    assert_refused(second, 503, Some("hub_unavailable"), &home);
+    assert_refused(second, 503, Some("hub_unavailable"), &later);
     assert_eq!(home.served(), 1, "the earlier success is not reused");
 }
 
