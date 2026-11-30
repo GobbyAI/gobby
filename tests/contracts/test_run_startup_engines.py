@@ -10,8 +10,9 @@ from gobby.storage.config_mutations import ConfigMutations
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
 from tests.contracts import recorder_v3_engines
-from tests.contracts.recorder_v3_agents import apply_run_startup
-from tests.contracts.recorder_v3_stores import ENGINES_KEY
+from tests.contracts.recorder_v3_agents import FAKE_AGENTS_KEY, apply_run_startup
+from tests.contracts.recorder_v3_isolation import PATH_BIN_NAME
+from tests.contracts.recorder_v3_stores import ENGINES_KEY, EngineStartupError
 
 
 @pytest.mark.integration
@@ -48,3 +49,29 @@ def test_a_memory_engines_startup_embeds_at_the_shared_llm_edge(
     secrets = SecretStore(postgres_db, gobby_home=home)
     values = ConfigMutations(postgres_db, secret_store=secrets).repository.read().values
     assert values.get(AI_EMBEDDING_API_BASE_KEY) == recorder_v3_engines.shared_edge().base_url
+
+
+@pytest.mark.integration
+def test_an_engines_startup_refuses_an_engine_owned_family_config_key_before_any_write(
+    tmp_path: Path, postgres_db: PostgresHubDatabase
+) -> None:
+    home = tmp_path / "home"
+    owned_key = "databases.qdrant.url"
+    before = recorder_v3_engines.issued_stores()
+    with pytest.raises(EngineStartupError, match=owned_key):
+        apply_run_startup(
+            {
+                ENGINES_KEY: {"graph": True},
+                "config": {owned_key: "http://fixture.invalid:6333"},
+                FAKE_AGENTS_KEY: {"claude": "agents/chat_ws_claude.json"},
+            },
+            database=postgres_db,
+            home=home,
+            project_root=tmp_path,
+            machine_id="test-machine",
+        )
+    assert recorder_v3_engines.issued_stores() == before, "a refused startup issued stores"
+    assert not (tmp_path / PATH_BIN_NAME).exists(), "a refused startup installed fake agents"
+    secrets = SecretStore(postgres_db, gobby_home=home)
+    values = ConfigMutations(postgres_db, secret_store=secrets).repository.read().values
+    assert owned_key not in values, "a refused startup wrote the family config"
