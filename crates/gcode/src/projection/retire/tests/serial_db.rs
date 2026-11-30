@@ -6,14 +6,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::super::{RetireReport, retire_unreferenced_path_versions};
-use crate::commands::index::run_index_locked;
+use crate::commands::index::{RunIndexLockedOutput, run_index_locked};
 use crate::config::{FalkorConfig, ProjectIndexScope};
 use crate::db;
 use crate::graph::code_graph::{self, CodeGraph};
 use crate::index::indexer::IndexRequest;
 use crate::index::{api, hasher};
 use crate::models::IndexedFile;
-use crate::projection::sync::{SilentProjectionProgress, sync_after_index};
+use crate::projection::sync::{ProjectionSyncReport, SilentProjectionProgress, sync_after_index};
 use crate::visibility::pin_fixture::PinFixture;
 use gobby_core::falkor::GraphClient;
 
@@ -495,6 +495,175 @@ fn retired_version_selected_again_is_projected_again() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A retired overlay path causes bounded work. The overlay indexes and projects two versions of
+/// an untracked file, the file is deleted and a whole-tree index run deselects it, and the path
+/// is retired. Then three whole-tree index runs, each with a changed tracked file so the graph
+/// sync has work, sync the paths the index run hands them. None of the three projects anything
+/// of the retired path, its rows stay reset, and the third sync's report names only the changed
+/// file: the retired path is no longer in the set a sync visits.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn three_syncs_after_retire_project_nothing_and_stop_visiting_the_path() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_three_syncs")? else {
+        return Ok(());
+    };
+    let database_url = crate::test_env::postgres_test_database_url("path retirement tests");
+    let mut conn = db::connect_readwrite(&database_url)?;
+    let base = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let hooks = base.path().join("hooks");
+    let parent_root = base.path().join("parent");
+    let overlay_root = base.path().join("overlay");
+    std::fs::create_dir_all(&hooks)?;
+    std::fs::create_dir_all(&parent_root)?;
+    std::fs::write(parent_root.join(KEPT), b"pub fn kept() -> u8 { 0 }\n")?;
+    git(&parent_root, &hooks, &["init", "-q"])?;
+    git(&parent_root, &hooks, &["add", "."])?;
+    git(&parent_root, &hooks, &["commit", "-q", "-m", "seed"])?;
+    let overlay_arg = overlay_root.to_string_lossy().into_owned();
+    git(
+        &parent_root,
+        &hooks,
+        &["worktree", "add", "-q", "-b", "wt", &overlay_arg],
+    )?;
+
+    let parent_id = uuid::Uuid::new_v4().to_string();
+    let overlay_id = uuid::Uuid::new_v4().to_string();
+    let _parent_cleanup = ProjectCleanup {
+        database_url: database_url.clone(),
+        project_id: parent_id.clone(),
+    };
+    let _overlay_cleanup = ProjectCleanup {
+        database_url: database_url.clone(),
+        project_id: overlay_id.clone(),
+    };
+    crate::test_env::seed_test_checkout(&mut conn, &parent_id, &parent_root)
+        .map_err(anyhow::Error::msg)?;
+    let ctx = crate::config::Context {
+        database_url,
+        project_root: overlay_root.clone(),
+        project_id: overlay_id.clone(),
+        quiet: true,
+        falkordb: Some(config),
+        qdrant: None,
+        embedding: None,
+        code_vectors: crate::config::CodeVectorSettings::default(),
+        machine_id: gobby_core::machine::read_local_machine_id()?,
+        runtime_config_capture_degraded: false,
+        indexing: gobby_core::config::IndexingConfig::default(),
+        daemon_url: None,
+        grant_ai: None,
+        index_scope: ProjectIndexScope::Overlay {
+            overlay_project_id: overlay_id.clone(),
+            overlay_root: overlay_root.clone(),
+            parent_project_id: parent_id,
+            parent_root,
+        },
+    };
+    let index_and_sync = || -> anyhow::Result<ProjectionSyncReport> {
+        match run_index_locked(&ctx, whole_tree_sync_request(&overlay_root))? {
+            RunIndexLockedOutput::Projections(output) => Ok(output.projections.graph),
+            RunIndexLockedOutput::IndexOnly(_) => {
+                anyhow::bail!("a run that syncs projections returned no projection report")
+            }
+        }
+    };
+
+    let first = b"pub fn first_version() -> u8 { 1 }\n";
+    let second = b"pub fn second_version() -> u8 { 2 }\n";
+    let first_hash = hasher::content_hash(first);
+    let second_hash = hasher::content_hash(second);
+    for contents in [&first[..], &second[..]] {
+        std::fs::write(overlay_root.join(PATH), contents)?;
+        index_and_sync()?;
+    }
+    assert_eq!(
+        graph_hashes(&mut live.0, &overlay_id, PATH)?,
+        set(&[&first_hash, &second_hash]),
+        "both overlay versions are projected before the file is deleted"
+    );
+
+    std::fs::remove_file(overlay_root.join(PATH))?;
+    index_and_sync()?;
+    code_graph::with_code_graph(&ctx, |graph| {
+        retire_unreferenced_path_versions(graph, &mut conn, &overlay_id, PATH)
+    })?;
+
+    let mut reports = Vec::new();
+    for round in 1..=3 {
+        std::fs::write(
+            overlay_root.join(KEPT),
+            format!("pub fn kept() -> u8 {{ {round} }}\n"),
+        )?;
+        reports.push(index_and_sync()?);
+        assert_eq!(
+            path_node_count(&mut live.0, &overlay_id, PATH)?,
+            0,
+            "sync {round} after the retire leaves no node of the retired path in the graph"
+        );
+        for hash in [&first_hash, &second_hash] {
+            assert_eq!(
+                sync_flags(&mut conn, &overlay_id, PATH, hash)?,
+                (false, true),
+                "sync {round} leaves retired version {hash} reset with no attempt"
+            );
+        }
+    }
+    let third = &reports[2];
+    assert_eq!(
+        (
+            third.synced_files,
+            third.skipped_files,
+            third.failed_files,
+            third.error.is_none(),
+        ),
+        (1, 0, 0, true),
+        "the third sync visits only the changed file and not the retired path: {reports:?}"
+    );
+    Ok(())
+}
+
+/// The tracked file the overlay changes so each sync after the retire has work.
+const KEPT: &str = "kept.rs";
+
+/// A whole-tree incremental index run that syncs projections, the run maintenance makes.
+fn whole_tree_sync_request(root: &Path) -> IndexRequest {
+    IndexRequest {
+        project_root: root.to_path_buf(),
+        path_filter: None,
+        explicit_files: Vec::new(),
+        full: false,
+        require_cpp_semantics: false,
+        sync_projections: true,
+    }
+}
+
+/// Runs git in `dir` with a fixed identity, no signing and an empty hooks directory, so the
+/// operator's global hooks never run.
+fn git(dir: &Path, hooks: &Path, args: &[&str]) -> anyhow::Result<()> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Gcode Test",
+            "-c",
+            "user.email=gcode@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+        ])
+        .arg(format!("core.hooksPath={}", hooks.display()))
+        .args(args)
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 /// An explicit-file index run of `PATH` that leaves projection to the pending-sync worker, the
 /// request the git hook sends.
 fn explicit_request(root: &Path) -> IndexRequest {
@@ -519,6 +688,10 @@ impl Drop for ProjectCleanup {
         let result = db::connect_readwrite(&self.database_url).and_then(|mut conn| {
             let project_id = db::id_param(&self.project_id)?;
             let mut tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM code_overlay_pins WHERE overlay_project_id = $1 OR source_project_id = $1",
+                &[&project_id],
+            )?;
             for table in [
                 "code_indexed_file_states",
                 "code_indexed_project_states",
