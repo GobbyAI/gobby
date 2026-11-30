@@ -276,12 +276,13 @@ impl BackendSupervisor {
         in_flight: Option<InFlight<'_>>,
         pulse: &mut Pulse<'_>,
     ) -> Result<()> {
-        if let Some(driver) = self.recovery_driver() {
-            // The readiness slot can already have published a ready row.
-            driver.note_child_exited(&**shared());
-        }
+        self.reset_admission();
         self.drain_uncommitted_worker(backend, in_flight, pulse)
             .await?;
+        if let Some(driver) = self.recovery_driver() {
+            // The in-flight readiness reply can mark the row ready during the drain.
+            driver.note_child_exited(&**shared());
+        }
         self.worker_reaped();
         Ok(())
     }
