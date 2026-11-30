@@ -1,0 +1,150 @@
+"""Hub-row adoption and the purge guard for graph namespaces the hub does not know."""
+
+from __future__ import annotations
+
+import uuid
+from unittest.mock import patch
+
+import pytest
+
+from gobby.code_index.models import IndexedFile, IndexedProject, IndexWriteMode
+from gobby.code_index.storage import CodeIndexStorage
+from gobby.utils.machine_id import require_machine_id
+from tests.fixtures.postgres import TEST_USER_ID
+
+pytestmark = pytest.mark.unit
+
+_REMOTE_MACHINE_ID = "eeeeeeee-eeee-4eee-8eee-000000000026"
+
+
+def _hub_row_ids(storage: CodeIndexStorage, ids: list[str]) -> set[str]:
+    rows = storage.db.fetchall(
+        "SELECT id::text AS id FROM code_indexed_projects WHERE id = ANY(%s::uuid[])",
+        (ids,),
+    )
+    return {str(row["id"]) for row in rows}
+
+
+def _insert_registry_project(storage: CodeIndexStorage, project_id: str, *, deleted: bool) -> None:
+    storage.db.execute(
+        "INSERT INTO projects (id, name, created_at, deleted_at)"
+        " VALUES (%s, %s, NOW(), CASE WHEN %s THEN NOW() END)",
+        (project_id, f"registry-{project_id}", deleted),
+    )
+
+
+def _select_on_remote_machine(storage: CodeIndexStorage, project_id: str) -> None:
+    storage.db.execute(
+        "INSERT INTO machines (id, hostname, owner_user_id) VALUES (%s, %s, %s)"
+        " ON CONFLICT (id) DO NOTHING",
+        (_REMOTE_MACHINE_ID, "test-0026", TEST_USER_ID),
+    )
+    with patch("gobby.utils.machine_id.get_machine_id", return_value=_REMOTE_MACHINE_ID):
+        storage.upsert_project_stats(
+            IndexedProject(id=project_id, root_path="/remote/worktree"),
+            mode=IndexWriteMode.OVERLAY,
+        )
+
+
+def test_adopt_skips_known_ids(code_storage: CodeIndexStorage) -> None:
+    """Only an id no hub, state or registry row knows is adopted; everything else is left."""
+    unknown_id = str(uuid.uuid4())
+    live_registry_id = str(uuid.uuid4())
+    deleted_registry_id = str(uuid.uuid4())
+    local_selected_id = str(uuid.uuid4())
+    remote_selected_id = str(uuid.uuid4())
+    hub_only_id = str(uuid.uuid4())
+    _insert_registry_project(code_storage, live_registry_id, deleted=False)
+    _insert_registry_project(code_storage, deleted_registry_id, deleted=True)
+    code_storage.upsert_project_stats(
+        IndexedProject(id=local_selected_id, root_path="/local/worktree"),
+        mode=IndexWriteMode.OVERLAY,
+    )
+    _select_on_remote_machine(code_storage, remote_selected_id)
+    code_storage.db.execute("INSERT INTO code_indexed_projects (id) VALUES (%s)", (hub_only_id,))
+    known_ids = [
+        live_registry_id,
+        deleted_registry_id,
+        local_selected_id,
+        remote_selected_id,
+        hub_only_id,
+    ]
+
+    adopted = code_storage.adopt_unknown_graph_projects(
+        [unknown_id, *known_ids, "not-a-uuid", unknown_id]
+    )
+
+    assert adopted == [unknown_id], "exactly the id the hub does not know is adopted, once"
+    assert _hub_row_ids(code_storage, [unknown_id]) == {unknown_id}
+    assert set(code_storage.list_orphaned_index_projects()) == {unknown_id, hub_only_id}
+    assert _hub_row_ids(code_storage, [live_registry_id, deleted_registry_id]) == set(), (
+        "a registry project's graph is left to the registry lifecycle"
+    )
+    assert code_storage.adopt_unknown_graph_projects([unknown_id]) == [], "adoption is idempotent"
+
+
+@pytest.mark.parametrize("revival", ["state_row", "registry_row"])
+def test_purge_refuses_revived_project(code_storage: CodeIndexStorage, revival: str) -> None:
+    """An orphan that came back alive keeps its hub row, content and pins."""
+    parent_id = str(uuid.uuid4())
+    revived_id = str(uuid.uuid4())
+    code_storage.upsert_project_stats(
+        IndexedProject(id=parent_id, root_path="/tmp/gobby-revived-parent"),
+        mode=IndexWriteMode.OVERLAY,
+    )
+    code_storage.upsert_file(
+        IndexedFile(
+            id=IndexedFile.make_id(parent_id, "src/pinned.py", "pinned-hash"),
+            project_id=parent_id,
+            file_path="src/pinned.py",
+            language="python",
+            content_hash="pinned-hash",
+        ),
+        root_path="/tmp/gobby-revived-parent",
+        mode=IndexWriteMode.OVERLAY,
+    )
+    code_storage.upsert_project_stats(
+        IndexedProject(id=revived_id, root_path="/tmp/gobby-revived-overlay"),
+        mode=IndexWriteMode.OVERLAY,
+    )
+    code_storage.upsert_file(
+        IndexedFile(
+            id=IndexedFile.make_id(revived_id, "src/own.py", "own-hash"),
+            project_id=revived_id,
+            file_path="src/own.py",
+            language="python",
+            content_hash="own-hash",
+        ),
+        root_path="/tmp/gobby-revived-overlay",
+        mode=IndexWriteMode.OVERLAY,
+    )
+    code_storage.db.execute(
+        """INSERT INTO code_overlay_pins
+           (machine_id, overlay_project_id, file_path, source_project_id, content_hash)
+           VALUES (%s, %s, %s, %s, %s)""",
+        (require_machine_id(), revived_id, "src/pinned.py", parent_id, "pinned-hash"),
+    )
+    # The local selector goes, so the sweep lists the id as an orphan; then it comes back
+    # alive before the purge runs.
+    code_storage.delete_project_index(revived_id)
+    assert revived_id in code_storage.list_orphaned_index_projects()
+    if revival == "registry_row":
+        _insert_registry_project(code_storage, revived_id, deleted=False)
+    else:
+        _select_on_remote_machine(code_storage, revived_id)
+
+    counts = code_storage.purge_index_project(revived_id)
+
+    assert counts["projects"] == 0, "a project that is selected or registered is not purged"
+    assert _hub_row_ids(code_storage, [revived_id]) == {revived_id}
+    assert _count(code_storage, _FILES_SQL, revived_id) == 1
+    assert _count(code_storage, _PINS_SQL, revived_id) == 1, "a revived overlay keeps its pins"
+
+
+_FILES_SQL = "SELECT COUNT(*) AS cnt FROM code_indexed_files WHERE project_id = %s"
+_PINS_SQL = "SELECT COUNT(*) AS cnt FROM code_overlay_pins WHERE overlay_project_id = %s"
+
+
+def _count(storage: CodeIndexStorage, sql: str, project_id: str) -> int:
+    row = storage.db.fetchone(sql, (project_id,))
+    return int(row["cnt"]) if row else -1

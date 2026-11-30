@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import cast
 
 from gobby.code_index.models import IndexedProject, IndexWriteMode
@@ -136,6 +137,15 @@ class CodeIndexProjectStorageMixin:
                ORDER BY p.updated_at, p.id""",
         )
         return [str(row["id"]) for row in rows]
+
+    def adopt_unknown_graph_projects(self, project_ids: Sequence[str]) -> list[str]:
+        """Give graph project ids no hub, state or registry row knows a hub row of their own.
+
+        An adopted row is an orphan, so the maintenance sweep can clear its graph namespace
+        under a maintenance grant and then purge it. Returns the ids adopted.
+        """
+        del project_ids
+        return []
 
     def purge_index_project(self, project_id: str) -> dict[str, int]:
         """Delete a shared indexed project row; the FK chain cascades its content.

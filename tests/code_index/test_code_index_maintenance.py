@@ -18,7 +18,7 @@ import pytest
 
 from gobby.code_index import maintenance_log
 from gobby.code_index.context import CodeIndexContext
-from gobby.code_index.eligibility import resolve_indexed_project
+from gobby.code_index.eligibility import code_index_id_for_root, resolve_indexed_project
 from gobby.code_index.gcode_gateway import (
     GcodeCommandResult,
     GcodeDaemonConfigUnavailableError,
@@ -135,8 +135,13 @@ class RecordingGcodeGateway:
         maintenance_result: GcodeCommandResult | None = None,
         maintenance_exception: BaseException | None = None,
         graph_clear_failures: frozenset[str] = frozenset(),
+        graph_clear_result: dict[str, Any] | None = None,
+        graph_project_ids: list[str] | None = None,
     ) -> None:
         self.graph_clear_failures = graph_clear_failures
+        self.graph_clear_result = graph_clear_result or {"success": True}
+        self.graph_project_ids = graph_project_ids or []
+        self.graph_projects_calls: list[tuple[Path, dict[str, str] | None]] = []
         self.vector_sync_result = vector_sync_result or {"success": True}
         self.vector_clear_result = vector_clear_result or {"success": True}
         self.maintenance_result = maintenance_result
@@ -197,7 +202,13 @@ class RecordingGcodeGateway:
         self.graph_cleared.append(project_id)
         if project_id in self.graph_clear_failures:
             return {"success": False, "error": "graph clear timed out"}
-        return {"success": True}
+        return self.graph_clear_result
+
+    async def graph_projects(
+        self, project_root: Path, *, env: dict[str, str] | None = None
+    ) -> list[str]:
+        self.graph_projects_calls.append((project_root, env))
+        return list(self.graph_project_ids)
 
 
 @pytest.mark.asyncio
@@ -1036,6 +1047,162 @@ async def test_orphan_sweep_deletes_a_purged_overlays_pins_and_keeps_a_failed_cl
     assert _pin_count(code_storage, purged_id) == 0, (
         "the purged overlay's pin rows are deleted with its hub row"
     )
+
+
+_LAUNCH_ENV = {"GOBBY_MANAGED_EXECUTION_BOOTSTRAP": "/tmp/grant.json"}
+
+
+def _active_registry_project(storage: CodeIndexStorage, root: Path) -> str:
+    project_id = str(uuid.uuid4())
+    storage.db.execute(
+        "INSERT INTO projects (id, name, created_at) VALUES (%s, %s, NOW())",
+        (project_id, f"registry-{project_id}"),
+    )
+    root.mkdir(parents=True)
+    _write_project_marker(root, project_id)
+    storage.upsert_project_stats(
+        IndexedProject(id=project_id, root_path=str(root)), mode=IndexWriteMode.OVERLAY
+    )
+    return project_id
+
+
+def _hub_row_exists(storage: CodeIndexStorage, project_id: str) -> bool:
+    row = storage.db.fetchone(
+        "SELECT 1 AS present FROM code_indexed_projects WHERE id = %s", (project_id,)
+    )
+    return row is not None
+
+
+async def test_adopts_graph_ids_unknown_to_hub(
+    code_storage: CodeIndexStorage, tmp_path: Path
+) -> None:
+    """A graph namespace the hub has no row for is adopted, cleared and purged.
+
+    The graph is listed once per pass, inside the first active project's launch. Listed ids
+    that are alive (a registry project, a live worktree overlay) are never cleared.
+    """
+    root = tmp_path / "repo"
+    project_id = _active_registry_project(code_storage, root)
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    overlay_id = code_index_id_for_root(worktree)
+    code_storage.upsert_project_stats(
+        IndexedProject(id=overlay_id, root_path=str(worktree)), mode=IndexWriteMode.OVERLAY
+    )
+    unknown_id = str(uuid.uuid4())
+    gcode_gateway = RecordingGcodeGateway(graph_project_ids=[project_id, overlay_id, unknown_id])
+
+    await _run_maintenance(_orphan_sweep_context(code_storage, gcode_gateway))
+
+    assert unknown_id in gcode_gateway.graph_cleared, (
+        "a graph project id unknown to the hub is cleared in the pass that lists it"
+    )
+    assert gcode_gateway.graph_projects_calls == [(root, _LAUNCH_ENV)]
+    assert project_id not in gcode_gateway.graph_cleared
+    assert overlay_id not in gcode_gateway.graph_cleared
+    assert gcode_gateway.dropped_collections == [unknown_id]
+    assert not _hub_row_exists(code_storage, unknown_id), (
+        "the adopted row is purged after its clear"
+    )
+    assert code_storage.get_project_stats(overlay_id) is not None
+
+
+async def test_adopted_graph_id_is_purged_only_after_its_graph_clear_succeeds(
+    code_storage: CodeIndexStorage, tmp_path: Path
+) -> None:
+    """A failed clear keeps the adopted hub row, so the next pass retries and then purges it."""
+    project_id = _active_registry_project(code_storage, tmp_path / "repo")
+    failing_id = str(uuid.uuid4())
+    cleared_id = str(uuid.uuid4())
+    first = RecordingGcodeGateway(
+        graph_project_ids=[project_id, failing_id, cleared_id],
+        graph_clear_failures=frozenset({failing_id}),
+    )
+
+    await _run_maintenance(_orphan_sweep_context(code_storage, first))
+
+    assert cleared_id in first.graph_cleared, "the unknown id whose clear succeeds is cleared"
+    assert failing_id in first.graph_cleared
+    assert not _hub_row_exists(code_storage, cleared_id)
+    assert code_storage.list_orphaned_index_projects() == [failing_id], (
+        "an adopted id whose graph clear failed keeps its hub row for the retry"
+    )
+
+    second = RecordingGcodeGateway(graph_project_ids=[project_id, failing_id])
+    await _run_maintenance(_orphan_sweep_context(code_storage, second))
+
+    assert failing_id in second.graph_cleared
+    assert code_storage.list_orphaned_index_projects() == []
+
+
+async def test_dead_root_overlay_loses_selector_and_graph_with_embeddings_disabled(
+    code_storage: CodeIndexStorage, tmp_path: Path
+) -> None:
+    """A gone worktree's selector is dropped and its graph cleared though vectors are off.
+
+    The hub row stays (its vectors were never cleared), so a later pass can finish the purge.
+    """
+    gone = tmp_path / "gone-worktree"
+    overlay_id = code_index_id_for_root(gone)
+    code_storage.upsert_project_stats(
+        IndexedProject(id=overlay_id, root_path=str(gone)), mode=IndexWriteMode.OVERLAY
+    )
+    gcode_gateway = RecordingGcodeGateway()
+    context = _orphan_sweep_context(code_storage, gcode_gateway, embedding_enabled=False)
+
+    await _run_maintenance(context)
+    await _run_maintenance(context)
+
+    assert code_storage.get_project_stats(overlay_id) is None
+    assert overlay_id in gcode_gateway.graph_cleared, (
+        "the dead overlay's graph namespace is cleared with embeddings disabled"
+    )
+    assert [entry for entry in gcode_gateway.graph_cleared if entry.startswith("vector:")] == []
+    assert code_storage.list_orphaned_index_projects() == [overlay_id]
+
+
+async def test_orphan_sweep_clears_graph_when_embeddings_disabled() -> None:
+    """Graph clear needs only the graph store; the purge waits for both stores."""
+    storage = _orphan_storage(["orphan-1"])
+    gcode_gateway = RecordingGcodeGateway()
+
+    purged = await _sweep_orphaned_index_projects(
+        _orphan_sweep_context(storage, gcode_gateway, embedding_enabled=False)
+    )
+
+    assert gcode_gateway.graph_cleared == ["orphan-1"], (
+        "the orphan's graph is cleared while the embedding store is disabled"
+    )
+    assert gcode_gateway.dropped_collections == []
+    storage.purge_index_project.assert_not_called()
+    assert purged == 0
+
+
+async def test_reconcile_keeps_selector_when_graph_clear_reports_failure(
+    code_storage: CodeIndexStorage, tmp_path: Path
+) -> None:
+    """A graph clear that answers success=false leaves the selector and records the retry."""
+    project_id = str(uuid.uuid4())
+    code_storage.db.execute(
+        "INSERT INTO projects (id, name, created_at, deleted_at) VALUES (%s, %s, NOW(), NOW())",
+        (project_id, f"deleted-{project_id}"),
+    )
+    code_storage.upsert_project_stats(
+        IndexedProject(id=project_id, root_path=str(tmp_path / "deleted-project")),
+        mode=IndexWriteMode.OVERLAY,
+    )
+    gcode_gateway = RecordingGcodeGateway(
+        graph_clear_result={"success": False, "error": "graph clear failed"}
+    )
+
+    await _run_maintenance(_orphan_sweep_context(code_storage, gcode_gateway))
+
+    assert gcode_gateway.graph_cleared[:1] == [project_id]
+    assert code_storage.get_project_stats(project_id) is not None, (
+        "a failed graph clear keeps the selector, so a later pass retries the clear"
+    )
+    pending = code_storage.list_projection_cleanup_pending(100)
+    assert [(marker.project_id, marker.store) for marker in pending] == [(project_id, "graph")]
 
 
 async def test_summary_updates_are_concurrency_limited() -> None:
