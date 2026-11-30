@@ -662,7 +662,11 @@ async fn a_rust_mode_drain_kills_the_descendant_its_worker_left_at_the_worker_s_
         "the drain waited {:?} after its worker exited",
         started.elapsed()
     );
-    assert_eq!(drained.status.code(), Some(0), "the worker exited on its own");
+    assert_eq!(
+        drained.status.code(),
+        Some(0),
+        "the worker exited on its own"
+    );
     assert!(!drained.leader_killed);
     let killed = gone_within_five_seconds(descendant).await;
     if !killed {

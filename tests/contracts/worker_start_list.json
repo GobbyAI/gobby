@@ -16,7 +16,6 @@
     "vector_store",
     "code_index_tasks",
     "ui_development_server",
-    "transcript_pool_prewarm",
     "startup_ready"
   ],
   "lifespan": [

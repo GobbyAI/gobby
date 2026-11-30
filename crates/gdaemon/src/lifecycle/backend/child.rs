@@ -1,7 +1,7 @@
 //! Ownership of the supervised backend process and its inherited descriptors.
 
 use super::{
-    BackendConfig,
+    BackendConfig, group_exit,
     spawn::{SPAWN_DEADLINE, seal_inherited_descriptors, seal_plan, spawn_bounded},
 };
 use crate::lifecycle::{
@@ -34,7 +34,7 @@ use tokio::{
 
 pub(super) struct BackendChild {
     pub(super) child: Child,
-    group: Option<i32>,
+    pub(super) group: Option<i32>,
     _liveness: std::io::PipeWriter,
     _write_token: TokenLease,
     stderr: JoinHandle<io::Result<()>>,
@@ -244,38 +244,40 @@ impl BackendChild {
         }
         // A Rust-mode drain returns when the leader exits inside the grace, so its caller closes
         // admission at the exit. The exit is observed without reaping, so the exited leader still
-        // holds the group ID while any descendant it left is killed at once, as the wait loop
-        // kills a group whose leader exited on its own. A leader still alive at the grace's end
-        // is killed with its group. Either way the leader is reaped only after the kill.
+        // holds the group ID while any descendant it left is killed at once. A leader still alive
+        // at the grace's end is killed with its group. Either way the leader is reaped only after
+        // the kill.
+        let leader_exit = self.group.map(group_exit::leader_exit);
+        let exited = async move {
+            match leader_exit {
+                Some(exit) => exit.await.map(drop),
+                None => Ok(()),
+            }
+        };
         let past_grace = tokio::select! {
-            exited = self.leader_exit() => {
+            exited = exited => {
                 exited?;
                 false
             }
             () = sleep_until(Instant::now() + deadline) => true,
         };
+        if !past_grace {
+            let end =
+                group_exit::end_group_then_reap(&mut self.child, &mut self.group, Duration::ZERO);
+            let status = timeout(Duration::from_secs(5), end).await??;
+            self.finish_stderr().await;
+            return Ok(Drained {
+                status,
+                leader_killed: false,
+            });
+        }
         let sent = self.kill_group()?;
         let status = timeout(Duration::from_secs(5), self.child.wait()).await??;
         self.finish_stderr().await;
         Ok(Drained {
             status,
-            leader_killed: drain_killed_leader(sent, past_grace, status),
+            leader_killed: drain_killed_leader(sent, true, status),
         })
-    }
-
-    /// Resolves once the group leader has exited, leaving it unreaped: its PID, and with it the
-    /// group ID, stays reserved until `child.wait()` collects the status, so the group can still
-    /// be signalled as this supervisor's own. Resolves at once when the leader is already reaped.
-    pub(super) fn leader_exit(&self) -> impl Future<Output = io::Result<()>> + Send + 'static {
-        let wait = self
-            .group
-            .map(|leader| tokio::task::spawn_blocking(move || wait_exited_unreaped(leader)));
-        async move {
-            match wait {
-                Some(wait) => wait.await.map_err(io::Error::other)?,
-                None => Ok(()),
-            }
-        }
     }
 
     /// Signals the owned group. Returns whether the signal was delivered. Once the leader is no
@@ -285,7 +287,7 @@ impl BackendChild {
         let Some(group) = self.group else {
             return Ok(false);
         };
-        if !leader_unreaped(group)? {
+        if !group_exit::leader_unreaped(group)? {
             self.group = None;
             return Ok(false);
         }
@@ -323,7 +325,11 @@ pub(super) fn drain_killed_leader(sent: bool, past_grace: bool, status: ExitStat
 impl Drop for BackendChild {
     fn drop(&mut self) {
         self.stderr.abort();
-        if let Err(error) = self.kill_group() {
+        // A supervisor that leaves early (an error, a panic, a cancelled future) still owns the
+        // group here, so the group gets the same bounded wait as after a leader's own exit.
+        if let Some(group) = self.group.take()
+            && let Err(error) = group_exit::end_group_blocking(group, group_exit::GROUP_EXIT_WAIT)
+        {
             tracing::warn!(target: "gobby.lifecycle", "backend group cleanup: {error}");
         }
     }
@@ -346,58 +352,6 @@ fn leader_has_exited(pid: i32) -> bool {
 #[cfg(not(target_os = "macos"))]
 fn leader_has_exited(_pid: i32) -> bool {
     false
-}
-
-/// Blocks until child `pid` has exited, without reaping it (`WNOWAIT`).
-fn wait_exited_unreaped(pid: i32) -> io::Result<()> {
-    loop {
-        // SAFETY: siginfo_t is a C POD struct; waitid writes only into it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: waitid with WNOWAIT only observes this process's own child; it reaps nothing.
-        let waited = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &raw mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if waited == 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            // Already reaped: there is no exit left to observe.
-            Some(libc::ECHILD) => return Ok(()),
-            _ => return Err(error),
-        }
-    }
-}
-
-/// Whether `pid` is still this process's child, running or exited but not yet reaped. Only then
-/// does its PID, and the group ID it leads, still name what this process spawned.
-fn leader_unreaped(pid: i32) -> io::Result<bool> {
-    // SAFETY: siginfo_t is a C POD struct; waitid writes only into it.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: WNOHANG | WNOWAIT neither blocks nor reaps; waitid only reports the child's state.
-    let waited = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &raw mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if waited == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ECHILD) => Ok(false),
-        Some(libc::EINTR) => leader_unreaped(pid),
-        _ => Err(error),
-    }
 }
 
 fn signal_group(group: i32, signal: i32) -> io::Result<bool> {

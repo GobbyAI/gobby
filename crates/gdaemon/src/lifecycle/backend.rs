@@ -28,6 +28,7 @@ use tokio::{
 };
 
 mod child;
+mod group_exit;
 #[cfg(unix)]
 mod handshake;
 mod monitor;
@@ -505,10 +506,9 @@ impl BackendSupervisor {
             reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The first intent this backend announced, and when the supervisor first saw it.
             let mut announced: Option<(Intent, Instant)> = None;
-            // The leader's own exit is observed without reaping it, so the exited leader still
-            // holds the group ID while the group it leaves is killed; only then is it reaped.
-            let leader_exit = backend.leader_exit();
-            tokio::pin!(leader_exit);
+            // The leader's exit is observed without reaping it, so its group ID stays reserved
+            // while the rest of the group is ended.
+            let mut leader_exit = std::pin::pin!(group_exit::leader_exit(i32::try_from(pid)?));
             let (status, reaped): (ExitStatus, bool) = loop {
                 tokio::select! { biased;
                     _ = shutdown_signal(shutdown) => {
@@ -516,10 +516,14 @@ impl BackendSupervisor {
                     }
                     exited = &mut leader_exit => {
                         exited?;
-                        // The leader may exit while descendants retain sockets or stderr.
-                        // Retain process-group ownership through reaping, including exit 78.
-                        backend.kill_group()?;
-                        break (pulse.through(None, backend.child.wait()).await?, false);
+                        // The leader may exit while descendants retain sockets or stderr, exit 78
+                        // included. Members leaving on their own get a bounded wait before the kill.
+                        let end = group_exit::end_group_then_reap(
+                            &mut backend.child,
+                            &mut backend.group,
+                            group_exit::GROUP_EXIT_WAIT,
+                        );
+                        break (pulse.through(None, end).await?, false);
                     }
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
@@ -576,7 +580,6 @@ impl BackendSupervisor {
             // No caller reaches the dead worker's generation through any backoff.
             self.end_generation();
             if !reaped {
-                // Each arm that breaks here killed the group before it reaped the leader.
                 pulse.through(None, backend.finish_stderr()).await;
             }
             // The leader is reaped and its group is killed: the worker it opened is gone.
@@ -776,3 +779,7 @@ async fn lock_reporting<'a, T>(
 #[cfg(test)]
 #[path = "backend/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "backend/group_exit_tests.rs"]
+mod group_exit_tests;

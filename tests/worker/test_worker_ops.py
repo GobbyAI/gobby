@@ -278,7 +278,6 @@ def test_op_table_at_this_head() -> None:
         "services.start.vector_store",
         "services.start.code_index_tasks",
         "services.start.ui_development_server",
-        "services.start.transcript_pool_prewarm",
         "services.start.startup_ready",
         # The communications slot of the recovery order and its inbound open.
         "services.communications_start",

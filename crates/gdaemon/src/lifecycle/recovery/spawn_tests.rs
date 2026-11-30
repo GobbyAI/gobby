@@ -1660,9 +1660,8 @@ async fn a_job_gated_on_a_withheld_slot_does_not_start() {
         )),
         "the released job names the withheld slot and does not start"
     );
-    let logged = format!(
-        "recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started"
-    );
+    let logged =
+        format!("recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started");
     assert!(
         warnings.contains(&logged),
         "the job logs its line at warn: {warnings:?}"

@@ -31,7 +31,7 @@ const DRAIN: &str = "recovery.hook_inbox_drain";
 const CLASSIFY: &str = "recovery.hook_barrier_classification";
 
 /// Every start entry, in the order the tests pass it.
-const ALL_ENTRIES: [StartEntry; 17] = [
+const ALL_ENTRIES: [StartEntry; 16] = [
     StartEntry::MessageProcessor,
     StartEntry::OwnerLoopBindings,
     StartEntry::CoordinationWaits,
@@ -47,12 +47,11 @@ const ALL_ENTRIES: [StartEntry; 17] = [
     StartEntry::VectorStore,
     StartEntry::CodeIndexTasks,
     StartEntry::UiDevelopmentServer,
-    StartEntry::TranscriptPoolPrewarm,
     StartEntry::StartupReady,
 ];
 
 /// The ids of `ALL_ENTRIES`, as the worker's ops name them.
-const ENTRY_IDS: [&str; 17] = [
+const ENTRY_IDS: [&str; 16] = [
     "message_processor",
     "owner_loop_bindings",
     "coordination_waits",
@@ -68,7 +67,6 @@ const ENTRY_IDS: [&str; 17] = [
     "vector_store",
     "code_index_tasks",
     "ui_development_server",
-    "transcript_pool_prewarm",
     "startup_ready",
 ];
 
@@ -515,7 +513,7 @@ async fn an_unbound_list_ends_the_start_without_the_recovery_order() {
 /// invoked, the start returns bound, and the recovery order runs.
 #[tokio::test]
 async fn an_op_failure_after_bind_ends_the_list_and_the_recovery_order_runs() {
-    let failing = 15;
+    let failing = 14;
     let mut replies: Vec<Answer> = healthy_replies(true).into_iter().take(failing).collect();
     replies.push(Answer::OpFailed);
     replies.push(drain_reply());
@@ -541,7 +539,7 @@ async fn an_op_failure_after_bind_ends_the_list_and_the_recovery_order_runs() {
     assert_eq!(
         outcome.entries.last(),
         Some(&(
-            StartEntry::TranscriptPoolPrewarm,
+            StartEntry::UiDevelopmentServer,
             EntryOutcome::OpFailed("probe".to_owned())
         )),
     );

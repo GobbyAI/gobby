@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import logging
 import multiprocessing
 import os
-import tempfile
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from pathlib import Path
 from time import monotonic, sleep
 
 from gobby import shutdown_budget
@@ -23,8 +20,6 @@ _pool: ProcessPoolExecutor | None = None
 _pool_lock = threading.Lock()
 _fallback_warning_logged = False
 _POOL_WORKERS = 4
-_POOL_PREWARM_TIMEOUT_SECONDS = 60.0
-_POOL_PREWARM_WAIT_SECONDS = _POOL_PREWARM_TIMEOUT_SECONDS + 5
 _PARENT_POLL_SECONDS = 1.0
 
 
@@ -43,17 +38,6 @@ def _exit_with_parent(parent_pid: int) -> None:
     threading.Thread(target=watch, name="parent-watch", daemon=True).start()
 
 
-def _prewarm_probe(marker_directory: str) -> None:
-    importlib.import_module("gobby.tasks.transcript_evidence")
-    markers = Path(marker_directory)
-    (markers / str(os.getpid())).touch()
-    deadline = monotonic() + _POOL_PREWARM_TIMEOUT_SECONDS
-    while len(list(markers.iterdir())) < _POOL_WORKERS:
-        if monotonic() >= deadline:
-            raise TimeoutError("Transcript evidence workers did not prewarm together")
-        sleep(0.02)
-
-
 def _get_pool() -> ProcessPoolExecutor:
     global _pool
     with _pool_lock:
@@ -65,39 +49,6 @@ def _get_pool() -> ProcessPoolExecutor:
                 initargs=(os.getpid(),),
             )
         return _pool
-
-
-async def prewarm_transcript_evidence_pool() -> None:
-    """Warm worker imports during background daemon initialization.
-
-    A loaded host can miss the barrier while its workers are still starting. Those workers
-    finish importing and serve derivations, so a miss keeps the pool in service. Only a
-    pool that fails outright is discarded.
-    """
-    with tempfile.TemporaryDirectory(prefix="gobby-transcript-pool-") as marker_directory:
-
-        def submit_probes() -> list[Future[None]]:
-            pool = _get_pool()
-            return [pool.submit(_prewarm_probe, marker_directory) for _ in range(_POOL_WORKERS)]
-
-        try:
-            # Process creation and spawn submission are synchronous too.
-            probes = await asyncio.to_thread(submit_probes)
-            await asyncio.wait_for(
-                asyncio.gather(*(asyncio.wrap_future(probe) for probe in probes)),
-                timeout=_POOL_PREWARM_WAIT_SECONDS,
-            )
-        except TimeoutError:
-            logger.warning(
-                "Transcript evidence pool prewarm did not finish within %.0fs; "
-                "workers keep starting and the pool stays in service",
-                _POOL_PREWARM_WAIT_SECONDS,
-            )
-            return
-        except BaseException:
-            shutdown_transcript_evidence_pool()
-            raise
-    logger.info("Transcript evidence pool prewarmed with %d workers", _POOL_WORKERS)
 
 
 def _discard_pool(pool: ProcessPoolExecutor) -> None:
@@ -230,10 +181,13 @@ def shutdown_transcript_evidence_pool(*, timeout: float = POOL_EXIT_TIMEOUT_SECO
             worker.join(max(0.0, reap_deadline - monotonic()))
         except (OSError, ValueError):
             logger.debug("Transcript evidence pool worker reap failed", exc_info=True)
+    # With its workers gone the drain ends at once and stops the tracker, which unlinks the
+    # pool's named semaphores. A process killed after an early return would leak them.
+    if not done.wait(max(0.0, reap_deadline - monotonic())):
+        logger.info("Transcript evidence pool drain did not finish within the reap budget")
 
 
 __all__ = [
-    "prewarm_transcript_evidence_pool",
     "run_in_transcript_evidence_pool",
     "shutdown_transcript_evidence_pool",
 ]
