@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_add_http",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/mcp/servers",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/servers",
+    "query": {},
+    "headers": {},
+    "body": {"name": "mux-http-added", "transport": "http", "url": "@mcp_fixture_url:mux-http@", "scope": "global"}
+  },
+  "normalizers": {"/response/body/id": "uuid_ordinal"},
+  "mask": []
+}

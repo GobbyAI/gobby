@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_dream_run_applies_plan",
+  "kind": "http",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /memory/dream",
+  "request": {
+    "method": "POST",
+    "path": "/memory/dream",
+    "query": {},
+    "headers": {},
+    "body": {"project_id": "625bf688-1987-5d67-8910-88a0bb7808c6", "dry_run": false}
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "memory_engines_dream_run_applies_plan.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "memories",
+      "key": ["id"],
+      "columns": ["id", "dream_action"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "llm_edge", "match": {"script": "memory_engines_dream_run.json", "settle": "memory_engines_dream_settled.sql"}}
+  ],
+  "mask": []
+}

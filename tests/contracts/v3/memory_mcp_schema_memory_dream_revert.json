@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_memory_dream_revert",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "memory_dream_revert",
+      "project_id": "0db07206-9cf7-5593-af66-26fa72fbed6a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"memory_dream_revert\",\n    \"description\": \"Revert a completed memory dream run from snapshots.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"run_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"run_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "memory_dream_revert",
+          "description": "Revert a completed memory dream run from snapshots.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

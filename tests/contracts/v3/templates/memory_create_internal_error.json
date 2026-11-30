@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "memory_create_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.http-create.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP POST /api/memories",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "Corpus memory for the memory_create_internal_error case.",
+      "rationale": "Recorded by the memory corpus.",
+      "project_id": "d022d8d2-5ef2-5b9b-95ef-7b4abec795c8"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_create_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_restore_memories_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": ["debt:memory.mcp-restore-memories.project-backup-path"],
+  "ledger_key": "MCP gobby-memory:restore_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "restore_memories",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -136,6 +136,8 @@ def prepare_case(
         registry=registry,
         principals=seeded.principals,
         project_id=seeded.project_id or "",
+        issued_tokens=getattr(daemon, "issued_tokens", None) or {},
+        issued_keys=getattr(daemon, "issued_keys", None) or {},
     )
     labels = recorder_v3_seeds.run_payload_labels(case)
     if labels:

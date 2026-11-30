@@ -122,9 +122,6 @@
     ]
   },
   "tools": {
-    "embedding_seed": [
-      {"server": "gobby-memory", "tool": "search_memories"}
-    ],
     "decisions": [
       {"server": "gobby-decisions", "tool": "evaluate"}
     ]

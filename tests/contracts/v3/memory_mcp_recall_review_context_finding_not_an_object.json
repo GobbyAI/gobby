@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_recall_review_context_finding_not_an_object",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-review-learning:recall_review_context",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "recall_review_context",
+    "arguments": {
+      "findings": [
+        5
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "findings[0] must be an object or string"
+  },
+  "mask": []
+}

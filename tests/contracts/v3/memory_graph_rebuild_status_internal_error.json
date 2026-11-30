@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_rebuild_status_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.http-graph-rebuild-status.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP GET /api/memories/graph/rebuild/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/rebuild/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_graph_rebuild_status_internal_error.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/memories/graph/rebuild",
+        "credential": "operator",
+        "query": {
+          "project_id": "4ec2bb0b-f2f0-5d96-ba9c-6618fead6804"
+        },
+        "status": 500
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "job_id": "@mask@",
+      "status": "failed",
+      "project_id": "4ec2bb0b-f2f0-5d96-ba9c-6618fead6804",
+      "started_at": "@mask@",
+      "updated_at": "@mask@",
+      "completed_at": "@mask@",
+      "memories_total": 0,
+      "memories_completed": 0,
+      "memories_marked_processed": 0,
+      "status_counts": {},
+      "errors": 0,
+      "failed_memories": [],
+      "result": null,
+      "error": "timestamp too large (after year 10K): 'infinity'"
+    }
+  },
+  "mask": [
+    "/response/body/job_id",
+    "/response/body/started_at",
+    "/response/body/updated_at",
+    "/response/body/completed_at"
+  ]
+}

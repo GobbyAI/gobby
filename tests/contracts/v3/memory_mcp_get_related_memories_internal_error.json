@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_get_related_memories_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.mcp-get-related-memories.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:get_related_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "get_related_memories",
+    "arguments": {
+      "memory_id": "6c109d04-8627-5877-9d49-9fb150721190"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_get_related_memories_internal_error.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "timestamp too large (after year 10K): 'infinity'"
+  },
+  "mask": []
+}

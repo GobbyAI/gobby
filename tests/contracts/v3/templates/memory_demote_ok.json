@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "memory_demote_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "seeded",
+  "ledger_key": "HTTP POST /api/memories/{memory_id}/demote",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/e13c1c70-45ea-54b7-b62c-ef8cff8cdcac/demote",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "memory_demote_ok.sql"
+    }
+  ],
+  "mask": []
+}

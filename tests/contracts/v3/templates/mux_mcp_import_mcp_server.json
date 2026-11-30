@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_import_mcp_server",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:import_mcp_server",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "import_mcp_server",
+    "arguments": {"from_project": "mux_mcp_import_mcp_server-source"}
+  },
+  "seed": [
+    {"project": {"as": "source"}},
+    {"project": {}},
+    {"http": {"method": "POST", "path": "/api/mcp/servers", "credential": "operator", "body": {"name": "mux-stdio-source", "transport": "stdio", "command": "mux-stdio", "project_id": "69e15b2c-9543-584c-8896-fcbbf95ec07c"}}}
+  ],
+  "mask": []
+}

@@ -22,7 +22,7 @@ from gobby.workflows.definitions import RuleDefinitionBody
 from gobby.workflows.rule_validation import validate_rule
 from gobby.workflows.safe_evaluator import SafeExpressionEvaluator
 from gobby.workflows.templates import create_workflow_template_environment
-from tests.contracts import pilot_family, pilot_policy, pilot_scan
+from tests.contracts import pilot_family, pilot_family_calls, pilot_policy, pilot_scan
 
 FAMILY = "gateway"
 CALLER_AGENT = "synthetic-caller"
@@ -403,7 +403,8 @@ def test_gateway_definitions_declared_and_inventory_holds(tmp_path: Path) -> Non
 def test_gateway_cases_pass_send_policy() -> None:
     cases = _cases()
     pilot = _policy()
-    policy = pilot_policy.effective_policy(pilot, pilot_policy.load_family_policies(policy=pilot))
+    families = pilot_policy.load_family_policies(policy=pilot)
+    policy = pilot_policy.effective_policy(pilot, families)
     tools = _known_tools(policy)
     tools.update((str(server), str(tool)) for server, tool in policy["discovery_refusals"]["tools"])
     unknown_servers = set(policy["discovery_refusals"]["servers"])
@@ -430,7 +431,8 @@ def test_gateway_cases_pass_send_policy() -> None:
         if _request(case).get("path") == pilot_policy.PIPELINE_RUN_ROUTE[1]:
             body = _request(case).get("body")
             pipeline = body.get("name") if isinstance(body, Mapping) else None
-            if pipeline not in policy["pipelines"]:
+            # The same family-scoped admission the send check applies.
+            if pipeline not in pilot_family_calls.admitted_pipelines(policy, families, case):
                 refused.append(f"{name}: pipeline {pipeline}")
     assert not refused, f"gateway cases the send policy refuses: {refused}"
 

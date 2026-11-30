@@ -36,6 +36,7 @@ from tests.contracts.http_corpus import (
     is_known_credential,
 )
 from tests.contracts.normalizers_v3 import FIELD_NORMALIZERS, NormalizationError, pattern_of
+from tests.contracts.pilot_minted import capture_edge_admitted
 from tests.contracts.platform_http import case_key_refusal
 from tests.contracts.recorder_v3_seeds import HOLD_QDRANT_SEED, SEED_KINDS
 
@@ -50,6 +51,7 @@ CHANNELS = frozenset(
         "ws_publish",
         "files_home_write",
         "provider_edge",
+        "llm_edge",
         "provider_loopback",
         "qdrant_state",
         "git_delta",
@@ -81,12 +83,18 @@ TAG_PREFIXES = frozenset({"intent_review", "known_bad_candidate", "set_recorded"
 SIMULATED_PEER_TAG = "scope:simulated-peer"
 _HEAD_TAG = re.compile(r"head:[0-9a-f]{40}")
 _OBSERVED_TAG = re.compile(r"observed:after_tool_raised:[A-Z][A-Za-z0-9]*")
+# The startup keys the daemon start applies around the family startup: the engine switches
+# (recorder_v3_stores), the fake agents it puts on the daemon's PATH (recorder_v3_agents) and
+# the fixture MCP servers it launches and registers (recorder_v3_mcp_fixtures).
+RUN_STARTUP_KEYS = frozenset({"engines", "fake_agents", "mcp_fixtures"})
 # The startup block (schema 3 manifest): the keys of one family's entry and of one channel row.
 # The first three are applied as landed, the next five are the pilot keys the startup applier owns,
-# and the last sets a variable in the daemon's environment.
+# keep_cors_origins sets a variable in the daemon's environment, and the run startup keys are
+# applied by the daemon start.
 STARTUP_KEYS = frozenset(
     {
         "config",
+        "engines",  # a pilot key too: recorder_v3_engines applies it after the e2e seed
         "channels",
         "secrets",
         "definitions",
@@ -98,6 +106,11 @@ STARTUP_KEYS = frozenset(
         # The catalog harness keys (stubs, loopback fakes): the recorder daemon applies them
         # itself, before the start, and they never reach the startup applier.
         *HARNESS_STARTUP_KEYS,
+        *RUN_STARTUP_KEYS,
+        # a pilot key too: recorder_v3_code_index seeds it before the start, indexes it after
+        "code_index_project",
+        # a pilot key too: recorder_v3_files_home writes its files under the run home's files root
+        "files_home_files",
     }
 )
 # One startup MCP server: the keys it may name, each passed to the server manager's upsert.
@@ -409,6 +422,7 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
         for step in value:
             _check_seed_expect(step, file_name)
             _check_seed_capture(step, file_name, bound)
+            _check_seed_capture_edge(step, file_name, bound)
             if HOLD_QDRANT_SEED in step:
                 problem = qdrant_hold_problem(step[HOLD_QDRANT_SEED])
                 if problem is not None:
@@ -475,6 +489,30 @@ def _check_seed_capture(step: Mapping[str, Any], file_name: str, bound: set[str]
             "which an earlier seed step bound"
         )
     bound.update(capture.values())
+
+
+def _check_seed_capture_edge(step: Mapping[str, Any], file_name: str, bound: set[str]) -> None:
+    """An http seed step's ``capture_edge`` binds edge values to placeholders nothing else bound.
+
+    ``bound`` already holds this step's capture_header placeholders, so one step cannot bind a
+    placeholder twice either.
+    """
+    http = step.get("http")
+    if not isinstance(http, Mapping) or "capture_edge" not in http:
+        return
+    capture = http["capture_edge"]
+    if not capture_edge_admitted(capture):
+        raise CorpusError(
+            f"{file_name}: a seed step's capture_edge is a non-empty host and fields mapping "
+            "JSON pointers to distinct @placeholder@ names"
+        )
+    rebound = sorted(bound.intersection(capture["fields"].values()))
+    if rebound:
+        raise CorpusError(
+            f"{file_name}: a seed step's capture_edge captures into {', '.join(rebound)}, "
+            "which another capture bound"
+        )
+    bound.update(capture["fields"].values())
 
 
 def _check_pilot_keys(case: Mapping[str, Any], file_name: str, groups: Mapping[str, Any]) -> None:
@@ -820,6 +858,10 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         named = isinstance(hosts, list) and all(isinstance(host, str) and host for host in hosts)
         if not named or not hosts:
             raise CorpusError(f"{file_name}: a provider_edge side effect needs a hosts list")
+    if effect["channel"] == "llm_edge":
+        script, settle = effect["match"].get("script"), effect["match"].get("settle", "")
+        if not isinstance(script, str) or not script or not isinstance(settle, str):
+            raise CorpusError(f"{file_name}: an llm_edge side effect needs a script name")
     if effect["channel"] == "files_home_write":
         root = effect["match"].get("root", HOME_CAPTURE_ROOTS[0])
         if root not in HOME_CAPTURE_ROOTS:
@@ -933,6 +975,15 @@ def _check_startup_entry(entry: Any, family: str, label: str) -> None:
     if not isinstance(sql, list) or not all(_relative_file(name, ".sql") for name in sql):
         raise CorpusError(
             f"{label}: startup {family!r} sql must list relative .sql seed file names"
+        )
+    files = entry.get("files_home_files")
+    if "files_home_files" in entry and (
+        not isinstance(files, dict)
+        or not files
+        or not all(_relative_file(name) and isinstance(text, str) for name, text in files.items())
+    ):
+        raise CorpusError(
+            f"{label}: startup {family!r} files_home_files maps relative paths to text"
         )
 
 

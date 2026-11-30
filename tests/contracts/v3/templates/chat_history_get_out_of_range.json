@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "chat_history_get_out_of_range",
+  "kind": "http",
+  "family": "chat_history",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/chat/{conversation_id}/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/chat/corpus-chat-read/messages",
+    "query": {"limit": "0"},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

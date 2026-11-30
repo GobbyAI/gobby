@@ -130,9 +130,13 @@ class _WatchedAdapter(DiscordAdapter):
         await super()._send_resume(ws)
 
     async def _handle_gateway_dispatch(
-        self, event_type: str | None, event_data: dict[str, Any]
+        self,
+        event_type: str | None,
+        event_data: dict[str, Any],
+        *,
+        sequence: int | None = None,
     ) -> None:
-        await super()._handle_gateway_dispatch(event_type, event_data)
+        await super()._handle_gateway_dispatch(event_type, event_data, sequence=sequence)
         if event_type:
             self.dispatches.put_nowait((event_type, event_data))
 

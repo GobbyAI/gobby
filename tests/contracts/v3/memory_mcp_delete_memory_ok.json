@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_delete_memory_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:delete_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "delete_memory",
+    "arguments": {
+      "memory_id": "b0397cd3-c2c3-5ad3-bb68-95f49ecbf5b6"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_delete_memory_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {}
+  },
+  "mask": []
+}

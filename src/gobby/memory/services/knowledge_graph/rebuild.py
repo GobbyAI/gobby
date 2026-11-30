@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any
 
 from gobby.llm.base import LLMProviderCancellation
@@ -13,6 +14,7 @@ from gobby.memory.services.knowledge_graph.models import (
     KnowledgeGraphStatus,
 )
 from gobby.storage.memories import Memory
+from gobby.storage.memories_scope import ALL_MEMORIES, MemoryScope
 
 if TYPE_CHECKING:
     from gobby.memory.falkor_client import FalkorClient
@@ -24,6 +26,94 @@ logger = logging.getLogger(__name__)
 MAX_REINDEX_LIMIT = 100_000
 DEFAULT_GRAPH_LIMIT = 500
 DEFAULT_RELATIONSHIP_LIMIT = 2000
+
+
+# Rebuilds run one at a time: every caller (the HTTP route, the MCP tool and the
+# index rebuild) queues on this lock at the shared entry. Rebuilds run only in
+# the daemon process, on its event loop, and a memory-services swap builds a new
+# rebuild service, so the lock is kept per process rather than per service
+# instance. It is not re-entrant: no call path enters a rebuild from inside one.
+_rebuild_lock = asyncio.Lock()
+# While a rebuild runs, the background graph job extracts nothing. The pause is
+# kept per process for the same reason, and every read and write happens on the
+# event loop thread.
+_running_rebuilds = 0
+# One event per background extraction in flight, set once its state write lands.
+_background_extractions: set[asyncio.Event] = set()
+
+
+@contextmanager
+def background_graph_extraction() -> Iterator[bool]:
+    """Mark one background extraction in flight; yields False while a rebuild runs.
+
+    A rebuild that starts meanwhile waits for the block to exit before its
+    workers start, so the block spans the pending re-read, the extraction and
+    its state write.
+    """
+    if _running_rebuilds:
+        yield False
+        return
+    done = asyncio.Event()
+    _background_extractions.add(done)
+    try:
+        yield True
+    finally:
+        _background_extractions.discard(done)
+        done.set()
+
+
+@asynccontextmanager
+async def _pause_background_graph_job() -> AsyncIterator[None]:
+    """Pause the background graph job for the block, after its in-flight extraction ends.
+
+    The job resumes when the block exits, on every exit path.
+    """
+    global _running_rebuilds
+    _running_rebuilds += 1
+    try:
+        for done in list(_background_extractions):
+            await done.wait()
+        yield
+    finally:
+        _running_rebuilds -= 1
+
+
+async def finish_before_release[T](write: Awaitable[T]) -> T:
+    """Await a graph state write, letting it land even when its awaiter is cancelled.
+
+    A write submitted to a DB thread keeps running when its awaiter is
+    cancelled. A rebuild must not lift the pause, and a background extraction
+    must not leave flight, until that write lands, or it could overwrite the
+    state the other side's extraction leaves. So on cancellation this waits for
+    the write to finish, then re-raises the cancellation.
+    """
+    task = asyncio.ensure_future(write)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                continue
+        if not task.cancelled() and task.exception() is not None:
+            logger.warning(
+                "Knowledge-graph state write failed after its awaiter was cancelled: %s",
+                task.exception(),
+            )
+        raise
+
+
+def reset_graph_rebuild_pause() -> None:
+    """Forget every running rebuild and background graph extraction. For test isolation only.
+
+    The rebuild lock is replaced with a free one, since a lock that waited on
+    one test's event loop cannot be waited on from another's.
+    """
+    global _rebuild_lock, _running_rebuilds
+    _rebuild_lock = asyncio.Lock()
+    _running_rebuilds = 0
+    _background_extractions.clear()
 
 
 class KnowledgeGraphRebuildService:
@@ -67,9 +157,39 @@ class KnowledgeGraphRebuildService:
         kg_service = self._kg_service_provider()
         if not kg_service:
             return {"success": False, "error": "KnowledgeGraphService not initialized"}
-        cleared = await kg_service.clear_graph(project_id=project_id)
-        pending = await self._run_db(self.storage.mark_pending_graphs, project_id)
+        cleared, pending = await self._clear_under_exclusion(kg_service, project_id)
         return {"success": True, "memories_marked_pending": pending, **cleared}
+
+    async def clear_graph_projection(self, project_id: str | None = None) -> dict[str, Any] | None:
+        """Clear and requeue as ``clear_knowledge_graph`` does; return the graph clear's counts.
+
+        The index wipe reports these counts. None when no graph service is initialized.
+        """
+        kg_service = self._kg_service_provider()
+        if not kg_service:
+            return None
+        cleared, _pending = await self._clear_under_exclusion(kg_service, project_id)
+        return cleared
+
+    async def _clear_under_exclusion(
+        self, kg_service: KnowledgeGraphService, project_id: str | None
+    ) -> tuple[dict[str, Any], int]:
+        # A clear excludes rebuilds and the background job's extractions like a
+        # rebuild does, so no extraction in flight marks a memory processed over
+        # the requeue. The clear and the requeue run as one shielded unit: a
+        # cancelled clear still requeues before the exclusion is released.
+        async with _rebuild_lock, _pause_background_graph_job():
+            return await finish_before_release(self._clear_and_requeue(kg_service, project_id))
+
+    async def _clear_and_requeue(
+        self, kg_service: KnowledgeGraphService, project_id: str | None
+    ) -> tuple[dict[str, Any], int]:
+        cleared = await kg_service.clear_graph(project_id=project_id)
+        # The project clear deletes Memory nodes by their owning project_id, so the
+        # requeue uses the owner scope rather than the project's visible memories.
+        scope = ALL_MEMORIES if project_id is None else MemoryScope.owner(project_id)
+        pending = await self._run_db(self.storage.mark_pending_graphs, scope)
+        return cleared, pending
 
     async def get_knowledge_graph_counts(
         self,
@@ -95,14 +215,32 @@ class KnowledgeGraphRebuildService:
         if not kg_service:
             return {"success": False, "error": "KnowledgeGraphService not initialized"}
 
-        if project_id:
-            all_memories = (await self._fetch_all_project_memories(project_id))[:limit]
-        else:
-            all_memories = await self._run_db(self._list_memories, None, None, limit)
+        # A rebuild requested while another runs waits here and reads its
+        # memories only once that one ends; one cancelled while waiting holds
+        # nothing. The pause takes effect once the lock is held and lasts through
+        # the last extraction and its state write. The memory read and the
+        # workers wait for the background job's in-flight extraction, so no
+        # memory is extracted by both at once.
+        async with _rebuild_lock, _pause_background_graph_job():
+            if project_id:
+                all_memories = (await self._fetch_all_project_memories(project_id))[:limit]
+            else:
+                all_memories = await self._run_db(self._list_memories, None, None, limit)
+            return await self._rebuild_memories(
+                kg_service, all_memories, project_id, progress_callback
+            )
 
+    async def _rebuild_memories(
+        self,
+        kg_service: KnowledgeGraphService,
+        all_memories: list[Memory],
+        project_id: str | None,
+        progress_callback: Callable[[dict[str, Any]], Awaitable[None] | None] | None,
+    ) -> dict[str, Any]:
+        """Mark the memories pending, extract each one, and report the outcome."""
         memories_marked_pending = 0
         for memory in all_memories:
-            await self._run_db(self.storage.mark_pending_graph, memory.id)
+            await finish_before_release(self._run_db(self.storage.mark_pending_graph, memory.id))
             memories_marked_pending += 1
 
         status_counts = {status.value: 0 for status in KnowledgeGraphStatus}
@@ -153,18 +291,20 @@ class KnowledgeGraphRebuildService:
                     KnowledgeGraphStatus.SUCCESS,
                     KnowledgeGraphStatus.NOOP_NO_ENTITIES,
                 ):
-                    await self._run_db(self._mark_graph_processed, mem.id)
+                    await finish_before_release(self._run_db(self._mark_graph_processed, mem.id))
                     processed += 1
                 else:
                     failure_errors = list(result.errors)
                     try:
-                        await self._run_db(
-                            self._record_graph_failure,
-                            mem.id,
-                            deterministic=(
-                                result.status == KnowledgeGraphStatus.DETERMINISTIC_FAILURE
-                            ),
-                            max_attempts=self._max_deterministic_attempts,
+                        await finish_before_release(
+                            self._run_db(
+                                self._record_graph_failure,
+                                mem.id,
+                                deterministic=(
+                                    result.status == KnowledgeGraphStatus.DETERMINISTIC_FAILURE
+                                ),
+                                max_attempts=self._max_deterministic_attempts,
+                            )
                         )
                     except Exception as state_error:
                         logger.warning(
@@ -188,27 +328,21 @@ class KnowledgeGraphRebuildService:
             return result
 
         await _emit_progress()
-        queue: asyncio.Queue[Memory | None] = asyncio.Queue()
-        for memory in all_memories:
-            queue.put_nowait(memory)
-        if kg_worker_count > 0:
-            for _ in range(kg_worker_count):
-                queue.put_nowait(None)
+        remaining = iter(all_memories)
 
         async def _worker() -> None:
-            while True:
-                memory = await queue.get()
-                try:
-                    if memory is None:
-                        return
-                    await _rebuild_kg(memory)
-                finally:
-                    queue.task_done()
+            for memory in remaining:
+                await _rebuild_kg(memory)
 
-        workers = [asyncio.create_task(_worker()) for _ in range(kg_worker_count)]
-        await queue.join()
-        if workers:
-            await asyncio.gather(*workers)
+        # The task group ends only when every worker has: a cancelled rebuild or
+        # one worker's error cancels the others and waits for them, so no worker
+        # still extracts once the pause lifts.
+        try:
+            async with asyncio.TaskGroup() as workers:
+                for _ in range(kg_worker_count):
+                    workers.create_task(_worker())
+        except ExceptionGroup as failed:
+            raise failed.exceptions[0] from failed
 
         logger.info(
             "KG rebuild complete for %s: %s",

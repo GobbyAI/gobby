@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_memory_dream",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "memory_dream",
+      "project_id": "231856cf-8050-5dee-937c-9289096b7b43"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"memory_dream\",\n    \"description\": \"Start an asynchronous memory dream run and return its run ID; use memory_dream_status for bounded progress diagnostics.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"dry_run\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"skip_consolidation\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"memory_type\": {\n          \"type\": \"string\"\n        },\n        \"full_sweep\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "memory_dream",
+          "description": "Start an asynchronous memory dream run and return its run ID; use memory_dream_status for bounded progress diagnostics.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "dry_run": {
+                "type": "boolean",
+                "default": false
+              },
+              "skip_consolidation": {
+                "type": "boolean",
+                "default": false
+              },
+              "memory_type": {
+                "type": "string"
+              },
+              "full_sweep": {
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,133 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_recall_review_context",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-review-learning",
+      "tool_name": "recall_review_context",
+      "project_id": "77f7b56a-7118-58d5-ada2-cb63267ce9cf"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"recall_review_context\",\n    \"description\": \"Recall project memories and review lessons relevant to review findings.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"findings\": {\n          \"type\": \"array\",\n          \"description\": \"Up to 20 review findings as structured objects or plain text. Each finding returns at most 5 matches.\",\n          \"maxItems\": 20,\n          \"items\": {\n            \"oneOf\": [\n              {\n                \"type\": \"object\",\n                \"description\": \"Structured review finding.\",\n                \"additionalProperties\": true,\n                \"properties\": {\n                  \"title\": {\n                    \"type\": \"string\",\n                    \"description\": \"Short finding title.\"\n                  },\n                  \"message\": {\n                    \"type\": \"string\",\n                    \"description\": \"Finding message or diagnostic text.\"\n                  },\n                  \"suggestion\": {\n                    \"type\": \"string\",\n                    \"description\": \"Reviewer-suggested change.\"\n                  },\n                  \"path\": {\n                    \"type\": \"string\",\n                    \"description\": \"Repository path the finding applies to.\"\n                  },\n                  \"symbol\": {\n                    \"type\": \"string\",\n                    \"description\": \"Code symbol the finding applies to.\"\n                  },\n                  \"rule_id\": {\n                    \"type\": \"string\",\n                    \"description\": \"Reviewer or analyzer rule identifier.\"\n                  },\n                  \"query_hints\": {\n                    \"description\": \"Additional recall search terms.\",\n                    \"oneOf\": [\n                      {\n                        \"type\": \"array\",\n                        \"items\": {\n                          \"type\": \"string\"\n                        }\n                      },\n                      {\n                        \"type\": \"string\"\n                      }\n                    ]\n                  }\n                }\n              },\n              {\n                \"type\": \"string\",\n                \"description\": \"Plain finding message.\"\n              }\n            ]\n          }\n        },\n        \"proposed_changes\": {\n          \"type\": \"object\",\n          \"description\": \"Optional proposed change context for recall search.\"\n        },\n        \"source\": {\n          \"type\": \"string\",\n          \"description\": \"Review source identifier.\"\n        },\n        \"source_kind\": {\n          \"type\": \"string\",\n          \"description\": \"Kind of review signal.\"\n        },\n        \"session_id\": {\n          \"type\": \"string\",\n          \"description\": \"Interactive session; defaults to the ambient caller session.\"\n        },\n        \"repo\": {\n          \"type\": \"string\",\n          \"description\": \"Repository identifier; also ranks lessons tagged for this repository first.\"\n        },\n        \"language\": {\n          \"type\": \"string\",\n          \"description\": \"Programming language context; also ranks lessons tagged for this language first.\"\n        }\n      },\n      \"required\": [\n        \"findings\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "recall_review_context",
+          "description": "Recall project memories and review lessons relevant to review findings.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "findings": {
+                "type": "array",
+                "description": "Up to 20 review findings as structured objects or plain text. Each finding returns at most 5 matches.",
+                "maxItems": 20,
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "description": "Structured review finding.",
+                      "additionalProperties": true,
+                      "properties": {
+                        "title": {
+                          "type": "string",
+                          "description": "Short finding title."
+                        },
+                        "message": {
+                          "type": "string",
+                          "description": "Finding message or diagnostic text."
+                        },
+                        "suggestion": {
+                          "type": "string",
+                          "description": "Reviewer-suggested change."
+                        },
+                        "path": {
+                          "type": "string",
+                          "description": "Repository path the finding applies to."
+                        },
+                        "symbol": {
+                          "type": "string",
+                          "description": "Code symbol the finding applies to."
+                        },
+                        "rule_id": {
+                          "type": "string",
+                          "description": "Reviewer or analyzer rule identifier."
+                        },
+                        "query_hints": {
+                          "description": "Additional recall search terms.",
+                          "oneOf": [
+                            {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            {
+                              "type": "string"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "string",
+                      "description": "Plain finding message."
+                    }
+                  ]
+                }
+              },
+              "proposed_changes": {
+                "type": "object",
+                "description": "Optional proposed change context for recall search."
+              },
+              "source": {
+                "type": "string",
+                "description": "Review source identifier."
+              },
+              "source_kind": {
+                "type": "string",
+                "description": "Kind of review signal."
+              },
+              "session_id": {
+                "type": "string",
+                "description": "Interactive session; defaults to the ambient caller session."
+              },
+              "repo": {
+                "type": "string",
+                "description": "Repository identifier; also ranks lessons tagged for this repository first."
+              },
+              "language": {
+                "type": "string",
+                "description": "Programming language context; also ranks lessons tagged for this language first."
+              }
+            },
+            "required": [
+              "findings"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

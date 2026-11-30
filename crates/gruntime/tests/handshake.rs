@@ -1,4 +1,4 @@
-//! Native `POST /api/runtime/handshake`: the operator handshake issues a signed
+//! Native `POST /api/runtime/handshake`: an API-key caller's handshake issues a signed
 //! interactive grant, reuses the principal it already issued, and rejects with the
 //! Python codes. Each case runs against an isolated schema rendered from the baseline.
 

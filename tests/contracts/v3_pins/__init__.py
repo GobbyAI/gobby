@@ -14,11 +14,19 @@ from tests.contracts.v3_pins.catalog_plans import CATALOG_PLANS as CATALOG_PLANS
 from tests.contracts.v3_pins.catalog_skills import CATALOG_SKILLS as CATALOG_SKILLS
 from tests.contracts.v3_pins.catalog_src import CATALOG_SRC as CATALOG_SRC
 from tests.contracts.v3_pins.catalog_tpl import CATALOG_TPL as CATALOG_TPL
+from tests.contracts.v3_pins.chat_history import CHAT_HISTORY as CHAT_HISTORY
+from tests.contracts.v3_pins.chat_ws import CHAT_WS as CHAT_WS
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
+from tests.contracts.v3_pins.code_index import CODE_INDEX as CODE_INDEX
+from tests.contracts.v3_pins.comms_ext import COMMS_EXT as COMMS_EXT
 from tests.contracts.v3_pins.files_hub import FILES_HUB as FILES_HUB
 from tests.contracts.v3_pins.gateway import GATEWAY as GATEWAY
 from tests.contracts.v3_pins.hooks import HOOKS as HOOKS
 from tests.contracts.v3_pins.landed import LANDED as LANDED
+from tests.contracts.v3_pins.mcp_cors import MCP_CORS as MCP_CORS
+from tests.contracts.v3_pins.memory import MEMORY as MEMORY
+from tests.contracts.v3_pins.memory_engines import MEMORY_ENGINES as MEMORY_ENGINES
+from tests.contracts.v3_pins.mux import MUX as MUX
 from tests.contracts.v3_pins.obs import OBS as OBS
 from tests.contracts.v3_pins.obs_mcp import OBS_MCP as OBS_MCP
 from tests.contracts.v3_pins.projects import PROJECTS as PROJECTS
@@ -57,4 +65,12 @@ ALL: tuple[str, ...] = (
     *CATALOG_TPL,
     *CATALOG_CRON,
     *CATALOG_SRC,
+    *MEMORY,
+    *MEMORY_ENGINES,
+    *CHAT_WS,
+    *MUX,
+    *CODE_INDEX,
+    *COMMS_EXT,
+    *CHAT_HISTORY,
+    *MCP_CORS,
 )

@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_remove_mcp_server",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "MCP HTTP gobby:remove_mcp_server",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "remove_mcp_server",
+    "arguments": {
+      "name": "mux-stdio",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"message\": \"Server mux-stdio removed\",\n  \"id\": \"2a6f851a-b1f9-56b7-b3f9-5bc0c533ebb2\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "message": "Server mux-stdio removed",
+        "id": "2a6f851a-b1f9-56b7-b3f9-5bc0c533ebb2"
+      }
+    }
+  },
+  "mask": []
+}

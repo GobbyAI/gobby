@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_retire_review_lesson_empty_evidence",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-review-learning:retire_review_lesson",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "retire_review_lesson",
+    "arguments": {
+      "pattern_id": "synthetic-corpus-pattern",
+      "evidence": {}
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "retire_review_lesson requires non-empty evidence"
+  },
+  "mask": []
+}

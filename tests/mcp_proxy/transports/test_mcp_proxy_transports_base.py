@@ -1,6 +1,7 @@
 """Tests for the BaseTransportConnection class."""
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -11,6 +12,17 @@ from gobby.mcp_proxy.transports.base import BaseTransportConnection
 from tests._timing import wait_forever
 
 pytestmark = pytest.mark.unit
+
+SENTINEL = "sentinel-credential-7f3a"
+
+
+class StatusError(Exception):
+    """A third-party HTTP failure whose text echoes the credential-bearing URL."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"{status_code} for url 'https://operator:{SENTINEL}@mcp.internal/rpc'")
+        self.response = SimpleNamespace(status_code=status_code)
+
 
 # --- Fixtures ---
 
@@ -313,24 +325,27 @@ class TestBaseTransportConnectionHealthCheck:
 
         assert result is False
         assert base_transport._consecutive_failures == 1
-        assert base_transport.last_health_error == "RuntimeError: Connection lost"
+        assert base_transport.last_health_error == "RuntimeError"
 
     @pytest.mark.asyncio
-    async def test_health_check_normalizes_and_bounds_exception_detail(
+    async def test_health_check_error_names_the_failure_without_its_text(
         self, base_transport: BaseTransportConnection, mock_session: MagicMock
     ) -> None:
-        """Health-check errors are safe to expose in logs and status output."""
-        mock_session.list_tools = AsyncMock(side_effect=RuntimeError(f"first line\n{'x' * 600}"))
+        """Health-check errors are safe to expose in logs and status output.
+
+        A third-party failure's text can echo a credential-bearing URL, so only its
+        type and the HTTP status on its cause are kept.
+        """
+        failure = RuntimeError(f"first line\n{SENTINEL}")
+        failure.__cause__ = StatusError(401)
+        mock_session.list_tools = AsyncMock(side_effect=failure)
         base_transport._state = ConnectionState.CONNECTED
         base_transport._session = mock_session
 
         result = await base_transport.health_check()
 
         assert result is False
-        assert base_transport.last_health_error is not None
-        assert base_transport.last_health_error.startswith("RuntimeError: first line ")
-        assert "\n" not in base_transport.last_health_error
-        assert len(base_transport.last_health_error) == 500
+        assert base_transport.last_health_error == "RuntimeError (HTTP 401)"
 
     @pytest.mark.asyncio
     async def test_health_check_increments_consecutive_failures(

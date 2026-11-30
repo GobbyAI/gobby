@@ -8,10 +8,10 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::Serialize;
-#[cfg(unix)]
-use uuid::Uuid;
 
 use super::{IdentityError, IdentityNotice, NoticeLevel, PERSONAL_PROJECT_NAME};
+#[cfg(unix)]
+use crate::files_home::sys::{DIRECTORY_FLAGS, c_name, open_at};
 use crate::project::PERSONAL_PROJECT_ID;
 
 /// The `_personal/.gobby/project.json` payload, in Python's key order.
@@ -117,7 +117,7 @@ fn read_marker(files_home: &Path) -> Result<MarkerRead, IdentityError> {
 /// Unreachable on native Windows, where `require_files_home` refuses first.
 #[cfg(not(unix))]
 fn read_marker(_files_home: &Path) -> Result<MarkerRead, IdentityError> {
-    Err(IdentityError::Other(FILES_HOME_UNSUPPORTED.to_owned()))
+    Err(unsupported())
 }
 
 /// Python's `require_files_home` check: files_home is a directory and not a symlink.
@@ -132,22 +132,24 @@ fn require_files_home(files_home: &Path) -> Result<(), IdentityError> {
     }
 }
 
-/// Python refuses files_home descendant I/O on native Windows (`require_files_home`).
+/// Python refuses files_home descendant I/O on native Windows (`require_files_home`), with the
+/// text of [`crate::files_home::FilesHomeError::Unsupported`].
 #[cfg(not(unix))]
-const FILES_HOME_UNSUPPORTED: &str = "files_home descendant I/O is unsupported on native \
-     Windows; run the daemon under WSL 2 or use remote mode";
+fn unsupported() -> IdentityError {
+    IdentityError::Other(crate::files_home::FilesHomeError::Unsupported.to_string())
+}
 
 /// Python's `require_files_home` on native Windows: a refusal.
 #[cfg(not(unix))]
 fn require_files_home(_files_home: &Path) -> Result<(), IdentityError> {
-    Err(IdentityError::Other(FILES_HOME_UNSUPPORTED.to_owned()))
+    Err(unsupported())
 }
 
 /// Python's `publish_files_home_descendant` on native Windows: the same refusal, so nothing is
 /// written below files_home.
 #[cfg(not(unix))]
 fn publish_marker(_files_home: &Path, _content: &[u8]) -> Result<(), IdentityError> {
-    Err(IdentityError::Other(FILES_HOME_UNSUPPORTED.to_owned()))
+    Err(unsupported())
 }
 
 /// Python's `publish_files_home_descendant`. files_home, `_personal` and `.gobby` are each opened
@@ -162,11 +164,6 @@ fn publish_marker(files_home: &Path, content: &[u8]) -> Result<(), IdentityError
     let directory = open_or_create_directory(&personal, ".gobby")?;
     durable_replace_at(&directory, "project.json", content)
 }
-
-/// The flags Python opens every files_home directory with.
-#[cfg(unix)]
-const DIRECTORY_FLAGS: libc::c_int =
-    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 /// files_home itself, opened without following a symlink.
 #[cfg(unix)]
@@ -198,26 +195,12 @@ fn restrict_personal_directory(
         IdentityError::Other(format!("cannot open files_home descendant: {error}"))
     };
     let name = c_name(PERSONAL_PROJECT_NAME.as_bytes()).map_err(refused)?;
-    let mut status = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `name` is NUL-terminated, `root` is an open directory descriptor, and `status` is
-    // writable storage for one `stat`.
-    if unsafe {
-        libc::fstatat(
-            root.as_raw_fd(),
-            name.as_ptr(),
-            status.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } != 0
-    {
-        let error = std::io::Error::last_os_error();
-        return match error.kind() {
-            ErrorKind::NotFound => Ok(()),
-            _ => Err(refused(error)),
-        };
-    }
-    // SAFETY: `fstatat` returned 0, so it filled `status`.
-    let kind = unsafe { status.assume_init() }.st_mode & libc::S_IFMT;
+    let status = match crate::files_home::sys::stat_at(root.as_raw_fd(), &name) {
+        Ok(status) => status,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(refused(error)),
+    };
+    let kind = crate::files_home::sys::kind(&status);
     if kind != libc::S_IFDIR {
         let code = if kind == libc::S_IFLNK {
             libc::ELOOP
@@ -246,32 +229,6 @@ fn restrict_personal_directory(
     Ok(())
 }
 
-#[cfg(unix)]
-fn c_name(bytes: &[u8]) -> std::io::Result<std::ffi::CString> {
-    std::ffi::CString::new(bytes)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path holds a NUL byte"))
-}
-
-/// `openat(directory, name, flags, mode)`, owning the descriptor it returns.
-#[cfg(unix)]
-fn open_at(
-    directory: std::os::fd::RawFd,
-    name: &std::ffi::CStr,
-    flags: libc::c_int,
-    mode: libc::c_uint,
-) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd as _;
-
-    // SAFETY: `name` is a NUL-terminated string that outlives the call, and `directory` is
-    // AT_FDCWD or a descriptor the caller holds open for the call.
-    let fd = unsafe { libc::openat(directory, name.as_ptr(), flags, mode) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `openat` returned a new descriptor that nothing else owns.
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-}
-
 /// Python's `_open_descendant_dir` for one component: opened no-follow below `parent`, and
 /// created 0700 first when it is absent.
 #[cfg(unix)]
@@ -285,16 +242,7 @@ fn open_or_create_directory(
         IdentityError::Other(format!("cannot open files_home descendant: {error}"))
     };
     let name = c_name(name.as_bytes()).map_err(refused)?;
-    match open_at(parent.as_raw_fd(), &name, DIRECTORY_FLAGS, 0) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // SAFETY: `name` is NUL-terminated and `parent` is an open directory descriptor.
-            if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-                return Err(refused(std::io::Error::last_os_error()));
-            }
-            open_at(parent.as_raw_fd(), &name, DIRECTORY_FLAGS, 0).map_err(refused)
-        }
-        opened => opened.map_err(refused),
-    }
+    crate::files_home::sys::open_or_create_directory(parent.as_raw_fd(), &name).map_err(refused)
 }
 
 /// Python's `_durable_replace_at`: a fresh temp file in `directory`, fsynced and renamed over
@@ -305,35 +253,9 @@ fn durable_replace_at(
     name: &str,
     content: &[u8],
 ) -> Result<(), IdentityError> {
-    use std::io::Write as _;
-    use std::os::fd::AsRawFd as _;
-
-    let failed = |error: std::io::Error| {
+    crate::files_home::sys::durable_replace_at(directory, name, content).map_err(|error| {
         IdentityError::Other(format!("cannot publish files_home descendant: {error}"))
-    };
-    let tmp =
-        c_name(format!(".{name}.{}.tmp", Uuid::new_v4().simple()).as_bytes()).map_err(failed)?;
-    let target = c_name(name.as_bytes()).map_err(failed)?;
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let mut file =
-        fs::File::from(open_at(directory.as_raw_fd(), &tmp, flags, 0o600).map_err(failed)?);
-    let published = file
-        .write_all(content)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| {
-            let fd = directory.as_raw_fd();
-            // SAFETY: both names are NUL-terminated and `fd` is an open directory descriptor.
-            match unsafe { libc::renameat(fd, tmp.as_ptr(), fd, target.as_ptr()) } {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            }
-        })
-        .and_then(|()| fs::File::from(directory.try_clone()?).sync_all());
-    if published.is_err() {
-        // SAFETY: `tmp` is NUL-terminated and `directory` is an open directory descriptor.
-        unsafe { libc::unlinkat(directory.as_raw_fd(), tmp.as_ptr(), 0) };
-    }
-    published.map_err(failed)
+    })
 }
 
 fn is_valid_personal_identity(data: &serde_json::Value) -> bool {

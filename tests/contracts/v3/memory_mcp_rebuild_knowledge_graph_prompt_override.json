@@ -1,0 +1,90 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_rebuild_knowledge_graph_prompt_override",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "prompt_overrides",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.mcp-rebuild-knowledge-graph.unsupported-prompt-syntax"
+  ],
+  "ledger_key": "MCP gobby-memory:rebuild_knowledge_graph",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "rebuild_knowledge_graph",
+    "arguments": {
+      "project_id": "4c802f5e-50f9-5978-97dd-5fa9ecc68f3f"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_engines_graph_queue_settled.sql"
+    },
+    {
+      "sql": "memory_mcp_rebuild_knowledge_graph_prompt_override.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "memories_processed": 1,
+      "memories_marked_pending": 1,
+      "memories_marked_processed": 1,
+      "status_counts": {
+        "success": 1,
+        "noop_no_entities": 0,
+        "partial_failure": 0,
+        "retryable_failure": 0,
+        "deterministic_failure": 0
+      },
+      "memories_extracted": 1,
+      "noop_no_entities": 0,
+      "errors": 0,
+      "failed_memories": []
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "memory_prompt_override_graph.json"
+      },
+      "recorded": [
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 0,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 0,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

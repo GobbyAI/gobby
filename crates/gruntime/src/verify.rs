@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
+use gobby_core::admission::{self, CallerClass};
 use gobby_core::grant::presentation::{PresentationContext, Rejection, verify_static};
 use gobby_core::grant::{
     GRANT_VERSION, GrantBundle, GrantPrincipal, MACHINE_HEADER, PostgresCapability, PrincipalKind,
@@ -14,12 +15,12 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::RuntimeState;
 use crate::capabilities::capabilities_from_snapshot;
 use crate::config::active_state;
 use crate::grant::{read_fence, unix_now};
 use crate::handshake::{GRANT_TTL_SECONDS, HandshakeRequest, active_secrets};
 use crate::secrets::SecretStore;
-use crate::{Caller, RuntimeState};
 
 #[derive(Deserialize)]
 struct HandshakeResponse {
@@ -38,7 +39,7 @@ pub(crate) async fn check(
     if status != StatusCode::OK
         || parts.method != Method::POST
         || parts.uri.path() != "/api/runtime/handshake"
-        || Caller::of(parts) != Some(Caller::Operator)
+        || admission::of(parts).class() != Some(CallerClass::ApiKey)
     {
         return ProxiedCheck::Skipped;
     }

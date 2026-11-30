@@ -4,7 +4,6 @@
   "admits": [],
   "routes": {
     "cron": [
-      {"method": "GET", "route": "/api/cron/jobs"},
       {"method": "POST", "route": "/api/cron/jobs"},
       {"method": "GET", "route": "/api/cron/jobs/{job_id}"},
       {"method": "PATCH", "route": "/api/cron/jobs/{job_id}"},

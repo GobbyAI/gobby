@@ -2507,6 +2507,7 @@ dependencies = [
  "dirs",
  "fernet",
  "gobby-test-support",
+ "hmac 0.13.0",
  "httpdate",
  "ignore",
  "jsonschema",
@@ -2565,6 +2566,8 @@ dependencies = [
  "postgres",
  "rand 0.8.6",
  "rcgen",
+ "ring",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2579,6 +2582,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "unicode-properties",
  "uuid",
 ]
 
@@ -2729,6 +2733,8 @@ name = "gobby-test-support"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "hmac 0.13.0",
  "nix 0.29.0",
  "rand 0.8.6",
  "serde_json",

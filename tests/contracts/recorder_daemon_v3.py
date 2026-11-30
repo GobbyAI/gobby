@@ -4,7 +4,8 @@ The launch route is tests/e2e/conftest.py's: the same gdaemon front door over th
 runner, the same readiness and cleanup helpers, and the same environment. This module only
 replaces the pytest fixtures that wrap them (``postgres_db``, ``e2e_config``) with plain
 context managers, so the recorder runs without pytest. Teardown follows this order:
-the daemon tree stops first, then the caller drops the per-run database.
+the fixture MCP servers stop first, then the daemon tree, then the caller drops the per-run
+database.
 """
 
 from __future__ import annotations
@@ -28,8 +29,17 @@ from gobby.identity import hash_password
 from gobby.storage.api_keys import ensure_local_api_key
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.utils.local_token import read_managed_signing_key
-from tests.contracts import pilot_teardown
+from tests.contracts import pilot_key_set, pilot_policy, pilot_signing, pilot_teardown
 from tests.contracts.comms.fake_edge import FakeEdge
+from tests.contracts.recorder_v3_agents import (
+    FAKE_AGENTS_KEY,
+    apply_run_startup,
+    await_back_notice,
+)
+from tests.contracts.recorder_v3_code_index import (
+    CODE_INDEX_PROJECT_KEY,
+    index_code_index_project,
+)
 from tests.contracts.recorder_v3_isolation import (
     GtermHostNotReadyError,
     isolated_daemon_env,
@@ -37,7 +47,8 @@ from tests.contracts.recorder_v3_isolation import (
     require_provider_edge,
     start_isolated_daemon,
 )
-from tests.contracts.recorder_v3_startup import apply_family_startup, daemon_variables
+from tests.contracts.recorder_v3_mcp_fixtures import stop_mcp_fixtures
+from tests.contracts.recorder_v3_startup import daemon_variables
 from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
@@ -93,6 +104,12 @@ class RecorderDaemon:
         tuple[e2e.DaemonInstance, Callable[[], AbstractContextManager[e2e.DaemonInstance | None]]]
         | None
     ) = field(default=None, repr=False, compare=False)
+    # The run's signer keys by signed header block; the daemon holds their halves as secrets.
+    signer_keys: Mapping[str, pilot_signing.SignerKey] = field(default_factory=dict, repr=False)
+    # Every family's issued token declarations by block name, and the run's key for each, whose
+    # public half this daemon's provider edge serves as the declared key set.
+    issued_tokens: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    issued_keys: Mapping[str, pilot_key_set.RunKey] = field(default_factory=dict, repr=False)
 
     def operator_headers(self) -> dict[str, str]:
         """Bearer headers for the bootstrap key, read from the isolated home."""
@@ -410,6 +427,46 @@ def _await_live_channel(daemon: RecorderDaemon, edge: FakeEdge) -> None:
     edge.clear()
 
 
+def apply_signed_startup(
+    startup: Mapping[str, Any],
+    *,
+    database: PostgresHubDatabase,
+    home: Path,
+    project_root: Path,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, pilot_signing.SignerKey], tuple[str, ...]]:
+    """Apply one daemon's startup entry with fresh signer keys for every signed header the
+    family files declare (``families`` when given): each secret a declaration names receives
+    the daemon's half. Return the keys the run's sender signs with, held in memory, and the
+    files the run startup installed on the run PATH."""
+    signer_keys, signer_secrets = pilot_signing.run_signers(families)
+    written = apply_run_startup(
+        startup,
+        database=database,
+        home=home,
+        project_root=project_root,
+        machine_id=E2E_MACHINE_ID,
+        signer_secrets=signer_secrets,
+    )
+    return signer_keys, written
+
+
+def serve_issued_keys(
+    edge: pilot_key_set.KeySetEdge,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, pilot_key_set.RunKey]]:
+    """Every family's issued token declarations by block name (the family files on disk when
+    ``families`` is None), and one run's fresh key for each, whose public half ``edge`` now
+    serves at the declaration's key set URL. The keys stay in memory."""
+    families = families if families is not None else pilot_policy.load_family_policies()
+    declarations = {
+        str(entry): declaration
+        for document in families.values()
+        for entry, declaration in (document.get("issued_tokens") or {}).items()
+    }
+    return declarations, pilot_key_set.serve_run_key_sets(edge, declarations)
+
+
 @contextmanager
 def isolated_daemon(
     database_url: str,
@@ -427,7 +484,8 @@ def isolated_daemon(
     directory and the write-audit log. A root the caller does not pass is a fresh temporary
     directory, removed on exit; a passed root is left for the caller. A missing provider edge
     is refused before any directory, project or process is prepared. ``path_bin_entries``
-    names the files this start already wrote into the run's ``path-bin``.
+    names the files this start already wrote into the run's ``path-bin``; startup declares its
+    own PATH files alongside them.
     """
     present_edge = require_provider_edge(edge, "an isolated daemon")
     if not worktree_override_accepted(base_url):
@@ -455,14 +513,16 @@ def isolated_daemon(
         # The persistent capability key exists before the start, so it is registered before the
         # first case and the daemon reads the same key rather than creating one.
         read_managed_signing_key(home / "bootstrap.yaml")
+        signer_keys: dict[str, pilot_signing.SignerKey] = {}
+        written: tuple[str, ...] = ()
+        issued_tokens: dict[str, Mapping[str, Any]] = {}
+        issued_keys: dict[str, pilot_key_set.RunKey] = {}
         if startup is not None:
-            apply_family_startup(
-                startup,
-                database=database,
-                home=home,
-                project_root=root,
-                machine_id=E2E_MACHINE_ID,
+            signer_keys, written = apply_signed_startup(
+                startup, database=database, home=home, project_root=root
             )
+            # Served before the start, so the daemon's first key-set fetch reads this run's.
+            issued_tokens, issued_keys = serve_issued_keys(present_edge)
         # The seeding pool is closed before the start: a daemon a replay module shares across
         # its tests holds no pool of this process open past the test that started it.
         database.close()
@@ -472,7 +532,7 @@ def isolated_daemon(
             base_url=base_url,
             edge_variables=provider_edge_variables(present_edge),
             audit_root=audit_root,
-            path_bin_entries=path_bin_entries,
+            path_bin_entries=(*path_bin_entries, *written) if written else path_bin_entries,
         )
         env.update(daemon_variables(startup))
 
@@ -482,24 +542,43 @@ def isolated_daemon(
             )
 
         with launch() as instance:
-            assert instance is not None
-            daemon = RecorderDaemon(
-                http_url=instance.http_url,
-                ws_port=instance.ws_port,
-                home=home,
-                project_dir=root,
-                pid=instance.pid,
-                test_user_password=password,
-                test_user_password_hash=password_hash,
-                git_histories=dict((startup or {}).get("git_histories") or {}),
-                launch=(instance, launch),
-            )
-            if startup is not None and startup.get("channels"):
-                _await_live_channel(daemon, present_edge)
-            yield daemon
+            try:
+                assert instance is not None
+                daemon = RecorderDaemon(
+                    http_url=instance.http_url,
+                    ws_port=instance.ws_port,
+                    home=home,
+                    project_dir=root,
+                    pid=instance.pid,
+                    test_user_password=password,
+                    test_user_password_hash=password_hash,
+                    git_histories=dict((startup or {}).get("git_histories") or {}),
+                    launch=(instance, launch),
+                    signer_keys=signer_keys,
+                    issued_tokens=issued_tokens,
+                    issued_keys=issued_keys,
+                )
+                if startup is not None and startup.get("channels"):
+                    _await_live_channel(daemon, present_edge)
+                if startup is not None and startup.get(FAKE_AGENTS_KEY):
+                    await_back_notice(home)
+                if startup is not None and startup.get(CODE_INDEX_PROJECT_KEY):
+                    index_code_index_project(
+                        run_root=root,
+                        home=home,
+                        daemon_url=daemon.http_url,
+                        database_url=database_url,
+                    )
+                yield daemon
+            finally:
+                # A fixture MCP server runs under the run root, and the start checks that no
+                # process of the run is left as its scope exits, so the fixtures stop here.
+                stop_mcp_fixtures(root)
     finally:
         if database is not None:
             database.close()
+        # A backstop for fixtures started before a start that never reached its scope.
+        stop_mcp_fixtures(root)
         pilot_teardown.stop_run_hosts(socket_dir, root)
         shutil.rmtree(socket_dir, ignore_errors=True)
         if owned:

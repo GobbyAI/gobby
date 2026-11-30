@@ -12,6 +12,7 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Method, Request, Response};
 use futures_util::FutureExt;
+use gobby_core::admission::{Admission, Caller};
 use gobby_core::grant::MACHINE_HEADER;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
@@ -334,12 +335,21 @@ pub fn family(url: &str, home: &Path) -> Result<RuntimeFamily> {
     Ok(RuntimeFamily::new(pool(url)?, home.to_owned()))
 }
 
+/// The admission the front door attaches for a resolved API key.
+pub fn api_key_admission() -> Admission {
+    Admission::Admitted(Caller::ApiKey {
+        user_id: "user-1".into(),
+        machine_id: "machine-1".into(),
+        key_id: "api-key".into(),
+    })
+}
+
 pub fn handshake_request(machine_header: &str, body: &Value) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
         .uri(HANDSHAKE_PATH)
         .header("content-type", "application/json")
-        .header("x-gobby-key-id", "operator-key")
+        .extension(api_key_admission())
         .header(MACHINE_HEADER, machine_header)
         .body(Body::from(body.to_string()))
         .expect("static handshake request is valid")
