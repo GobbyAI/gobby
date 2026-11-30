@@ -321,6 +321,29 @@ def test_engine_startup_entry_maps_each_switch_on_its_own() -> None:
         )
 
 
+def test_graph_only_engine_preserves_catalog_vector_config() -> None:
+    stores = recorder_v3_stores.run_stores("run_d5")
+    vector_config = {
+        "ai.embeddings.model": "catalog-embedding",
+        "databases.qdrant.url": "http://127.0.0.1:47013",
+    }
+    entry = recorder_v3_stores.engine_startup_entry(
+        {"engines": {"graph": True}, "config": vector_config},
+        stores=stores,
+        edge_base_url="http://127.0.0.1:47012/v1",
+        embedding_dim=DIM,
+    )
+    for key, value in vector_config.items():
+        assert entry["config"][key] == value
+    assert entry["config"]["databases.falkordb.graph_name"] == stores.graph_name
+
+
+def test_graph_only_engine_refuses_family_falkor_config() -> None:
+    block = {"engines": {"graph": True}, "config": {"databases.falkordb.host": "fixture.invalid"}}
+    with pytest.raises(recorder_v3_stores.EngineStartupError, match="the engines own"):
+        recorder_v3_stores.refuse_engine_owned_keys(block)
+
+
 def test_completions_switch_routes_the_memory_features_to_one_edge_endpoint() -> None:
     stores = recorder_v3_stores.run_stores("run_c5")
     base = "http://127.0.0.1:47012/v1"
