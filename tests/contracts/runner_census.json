@@ -270,7 +270,6 @@
         "gobby.sessions.lifecycle:SessionLifecycleManager._purge_soft_deleted_definitions",
         "gobby.sessions.transcript_processing:TranscriptProcessingMixin._process_pending_transcripts",
         "gobby.storage.definitions.notifications:DefinitionRevisionListener._load_persistent_revisions",
-        "gobby.tasks.transcript_evidence_pool:prewarm_transcript_evidence_pool",
         "gobby.terminals.composer_ledger:persist_ledger",
         "gobby.terminals.host_reconcile:reconcile_host_inventory"
       ]
@@ -629,17 +628,6 @@
       "stop_owner": "gobby.runner_gate:acquire_runner_gate",
       "target": "asyncio.unix_events:_ThreadedChildWatcher._do_waitpid",
       "timing_dependent": false
-    },
-    {
-      "cite": null,
-      "creator": "gobby.tasks.transcript_evidence_pool:prewarm_transcript_evidence_pool.<locals>.submit_probes",
-      "debt": null,
-      "key": "thread|gobby.tasks.transcript_evidence_pool:prewarm_transcript_evidence_pool.<locals>.submit_probes|concurrent.futures.process:_ExecutorManagerThread.run",
-      "observed": true,
-      "request_driven": false,
-      "stop_owner": "gobby.runner_lifecycle_shutdown:_shutdown_child_processes",
-      "target": "concurrent.futures.process:_ExecutorManagerThread.run",
-      "timing_dependent": true
     },
     {
       "cite": null,

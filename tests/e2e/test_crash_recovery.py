@@ -22,6 +22,7 @@ import pytest
 from psycopg.rows import dict_row
 
 from tests._timing import wait_for_condition
+from tests.contracts.pilot_teardown import is_resource_tracker
 from tests.e2e.conftest import (
     authenticated_daemon_client_for_home,
     authenticated_daemon_request,
@@ -46,6 +47,10 @@ def _crash(process: subprocess.Popen[bytes]) -> None:
     """
     root = psutil.Process(process.pid)
     victims = [root, *root.children(recursive=True)]
+    # A crash kills a resource tracker before it can unlink, so a daemon that had not yet
+    # derived anything must own none, or each crash would leak its named semaphores.
+    trackers = [victim.pid for victim in victims if is_resource_tracker(victim)]
+    assert trackers == [], f"the daemon owns resource trackers {trackers} before any derivation"
     for victim in victims:
         try:
             victim.kill()

@@ -672,15 +672,6 @@ async def test_scoped_tool_backfill_follows_run_mode(
 class TestInitSubsystems:
     """Tests for subsystem initialization helpers."""
 
-    @pytest.fixture(autouse=True)
-    def _isolate_transcript_pool(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Subsystem unit tests must not start real worker processes. Tests of
-        # prewarm ordering and failure below supply their own controlled fake.
-        monkeypatch.setattr(
-            "gobby.tasks.transcript_evidence_pool.prewarm_transcript_evidence_pool",
-            AsyncMock(),
-        )
-
     @pytest.mark.asyncio
     async def test_init_servers_wires_shared_codex_client_to_chat_backends(self) -> None:
         from gobby.ai import (
@@ -1091,13 +1082,10 @@ class TestInitSubsystems:
         ]
         assert "Agent lifecycle monitor start failed during startup" in caplog.text
 
-    @pytest.mark.parametrize("shutdown_during_prewarm", [False, True])
-    @pytest.mark.parametrize("prewarm_failure", [False, True])
+    @pytest.mark.parametrize("shutdown_during_ui_start", [False, True])
     async def test_start_failures_do_not_abort_init_and_readiness_is_last(
         self,
-        shutdown_during_prewarm: bool,
-        prewarm_failure: bool,
-        caplog: pytest.LogCaptureFixture,
+        shutdown_during_ui_start: bool,
     ) -> None:
         events: list[str] = []
 
@@ -1138,14 +1126,11 @@ class TestInitSubsystems:
         async def recover_pipelines(*_args: object) -> None:
             events.append("recover-pipelines")
 
-        async def prewarm_pool() -> None:
-            assert "websocket" in events, "Transcript prewarm delayed WebSocket startup"
+        def start_ui(*_args: object) -> None:
+            assert "websocket" in events, "UI development server delayed WebSocket startup"
             assert services.startup_ready is False
-            events.append("prewarm")
-            await asyncio.sleep(0)
-            services.shutdown_in_progress = shutdown_during_prewarm
-            if prewarm_failure:
-                raise TimeoutError("Transcript evidence workers did not prewarm together")
+            events.append("ui")
+            services.shutdown_in_progress = shutdown_during_ui_start
 
         services = RecordingServices()
         tracker = RecordingTracker()
@@ -1170,13 +1155,8 @@ class TestInitSubsystems:
             system_automation_loop=SimpleNamespace(start=AsyncMock(side_effect=automation_start)),
         )
         async_noop = AsyncMock()
-        prewarm = AsyncMock(side_effect=prewarm_pool)
 
         with (
-            patch(
-                "gobby.tasks.transcript_evidence_pool.prewarm_transcript_evidence_pool",
-                new=prewarm,
-            ),
             patch.object(runner_lifecycle_subsystems, "_connect_mcp_servers", async_noop),
             patch.object(runner_lifecycle_subsystems, "_check_embedding_service", async_noop),
             patch.object(runner_lifecycle_subsystems, "_cleanup_metrics_on_startup"),
@@ -1204,22 +1184,21 @@ class TestInitSubsystems:
             patch.object(
                 runner_lifecycle_subsystems,
                 "_maybe_start_ui_dev_server",
-                side_effect=lambda *_args: events.append("ui"),
+                side_effect=start_ui,
             ),
         ):
             await runner_lifecycle_subsystems.init_subsystems(
                 cast(GobbyRunner, runner), AsyncMock(), tracker
             )
-            if not shutdown_during_prewarm:
+            if not shutdown_during_ui_start:
                 await runner._startup_recovery_task
 
         expected_events = [
             "websocket",
             "code-index",
             "ui",
-            "prewarm",
         ]
-        if not shutdown_during_prewarm:
+        if not shutdown_during_ui_start:
             expected_events.extend(
                 [
                     "tracker-finish",
@@ -1232,18 +1211,9 @@ class TestInitSubsystems:
                 ]
             )
         assert events == expected_events
-        prewarm.assert_awaited_once_with()
         runner.message_processor.start.assert_not_awaited()
         expected_errors = []
-        if prewarm_failure:
-            expected_errors.append(
-                {
-                    "subsystem": "Transcript evidence pool",
-                    "error": "Transcript evidence workers did not prewarm together",
-                }
-            )
-            assert "Transcript evidence pool prewarm failed during startup" in caplog.text
-        if not shutdown_during_prewarm:
+        if not shutdown_during_ui_start:
             expected_errors.extend(
                 [
                     {"subsystem": "Session lifecycle manager", "error": "lifecycle failed"},
@@ -1253,11 +1223,11 @@ class TestInitSubsystems:
         assert tracker.errors == expected_errors
         assert tracker.steps_completed == (
             ["Communications manager", "System automation loop"]
-            if not shutdown_during_prewarm
+            if not shutdown_during_ui_start
             else []
         )
-        assert tracker.done is (not shutdown_during_prewarm)
-        assert services.startup_ready is (not shutdown_during_prewarm)
+        assert tracker.done is (not shutdown_during_ui_start)
+        assert services.startup_ready is (not shutdown_during_ui_start)
 
     async def test_cleanup_stale_expansion_runs_on_startup_uses_db_executor(
         self, temp_db: HubDatabase, sample_project: dict[str, Any]
@@ -1687,8 +1657,8 @@ class TestShutdownDaemonServices:
         async def completed_server() -> None:
             return None
 
-        await transcript_evidence_pool.prewarm_transcript_evidence_pool()
-        assert multiprocessing.active_children(), "precondition: the pool has live workers"
+        worker_pid = await transcript_evidence_pool.run_in_transcript_evidence_pool(os.getpid)
+        assert worker_pid != os.getpid(), "precondition: the pool has a live worker"
 
         await runner_lifecycle_shutdown.shutdown_daemon_services(
             cast(GobbyRunner, runner),
@@ -1802,8 +1772,8 @@ class TestShutdownDaemonServices:
         async def completed_server() -> None:
             return None
 
-        await transcript_evidence_pool.prewarm_transcript_evidence_pool()
-        assert multiprocessing.active_children(), "precondition: the pool has live workers"
+        worker_pid = await transcript_evidence_pool.run_in_transcript_evidence_pool(os.getpid)
+        assert worker_pid != os.getpid(), "precondition: the pool has a live worker"
 
         await runner_lifecycle_shutdown.shutdown_daemon_services(
             cast(GobbyRunner, runner),
@@ -4642,13 +4612,11 @@ class TestShutdownLoop:
             [stack.enter_context(p) for p in patches]
             runner = self._minimal_runner(mock_config)
             runtime_started = asyncio.Event()
-            prewarm = AsyncMock()
 
             server = MagicMock()
             server.started = False
 
             async def serve() -> None:
-                prewarm.assert_not_awaited()
                 assert runner.http_server.services.web_chat_runtime_manager.start.await_count == 0
                 server.started = True
                 await runtime_started.wait()
@@ -4668,12 +4636,6 @@ class TestShutdownLoop:
 
             stack.enter_context(patch("uvicorn.Config"))
             stack.enter_context(patch("uvicorn.Server", return_value=server))
-            stack.enter_context(
-                patch(
-                    "gobby.tasks.transcript_evidence_pool.prewarm_transcript_evidence_pool",
-                    new=prewarm,
-                )
-            )
             stack.enter_context(patch("gobby.runner_maintenance.setup_signal_handlers"))
             stack.enter_context(patch("gobby.runner_lifecycle.init_subsystems", new=AsyncMock()))
             stack.enter_context(patch("gobby.runner_lifecycle._start_periodic_tasks"))
@@ -4690,7 +4652,6 @@ class TestShutdownLoop:
             )
 
             runtime_manager.start.assert_awaited_once_with(background=True)
-            prewarm.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_run_waits_for_shutdown_signal(self, mock_config: MagicMock) -> None:

@@ -145,9 +145,6 @@ def instrument_startup(
         "gobby.runner_service_readiness": (
             ("require_managed_services_ready", "managed readiness", True),
         ),
-        "gobby.tasks.transcript_evidence_pool": (
-            ("prewarm_transcript_evidence_pool", "transcript pool prewarm", True),
-        ),
         "gobby.events.coordination_waits": (
             ("CoordinationWaitService.start", "coordination listener", True),
         ),
