@@ -182,6 +182,13 @@ async fn a_sealed_order_stays_pending_while_native_cadence_continues() {
     assert_eq!(failed_steps(&peer.inner), Some(json!([NOT_ADMITTABLE])));
     assert!(!peer.ready);
     assert_eq!(row.count("ready"), 0);
+    let frames = ops(&peer.inner);
+    assert!(
+        frames
+            .iter()
+            .all(|op| !matches!(op.as_str(), "periodic.schedule" | "periodic.start")),
+        "the sealed generation must receive no schedule or start frame: {frames:?}"
+    );
 }
 
 #[tokio::test]
