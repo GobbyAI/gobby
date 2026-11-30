@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_status_disabled",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+  ],
+  "ledger_key": "CLI gobby ui status",
+  "invocation": {
+    "argv": [
+      "ui",
+      "status"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_reset.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Web UI: Disabled\nWeb UI exposure: off\nMCP exposure: off\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_schema_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby schema",
+  "invocation": {
+    "argv": [
+      "schema",
+      "no-such-verb"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

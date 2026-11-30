@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_tokens_stats_unknown_option",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+  ],
+  "ledger_key": "CLI gobby tokens stats",
+  "invocation": {
+    "argv": [
+      "tokens",
+      "stats",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby tokens stats [OPTIONS]\nTry 'gobby tokens stats --help' for help.\n\nError: No such option '--no-such-option'.\n"
+  },
+  "mask": []
+}

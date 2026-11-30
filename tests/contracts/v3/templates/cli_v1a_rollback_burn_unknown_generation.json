@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_rollback_burn_unknown_generation",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rollback burn",
+  "invocation": {
+    "argv": [
+      "rollback",
+      "burn",
+      "1"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

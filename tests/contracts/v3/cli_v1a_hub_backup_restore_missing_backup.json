@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_hub_backup_restore_missing_backup",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby hub-backup restore",
+  "invocation": {
+    "argv": [
+      "hub-backup",
+      "restore",
+      "@root:cwd@/no-such-backup",
+      "--database-url",
+      "@run:database_url@",
+      "--yes"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby hub-backup restore [OPTIONS] BACKUP_ROOT\nTry 'gobby hub-backup restore --help' for help.\n\nError: Invalid value for 'BACKUP_ROOT': Directory '@root:cwd@/no-such-backup' does not exist.\n"
+  },
+  "mask": []
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_dev_no_web_dir",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+  ],
+  "ledger_key": "CLI gobby ui dev",
+  "invocation": {
+    "argv": [
+      "ui",
+      "dev"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_reset.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: web/ source tree with package.json not found. Run from a repo checkout or set ui.web_dir in config.\n"
+  },
+  "mask": []
+}

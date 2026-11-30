@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_stop_not_running",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby stop",
+  "invocation": {
+    "argv": [
+      "stop"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Stopping Gobby daemon...\n  + Daemon is not running\n",
+    "stderr": "stop_ui_server called during test - skipping\n"
+  },
+  "mask": []
+}

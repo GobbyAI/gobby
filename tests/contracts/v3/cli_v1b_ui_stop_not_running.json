@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_stop_not_running",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+  ],
+  "ledger_key": "CLI gobby ui stop",
+  "invocation": {
+    "argv": [
+      "ui",
+      "stop"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "UI server is not running\n",
+    "stderr": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_tokens_ledger_no_scope",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+  ],
+  "ledger_key": "CLI gobby tokens ledger",
+  "invocation": {
+    "argv": [
+      "tokens",
+      "ledger"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby tokens ledger [OPTIONS]\nTry 'gobby tokens ledger --help' for help.\n\nError: Pass exactly one of --session or --task.\n"
+  },
+  "mask": []
+}

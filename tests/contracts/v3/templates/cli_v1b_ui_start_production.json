@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_start_production",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby ui start",
+  "invocation": {
+    "argv": [
+      "ui",
+      "start"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_production.sql"
+    }
+  ],
+  "mask": []
+}

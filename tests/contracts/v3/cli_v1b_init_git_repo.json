@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_init_git_repo",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+  ],
+  "ledger_key": "CLI gobby init",
+  "invocation": {
+    "argv": [
+      "init",
+      "--name",
+      "cli-v1b-init-fixture"
+    ],
+    "stdin": null,
+    "cwd": "git",
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Initialized project 'cli-v1b-init-fixture' in @root:cwd@\n  Project ID: @uuid:1@\n  Config: @root:cwd@/.gobby/project.json\nGit hooks installed: pre-commit, pre-push, pre-merge-commit, post-commit, post-checkout, post-merge, post-rewrite, reference-transaction\n  Warning: clawhub CLI not found. Install: npm i -g clawhub\n",
+    "stderr": "gcode not installed — skipping initial index. Run `gobby install`.\n"
+  },
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "name": "cli-v1b-init-fixture"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

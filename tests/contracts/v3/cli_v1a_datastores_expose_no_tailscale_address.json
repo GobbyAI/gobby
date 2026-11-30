@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_datastores_expose_no_tailscale_address",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby datastores expose",
+  "invocation": {
+    "argv": [
+      "datastores",
+      "expose",
+      "--bind",
+      "100.64.0.1",
+      "--host",
+      "cli-v1a.example.invalid"
+    ],
+    "stdin": null,
+    "sandbox": "stub"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: --bind must be loopback or a concrete IPv4 address assigned to local Tailscale\n"
+  },
+  "side_effects": [
+    {
+      "channel": "external_argv",
+      "match": {
+        "tools": [
+          "tailscale",
+          "docker"
+        ]
+      },
+      "recorded": [
+        {
+          "tool": "tailscale",
+          "argv": [
+            "ip",
+            "-4"
+          ]
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

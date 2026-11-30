@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_ui_start_production",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+  ],
+  "ledger_key": "CLI gobby ui start",
+  "invocation": {
+    "argv": [
+      "ui",
+      "start"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v1b_ui_production.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Production mode UI is served by the daemon automatically.\nEnsure the daemon is running with 'gobby start'.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

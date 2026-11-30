@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_auth_key_revoke_not_a_uuid",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby auth key revoke",
+  "invocation": {
+    "argv": [
+      "auth",
+      "key",
+      "revoke",
+      "x"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

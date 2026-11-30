@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_tokens_stats_unknown_option",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tokens stats",
+  "invocation": {
+    "argv": [
+      "tokens",
+      "stats",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

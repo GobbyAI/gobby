@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_service_status_unknown_option",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby service status",
+  "invocation": {
+    "argv": [
+      "service",
+      "status",
+      "--no-such-option"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby service status [OPTIONS]\nTry 'gobby service status --help' for help.\n\nError: No such option '--no-such-option'.\n"
+  },
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_hub_backup_restore_missing_database_url",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby hub-backup restore",
+  "invocation": {
+    "argv": [
+      "hub-backup",
+      "restore",
+      "."
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby hub-backup restore [OPTIONS] BACKUP_ROOT\nTry 'gobby hub-backup restore --help' for help.\n\nError: Missing option '--database-url'.\n"
+  },
+  "mask": []
+}

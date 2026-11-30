@@ -38,6 +38,8 @@ daemon per group, described under Daemon groups.
 - `cli_v2`: the `gobby tasks`, `plan` and `plans` commands, each run in a sealed CLI home. Shared. Startup keys: `synthetic_only`, `config`, `loopback_fakes`, `git_histories`.
 - `cli_v3`: the `gobby sessions`, `agents`, `worktrees`, `clones`, `merge`, `build-sweep`, `workspaces`, `panes` and `nodes` commands, each run in a sealed CLI home. Shared. Startup keys: `synthetic_only`, `config`, `definitions`, `git_histories`.
 - `cli_v4`: the `gobby memory`, `skills`, `embeddings`, `feedback`, `observations`, `test-quality` and `test-types` commands, each run in a sealed CLI home. Shared. Startup keys: `synthetic_only`, `config`, `loopback_fakes`.
+- `cli_v1a`: the `gobby start`, `stop`, `restart`, `status`, `health`, `cutover`, `schema`, `service`, `datastores`, `postgres`, `qdrant`, `hub-backup`, `pack`, `unpack` and `rollback` commands, each run in a sealed CLI home. Shared. Startup keys: `synthetic_only`.
+- `cli_v1b`: the `gobby install`, `uninstall`, `init`, `sync`, `auth`, `secrets`, `tokens` and `ui` commands, each run in a sealed CLI home. Shared. Startup keys: `synthetic_only`.
 
 `--pins` writes each family's pin module under `tests/contracts/v3_pins/`. `a1_config`,
 `a1_publisher` and `a1_runtime` share the `a1` module, and `closure_nodefault` shares the
@@ -116,6 +118,8 @@ uv run python -m tests.contracts.recorder_v3 --family workspace_gap
 uv run python -m tests.contracts.recorder_v3 --family cli_v2
 uv run python -m tests.contracts.recorder_v3 --family cli_v3
 uv run python -m tests.contracts.recorder_v3 --family cli_v4
+uv run python -m tests.contracts.recorder_v3 --family cli_v1a
+uv run python -m tests.contracts.recorder_v3 --family cli_v1b
 ```
 
 Before the corpus is written, a family is recorded twice into scratch directories outside the

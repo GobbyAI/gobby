@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_postgres_restore_missing_dump",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby postgres restore",
+  "invocation": {
+    "argv": [
+      "postgres",
+      "restore",
+      "@root:cwd@/no-such-dump"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

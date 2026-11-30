@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1a_unpack_without_manifest",
+  "kind": "cli",
+  "family": "cli_v1a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:f17aacf7bd4a89a9ecad680169ac0da12b346a1d"
+  ],
+  "ledger_key": "CLI gobby unpack",
+  "invocation": {
+    "argv": [
+      "unpack",
+      "@root:cwd@/gobby-pack-fixture.tar.gz",
+      "--dry-run"
+    ],
+    "stdin": null,
+    "cwd": "archive",
+    "archive": "without_manifest"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Archive: @root:archive@ (10.0KB)\n\nContents:\n  gobby/session_summaries/cli-fixture.md (22B)\n",
+    "stderr": ""
+  },
+  "mask": []
+}

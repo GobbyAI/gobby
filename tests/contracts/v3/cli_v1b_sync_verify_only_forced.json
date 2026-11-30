@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_sync_verify_only_forced",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+  ],
+  "ledger_key": "CLI gobby sync",
+  "invocation": {
+    "argv": [
+      "sync",
+      "--verify-only",
+      "--force"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "No integrity check performed (dev mode or --force)\n",
+    "stderr": ""
+  },
+  "mask": []
+}

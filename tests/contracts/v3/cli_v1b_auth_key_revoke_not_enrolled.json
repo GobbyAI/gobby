@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_auth_key_revoke_not_enrolled",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+  ],
+  "ledger_key": "CLI gobby auth key revoke",
+  "invocation": {
+    "argv": [
+      "auth",
+      "key",
+      "revoke",
+      "b1b00000-0000-4000-8000-0000000000aa"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: no API key is enrolled; run `gobby auth login` first.\n"
+  },
+  "mask": []
+}
