@@ -32,7 +32,7 @@ use super::call_tool::text_param;
 use super::dispatch::CallContext;
 use super::intercept::{Call, sse};
 use super::routing::Dispatch;
-use super::session::{ProbeOutcome, correlated, in_session};
+use super::session::{ProbeOutcome, correlated, in_session, success};
 use super::surface::BODY_CAP;
 
 /// The longest brief Python's progressive discovery gives.
@@ -265,7 +265,8 @@ fn not_found(payload: &Value, server: &str) -> bool {
 
 /// Python's own `list_tools` answer to the call's `arguments`, fetched in the call's session
 /// through the internal caller on the current request's credentials: the payload of the
-/// correlated result. `None` for any other answer.
+/// correlated success, a result with no error member beside it. `None` for any other
+/// answer.
 async fn fetch(call: &Call<'_>, arguments: &Map<String, Value>) -> Option<Value> {
     let number = FETCHES.fetch_add(1, Ordering::Relaxed) + 1;
     let id = Value::String(format!("{FETCH_ID_PREFIX}{number}"));
@@ -290,7 +291,7 @@ async fn fetch(call: &Call<'_>, arguments: &Map<String, Value>) -> Option<Value>
     })
     .await
     .ok()??;
-    let result = answered.get("result")?;
+    let result = success(&answered)?;
     if !matches!(result.get("isError"), None | Some(Value::Bool(false))) {
         return None;
     }

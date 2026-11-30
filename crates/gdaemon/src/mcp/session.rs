@@ -817,7 +817,7 @@ pub(crate) async fn correlated(
 
 /// The `result` member of a JSON-RPC success: a response carrying a result and no error
 /// member. `None` for an error, for a malformed response carrying both, or for anything else.
-fn success(message: &Value) -> Option<&Value> {
+pub(crate) fn success(message: &Value) -> Option<&Value> {
     message
         .get("result")
         .filter(|_| message.get("error").is_none())
