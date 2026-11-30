@@ -389,17 +389,47 @@ async fn staging_admitted(pool: &Pool) -> Result<bool> {
     Ok(row.get(0))
 }
 
+struct RestartGuardProbe {
+    inner: PgHandoffGuard,
+    outcome: Mutex<Option<Result<(), String>>>,
+}
+
+impl HandoffGuardPort for RestartGuardProbe {
+    fn try_guard(
+        &self,
+        machine_id: &str,
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<crate::admin_lifecycle::ports::HandoffGuard, GuardRefusal>,
+    > {
+        let acquire = self.inner.try_guard(machine_id);
+        Box::pin(async move {
+            let result = acquire.await;
+            *self.outcome.lock().unwrap() = Some(
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:?}")),
+            );
+            result
+        })
+    }
+}
+
 async fn restart_with_guard(kill_connection: bool) -> Result<()> {
     let Some(run) = run_database().await? else {
         return Ok(());
     };
-    let connection_pool = pool(run.url(), APPLICATION)?;
+    let guard = Arc::new(RestartGuardProbe {
+        inner: PgHandoffGuard::new(pool(run.url(), APPLICATION)?),
+        outcome: Mutex::new(None),
+    });
     let probe_pool = pool(run.url(), "gobby-gdaemon-guard-probe")?;
     let lines = logs();
     let past_warnings = lines.warned("handoff guard lost before release").len();
     let AdminRun {
         home,
-        supervisor,
+        mut supervisor,
         admission,
         door,
         life,
@@ -408,10 +438,9 @@ async fn restart_with_guard(kill_connection: bool) -> Result<()> {
         json!({"periodic_groups": [FREE_A, FREE_B], "on_sigterm": {"exit_after_ms": 2000}}),
         |ports| {
             ports.machine_id = MACHINE.to_string();
-            ports.handoff = Arc::new(PgHandoffGuard::new(connection_pool));
+            ports.handoff = guard.clone();
         },
     );
-    let mut supervisor = supervisor.with_worker_wait(Duration::from_secs(5));
     let ParkedMarkerRead { held, parked } = ParkedMarkerRead::install(&mut supervisor);
     let status = supervisor.subscribe();
     let ops = supervisor.worker_ops();
@@ -422,11 +451,14 @@ async fn restart_with_guard(kill_connection: bool) -> Result<()> {
                     .await
                     .ok_or_else(|| anyhow::anyhow!("generation 1 did not open"))?;
                 let response = send(&door, crate::admin_lifecycle::RESTART_PATH).await;
+                let observed_guard = guard.outcome.lock().unwrap().clone()
+                    .ok_or_else(|| anyhow::anyhow!("restart did not reach the PostgreSQL guard port"))?;
                 ensure!(
                     response.status() == axum::http::StatusCode::OK,
-                    "native guard must admit restart, got {}",
+                    "native guard must admit restart, got {}; PostgreSQL guard returned {observed_guard:?}",
                     response.status()
                 );
+                ensure!(observed_guard.is_ok(), "restart admitted without acquiring the PostgreSQL guard");
                 ensure!(
                     life.wait(SPAWN_WAIT, || sigterm_of(home.path(), 1).is_some())
                         .await,
