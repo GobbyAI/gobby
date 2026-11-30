@@ -1,4 +1,6 @@
 use crate::config::Context;
+#[allow(dead_code, reason = "no production caller retires a path yet")]
+pub(crate) mod retire;
 pub mod sync;
 
 #[cfg(test)]
