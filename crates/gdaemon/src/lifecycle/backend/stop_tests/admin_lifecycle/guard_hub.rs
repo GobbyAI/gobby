@@ -206,6 +206,14 @@ async fn staging_in_flight_makes_guard_refuse() -> Result<()> {
         json!({"clear_session":false, "attempt_id":"expired-attempt"}),
     )
     .await?;
+    seed_pending(
+        &run,
+        MACHINE,
+        5,
+        "deleted",
+        json!({"clear_session":false, "attempt_id":"deleted-attempt"}),
+    )
+    .await?;
     let expected = "Unresolved set_handoff in session(s) Handoff fixture#4 (attempt-b), Handoff fixture#7 (attempt-a). Wait for delivery and get_handoff acknowledgment before stopping the daemon.";
     assert_eq!(
         guards.try_guard(&MACHINE.to_string()).await.unwrap_err(),
