@@ -55,6 +55,79 @@ fn pin_projection_state(
         .collect())
 }
 
+/// A maintenance principal issued through the production issuance function for one project
+/// with no overlay claim: the grant the daemon's orphan sweep launches `gcode graph clear
+/// --project-id` under. Revoked on drop.
+struct MaintenancePrincipal {
+    database_url: String,
+    owner_database_url: String,
+    execution_id: uuid::Uuid,
+}
+
+impl MaintenancePrincipal {
+    fn issue(
+        owner: &mut postgres::Client,
+        owner_database_url: &str,
+        project_id: &str,
+    ) -> anyhow::Result<Self> {
+        let machine_id = db::id_param(&gobby_core::machine::read_local_machine_id()?)?;
+        let project_id = db::id_param(project_id)?;
+        let execution_id = uuid::Uuid::new_v4();
+        let password = format!("gobby-clear-mnt-{}", uuid::Uuid::new_v4().simple());
+        let role_name: String = owner
+            .query_one(
+                "SELECT role_name::TEXT FROM gobby_agent_auth.issue_maintenance_principal(
+                     $1, $2, $3, clock_timestamp() + INTERVAL '10 minutes', $4, NULL)",
+                &[&execution_id, &project_id, &machine_id, &password],
+            )?
+            .get(0);
+        Ok(Self {
+            database_url: crate::test_env::database_url_as_role(
+                owner_database_url,
+                &role_name,
+                &password,
+            ),
+            owner_database_url: owner_database_url.to_string(),
+            execution_id,
+        })
+    }
+}
+
+impl Drop for MaintenancePrincipal {
+    fn drop(&mut self) {
+        match db::connect_readwrite(&self.owner_database_url) {
+            Ok(mut owner) => {
+                if let Err(error) = owner.query_opt(
+                    "SELECT gobby_agent_auth.revoke_principal($1, 1)",
+                    &[&self.execution_id],
+                ) {
+                    eprintln!("could not revoke the graph clear test principal: {error}");
+                }
+            }
+            Err(error) => {
+                eprintln!("could not connect to revoke the graph clear test principal: {error:#}");
+            }
+        }
+    }
+}
+
+/// The error chain, with the SQLSTATE and server message `postgres::Error`'s display omits.
+fn describe_error(error: &anyhow::Error) -> String {
+    let database = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<postgres::Error>())
+        .and_then(postgres::Error::as_db_error)
+        .map(|db_error| {
+            format!(
+                " [SQLSTATE {}: {}]",
+                db_error.code().code(),
+                db_error.message()
+            )
+        })
+        .unwrap_or_default();
+    format!("{error:#}{database}")
+}
+
 fn namespace_node_count(client: &mut GraphClient, project_id: &str) -> anyhow::Result<i64> {
     let params =
         std::collections::HashMap::from([("project".to_string(), format!("'{project_id}'"))]);
@@ -133,6 +206,76 @@ fn graph_clear_resets_overlay_pins() -> anyhow::Result<()> {
         vec![(false, true)],
         "the cleared overlay's pin is reset to unprojected with no attempt recorded, so the \
          pending-pin worker projects it again"
+    );
+    Ok(())
+}
+
+/// The orphan sweep clears a dead overlay under a maintenance grant issued for the overlay's own
+/// id with no overlay claim. Row-level security gives that session no authority to rewrite a pin
+/// whose source is another project, so the clear must not depend on rewriting the overlay's pins:
+/// it succeeds and empties the namespace, and the pin rows stay for the daemon's sweep to delete.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn graph_clear_of_overlay_with_pins_succeeds_under_maintenance_grant_without_overlay_claim()
+-> anyhow::Result<()> {
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
+        return Ok(());
+    };
+    let graph = FalkorConfig {
+        host: store.host,
+        port: store.port,
+        password: Some(store.password),
+        graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_clear_mnt"),
+    };
+    let mut live = LiveGraph(GraphClient::from_config(
+        &graph.connection_config(),
+        &graph.graph_name,
+    )?);
+    let mut target = projected_pin_fixture()?;
+    let overlay = target.ctx.project_id.clone();
+    live.0.query(
+        &format!(
+            "CREATE (:CodeFile {{project: '{overlay}', path: 'pinned.rs'}})
+                    -[:DEFINES {{content_hash: 'pinned-hash'}}]->
+                    (:CodeSymbol {{project: '{overlay}', id: 'pinned-symbol'}})"
+        ),
+        None,
+    )?;
+    let owner_database_url = target.ctx.database_url.clone();
+    let principal = MaintenancePrincipal::issue(&mut target.conn, &owner_database_url, &overlay)?;
+    // The shape `Context::resolve_for_project_id_with_services` gives `--project-id`, connected
+    // as the managed role the maintenance grant carries.
+    let ctx = Context {
+        database_url: principal.database_url.clone(),
+        project_root: PathBuf::new(),
+        falkordb: Some(graph.clone()),
+        index_scope: ProjectIndexScope::Single,
+        ..target.ctx.clone()
+    };
+
+    let (result, events) = observe_holds(|| clear_project_graph(&ctx));
+
+    let outcome = result.map_err(|error| describe_error(&error));
+    assert!(
+        outcome.is_ok(),
+        "a graph clear of an overlay that has pins succeeds under the overlay's maintenance \
+         grant with no overlay claim: {outcome:?}"
+    );
+    assert_eq!(
+        events,
+        vec![HoldEvent::Acquired, HoldEvent::Released],
+        "the clear takes one snapshot hold for its run"
+    );
+    assert_eq!(
+        namespace_node_count(&mut live.0, &overlay)?,
+        0,
+        "the clear empties the dead overlay's graph namespace"
+    );
+    assert_eq!(
+        pin_projection_state(&mut target.conn, &overlay)?,
+        vec![(true, false)],
+        "a session without the overlay's claim leaves its pin rows untouched"
     );
     Ok(())
 }

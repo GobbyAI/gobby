@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import threading
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -26,11 +27,14 @@ from gobby.code_index.maintenance import (
     _registry_state,
     _run_maintenance,
     _summarize_unsummarized,
+    _sweep_orphaned_index_projects,
     _update_symbol_summaries,
 )
-from gobby.code_index.models import IndexedProject
+from gobby.code_index.models import IndexedFile, IndexedProject, IndexWriteMode
+from gobby.code_index.storage import CodeIndexStorage
 from gobby.code_index.sync_breaker import BreakerState, SyncCircuitBreaker
 from gobby.runtime_grants.launch import ManagedLaunch
+from gobby.utils.machine_id import require_machine_id
 
 pytestmark = pytest.mark.unit
 
@@ -130,7 +134,9 @@ class RecordingGcodeGateway:
         vector_clear_result: dict[str, Any] | None = None,
         maintenance_result: GcodeCommandResult | None = None,
         maintenance_exception: BaseException | None = None,
+        graph_clear_failures: frozenset[str] = frozenset(),
     ) -> None:
+        self.graph_clear_failures = graph_clear_failures
         self.vector_sync_result = vector_sync_result or {"success": True}
         self.vector_clear_result = vector_clear_result or {"success": True}
         self.maintenance_result = maintenance_result
@@ -189,6 +195,8 @@ class RecordingGcodeGateway:
     ) -> dict[str, Any]:
         del env
         self.graph_cleared.append(project_id)
+        if project_id in self.graph_clear_failures:
+            return {"success": False, "error": "graph clear timed out"}
         return {"success": True}
 
 
@@ -969,6 +977,65 @@ async def test_reconciling_unregistered_selector_purges_the_orphan_in_the_same_p
     assert gcode_gateway.graph_cleared == ["overlay-1", "vector:overlay-1"]
     assert gcode_gateway.dropped_collections == ["overlay-1"]
     assert gcode_gateway.maintenance_calls == []
+
+
+def _pin_count(storage: CodeIndexStorage, overlay_project_id: str) -> int:
+    row = storage.db.fetchone(
+        "SELECT COUNT(*) AS cnt FROM code_overlay_pins WHERE overlay_project_id = %s",
+        (overlay_project_id,),
+    )
+    return int(row["cnt"]) if row else -1
+
+
+async def test_orphan_sweep_deletes_a_purged_overlays_pins_and_keeps_a_failed_clears(
+    code_storage: CodeIndexStorage,
+) -> None:
+    """A dead overlay's pin rows go once its graph clear succeeded; a failed clear keeps them.
+
+    Pins have no foreign key to the overlay's hub row, so purging that row alone leaves them
+    behind, still naming the parent's content version.
+    """
+    parent_id = str(uuid.uuid4())
+    purged_id = str(uuid.uuid4())
+    failed_id = str(uuid.uuid4())
+    code_storage.upsert_project_stats(
+        IndexedProject(id=parent_id, root_path="/tmp/gobby-orphan-pin-parent"),
+        mode=IndexWriteMode.OVERLAY,
+    )
+    code_storage.upsert_file(
+        IndexedFile(
+            id=IndexedFile.make_id(parent_id, "src/pinned.py", "pinned-hash"),
+            project_id=parent_id,
+            file_path="src/pinned.py",
+            language="python",
+            content_hash="pinned-hash",
+        ),
+        root_path="/tmp/gobby-orphan-pin-parent",
+        mode=IndexWriteMode.OVERLAY,
+    )
+    with code_storage.db.transaction() as conn:
+        for overlay_id in (purged_id, failed_id):
+            conn.execute("INSERT INTO code_indexed_projects (id) VALUES (%s)", (overlay_id,))
+            conn.execute(
+                """INSERT INTO code_overlay_pins
+                   (machine_id, overlay_project_id, file_path, source_project_id, content_hash)
+                   VALUES (%s, %s, %s, %s, %s)""",
+                (require_machine_id(), overlay_id, "src/pinned.py", parent_id, "pinned-hash"),
+            )
+    gcode_gateway = RecordingGcodeGateway(graph_clear_failures=frozenset({failed_id}))
+
+    purged = await _sweep_orphaned_index_projects(
+        _orphan_sweep_context(code_storage, gcode_gateway)
+    )
+
+    assert purged == 1
+    assert code_storage.list_orphaned_index_projects() == [failed_id]
+    assert _pin_count(code_storage, failed_id) == 1, (
+        "an overlay whose graph clear failed keeps its pins for the retry"
+    )
+    assert _pin_count(code_storage, purged_id) == 0, (
+        "the purged overlay's pin rows are deleted with its hub row"
+    )
 
 
 async def test_summary_updates_are_concurrency_limited() -> None:
