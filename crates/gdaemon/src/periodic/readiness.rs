@@ -75,6 +75,7 @@ impl MonitorReadiness {
     ) -> Vec<&'static str> {
         let mut failed: Vec<_> = failed.iter().map(|slot| slot.name()).collect();
         let context = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A Rust-mode lease without a recorded registry is not admittable.
         if context.runner_mode == RunnerMode::Rust
             && !context
                 .registry

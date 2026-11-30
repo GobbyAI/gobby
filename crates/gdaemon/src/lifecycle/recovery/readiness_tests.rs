@@ -165,8 +165,59 @@ impl NativeStep for CountNative {
 
 #[tokio::test(start_paused = true)]
 async fn a_sealed_order_stays_pending_while_native_cadence_continues() {
+    use crate::periodic::{Attachment, Delivered, PeriodicRequest, PortFuture, WorkerPort};
+
+    struct RecordingPort {
+        frames: mpsc::UnboundedSender<PeriodicRequest>,
+        schedule: Value,
+    }
+
+    impl WorkerPort for RecordingPort {
+        fn request(&self, request: PeriodicRequest) -> PortFuture {
+            let reply = match &request {
+                PeriodicRequest::Schedule { .. } => self.schedule.clone(),
+                PeriodicRequest::Start { segment, .. } | PeriodicRequest::Poll { segment, .. } => {
+                    json!({"status": "finished", "ok": true, "segment": segment, "elapsed_ms": 0})
+                }
+            };
+            self.frames.send(request).unwrap();
+            let now = tokio::time::Instant::now();
+            Box::pin(async move {
+                Ok(Delivered {
+                    reply,
+                    dispatched_at: now,
+                    received_at: now,
+                })
+            })
+        }
+    }
+
+    let hold = RecoverySlot::PipelineRecovery;
     let interval = Duration::from_millis(50);
     let mut groups = steps::groups();
+    let gated: Vec<_> = groups
+        .iter()
+        .filter(|spec| spec.slots.contains(&hold))
+        .map(|spec| spec.group.clone())
+        .collect();
+    assert!(!gated.is_empty(), "the missing hold slot must gate a group");
+    let control = groups
+        .iter()
+        .find(|spec| !spec.is_native_only() && spec.slots.is_empty())
+        .unwrap()
+        .group
+        .clone();
+    let offered: Vec<_> = gated
+        .iter()
+        .chain([&control])
+        .map(|group| {
+            json!({
+                "group": group,
+                "first_run_ms": 0,
+                "segments": [{"segment": 0, "kind": "python"}],
+            })
+        })
+        .collect();
     let native = groups
         .iter_mut()
         .find(|spec| spec.is_native_only())
@@ -191,8 +242,33 @@ async fn a_sealed_order_stays_pending_while_native_cadence_continues() {
         AdmissionDeps { hub: true },
     )
     .unwrap();
-    let (fixture, peer, row) =
-        attempt_with_registry(RunMode::Hub, registry, Some(RecoverySlot::WakeReplayOpen)).await;
+    let (fixture, peer, row) = attempt_with_registry(RunMode::Hub, registry, Some(hold)).await;
+    let succeeded = fixture.driver.succeeded();
+    assert!(!succeeded.contains(&hold));
+    let (send, mut frames) = mpsc::unbounded_channel();
+    driver.attach(Attachment {
+        generation: GENERATION,
+        port: Arc::new(RecordingPort {
+            frames: send,
+            schedule: json!({"groups": offered}),
+        }),
+        succeeded,
+        held: fixture.driver.held(),
+    });
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(frame) = frames.recv().await {
+            let started_control =
+                matches!(&frame, PeriodicRequest::Start { group, .. } if group == &control);
+            seen.push(frame);
+            if started_control {
+                return;
+            }
+        }
+        panic!("the recording port closed before the control started");
+    })
+    .await
+    .expect("the ungated control must start");
     let first = tokio::time::timeout(Duration::from_secs(1), ticks.recv())
         .await
         .unwrap()
@@ -202,22 +278,25 @@ async fn a_sealed_order_stays_pending_while_native_cadence_continues() {
         .unwrap()
         .unwrap();
     assert_eq!(second - first, interval);
-    driver.drain().await;
-    assert!(
-        !fixture
-            .driver
-            .succeeded()
-            .contains(&RecoverySlot::WakeReplayOpen)
-    );
+    tokio::time::timeout(Duration::from_secs(35), driver.drain())
+        .await
+        .expect("the driver must drain within its bound");
+    while let Ok(frame) = frames.try_recv() {
+        seen.push(frame);
+    }
     assert_eq!(failed_steps(&peer.inner), Some(json!([NOT_ADMITTABLE])));
     assert!(!peer.ready);
     assert_eq!(row.count("ready"), 0);
-    let frames = ops(&peer.inner);
     assert!(
-        frames
-            .iter()
-            .all(|op| !matches!(op.as_str(), "periodic.schedule" | "periodic.start")),
-        "the sealed generation must receive no schedule or start frame: {frames:?}"
+        seen.iter()
+            .any(|frame| matches!(frame, PeriodicRequest::Schedule { .. })),
+        "the driver must schedule through the recording port"
+    );
+    assert!(
+        !seen.iter().any(|frame| {
+            matches!(frame, PeriodicRequest::Start { group, .. } if gated.contains(group))
+        }),
+        "a group gated on the missing hold slot must receive no start: {seen:?}"
     );
 }
 
