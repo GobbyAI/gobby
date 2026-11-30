@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use super::super::{RetireReport, retire_unreferenced_path_versions};
+use super::super::{NamespaceMismatch, RetireReport, retire_unreferenced_path_versions};
 use crate::commands::index::{RunIndexLockedOutput, run_index_locked};
 use crate::config::{FalkorConfig, ProjectIndexScope};
 use crate::db;
@@ -243,6 +243,115 @@ fn retire_of_every_version_deletes_the_file_node() -> anyhow::Result<()> {
         report.file_node_deleted,
         "the report records the file node deletion: {report:?}"
     );
+    Ok(())
+}
+
+/// A version that writes no DEFINES or IMPORTS edge leaves only a bare file node behind the
+/// production writer. With no selector and no pin left for the path, the retire drops that node
+/// too, although the path has no graph version to retire.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn retire_drops_the_bare_file_node_of_an_edge_less_path() -> anyhow::Result<()> {
+    let Some((_config, mut live)) = live_graph("gcode_retire_edge_less")? else {
+        return Ok(());
+    };
+    let mut fixture = PinFixture::new()?;
+    let overlay = fixture.ctx.project_id.clone();
+    CodeGraph::new(&overlay, &mut live.0).sync_file(
+        PATH,
+        "hash-edge-less",
+        &[],
+        &[],
+        &[],
+        &[],
+        false,
+    )?;
+    assert_eq!(
+        (
+            graph_hashes(&mut live.0, &overlay, PATH)?,
+            path_node_count(&mut live.0, &overlay, PATH)?,
+        ),
+        (BTreeSet::new(), 1),
+        "the edge-less version leaves a bare file node and no graph version before the retire"
+    );
+
+    retire_unreferenced_path_versions(
+        &mut CodeGraph::new(&overlay, &mut live.0),
+        &mut fixture.conn,
+        &overlay,
+        PATH,
+    )?;
+
+    assert_eq!(
+        path_node_count(&mut live.0, &overlay, PATH)?,
+        0,
+        "the bare file node of the unreferenced edge-less path is deleted"
+    );
+    Ok(())
+}
+
+/// A retire whose project and graph session name different namespaces is refused with a typed
+/// error before any delete. The overlay's rows still claim projected versions but nothing
+/// references them; the parent's namespace holds the parent's selected copy of the same hash. A
+/// retire that read the overlay's references against the parent's graph would delete that copy
+/// and reset the overlay's row.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn retire_refuses_a_project_and_graph_on_different_namespaces() -> anyhow::Result<()> {
+    let Some((_config, mut live)) = live_graph("gcode_retire_namespace_mismatch")? else {
+        return Ok(());
+    };
+    let mut fixture = PinFixture::new()?;
+    let parent = fixture.parent();
+    let overlay = seed_overlay_versions(&mut fixture, &mut live.0, &["hash-old", "hash-new"])?;
+    fixture.conn.execute(
+        "DELETE FROM code_indexed_file_states WHERE project_id = $1 AND file_path = $2",
+        &[&db::id_param(&overlay)?, &PATH],
+    )?;
+    fixture.version(&parent, PATH, "hash-old", "fn_parent_old")?;
+    project_version(&mut fixture.conn, &mut live.0, &parent, &parent, "hash-old")?;
+    assert_eq!(
+        graph_hashes(&mut live.0, &parent, PATH)?,
+        set(&["hash-old"]),
+        "the parent's selected version is projected in its namespace before the retire"
+    );
+
+    let result = retire_unreferenced_path_versions(
+        &mut CodeGraph::new(&parent, &mut live.0),
+        &mut fixture.conn,
+        &overlay,
+        PATH,
+    );
+
+    assert_eq!(
+        result
+            .as_ref()
+            .map_err(|error| error.downcast_ref::<NamespaceMismatch>().cloned()),
+        Err(Some(NamespaceMismatch {
+            project: overlay.clone(),
+            graph_namespace: parent.clone(),
+        })),
+        "the retire is refused with the typed error naming both namespaces"
+    );
+    assert_eq!(
+        graph_hashes(&mut live.0, &parent, PATH)?,
+        set(&["hash-old"]),
+        "the parent's selected copy stays in its namespace"
+    );
+    assert_eq!(
+        graph_hashes(&mut live.0, &overlay, PATH)?,
+        set(&["hash-old", "hash-new"]),
+        "the overlay's namespace is untouched"
+    );
+    for hash in ["hash-old", "hash-new"] {
+        assert_eq!(
+            sync_flags(&mut fixture.conn, &overlay, PATH, hash)?,
+            (true, false),
+            "the overlay's version {hash} keeps its projection flag"
+        );
+    }
     Ok(())
 }
 

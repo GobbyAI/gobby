@@ -33,6 +33,36 @@ pub(crate) struct RetireReport {
     pub(crate) file_node_deleted: bool,
 }
 
+/// A retirement whose project and graph session name different namespaces. Its reference reads
+/// and row resets would hit one project while its graph deletes hit another, so it is refused
+/// before anything is read or deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(all(test, gcode_postgres_tests)),
+    expect(
+        dead_code,
+        reason = "the retire primitive constructs it once it compares the two namespaces"
+    )
+)]
+pub(crate) struct NamespaceMismatch {
+    /// The project whose references and rows the retirement reads and resets.
+    pub(crate) project: String,
+    /// The namespace the graph session writes.
+    pub(crate) graph_namespace: String,
+}
+
+impl std::fmt::Display for NamespaceMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to retire versions of project {} through a graph session on namespace {}",
+            self.project, self.graph_namespace
+        )
+    }
+}
+
+impl std::error::Error for NamespaceMismatch {}
+
 /// Decides which of `graph_hashes` to delete given the `referenced` content hashes. A path
 /// with no graph version needs no work, so its plan is empty.
 pub(crate) fn plan_retirement(
