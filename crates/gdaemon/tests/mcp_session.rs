@@ -15,6 +15,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,7 +55,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::mcp_mount::{CLASS_A_USER, class_a_database};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
@@ -1601,8 +1602,28 @@ fn stub_answer(
     builder.body(full(text)).expect("a reply")
 }
 
-/// A backend that answers by [`Script`] and counts what it received.
-async fn stub_backend(script: Shared<Script>) -> (SocketAddr, Shared<usize>) {
+/// Once armed, holds the stub backend's answer to the next request in a session until
+/// released, and tells the test when that request has arrived.
+#[derive(Default)]
+struct Gate {
+    armed: AtomicBool,
+    arrived: Notify,
+    release: Notify,
+}
+
+impl Gate {
+    /// Holds a request in a session when the gate is armed, disarming it.
+    async fn pass(&self, parts: &Parts) {
+        let in_session = parts.headers.contains_key("mcp-session-id");
+        if in_session && self.armed.swap(false, Ordering::SeqCst) {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
+/// A backend that answers by [`Script`], holds at `gate`, and counts what it received.
+async fn stub_backend(script: Shared<Script>, gate: Arc<Gate>) -> (SocketAddr, Shared<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("stub backend");
@@ -1613,10 +1634,12 @@ async fn stub_backend(script: Shared<Script>) -> (SocketAddr, Shared<usize>) {
         while let Ok((stream, _)) = listener.accept().await {
             let script = Arc::clone(&script);
             let count = Arc::clone(&count);
+            let gate = Arc::clone(&gate);
             tokio::spawn(async move {
                 let service = service_fn(move |request: Request<Incoming>| {
                     let script = Arc::clone(&script);
                     let count = Arc::clone(&count);
+                    let gate = Arc::clone(&gate);
                     async move {
                         let (parts, body) = request.into_parts();
                         let body = body
@@ -1625,6 +1648,7 @@ async fn stub_backend(script: Shared<Script>) -> (SocketAddr, Shared<usize>) {
                             .map(|body| body.to_bytes())
                             .unwrap_or_default();
                         *count.lock().expect("count") += 1;
+                        gate.pass(&parts).await;
                         let script = *script.lock().expect("script");
                         Ok::<_, Infallible>(stub_answer(
                             script,
@@ -1649,6 +1673,7 @@ struct Doors {
     backend: SocketAddr,
     script: Shared<Script>,
     received: Shared<usize>,
+    gate: Arc<Gate>,
     _status: watch::Sender<BackendStatus>,
     home: tempfile::TempDir,
 }
@@ -1660,7 +1685,8 @@ impl Doors {
             session_post: 200,
             initialize_error: false,
         }));
-        let (backend, received) = stub_backend(Arc::clone(&script)).await;
+        let gate = Arc::new(Gate::default());
+        let (backend, received) = stub_backend(Arc::clone(&script), Arc::clone(&gate)).await;
         let (status, receiver) = watch::channel(starting());
         let internal = InternalCaller::new(FrontDoorState::new(
             backend,
@@ -1688,6 +1714,7 @@ impl Doors {
             backend,
             script,
             received,
+            gate,
             _status: status,
             home,
         }
@@ -1961,6 +1988,146 @@ async fn a_relayed_404_for_a_session_drops_its_entry_through_the_native_mount() 
     assert_eq!(
         (opened, observed),
         (true, vec![(200, 1, true), (404, 1, false)])
+    );
+}
+
+fn state_name(state: EntryState) -> &'static str {
+    match state {
+        EntryState::Open => "open",
+        EntryState::Closing { .. } => "closing",
+    }
+}
+
+/// What one request sent on an older entry saw when a newer entry for the same session
+/// id was published while Python's answer to it was held.
+struct Raced {
+    /// The status the client was answered.
+    status: u16,
+    /// Whether the request reached the stub backend.
+    arrived: bool,
+    /// The older entry's state while the request was held.
+    held: Option<&'static str>,
+    /// How many requests the stub backend had received while the request was held.
+    received: usize,
+    /// The older entry's incarnation.
+    first: Option<u64>,
+    /// The newer entry's incarnation.
+    second: Option<u64>,
+    /// The entry held for the session id once the answer was relayed.
+    after: Option<(u64, &'static str)>,
+}
+
+/// Through the native mount, sends `method` with `body` in a session key-1 opened, holds
+/// Python's answer to it at the stub, publishes a newer entry for the same session id,
+/// then releases the answer and relays it whole.
+async fn relay_across_a_newer_entry(method: Method, body: Option<&Value>, script: Script) -> Raced {
+    let doors = Doors::new().await;
+    doors.script(script);
+    let sessions = doors.sessions();
+    let first = open(&sessions, SESSION, api_key_owner("key-1"));
+    let door = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-1")));
+    let key = bearer_key();
+    let mut pairs = vec![("authorization", key.as_str()), ("mcp-session-id", SESSION)];
+    if method == Method::POST {
+        pairs.push(("mcp-protocol-version", PROTOCOL));
+    }
+    doors.gate.armed.store(true, Ordering::SeqCst);
+    let relayed = send(&door, request(method, &pairs, body));
+    let newer = async {
+        let arrived = tokio::time::timeout(Duration::from_secs(10), doors.gate.arrived.notified())
+            .await
+            .is_ok();
+        let held = sessions.entry(SESSION).map(|entry| state_name(entry.state));
+        let received = doors.take_received();
+        let second = open(&sessions, SESSION, api_key_owner("key-1"));
+        doors.gate.release.notify_one();
+        (arrived, held, received, second)
+    };
+    let ((status, _), (arrived, held, received, second)) = tokio::join!(relayed, newer);
+    Raced {
+        status,
+        arrived,
+        held,
+        received,
+        first,
+        second,
+        after: sessions
+            .entry(SESSION)
+            .map(|entry| (entry.incarnation, state_name(entry.state))),
+    }
+}
+
+/// A relayed 404 to a request sent on an older entry leaves a newer entry for the same
+/// session id, published before the 404 returned, in place and Open.
+#[tokio::test]
+async fn a_relayed_404_for_an_older_incarnation_leaves_a_newer_entry_in_place() {
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "probe", "arguments": {}}});
+    let raced = relay_across_a_newer_entry(
+        Method::POST,
+        Some(&call),
+        Script {
+            delete: 200,
+            session_post: 404,
+            initialize_error: false,
+        },
+    )
+    .await;
+    assert_eq!(
+        (
+            raced.status,
+            raced.arrived,
+            raced.held,
+            raced.received,
+            (raced.first.is_some(), raced.second.is_some()),
+            raced.second != raced.first,
+            raced.after
+        ),
+        (
+            404,
+            true,
+            Some("open"),
+            1,
+            (true, true),
+            true,
+            raced.second.map(|incarnation| (incarnation, "open"))
+        )
+    );
+}
+
+/// The owner's tracked DELETE, answered 404 after a newer entry for the same session id
+/// was published, settles against the entry it closed and leaves the newer entry in place
+/// and Open.
+#[tokio::test]
+async fn a_tracked_delete_404_for_an_older_incarnation_leaves_a_newer_entry_in_place() {
+    let raced = relay_across_a_newer_entry(
+        Method::DELETE,
+        None,
+        Script {
+            delete: 404,
+            session_post: 200,
+            initialize_error: false,
+        },
+    )
+    .await;
+    assert_eq!(
+        (
+            raced.status,
+            raced.arrived,
+            raced.held,
+            raced.received,
+            (raced.first.is_some(), raced.second.is_some()),
+            raced.second != raced.first,
+            raced.after
+        ),
+        (
+            404,
+            true,
+            Some("closing"),
+            1,
+            (true, true),
+            true,
+            raced.second.map(|incarnation| (incarnation, "open"))
+        )
     );
 }
 
