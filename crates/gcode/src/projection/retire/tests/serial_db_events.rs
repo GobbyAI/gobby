@@ -2,7 +2,9 @@
 //! paths against the PostgreSQL test hub and the isolated graph store. Each overlay event
 //! (a deleted file, a file that matches its parent again, an edit, a deselected path handed to a
 //! sync) deletes the versions it unreferences from the overlay's graph namespace. A registry
-//! project's edits and deletions delete nothing: content GC owns those versions.
+//! project's edits and deletions delete nothing: content GC owns those versions. A pin copy that
+//! an event leaves behind (a busy path, a failed retirement) is removed by repair under the
+//! overlay's claim.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,15 +14,16 @@ use super::{
     project_version, set, sync_flags, whole_tree_sync_request,
 };
 use crate::commands::index::{RunIndexLockedOutput, run_index_locked};
-use crate::commands::pin;
+use crate::commands::{pin, repair};
 use crate::config::{Context, FalkorConfig, ProjectIndexScope};
 use crate::db;
 use crate::freshness::{self, FreshnessScope, FreshnessStatus};
-use crate::index::hasher;
 use crate::index::indexer::IndexRequest;
+use crate::index::{api, hasher};
 use crate::index_lock::{self, IndexLockPolicy};
 use crate::output::Format;
 use crate::projection::sync::{SilentProjectionProgress, sync_after_index};
+use crate::visibility::grant_fixture::{MaintenancePrincipal, path_overlay_id};
 use crate::visibility::pin_fixture::PinFixture;
 use gobby_core::falkor::GraphClient;
 
@@ -46,6 +49,18 @@ struct Worktree {
 
 impl Worktree {
     fn new(config: FalkorConfig) -> anyhow::Result<Self> {
+        Self::build(config, |_| uuid::Uuid::new_v4().to_string())
+    }
+
+    /// A worktree whose overlay id is derived from its path, as production derives it, so a
+    /// maintenance binding issued for the parent can claim the overlay once it is registered.
+    fn claimable(config: FalkorConfig) -> anyhow::Result<Self> {
+        Self::build(config, |overlay_root| {
+            path_overlay_id(&overlay_root.to_string_lossy())
+        })
+    }
+
+    fn build(config: FalkorConfig, overlay_id: fn(&Path) -> String) -> anyhow::Result<Self> {
         let database_url = crate::test_env::postgres_test_database_url("path retirement tests");
         let mut conn = db::connect_readwrite(&database_url)?;
         let base = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
@@ -66,7 +81,7 @@ impl Worktree {
         )?;
 
         let parent_id = uuid::Uuid::new_v4().to_string();
-        let overlay_id = uuid::Uuid::new_v4().to_string();
+        let overlay_id = overlay_id(&overlay_root);
         let cleanup = [
             ProjectCleanup {
                 database_url: database_url.clone(),
@@ -855,6 +870,202 @@ fn pinned_sync_retires_the_copy_a_busy_repin_left() -> anyhow::Result<()> {
         graph_hashes(&mut live.0, overlay, KEPT)?,
         set(&[&new_kept]),
         "the pinned sync of the moved pin deletes the copy of the version it replaced"
+    );
+    Ok(())
+}
+
+/// A `worktrees` row naming the overlay's checkout under its parent on this machine, so the
+/// issuance function admits the overlay as a claim of a binding issued for the parent, whose
+/// `projects` row the worktree's checkout seed already wrote. Deleted on drop.
+struct OverlayRegistration {
+    database_url: String,
+    worktree_id: uuid::Uuid,
+}
+
+impl OverlayRegistration {
+    fn register(tree: &Worktree) -> anyhow::Result<Self> {
+        let worktree_id = uuid::Uuid::new_v4();
+        let registration = Self {
+            database_url: tree.parent.database_url.clone(),
+            worktree_id,
+        };
+        tree.conn()?.execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path)
+             VALUES ($1, $2, $3, $4, $5)",
+            &[
+                &worktree_id,
+                &db::id_param(&tree.parent.project_id)?,
+                &db::id_param(&tree.overlay.machine_id)?,
+                &format!("gcode-stranded-copy-{worktree_id}"),
+                &tree.overlay_root.to_string_lossy().into_owned(),
+            ],
+        )?;
+        Ok(registration)
+    }
+}
+
+impl Drop for OverlayRegistration {
+    fn drop(&mut self) {
+        let result = db::connect_readwrite(&self.database_url).and_then(|mut conn| {
+            conn.execute("DELETE FROM worktrees WHERE id = $1", &[&self.worktree_id])?;
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("could not remove the stranded copy test's worktree row: {error:#}");
+        }
+    }
+}
+
+/// Pins and projects the parent's `GONE` and `STAY`, moves the parent on so that `GONE` is
+/// deleted, and runs `unpin`, the re-pin that removes `GONE`'s pin but leaves its copy. Checks
+/// that the pin row is gone and the copy is still in the overlay's namespace, and returns the
+/// pinned content hashes of `GONE` and `STAY`.
+fn strand_removed_pin_copy(
+    tree: &Worktree,
+    client: &mut GraphClient,
+    unpin: impl FnOnce(&Worktree) -> anyhow::Result<()>,
+) -> anyhow::Result<(String, String)> {
+    std::fs::write(tree.parent_root.join(GONE), b"pub fn gone() -> u8 { 0 }\n")?;
+    std::fs::write(tree.parent_root.join(STAY), b"pub fn stay() -> u8 { 0 }\n")?;
+    let first = tree.commit_parent("add the pinned files")?;
+    let gone = file_hash(&tree.parent_root, GONE)?;
+    let stay = file_hash(&tree.parent_root, STAY)?;
+    let overlay = &tree.overlay.project_id;
+    pin_and_project(tree, &first, &[GONE, STAY])?;
+    assert!(
+        graph_hashes(client, overlay, GONE)?.contains(&gone),
+        "the pinned copy of {GONE} is projected into the overlay's namespace before the re-pin"
+    );
+
+    move_parent(tree)?;
+    unpin(tree)?;
+
+    let mut conn = tree.conn()?;
+    assert!(
+        !tree.pins(&mut conn)?.contains_key(GONE),
+        "the re-pin removes the pin of the file the parent deleted"
+    );
+    assert!(
+        graph_hashes(client, overlay, GONE)?.contains(&gone),
+        "the re-pin leaves the removed pin's copy in the overlay's namespace"
+    );
+    Ok((gone, stay))
+}
+
+/// Runs `gcode repair` on the overlay under a maintenance binding that claims it. The overlay's
+/// state row first gets this binary's indexer version, as an earlier repair's full run leaves it,
+/// so the run takes its incremental branch and reads the graph.
+fn repair_under_overlay_claim(tree: &Worktree) -> anyhow::Result<()> {
+    let mut conn = tree.conn()?;
+    let stamped = conn.execute(
+        "UPDATE code_indexed_project_states SET indexer_version = $3
+         WHERE machine_id = $1 AND project_id = $2",
+        &[
+            &db::id_param(&tree.overlay.machine_id)?,
+            &db::id_param(&tree.overlay.project_id)?,
+            &env!("CARGO_PKG_VERSION"),
+        ],
+    )?;
+    assert_eq!(stamped, 1, "the overlay's index run wrote its state row");
+    assert_eq!(
+        api::project_indexer_version(
+            &mut conn,
+            &tree.overlay.machine_id,
+            &tree.overlay.project_id
+        )?
+        .as_deref(),
+        Some(env!("CARGO_PKG_VERSION")),
+        "the overlay's state row carries this binary's indexer version"
+    );
+    let _registration = OverlayRegistration::register(tree)?;
+    let claimed = MaintenancePrincipal::issue(
+        &mut conn,
+        &tree.parent.database_url,
+        &tree.parent.project_id,
+        Some(&tree.overlay.project_id),
+    )?;
+    let ctx = Context {
+        database_url: claimed.database_url.clone(),
+        ..tree.overlay.clone()
+    };
+    repair::run(&ctx, Format::Json)
+}
+
+/// A re-pin that removes a pin whose path's lock is held leaves that pin's copy in the overlay's
+/// namespace, and no later event names the path again. Repair under the overlay's claim removes
+/// the stranded copy and its file node, and keeps the copy of a pin that still names its version.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn backstop_removes_the_copy_a_busy_unpin_stranded() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_backstop_busy_unpin")? else {
+        return Ok(());
+    };
+    let tree = Worktree::claimable(config)?;
+    let overlay = &tree.overlay.project_id;
+    let (_, stay) = strand_removed_pin_copy(&tree, &mut live.0, |tree| {
+        let held = index_lock::lock_project_files(
+            &tree.overlay,
+            &[PathBuf::from(GONE)],
+            IndexLockPolicy::brief_index_flush_try(),
+        )?;
+        anyhow::ensure!(
+            held.acquired_files.len() == 1,
+            "the test holds the removed pin's path lock through the re-pin"
+        );
+        pin::run(&tree.overlay, Format::Json)
+    })?;
+
+    repair_under_overlay_claim(&tree)?;
+
+    assert_eq!(
+        path_node_count(&mut live.0, overlay, GONE)?,
+        0,
+        "repair under the overlay's claim removes the copy the busy re-pin stranded"
+    );
+    assert_eq!(
+        graph_hashes(&mut live.0, overlay, STAY)?,
+        set(&[&stay]),
+        "the copy of a pin that still names its version stays"
+    );
+    Ok(())
+}
+
+/// A re-pin whose graph cleanup fails after the pin rows are committed (here the graph store
+/// refuses the credentials) leaves the removed pin's copy in the overlay's namespace, and no later
+/// event names the path again. Repair under the overlay's claim removes the stranded copy and its
+/// file node, and keeps the copy of a pin that still names its version.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn backstop_removes_the_copy_a_failed_unpin_retire_stranded() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_backstop_failed_unpin")? else {
+        return Ok(());
+    };
+    let tree = Worktree::claimable(config.clone())?;
+    let overlay = &tree.overlay.project_id;
+    let (_, stay) = strand_removed_pin_copy(&tree, &mut live.0, |tree| {
+        let refused = Context {
+            falkordb: Some(FalkorConfig {
+                password: Some("not-the-store-password".to_string()),
+                ..config
+            }),
+            ..tree.overlay.clone()
+        };
+        pin::run(&refused, Format::Json)
+    })?;
+
+    repair_under_overlay_claim(&tree)?;
+
+    assert_eq!(
+        path_node_count(&mut live.0, overlay, GONE)?,
+        0,
+        "repair under the overlay's claim removes the copy the failed retirement stranded"
+    );
+    assert_eq!(
+        graph_hashes(&mut live.0, overlay, STAY)?,
+        set(&[&stay]),
+        "the copy of a pin that still names its version stays"
     );
     Ok(())
 }
