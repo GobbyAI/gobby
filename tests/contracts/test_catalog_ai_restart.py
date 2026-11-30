@@ -68,6 +68,11 @@ def test_loader_accepts_restart_at_a_held_request(tmp_path: Path, body: dict[str
     assert _load(tmp_path, {RESTART: body})[0]["seed"] == [{RESTART: body}]
 
 
+def test_loader_requires_a_restart_case_to_declare_its_own_daemon(tmp_path: Path) -> None:
+    with pytest.raises(CorpusError, match=rf"{CASE}.*{RESTART}.*daemon.*own"):
+        _load(tmp_path, {RESTART: PROVIDER})
+
+
 @pytest.mark.parametrize(
     ("step", "diagnostic"),
     [
