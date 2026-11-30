@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_get_inter_session_messages",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "get_inter_session_messages",
+      "project_id": "75f4bc37-b8ba-5790-8642-65f566c73d1a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_inter_session_messages\",\n    \"description\": \"Read-only query of inter-session message history. Returns sent and/or received messages without marking them as delivered. Use for debugging, audit, and visibility.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"target_session_id\": {\n          \"type\": \"string\"\n        },\n        \"direction\": {\n          \"type\": \"string\",\n          \"default\": \"all\"\n        },\n        \"undelivered_only\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"message_type\": {\n          \"type\": \"string\"\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 50\n        },\n        \"offset\": {\n          \"type\": \"integer\",\n          \"default\": 0\n        }\n      },\n      \"required\": [\n        \"target_session_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_inter_session_messages",
+          "description": "Read-only query of inter-session message history. Returns sent and/or received messages without marking them as delivered. Use for debugging, audit, and visibility.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "target_session_id": {
+                "type": "string"
+              },
+              "direction": {
+                "type": "string",
+                "default": "all"
+              },
+              "undelivered_only": {
+                "type": "boolean",
+                "default": false
+              },
+              "message_type": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "default": 50
+              },
+              "offset": {
+                "type": "integer",
+                "default": 0
+              }
+            },
+            "required": [
+              "target_session_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

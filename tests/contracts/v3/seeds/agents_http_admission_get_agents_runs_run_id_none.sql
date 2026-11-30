@@ -1,0 +1,5 @@
+-- A completed run whose resume metadata repeats the spawn prompt.
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity)
+VALUES ('ec21f38e-71bb-5ac8-b9ca-890baaf1e69c', 'agents_http_admission_get_agents_runs_run_id_none/parent', '21000000-0000-4000-8000-000000000002', 'claude', '7a445414-afda-5b16-8d83-18684ff99245', 'active', 1, TRUE, '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00');
+INSERT INTO agent_runs (id, machine_id, parent_session_id, agent_name, provider, status, prompt, result, resume_metadata_json, started_at, completed_at, created_at, updated_at)
+VALUES ('249b4932-f365-59ee-99b2-6a28f10a390e', '21000000-0000-4000-8000-000000000002', 'ec21f38e-71bb-5ac8-b9ca-890baaf1e69c', 'synthetic-runner', 'claude', 'completed', 'Synthetic prompt.', 'Synthetic result.', '{"initial_variables": {"prompt": "Synthetic prompt.", "synthetic_flag": true}}', '2100-01-01T00:00:00+00:00', '2100-01-01T00:05:00+00:00', '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00');

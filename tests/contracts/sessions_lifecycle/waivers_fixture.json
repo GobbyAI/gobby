@@ -1,0 +1,325 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "id": "sessions.http-list.resumability-exact-page",
+      "surface": "HTTP GET /api/sessions",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B3",
+        "leaf": "8.5",
+        "waiver": "sessions.http-list.resumability-exact-page",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "GET /api/sessions?include_resumability=true over-fetches limit * 3, filters in Python and disables the cursor."
+      },
+      "python_answer": "With include_resumability=true the route fetches limit * 3 rows, filters resumable sessions in Python and returns a page with no working cursor.",
+      "native_answer": "With include_resumability=true the route returns an exact page of resumable sessions with a working cursor.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-list.resumability-exact-page"}
+    },
+    {
+      "id": "sessions.http-list.resumability-storage-errors",
+      "surface": "HTTP GET /api/sessions",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B10",
+        "leaf": "8.5",
+        "waiver": "sessions.http-list.resumability-storage-errors",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "_compute_resumability logs a failed agent-run or pipeline lookup at debug level and reports the session resumable."
+      },
+      "python_answer": "A failed agent-run or pipeline lookup is logged at debug level and the session is listed as resumable.",
+      "native_answer": "A failed agent-run or pipeline lookup propagates as the shared internal error.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-list.resumability-storage-errors"}
+    },
+    {
+      "id": "sessions.http-stop-post.ref-resolution",
+      "surface": "HTTP POST /api/sessions/{session_id}/stop",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B4",
+        "leaf": "2.3",
+        "waiver": "sessions.http-stop-post.ref-resolution",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "The stop routes use the raw path id: no #N/prefix resolution, and an unknown session reaches a foreign-key failure."
+      },
+      "python_answer": "The raw path id is used without #N or prefix resolution; an unknown session reaches a foreign-key failure.",
+      "native_answer": "The path id resolves #N refs and prefixes; an unknown session returns 404.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-stop-post.ref-resolution"}
+    },
+    {
+      "id": "sessions.http-stop-get.ref-resolution",
+      "surface": "HTTP GET /api/sessions/{session_id}/stop",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B4",
+        "leaf": "2.3",
+        "waiver": "sessions.http-stop-get.ref-resolution",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "The stop routes use the raw path id: no #N/prefix resolution, and an unknown session reaches a foreign-key failure."
+      },
+      "python_answer": "The raw path id is used without #N or prefix resolution when the stop signal is read.",
+      "native_answer": "The path id resolves #N refs and prefixes; an unknown session returns 404.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-stop-get.ref-resolution"}
+    },
+    {
+      "id": "sessions.http-stop-delete.ref-resolution",
+      "surface": "HTTP DELETE /api/sessions/{session_id}/stop",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B4",
+        "leaf": "2.3",
+        "waiver": "sessions.http-stop-delete.ref-resolution",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "The stop routes use the raw path id: no #N/prefix resolution, and an unknown session reaches a foreign-key failure."
+      },
+      "python_answer": "The raw path id is used without #N or prefix resolution when the stop signal is cleared.",
+      "native_answer": "The path id resolves #N refs and prefixes; an unknown session returns 404.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-stop-delete.ref-resolution"}
+    },
+    {
+      "id": "sessions.http-get.unified-time-bounds",
+      "surface": "HTTP GET /api/sessions/{session_id}",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B5",
+        "leaf": "1.3",
+        "waiver": "sessions.http-get.unified-time-bounds",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "get_session_commits and the detail view's commit count compute session time bounds differently (naive versus offset timestamps)."
+      },
+      "python_answer": "The detail view counts commits inside session time bounds computed differently from get_session_commits.",
+      "native_answer": "The detail view counts commits inside the one timeframe contract with offset ISO bounds, computed on the owning machine.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-get.unified-time-bounds"}
+    },
+    {
+      "id": "sessions.http-get.stats-storage-errors",
+      "surface": "HTTP GET /api/sessions/{session_id}",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "W3",
+        "leaf": "1.3",
+        "waiver": "sessions.http-get.stats-storage-errors",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "Session statistics swallow storage errors and report zero counts."
+      },
+      "python_answer": "A storage error while computing session statistics is swallowed and the statistics report zero counts.",
+      "native_answer": "A storage error while computing session statistics propagates as the shared internal error.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-get.stats-storage-errors"}
+    },
+    {
+      "id": "sessions.mcp-get-session-commits.unified-time-bounds",
+      "surface": "MCP gobby-sessions:get_session_commits",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B5",
+        "leaf": "1.3",
+        "waiver": "sessions.mcp-get_session_commits.unified-time-bounds",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "get_session_commits and the detail view's commit count compute session time bounds differently (naive versus offset timestamps)."
+      },
+      "python_answer": "get_session_commits lists commits inside session time bounds computed differently from the detail view's commit count.",
+      "native_answer": "get_session_commits lists commits inside the one timeframe contract with offset ISO bounds, computed on the owning machine.",
+      "recorded_in": {"family": "sessions_mcp", "tag": "debt:sessions.mcp-get-session-commits.unified-time-bounds"}
+    },
+    {
+      "id": "sessions.http-bulk-move.typed-row-errors",
+      "surface": "HTTP POST /api/sessions/bulk-move",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B6",
+        "leaf": "2.2",
+        "waiver": "sessions.http-bulk-move.typed-row-errors",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "POST /api/sessions/bulk-move reports per-row failures as untyped strings."
+      },
+      "python_answer": "Each failed row is reported as an untyped error string.",
+      "native_answer": "Each failed row is reported as a typed per-row error.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-bulk-move.typed-row-errors"}
+    },
+    {
+      "id": "sessions.http-update-status.invalid-transition",
+      "surface": "HTTP POST /api/sessions/update_status",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B7",
+        "leaf": "2.2",
+        "waiver": "sessions.http-update-status.invalid-transition",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "POST /api/sessions/update_status writes an invalid transition without a locked check."
+      },
+      "python_answer": "An invalid status transition is written without a locked check.",
+      "native_answer": "The transition is validated under a lock; an invalid transition returns 400.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-update-status.invalid-transition"}
+    },
+    {
+      "id": "sessions.mcp-mark-loop-complete.internal-error-redaction",
+      "surface": "MCP gobby-sessions:mark_loop_complete",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B8",
+        "leaf": "5.1",
+        "waiver": "sessions.mcp-mark_loop_complete.internal-error-redaction",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "Broad catches in four MCP tools return raw exception text."
+      },
+      "python_answer": "An unexpected error is returned to the caller as its raw exception text.",
+      "native_answer": "An unexpected error returns Internal server error with diagnostics logged privately; deliberate errors keep their text.",
+      "recorded_in": {"family": "sessions_mcp", "tag": "debt:sessions.mcp-mark-loop-complete.internal-error-redaction"}
+    },
+    {
+      "id": "sessions.mcp-get-session-messages.internal-error-redaction",
+      "surface": "MCP gobby-sessions:get_session_messages",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B8",
+        "leaf": "5.1",
+        "waiver": "sessions.mcp-get_session_messages.internal-error-redaction",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "Broad catches in four MCP tools return raw exception text."
+      },
+      "python_answer": "An unexpected error is returned to the caller as its raw exception text.",
+      "native_answer": "An unexpected error returns Internal server error with diagnostics logged privately; deliberate errors keep their text.",
+      "recorded_in": {"family": "sessions_mcp", "tag": "debt:sessions.mcp-get-session-messages.internal-error-redaction"}
+    },
+    {
+      "id": "sessions.mcp-search-session-messages.internal-error-redaction",
+      "surface": "MCP gobby-sessions:search_session_messages",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B8",
+        "leaf": "5.1",
+        "waiver": "sessions.mcp-search_session_messages.internal-error-redaction",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "Broad catches in four MCP tools return raw exception text."
+      },
+      "python_answer": "An unexpected error is returned to the caller as its raw exception text.",
+      "native_answer": "An unexpected error returns Internal server error with diagnostics logged privately; deliberate errors keep their text.",
+      "recorded_in": {"family": "sessions_mcp", "tag": "debt:sessions.mcp-search-session-messages.internal-error-redaction"}
+    },
+    {
+      "id": "sessions.mcp-register-session.internal-error-redaction",
+      "surface": "MCP gobby-sessions:register_session",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B8",
+        "leaf": "5.1",
+        "waiver": "sessions.mcp-register_session.internal-error-redaction",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "Broad catches in four MCP tools return raw exception text."
+      },
+      "python_answer": "An unexpected error is returned to the caller as its raw exception text.",
+      "native_answer": "An unexpected error returns Internal server error with diagnostics logged privately; deliberate errors keep their text.",
+      "recorded_in": {"family": "sessions_mcp", "tag": "debt:sessions.mcp-register-session.internal-error-redaction"}
+    },
+    {
+      "id": "sessions.http-generate-summary.remote-owner-served",
+      "surface": "HTTP POST /api/sessions/{session_id}/generate-summary",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B9",
+        "leaf": "4.1",
+        "waiver": "sessions.http-generate-summary.remote-owner-served",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "require_local_session_ownership refuses a session owned by another machine."
+      },
+      "python_answer": "A session another machine owns is refused with 403.",
+      "native_answer": "The owning machine serves the request through the node commands; an offline or unknown owner fails explicitly.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-generate-summary.remote-owner-served"}
+    },
+    {
+      "id": "sessions.mcp-get-session-commits.remote-owner-served",
+      "surface": "MCP gobby-sessions:get_session_commits",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B9",
+        "leaf": "1.3",
+        "waiver": "sessions.mcp-get_session_commits.remote-owner-served",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "require_local_session_ownership refuses a session owned by another machine."
+      },
+      "python_answer": "A session another machine owns is refused with an error envelope.",
+      "native_answer": "The owning machine serves the request through the node commands; an offline or unknown owner fails explicitly.",
+      "recorded_in": {"family": "sessions_mcp", "tag": "debt:sessions.mcp-get-session-commits.remote-owner-served"}
+    },
+    {
+      "id": "sessions.http-messages.remote-owner-served",
+      "surface": "HTTP GET /api/sessions/{session_id}/messages",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B9",
+        "leaf": "3.10",
+        "waiver": "sessions.http-messages.remote-owner-served",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "require_local_session_ownership refuses a session owned by another machine."
+      },
+      "python_answer": "A session another machine owns raises an unhandled ownership error: 500.",
+      "native_answer": "The owning machine serves the request through the node commands; an offline or unknown owner fails explicitly.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.http-messages.remote-owner-served"}
+    },
+    {
+      "id": "sessions.mcp-get-session-messages.remote-owner-served",
+      "surface": "MCP gobby-sessions:get_session_messages",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B9",
+        "leaf": "3.7",
+        "waiver": "sessions.mcp-get_session_messages.remote-owner-served",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "require_local_session_ownership refuses a session owned by another machine."
+      },
+      "python_answer": "A session another machine owns is refused with an error envelope.",
+      "native_answer": "The owning machine serves the request through the node commands; an offline or unknown owner fails explicitly.",
+      "recorded_in": {"family": "sessions_mcp", "tag": "debt:sessions.mcp-get-session-messages.remote-owner-served"}
+    },
+    {
+      "id": "sessions.cli-summarize.remote-owner-served",
+      "surface": "CLI gobby sessions summarize",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B9",
+        "leaf": "6.1",
+        "waiver": "sessions.cli-summarize.remote-owner-served",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "require_local_session_ownership refuses a session owned by another machine."
+      },
+      "python_answer": "A session another machine owns is refused on stderr with exit status 1.",
+      "native_answer": "The owning machine serves the request through the node commands; an offline or unknown owner fails explicitly.",
+      "recorded_in": {"family": "sessions_lifecycle", "tag": "debt:sessions.cli-summarize.remote-owner-served"}
+    },
+    {
+      "id": "sessions.ws-stop-request.ref-resolution",
+      "surface": "WS message stop_request",
+      "plan_entry": {
+        "plan": ".gobby/plans/sessions-family.md",
+        "section": "Debt not to port",
+        "item": "B11",
+        "leaf": "8.7",
+        "waiver": "sessions.ws-stop_request.ref-resolution",
+        "decision": ".gobby/plans/sessions-family.md#debt-not-to-port",
+        "text": "_handle_stop_request uses the raw session_id with no #N/prefix resolution and returns raw exception text."
+      },
+      "python_answer": "The raw session_id is used without #N or prefix resolution and an error returns its raw exception text.",
+      "native_answer": "The session id resolves #N refs and prefixes; an unknown session returns a typed not-found error and unexpected errors return Internal server error.",
+      "recorded_in": {"family": "sessions_http", "tag": "debt:sessions.ws-stop-request.ref-resolution"}
+    }
+  ]
+}

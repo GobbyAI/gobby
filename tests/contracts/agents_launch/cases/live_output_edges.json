@@ -1,0 +1,108 @@
+{
+  "cases": [
+    {
+      "id": "local-agent-result-advertises-live-output",
+      "kind": "live_output",
+      "provenance": "synthetic",
+      "description": "A running local run's result advertises the bounded live output path without taking a terminal snapshot.",
+      "input": {
+        "snapshot_lines": 3,
+        "tool": "get_agent_result"
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "recovery_pending": false,
+          "child_status": null,
+          "wait_kind": null,
+          "blocked_on_parent": null,
+          "last_progress_at": "2026-11-23T12:00:00+00:00",
+          "progress_age_seconds": 0.0,
+          "stall_suspected": false,
+          "run_id": "@run@",
+          "status": "running",
+          "result": null,
+          "error": null,
+          "provider": "claude",
+          "model": null,
+          "tool_calls_count": 0,
+          "turns_used": 0,
+          "started_at": "2026-11-23T12:00:00+00:00",
+          "completed_at": null,
+          "result_at": null,
+          "child_session_id": null,
+          "terminal_reason": null,
+          "dirty_paths": [],
+          "live_output": {
+            "available": true,
+            "source": "terminal_snapshot",
+            "ordering": "oldest_to_newest",
+            "line_limit": 200,
+            "char_limit": 4096,
+            "retrieval_tool": "get_agent_live_output"
+          }
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@terminal@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "live",
+              "spawn_key": "synthetic-spawn-key",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": "@run@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    }
+  ]
+}

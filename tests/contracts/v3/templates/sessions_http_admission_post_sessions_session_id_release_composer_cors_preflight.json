@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_session_id_release_composer_cors_preflight",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/sessions/{session_id}/release-composer",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/sessions/7b0c8cee-04ba-5b11-9af6-846c2505b4ce/release-composer",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST",
+      "X-Gobby-Project-Id": "f5debc0a-c207-50e2-9694-7fbfe38f8e1d"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_create_unknown_project",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/source-control/worktrees",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/worktrees",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "5e55ea11-0000-4000-8000-00000000dead",
+      "branch_name": "synthetic-created",
+      "base_branch": "trunk",
+      "workspace_role": "client"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Project not found"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

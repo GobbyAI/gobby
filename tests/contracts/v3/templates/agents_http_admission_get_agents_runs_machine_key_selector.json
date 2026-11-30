@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_runs_machine_key_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/agents/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/runs",
+    "query": {
+      "project_id": "5e5223b8-dd34-506e-8143-2cc1b5ef2002"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "87dc5cb2-e697-5f3c-8715-8c1cbb996502"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_get_agents_runs_machine_key_selector.sql"
+    }
+  ],
+  "mask": []
+}

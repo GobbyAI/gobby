@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_update_status_unknown",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/update_status",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/update_status",
+    "query": {},
+    "headers": {},
+    "body": {
+      "session_id": "633d6207-80e3-52c7-95d4-a372f93462ba",
+      "status": "paused"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ]
+    }
+  ],
+  "mask": []
+}

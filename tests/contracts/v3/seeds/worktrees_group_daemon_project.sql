@@ -1,0 +1,2 @@
+-- One active clone row in the daemon's own project, last updated far past the threshold.
+INSERT INTO clones (id, project_id, machine_id, branch_name, clone_path, base_branch, status, created_at, updated_at) VALUES ('99647b0a-c49e-5f5f-a8d1-876f466972e9', '00000000-0000-0000-0000-000000000e2e', '21000000-0000-4000-8000-000000000002', 'synthetic-candidate', '/synthetic/clones/synthetic-candidate', 'trunk', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');

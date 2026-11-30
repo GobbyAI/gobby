@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_get_inter_session_messages",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "get_inter_session_messages",
+      "project_id": "75f4bc37-b8ba-5790-8642-65f566c73d1a"
+    }
+  },
+  "mask": []
+}

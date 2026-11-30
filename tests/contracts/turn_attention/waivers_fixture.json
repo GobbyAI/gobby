@@ -1,0 +1,33 @@
+{
+  "about": "A fixture copy of the two attention roster waivers. It lives under tests/ only: no docs/contracts/parity-waivers.json entry is added here. Each entry names the ledger surface, the hub attention plan's debt entry, Python's recorded answer, the corrected native answer and the corpus cases whose recording shows the difference.",
+  "waivers": [
+    {
+      "id": "attention.get-roster.no-response-cache",
+      "surface": "HTTP GET /api/attention/roster",
+      "plan_entry": {
+        "plan": ".gobby/plans/s2-7-hub-attention-dispatch.md",
+        "section": "Debt not to port",
+        "item": "Roster response cache",
+        "decision": ".gobby/plans/s2-7-hub-attention-dispatch.md#3.1",
+        "text": "ATTENTION_ROSTER_CACHE_TTL_SECONDS = 1.0 in src/gobby/servers/routes/attention.py serves a payload keyed by cursor for up to one second. During that second, changes to runs, tasks or terminals do not appear. Not ported. Replacement: every read recomputes the projection under the cursor."
+      },
+      "python_answer": "A roster read inside the one-second window at an unchanged (epoch, seq) cursor returns the cached payload: a seat and terminal seeded after the first read are missing from the second read and appear only on a read after the window.",
+      "native_answer": "Every roster read recomputes the projection under the cursor, so the seat and terminal seeded after the first read appear on the very next read.",
+      "cases": ["roster_cache_serves_cursor_keyed_payload"]
+    },
+    {
+      "id": "attention.get-roster.publish-after-commit",
+      "surface": "HTTP GET /api/attention/roster",
+      "plan_entry": {
+        "plan": ".gobby/plans/s2-7-hub-attention-dispatch.md",
+        "section": "Debt not to port",
+        "item": "Publish before commit",
+        "decision": ".gobby/plans/s2-7-hub-attention-dispatch.md#2.1",
+        "text": "AttentionStateManager._publish runs inside the transition, before the caller's outer transaction commits. A rolled-back transition can therefore emit a sequence number whose state the roster never returns. Not ported. Replacement: the sequence number is assigned and the event published only after the commit applies."
+      },
+      "python_answer": "A transition inside an outer transaction that rolls back still advances seq and publishes its attention event and notification; after the rollback no attention row exists, so the roster never returns the state that event announced.",
+      "native_answer": "The sequence number is assigned and the event published only after the commit applies, so a rolled-back transition advances no seq and publishes nothing.",
+      "cases": ["event_published_before_outer_commit"]
+    }
+  ]
+}

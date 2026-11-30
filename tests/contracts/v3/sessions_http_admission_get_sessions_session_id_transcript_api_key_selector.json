@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_transcript_api_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/transcript",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/b3469e7f-ee9d-540a-a45a-4d897809ce14/transcript",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "b3469e7f-ee9d-540a-a45a-4d897809ce14"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "synthetic/transcript.jsonl": "{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic question.\"}}\n{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000002\", \"parentUuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:05.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic follow-up.\"}}\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_transcript_api_key_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "mask": []
+}

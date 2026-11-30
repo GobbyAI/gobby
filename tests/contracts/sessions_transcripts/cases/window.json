@@ -1,0 +1,4240 @@
+{
+  "cases": [
+    {
+      "id": "window_tail_claude_golden_path",
+      "kind": "window",
+      "provenance": "provider_fixture",
+      "fixture": "claude-golden-path",
+      "operation": "tail",
+      "limit": 2,
+      "expect": {
+        "total_groups": 4,
+        "pages": [
+          {
+            "offset": 0,
+            "groups": [
+              {
+                "id": "synthetic-session-user-17",
+                "role": "user",
+                "content": "compact",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "compact",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 17,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-synthetic-session:claude:18",
+                "role": "assistant",
+                "content": "Compacting.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-compact",
+                        "tool_name": "mcp__gobby__call_tool",
+                        "server_name": "gobby-sessions",
+                        "tool_type": "mcp",
+                        "arguments": {
+                          "server_name": "gobby-sessions",
+                          "tool_name": "compact_self",
+                          "arguments": {}
+                        },
+                        "result": {
+                          "content": {
+                            "content": "{\"success\":true}",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 18,
+                    "block_type": null
+                  },
+                  {
+                    "type": "text",
+                    "content": "Compacting.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 19,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 4,
+            "parsed_message_count": 21,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "offset": 2,
+            "groups": [
+              {
+                "id": "synthetic-session-user-0",
+                "role": "user",
+                "content": "Implement the widget golden path.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Implement the widget golden path.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 0,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-synthetic-session:claude:1",
+                "role": "assistant",
+                "content": "Done.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-edit",
+                        "tool_name": "Edit",
+                        "server_name": "unknown",
+                        "tool_type": "edit",
+                        "arguments": {
+                          "file_path": "src/pkg/widget.py",
+                          "old_string": "old_widget",
+                          "new_string": "new_widget"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "Updated src/pkg/widget.py",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "file_path": "src/pkg/widget.py"
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 1,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-pytest",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "uv run pytest -k widget"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "1 passed",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 2,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-claim",
+                        "tool_name": "mcp__gobby__call_tool",
+                        "server_name": "gobby-tasks",
+                        "tool_type": "mcp",
+                        "arguments": {
+                          "server_name": "gobby-tasks",
+                          "tool_name": "claim_task",
+                          "arguments": {
+                            "task_id": "#777"
+                          }
+                        },
+                        "result": {
+                          "content": {
+                            "content": "{\"success\":true}",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 3,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-commit",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "git commit -m \"[gobby-#777] feat: widget\""
+                        },
+                        "result": {
+                          "content": {
+                            "content": "[0.5.0 abc1234] [gobby-#777] feat: widget",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 4,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-close",
+                        "tool_name": "mcp__gobby__call_tool",
+                        "server_name": "gobby-tasks",
+                        "tool_type": "mcp",
+                        "arguments": {
+                          "server_name": "gobby-tasks",
+                          "tool_name": "close_task",
+                          "arguments": {
+                            "task_id": "#777",
+                            "commit_sha": "abc1234"
+                          }
+                        },
+                        "result": {
+                          "content": {
+                            "content": "{\"success\":true}",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 5,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-failed-cat",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "cat /nonexistent/widget.log"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "cat: /nonexistent/widget.log: No such file or directory",
+                            "is_error": true
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 6,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-read",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "cat README.md"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "SENTINEL-README-OUTPUT",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 7,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-pending",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "tail -f /var/log/widget.log"
+                        },
+                        "result": null,
+                        "status": "pending",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 8,
+                    "block_type": null
+                  },
+                  {
+                    "type": "text",
+                    "content": "Done.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 9,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 4,
+            "parsed_message_count": 21,
+            "degraded": false,
+            "degraded_reason": null
+          }
+        ],
+        "pages_equal_full_render": true
+      }
+    },
+    {
+      "id": "window_tail_codex_golden_path",
+      "kind": "window",
+      "provenance": "provider_fixture",
+      "fixture": "codex-golden-path",
+      "operation": "tail",
+      "limit": 2,
+      "expect": {
+        "total_groups": 4,
+        "pages": [
+          {
+            "offset": 0,
+            "groups": [
+              {
+                "id": "synthetic-session-user-13",
+                "role": "user",
+                "content": "compact",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "compact",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 13,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-synthetic-session:codex:14",
+                "role": "assistant",
+                "content": "Compacting.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "unknown",
+                    "content": "[unsupported block: response_item/item_completed]",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": {
+                      "type": "item_completed",
+                      "item": {
+                        "type": "McpToolCall",
+                        "id": "exec-compact",
+                        "server": "gobby",
+                        "tool": "call_tool",
+                        "arguments": {
+                          "server_name": "gobby-sessions",
+                          "tool_name": "compact_self",
+                          "arguments": {}
+                        },
+                        "status": "completed",
+                        "result": {
+                          "success": true
+                        }
+                      }
+                    },
+                    "source_line": 14,
+                    "block_type": "response_item/item_completed"
+                  },
+                  {
+                    "type": "text",
+                    "content": "Compacting.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 15,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 4,
+            "parsed_message_count": 16,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "offset": 2,
+            "groups": [
+              {
+                "id": "synthetic-session-user-0",
+                "role": "user",
+                "content": "Implement the widget golden path.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Implement the widget golden path.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 0,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-synthetic-session:codex:1",
+                "role": "assistant",
+                "content": "Done.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "unknown",
+                    "content": "[unsupported block: response_item/item_completed]",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": {
+                      "type": "item_completed",
+                      "item": {
+                        "type": "FileChange",
+                        "id": "exec-edit",
+                        "changes": {
+                          "src/pkg/widget.py": {
+                            "type": "update",
+                            "unified_diff": "@@ -1 +1 @@\n-old_widget\n+new_widget"
+                          }
+                        }
+                      }
+                    },
+                    "source_line": 1,
+                    "block_type": "response_item/item_completed"
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "codex-pytest-wrapper",
+                        "tool_name": "functions.exec",
+                        "server_name": "unknown",
+                        "tool_type": "code_execution",
+                        "arguments": {
+                          "raw": "const r = await tools.exec_command({\"cmd\":\"uv run pytest -k widget\"}); text(r);"
+                        },
+                        "result": null,
+                        "status": "pending",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 2,
+                    "block_type": null
+                  },
+                  {
+                    "type": "unknown",
+                    "content": "[unsupported block: response_item/item_completed]",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": {
+                      "type": "item_completed",
+                      "item": {
+                        "type": "CommandExecution",
+                        "id": "exec-pytest",
+                        "command": [
+                          "/bin/zsh",
+                          "-lc",
+                          "uv run pytest -k widget"
+                        ],
+                        "status": "completed",
+                        "exit_code": 0,
+                        "aggregated_output": "1 passed"
+                      }
+                    },
+                    "source_line": 3,
+                    "block_type": "response_item/item_completed"
+                  },
+                  {
+                    "type": "unknown",
+                    "content": "[unsupported block: response_item/item_completed]",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": {
+                      "type": "item_completed",
+                      "item": {
+                        "type": "McpToolCall",
+                        "id": "exec-claim",
+                        "server": "gobby",
+                        "tool": "call_tool",
+                        "arguments": {
+                          "server_name": "gobby-tasks",
+                          "tool_name": "claim_task",
+                          "arguments": {
+                            "task_id": "#777"
+                          }
+                        },
+                        "status": "completed",
+                        "result": {
+                          "success": true
+                        }
+                      }
+                    },
+                    "source_line": 4,
+                    "block_type": "response_item/item_completed"
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "codex-commit-wrapper",
+                        "tool_name": "functions.exec",
+                        "server_name": "unknown",
+                        "tool_type": "code_execution",
+                        "arguments": {
+                          "raw": "const r = await tools.exec_command({\"cmd\":\"git commit -m \\\"[gobby-#777] feat: widget\\\"\"}); text(r);"
+                        },
+                        "result": null,
+                        "status": "pending",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 5,
+                    "block_type": null
+                  },
+                  {
+                    "type": "unknown",
+                    "content": "[unsupported block: response_item/item_completed]",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": {
+                      "type": "item_completed",
+                      "item": {
+                        "type": "CommandExecution",
+                        "id": "exec-commit",
+                        "command": [
+                          "/bin/zsh",
+                          "-lc",
+                          "git commit -m \"[gobby-#777] feat: widget\""
+                        ],
+                        "status": "completed",
+                        "exit_code": 0,
+                        "stdout": "[0.5.0 abc1234] [gobby-#777] feat: widget"
+                      }
+                    },
+                    "source_line": 6,
+                    "block_type": "response_item/item_completed"
+                  },
+                  {
+                    "type": "unknown",
+                    "content": "[unsupported block: response_item/item_completed]",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": {
+                      "type": "item_completed",
+                      "item": {
+                        "type": "McpToolCall",
+                        "id": "exec-close",
+                        "server": "gobby",
+                        "tool": "call_tool",
+                        "arguments": {
+                          "server_name": "gobby-tasks",
+                          "tool_name": "close_task",
+                          "arguments": {
+                            "task_id": "#777",
+                            "commit_sha": "abc1234"
+                          }
+                        },
+                        "status": "completed",
+                        "result": {
+                          "success": true
+                        }
+                      }
+                    },
+                    "source_line": 7,
+                    "block_type": "response_item/item_completed"
+                  },
+                  {
+                    "type": "unknown",
+                    "content": "[unsupported block: response_item/item_completed]",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": {
+                      "type": "item_completed",
+                      "item": {
+                        "type": "McpToolCall",
+                        "id": "exec-failed-cat",
+                        "server": "gobby",
+                        "tool": "call_tool",
+                        "arguments": {
+                          "server_name": "gobby-shell",
+                          "tool_name": "run_command",
+                          "arguments": {
+                            "command": "cat /nonexistent/widget.log"
+                          }
+                        },
+                        "status": "completed",
+                        "result": {
+                          "success": false,
+                          "error": "cat: /nonexistent/widget.log: No such file or directory"
+                        }
+                      }
+                    },
+                    "source_line": 8,
+                    "block_type": "response_item/item_completed"
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "codex-read-wrapper",
+                        "tool_name": "functions.exec",
+                        "server_name": "unknown",
+                        "tool_type": "code_execution",
+                        "arguments": {
+                          "raw": "const r = await tools.exec_command({\"cmd\":\"cat README.md\"}); text(r);"
+                        },
+                        "result": null,
+                        "status": "pending",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 9,
+                    "block_type": null
+                  },
+                  {
+                    "type": "unknown",
+                    "content": "[unsupported block: response_item/item_completed]",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": {
+                      "type": "item_completed",
+                      "item": {
+                        "type": "CommandExecution",
+                        "id": "exec-read",
+                        "command": [
+                          "/bin/zsh",
+                          "-lc",
+                          "cat README.md"
+                        ],
+                        "status": "completed",
+                        "exit_code": 0,
+                        "stdout": "SENTINEL-README-OUTPUT"
+                      }
+                    },
+                    "source_line": 10,
+                    "block_type": "response_item/item_completed"
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "codex-pending-tail",
+                        "tool_name": "functions.exec",
+                        "server_name": "unknown",
+                        "tool_type": "code_execution",
+                        "arguments": {
+                          "raw": "const r = await tools.exec_command({\"cmd\":\"tail -f /var/log/widget.log\"}); text(r);"
+                        },
+                        "result": null,
+                        "status": "pending",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 11,
+                    "block_type": null
+                  },
+                  {
+                    "type": "text",
+                    "content": "Done.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 12,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 4,
+            "parsed_message_count": 16,
+            "degraded": false,
+            "degraded_reason": null
+          }
+        ],
+        "pages_equal_full_render": true
+      }
+    },
+    {
+      "id": "window_tail_droid_golden_path",
+      "kind": "window",
+      "provenance": "provider_fixture",
+      "fixture": "droid-golden-path",
+      "operation": "tail",
+      "limit": 2,
+      "expect": {
+        "total_groups": 4,
+        "pages": [
+          {
+            "offset": 0,
+            "groups": [
+              {
+                "id": "synthetic-session-user-17",
+                "role": "user",
+                "content": "compact",
+                "timestamp": "2026-08-27T12:00:04+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "compact",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 17,
+                    "block_type": null
+                  }
+                ],
+                "model": "claude-sonnet-4-5",
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-droid-assistant-2",
+                "role": "assistant",
+                "content": "Compacting.",
+                "timestamp": "2026-08-27T12:00:05+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "droid-compact",
+                        "tool_name": "gobby___call_tool",
+                        "server_name": "gobby-sessions",
+                        "tool_type": "mcp",
+                        "arguments": {
+                          "server_name": "gobby-sessions",
+                          "tool_name": "compact_self",
+                          "arguments": {}
+                        },
+                        "result": {
+                          "content": {
+                            "content": {
+                              "type": "text",
+                              "text": "{\"success\":true}"
+                            },
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 18,
+                    "block_type": null
+                  },
+                  {
+                    "type": "text",
+                    "content": "Compacting.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 19,
+                    "block_type": null
+                  }
+                ],
+                "model": "claude-sonnet-4-5",
+                "usage": {
+                  "input_tokens": 1200,
+                  "output_tokens": 300,
+                  "cache_creation_tokens": 0,
+                  "cache_read_tokens": 400
+                }
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 4,
+            "parsed_message_count": 21,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "offset": 2,
+            "groups": [
+              {
+                "id": "synthetic-session-user-0",
+                "role": "user",
+                "content": "Implement the widget golden path.",
+                "timestamp": "2026-08-27T12:00:01+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Implement the widget golden path.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 0,
+                    "block_type": null
+                  }
+                ],
+                "model": "claude-sonnet-4-5",
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-droid-assistant-1",
+                "role": "assistant",
+                "content": "Done.",
+                "timestamp": "2026-08-27T12:00:02+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "droid-edit",
+                        "tool_name": "Edit",
+                        "server_name": "unknown",
+                        "tool_type": "edit",
+                        "arguments": {
+                          "file_path": "src/pkg/widget.py",
+                          "old_string": "old_widget",
+                          "new_string": "new_widget"
+                        },
+                        "result": {
+                          "content": {
+                            "content": {
+                              "type": "text",
+                              "text": "Updated src/pkg/widget.py"
+                            },
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "file_path": "src/pkg/widget.py"
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 1,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "droid-pytest",
+                        "tool_name": "Execute",
+                        "server_name": "unknown",
+                        "tool_type": "unknown",
+                        "arguments": {
+                          "command": "uv run pytest -k widget"
+                        },
+                        "result": {
+                          "content": {
+                            "content": {
+                              "type": "text",
+                              "text": "1 passed"
+                            },
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 2,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "droid-claim",
+                        "tool_name": "gobby___call_tool",
+                        "server_name": "gobby-tasks",
+                        "tool_type": "mcp",
+                        "arguments": {
+                          "server_name": "gobby-tasks",
+                          "tool_name": "claim_task",
+                          "arguments": {
+                            "task_id": "#777"
+                          }
+                        },
+                        "result": {
+                          "content": {
+                            "content": {
+                              "type": "text",
+                              "text": "{\"success\":true}"
+                            },
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 3,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "droid-commit",
+                        "tool_name": "Execute",
+                        "server_name": "unknown",
+                        "tool_type": "unknown",
+                        "arguments": {
+                          "command": "git commit -m \"[gobby-#777] feat: widget\""
+                        },
+                        "result": {
+                          "content": {
+                            "content": {
+                              "type": "text",
+                              "text": "[0.5.0 abc1234] [gobby-#777] feat: widget"
+                            },
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 4,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "droid-close",
+                        "tool_name": "gobby___call_tool",
+                        "server_name": "gobby-tasks",
+                        "tool_type": "mcp",
+                        "arguments": {
+                          "server_name": "gobby-tasks",
+                          "tool_name": "close_task",
+                          "arguments": {
+                            "task_id": "#777",
+                            "commit_sha": "abc1234"
+                          }
+                        },
+                        "result": {
+                          "content": {
+                            "content": {
+                              "type": "text",
+                              "text": "{\"success\":true}"
+                            },
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 5,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "droid-failed-cat",
+                        "tool_name": "Execute",
+                        "server_name": "unknown",
+                        "tool_type": "unknown",
+                        "arguments": {
+                          "command": "cat /nonexistent/widget.log"
+                        },
+                        "result": {
+                          "content": {
+                            "content": {
+                              "type": "text",
+                              "text": "cat: /nonexistent/widget.log: No such file or directory"
+                            },
+                            "is_error": true
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 6,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "droid-read",
+                        "tool_name": "Execute",
+                        "server_name": "unknown",
+                        "tool_type": "unknown",
+                        "arguments": {
+                          "command": "cat README.md"
+                        },
+                        "result": {
+                          "content": {
+                            "content": {
+                              "type": "text",
+                              "text": "SENTINEL-README-OUTPUT"
+                            },
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 7,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "droid-pending",
+                        "tool_name": "Execute",
+                        "server_name": "unknown",
+                        "tool_type": "unknown",
+                        "arguments": {
+                          "command": "tail -f /var/log/widget.log"
+                        },
+                        "result": null,
+                        "status": "pending",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 8,
+                    "block_type": null
+                  },
+                  {
+                    "type": "text",
+                    "content": "Done.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 9,
+                    "block_type": null
+                  }
+                ],
+                "model": "claude-sonnet-4-5",
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 4,
+            "parsed_message_count": 21,
+            "degraded": false,
+            "degraded_reason": null
+          }
+        ],
+        "pages_equal_full_render": true
+      }
+    },
+    {
+      "id": "window_tail_grok_golden_path",
+      "kind": "window",
+      "provenance": "provider_fixture",
+      "fixture": "grok-golden-path",
+      "operation": "tail",
+      "limit": 2,
+      "expect": {
+        "total_groups": 4,
+        "pages": [
+          {
+            "offset": 0,
+            "groups": [
+              {
+                "id": "synthetic-session-user-18",
+                "role": "user",
+                "content": "compact",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "compact",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 18,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-19",
+                "role": "assistant",
+                "content": "Compacting.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "grok-compact",
+                        "tool_name": "use_tool",
+                        "server_name": "unknown",
+                        "tool_type": "tool",
+                        "arguments": {
+                          "tool_name": "call_tool",
+                          "tool_input": {
+                            "server_name": "gobby-sessions",
+                            "tool_name": "compact_self",
+                            "arguments": {}
+                          }
+                        },
+                        "result": {
+                          "content": {
+                            "output": "{\"success\":true}",
+                            "error": null,
+                            "status": "completed",
+                            "raw": {
+                              "sessionUpdate": "tool_call_update",
+                              "toolCallId": "grok-compact",
+                              "status": "completed",
+                              "content": {
+                                "type": "text",
+                                "text": "{\"success\":true}"
+                              }
+                            }
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 19,
+                    "block_type": null
+                  },
+                  {
+                    "type": "text",
+                    "content": "Compacting.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 21,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 4,
+            "parsed_message_count": 21,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "offset": 2,
+            "groups": [
+              {
+                "id": "synthetic-session-user-0",
+                "role": "user",
+                "content": "Implement the widget golden path.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Implement the widget golden path.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 0,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-1",
+                "role": "assistant",
+                "content": "Done.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "grok-edit",
+                        "tool_name": "search_replace",
+                        "server_name": "unknown",
+                        "tool_type": "unknown",
+                        "arguments": {
+                          "file_path": "src/pkg/widget.py",
+                          "old_string": "old_widget",
+                          "new_string": "new_widget"
+                        },
+                        "result": {
+                          "content": {
+                            "output": "Updated src/pkg/widget.py",
+                            "error": null,
+                            "status": "completed",
+                            "raw": {
+                              "sessionUpdate": "tool_call_update",
+                              "toolCallId": "grok-edit",
+                              "status": "completed",
+                              "content": {
+                                "type": "text",
+                                "text": "Updated src/pkg/widget.py"
+                              }
+                            }
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 1,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "grok-pytest",
+                        "tool_name": "run_terminal_command",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "uv run pytest -k widget"
+                        },
+                        "result": {
+                          "content": {
+                            "output": "1 passed",
+                            "error": null,
+                            "status": "completed",
+                            "raw": {
+                              "sessionUpdate": "tool_call_update",
+                              "toolCallId": "grok-pytest",
+                              "status": "completed",
+                              "content": {
+                                "type": "text",
+                                "text": "1 passed"
+                              }
+                            }
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 3,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "grok-claim",
+                        "tool_name": "use_tool",
+                        "server_name": "unknown",
+                        "tool_type": "tool",
+                        "arguments": {
+                          "tool_name": "call_tool",
+                          "tool_input": {
+                            "server_name": "gobby-tasks",
+                            "tool_name": "claim_task",
+                            "arguments": {
+                              "task_id": "#777"
+                            }
+                          }
+                        },
+                        "result": {
+                          "content": {
+                            "output": "{\"success\":true}",
+                            "error": null,
+                            "status": "completed",
+                            "raw": {
+                              "sessionUpdate": "tool_call_update",
+                              "toolCallId": "grok-claim",
+                              "status": "completed",
+                              "content": {
+                                "type": "text",
+                                "text": "{\"success\":true}"
+                              }
+                            }
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 5,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "grok-commit",
+                        "tool_name": "run_terminal_command",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "git commit -m \"[gobby-#777] feat: widget\""
+                        },
+                        "result": {
+                          "content": {
+                            "output": "[0.5.0 abc1234] [gobby-#777] feat: widget",
+                            "error": null,
+                            "status": "completed",
+                            "raw": {
+                              "sessionUpdate": "tool_call_update",
+                              "toolCallId": "grok-commit",
+                              "status": "completed",
+                              "content": {
+                                "type": "text",
+                                "text": "[0.5.0 abc1234] [gobby-#777] feat: widget"
+                              }
+                            }
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 7,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "grok-close",
+                        "tool_name": "use_tool",
+                        "server_name": "unknown",
+                        "tool_type": "tool",
+                        "arguments": {
+                          "tool_name": "call_tool",
+                          "tool_input": {
+                            "server_name": "gobby-tasks",
+                            "tool_name": "close_task",
+                            "arguments": {
+                              "task_id": "#777",
+                              "commit_sha": "abc1234"
+                            }
+                          }
+                        },
+                        "result": {
+                          "content": {
+                            "output": "{\"success\":true}",
+                            "error": null,
+                            "status": "completed",
+                            "raw": {
+                              "sessionUpdate": "tool_call_update",
+                              "toolCallId": "grok-close",
+                              "status": "completed",
+                              "content": {
+                                "type": "text",
+                                "text": "{\"success\":true}"
+                              }
+                            }
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 9,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "grok-failed-cat",
+                        "tool_name": "run_terminal_command",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "cat /nonexistent/widget.log"
+                        },
+                        "result": {
+                          "content": {
+                            "output": "cat: /nonexistent/widget.log: No such file or directory",
+                            "error": null,
+                            "status": "failed",
+                            "raw": {
+                              "sessionUpdate": "tool_call_update",
+                              "toolCallId": "grok-failed-cat",
+                              "status": "failed",
+                              "content": {
+                                "type": "text",
+                                "text": "cat: /nonexistent/widget.log: No such file or directory"
+                              }
+                            }
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 11,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "grok-read",
+                        "tool_name": "run_terminal_command",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "cat README.md"
+                        },
+                        "result": {
+                          "content": {
+                            "output": "SENTINEL-README-OUTPUT",
+                            "error": null,
+                            "status": "completed",
+                            "raw": {
+                              "sessionUpdate": "tool_call_update",
+                              "toolCallId": "grok-read",
+                              "status": "completed",
+                              "content": {
+                                "type": "text",
+                                "text": "SENTINEL-README-OUTPUT"
+                              }
+                            }
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 13,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "grok-pending",
+                        "tool_name": "run_terminal_command",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "tail -f /var/log/widget.log"
+                        },
+                        "result": null,
+                        "status": "pending",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 15,
+                    "block_type": null
+                  },
+                  {
+                    "type": "text",
+                    "content": "Done.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 16,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 4,
+            "parsed_message_count": 21,
+            "degraded": false,
+            "degraded_reason": null
+          }
+        ],
+        "pages_equal_full_render": true
+      }
+    },
+    {
+      "id": "window_tail_agy_print_tool_calls",
+      "kind": "window",
+      "provenance": "provider_fixture",
+      "fixture": "agy-print-tool-calls",
+      "operation": "tail",
+      "limit": 2,
+      "expect": {
+        "total_groups": 2,
+        "pages": [
+          {
+            "offset": 0,
+            "groups": [
+              {
+                "id": "synthetic-session-user-0",
+                "role": "user",
+                "content": "<REDACTED_PROMPT>",
+                "timestamp": "2026-09-04T05:15:20+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "<REDACTED_PROMPT>",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 0,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-1",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-09-04T05:15:23+00:00",
+                "content_blocks": [
+                  {
+                    "type": "thinking",
+                    "content": "<REDACTED_THINKING>",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 1,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 2,
+            "parsed_message_count": 3,
+            "degraded": false,
+            "degraded_reason": null
+          }
+        ],
+        "pages_equal_full_render": true
+      }
+    },
+    {
+      "id": "window_head_claude_golden_path",
+      "kind": "window",
+      "provenance": "provider_fixture",
+      "fixture": "claude-golden-path",
+      "operation": "head",
+      "limit": 2,
+      "expect": {
+        "total_groups": 4,
+        "pages": [
+          {
+            "offset": 0,
+            "groups": [
+              {
+                "id": "synthetic-session-user-0",
+                "role": "user",
+                "content": "Implement the widget golden path.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Implement the widget golden path.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 0,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-synthetic-session:claude:1",
+                "role": "assistant",
+                "content": "Done.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-edit",
+                        "tool_name": "Edit",
+                        "server_name": "unknown",
+                        "tool_type": "edit",
+                        "arguments": {
+                          "file_path": "src/pkg/widget.py",
+                          "old_string": "old_widget",
+                          "new_string": "new_widget"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "Updated src/pkg/widget.py",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "file_path": "src/pkg/widget.py"
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 1,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-pytest",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "uv run pytest -k widget"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "1 passed",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 2,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-claim",
+                        "tool_name": "mcp__gobby__call_tool",
+                        "server_name": "gobby-tasks",
+                        "tool_type": "mcp",
+                        "arguments": {
+                          "server_name": "gobby-tasks",
+                          "tool_name": "claim_task",
+                          "arguments": {
+                            "task_id": "#777"
+                          }
+                        },
+                        "result": {
+                          "content": {
+                            "content": "{\"success\":true}",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 3,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-commit",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "git commit -m \"[gobby-#777] feat: widget\""
+                        },
+                        "result": {
+                          "content": {
+                            "content": "[0.5.0 abc1234] [gobby-#777] feat: widget",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 4,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-close",
+                        "tool_name": "mcp__gobby__call_tool",
+                        "server_name": "gobby-tasks",
+                        "tool_type": "mcp",
+                        "arguments": {
+                          "server_name": "gobby-tasks",
+                          "tool_name": "close_task",
+                          "arguments": {
+                            "task_id": "#777",
+                            "commit_sha": "abc1234"
+                          }
+                        },
+                        "result": {
+                          "content": {
+                            "content": "{\"success\":true}",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 5,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-failed-cat",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "cat /nonexistent/widget.log"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "cat: /nonexistent/widget.log: No such file or directory",
+                            "is_error": true
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 6,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-read",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "cat README.md"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "SENTINEL-README-OUTPUT",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 7,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-pending",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "tail -f /var/log/widget.log"
+                        },
+                        "result": null,
+                        "status": "pending",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 8,
+                    "block_type": null
+                  },
+                  {
+                    "type": "text",
+                    "content": "Done.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 9,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 4,
+            "parsed_message_count": 21,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "offset": 2,
+            "groups": [
+              {
+                "id": "synthetic-session-user-17",
+                "role": "user",
+                "content": "compact",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "compact",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 17,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-synthetic-session:claude:18",
+                "role": "assistant",
+                "content": "Compacting.",
+                "timestamp": "2026-11-23T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "claude-compact",
+                        "tool_name": "mcp__gobby__call_tool",
+                        "server_name": "gobby-sessions",
+                        "tool_type": "mcp",
+                        "arguments": {
+                          "server_name": "gobby-sessions",
+                          "tool_name": "compact_self",
+                          "arguments": {}
+                        },
+                        "result": {
+                          "content": {
+                            "content": "{\"success\":true}",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {}
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 18,
+                    "block_type": null
+                  },
+                  {
+                    "type": "text",
+                    "content": "Compacting.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 19,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 4,
+            "parsed_message_count": 21,
+            "degraded": false,
+            "degraded_reason": null
+          }
+        ],
+        "pages_equal_full_render": true
+      }
+    },
+    {
+      "id": "window_incremental_equals_full_render",
+      "kind": "window",
+      "provenance": "provider_fixture",
+      "fixture": "claude-golden-path",
+      "operation": "incremental",
+      "batch_sizes": [
+        1,
+        2,
+        4
+      ],
+      "expect": {
+        "message_count": 21,
+        "full_render": [
+          {
+            "id": "synthetic-session-user-0",
+            "role": "user",
+            "content": "Implement the widget golden path.",
+            "timestamp": "2026-11-23T12:00:00+00:00",
+            "content_blocks": [
+              {
+                "type": "text",
+                "content": "Implement the widget golden path.",
+                "tool_calls": null,
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 0,
+                "block_type": null
+              }
+            ],
+            "model": null,
+            "usage": null
+          },
+          {
+            "id": "synthetic-session-assistant-synthetic-session:claude:1",
+            "role": "assistant",
+            "content": "Done.",
+            "timestamp": "2026-11-23T12:00:00+00:00",
+            "content_blocks": [
+              {
+                "type": "tool_chain",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "claude-edit",
+                    "tool_name": "Edit",
+                    "server_name": "unknown",
+                    "tool_type": "edit",
+                    "arguments": {
+                      "file_path": "src/pkg/widget.py",
+                      "old_string": "old_widget",
+                      "new_string": "new_widget"
+                    },
+                    "result": {
+                      "content": {
+                        "content": "Updated src/pkg/widget.py",
+                        "is_error": false
+                      },
+                      "kind": "json",
+                      "truncated": false,
+                      "metadata": {
+                        "file_path": "src/pkg/widget.py"
+                      }
+                    },
+                    "status": "completed",
+                    "error": null
+                  }
+                ],
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 1,
+                "block_type": null
+              },
+              {
+                "type": "tool_chain",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "claude-pytest",
+                    "tool_name": "Bash",
+                    "server_name": "unknown",
+                    "tool_type": "bash",
+                    "arguments": {
+                      "command": "uv run pytest -k widget"
+                    },
+                    "result": {
+                      "content": {
+                        "content": "1 passed",
+                        "is_error": false
+                      },
+                      "kind": "json",
+                      "truncated": false,
+                      "metadata": {
+                        "exit_code": null,
+                        "stdout_lines": 0,
+                        "stderr_lines": 0
+                      }
+                    },
+                    "status": "completed",
+                    "error": null
+                  }
+                ],
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 2,
+                "block_type": null
+              },
+              {
+                "type": "tool_chain",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "claude-claim",
+                    "tool_name": "mcp__gobby__call_tool",
+                    "server_name": "gobby-tasks",
+                    "tool_type": "mcp",
+                    "arguments": {
+                      "server_name": "gobby-tasks",
+                      "tool_name": "claim_task",
+                      "arguments": {
+                        "task_id": "#777"
+                      }
+                    },
+                    "result": {
+                      "content": {
+                        "content": "{\"success\":true}",
+                        "is_error": false
+                      },
+                      "kind": "json",
+                      "truncated": false,
+                      "metadata": {}
+                    },
+                    "status": "completed",
+                    "error": null
+                  }
+                ],
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 3,
+                "block_type": null
+              },
+              {
+                "type": "tool_chain",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "claude-commit",
+                    "tool_name": "Bash",
+                    "server_name": "unknown",
+                    "tool_type": "bash",
+                    "arguments": {
+                      "command": "git commit -m \"[gobby-#777] feat: widget\""
+                    },
+                    "result": {
+                      "content": {
+                        "content": "[0.5.0 abc1234] [gobby-#777] feat: widget",
+                        "is_error": false
+                      },
+                      "kind": "json",
+                      "truncated": false,
+                      "metadata": {
+                        "exit_code": null,
+                        "stdout_lines": 0,
+                        "stderr_lines": 0
+                      }
+                    },
+                    "status": "completed",
+                    "error": null
+                  }
+                ],
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 4,
+                "block_type": null
+              },
+              {
+                "type": "tool_chain",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "claude-close",
+                    "tool_name": "mcp__gobby__call_tool",
+                    "server_name": "gobby-tasks",
+                    "tool_type": "mcp",
+                    "arguments": {
+                      "server_name": "gobby-tasks",
+                      "tool_name": "close_task",
+                      "arguments": {
+                        "task_id": "#777",
+                        "commit_sha": "abc1234"
+                      }
+                    },
+                    "result": {
+                      "content": {
+                        "content": "{\"success\":true}",
+                        "is_error": false
+                      },
+                      "kind": "json",
+                      "truncated": false,
+                      "metadata": {}
+                    },
+                    "status": "completed",
+                    "error": null
+                  }
+                ],
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 5,
+                "block_type": null
+              },
+              {
+                "type": "tool_chain",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "claude-failed-cat",
+                    "tool_name": "Bash",
+                    "server_name": "unknown",
+                    "tool_type": "bash",
+                    "arguments": {
+                      "command": "cat /nonexistent/widget.log"
+                    },
+                    "result": {
+                      "content": {
+                        "content": "cat: /nonexistent/widget.log: No such file or directory",
+                        "is_error": true
+                      },
+                      "kind": "json",
+                      "truncated": false,
+                      "metadata": {
+                        "exit_code": null,
+                        "stdout_lines": 0,
+                        "stderr_lines": 0
+                      }
+                    },
+                    "status": "completed",
+                    "error": null
+                  }
+                ],
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 6,
+                "block_type": null
+              },
+              {
+                "type": "tool_chain",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "claude-read",
+                    "tool_name": "Bash",
+                    "server_name": "unknown",
+                    "tool_type": "bash",
+                    "arguments": {
+                      "command": "cat README.md"
+                    },
+                    "result": {
+                      "content": {
+                        "content": "SENTINEL-README-OUTPUT",
+                        "is_error": false
+                      },
+                      "kind": "json",
+                      "truncated": false,
+                      "metadata": {
+                        "exit_code": null,
+                        "stdout_lines": 0,
+                        "stderr_lines": 0
+                      }
+                    },
+                    "status": "completed",
+                    "error": null
+                  }
+                ],
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 7,
+                "block_type": null
+              },
+              {
+                "type": "tool_chain",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "claude-pending",
+                    "tool_name": "Bash",
+                    "server_name": "unknown",
+                    "tool_type": "bash",
+                    "arguments": {
+                      "command": "tail -f /var/log/widget.log"
+                    },
+                    "result": null,
+                    "status": "pending",
+                    "error": null
+                  }
+                ],
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 8,
+                "block_type": null
+              },
+              {
+                "type": "text",
+                "content": "Done.",
+                "tool_calls": null,
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 9,
+                "block_type": null
+              }
+            ],
+            "model": null,
+            "usage": null
+          },
+          {
+            "id": "synthetic-session-user-17",
+            "role": "user",
+            "content": "compact",
+            "timestamp": "2026-11-23T12:00:00+00:00",
+            "content_blocks": [
+              {
+                "type": "text",
+                "content": "compact",
+                "tool_calls": null,
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 17,
+                "block_type": null
+              }
+            ],
+            "model": null,
+            "usage": null
+          },
+          {
+            "id": "synthetic-session-assistant-synthetic-session:claude:18",
+            "role": "assistant",
+            "content": "Compacting.",
+            "timestamp": "2026-11-23T12:00:00+00:00",
+            "content_blocks": [
+              {
+                "type": "tool_chain",
+                "content": null,
+                "tool_calls": [
+                  {
+                    "id": "claude-compact",
+                    "tool_name": "mcp__gobby__call_tool",
+                    "server_name": "gobby-sessions",
+                    "tool_type": "mcp",
+                    "arguments": {
+                      "server_name": "gobby-sessions",
+                      "tool_name": "compact_self",
+                      "arguments": {}
+                    },
+                    "result": {
+                      "content": {
+                        "content": "{\"success\":true}",
+                        "is_error": false
+                      },
+                      "kind": "json",
+                      "truncated": false,
+                      "metadata": {}
+                    },
+                    "status": "completed",
+                    "error": null
+                  }
+                ],
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 18,
+                "block_type": null
+              },
+              {
+                "type": "text",
+                "content": "Compacting.",
+                "tool_calls": null,
+                "tool_name": null,
+                "server_name": null,
+                "source": null,
+                "raw": null,
+                "source_line": 19,
+                "block_type": null
+              }
+            ],
+            "model": null,
+            "usage": null
+          }
+        ],
+        "batches": [
+          {
+            "batch_size": 1,
+            "completed_per_batch": [
+              0,
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              1,
+              0,
+              0
+            ],
+            "pending_group": "synthetic-session-assistant-synthetic-session:claude:18",
+            "equals_full_render": true
+          },
+          {
+            "batch_size": 2,
+            "completed_per_batch": [
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1,
+              1,
+              0
+            ],
+            "pending_group": "synthetic-session-assistant-synthetic-session:claude:18",
+            "equals_full_render": true
+          },
+          {
+            "batch_size": 4,
+            "completed_per_batch": [
+              1,
+              0,
+              0,
+              0,
+              2,
+              0
+            ],
+            "pending_group": "synthetic-session-assistant-synthetic-session:claude:18",
+            "equals_full_render": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "window_reader_limit_clamp",
+      "kind": "window",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "operation": "reader_limit",
+      "files": [
+        {
+          "path": "work/long.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: describe widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"id\":\"msg-2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 1 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u4\",\"timestamp\":\"2026-08-27T12:00:04Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 2: describe widget step 2.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a4\",\"timestamp\":\"2026-08-27T12:00:05Z\",\"message\":{\"id\":\"msg-4\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 2 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u6\",\"timestamp\":\"2026-08-27T12:00:06Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 3: describe widget step 3.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a6\",\"timestamp\":\"2026-08-27T12:00:07Z\",\"message\":{\"id\":\"msg-6\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 3 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u8\",\"timestamp\":\"2026-08-27T12:00:08Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 4: describe widget step 4.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a8\",\"timestamp\":\"2026-08-27T12:00:09Z\",\"message\":{\"id\":\"msg-8\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 4 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u10\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 5: describe widget step 5.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a10\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"id\":\"msg-10\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 5 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u12\",\"timestamp\":\"2026-08-27T12:00:12Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 6: describe widget step 6.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a12\",\"timestamp\":\"2026-08-27T12:00:13Z\",\"message\":{\"id\":\"msg-12\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 6 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u14\",\"timestamp\":\"2026-08-27T12:00:14Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 7: describe widget step 7.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a14\",\"timestamp\":\"2026-08-27T12:00:15Z\",\"message\":{\"id\":\"msg-14\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 7 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u16\",\"timestamp\":\"2026-08-27T12:00:16Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 8: describe widget step 8.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a16\",\"timestamp\":\"2026-08-27T12:00:17Z\",\"message\":{\"id\":\"msg-16\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 8 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u18\",\"timestamp\":\"2026-08-27T12:00:18Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 9: describe widget step 9.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a18\",\"timestamp\":\"2026-08-27T12:00:19Z\",\"message\":{\"id\":\"msg-18\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 9 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u20\",\"timestamp\":\"2026-08-27T12:00:20Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 10: describe widget step 10.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a20\",\"timestamp\":\"2026-08-27T12:00:21Z\",\"message\":{\"id\":\"msg-20\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 10 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u22\",\"timestamp\":\"2026-08-27T12:00:22Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 11: describe widget step 11.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a22\",\"timestamp\":\"2026-08-27T12:00:23Z\",\"message\":{\"id\":\"msg-22\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 11 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u24\",\"timestamp\":\"2026-08-27T12:00:24Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 12: describe widget step 12.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a24\",\"timestamp\":\"2026-08-27T12:00:25Z\",\"message\":{\"id\":\"msg-24\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 12 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u26\",\"timestamp\":\"2026-08-27T12:00:26Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 13: describe widget step 13.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a26\",\"timestamp\":\"2026-08-27T12:00:27Z\",\"message\":{\"id\":\"msg-26\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 13 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u28\",\"timestamp\":\"2026-08-27T12:00:28Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 14: describe widget step 14.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a28\",\"timestamp\":\"2026-08-27T12:00:29Z\",\"message\":{\"id\":\"msg-28\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 14 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u30\",\"timestamp\":\"2026-08-27T12:00:30Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 15: describe widget step 15.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a30\",\"timestamp\":\"2026-08-27T12:00:31Z\",\"message\":{\"id\":\"msg-30\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 15 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u32\",\"timestamp\":\"2026-08-27T12:00:32Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 16: describe widget step 16.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a32\",\"timestamp\":\"2026-08-27T12:00:33Z\",\"message\":{\"id\":\"msg-32\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 16 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u34\",\"timestamp\":\"2026-08-27T12:00:34Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 17: describe widget step 17.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a34\",\"timestamp\":\"2026-08-27T12:00:35Z\",\"message\":{\"id\":\"msg-34\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 17 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u36\",\"timestamp\":\"2026-08-27T12:00:36Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 18: describe widget step 18.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a36\",\"timestamp\":\"2026-08-27T12:00:37Z\",\"message\":{\"id\":\"msg-36\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 18 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u38\",\"timestamp\":\"2026-08-27T12:00:38Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 19: describe widget step 19.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a38\",\"timestamp\":\"2026-08-27T12:00:39Z\",\"message\":{\"id\":\"msg-38\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 19 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u40\",\"timestamp\":\"2026-08-27T12:00:40Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 20: describe widget step 20.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a40\",\"timestamp\":\"2026-08-27T12:00:41Z\",\"message\":{\"id\":\"msg-40\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 20 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u42\",\"timestamp\":\"2026-08-27T12:00:42Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 21: describe widget step 21.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a42\",\"timestamp\":\"2026-08-27T12:00:43Z\",\"message\":{\"id\":\"msg-42\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 21 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u44\",\"timestamp\":\"2026-08-27T12:00:44Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 22: describe widget step 22.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a44\",\"timestamp\":\"2026-08-27T12:00:45Z\",\"message\":{\"id\":\"msg-44\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 22 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u46\",\"timestamp\":\"2026-08-27T12:00:46Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 23: describe widget step 23.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a46\",\"timestamp\":\"2026-08-27T12:00:47Z\",\"message\":{\"id\":\"msg-46\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 23 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u48\",\"timestamp\":\"2026-08-27T12:00:48Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 24: describe widget step 24.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a48\",\"timestamp\":\"2026-08-27T12:00:49Z\",\"message\":{\"id\":\"msg-48\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 24 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u50\",\"timestamp\":\"2026-08-27T12:00:50Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 25: describe widget step 25.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a50\",\"timestamp\":\"2026-08-27T12:00:51Z\",\"message\":{\"id\":\"msg-50\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 25 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u52\",\"timestamp\":\"2026-08-27T12:00:52Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 26: describe widget step 26.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a52\",\"timestamp\":\"2026-08-27T12:00:53Z\",\"message\":{\"id\":\"msg-52\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 26 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u54\",\"timestamp\":\"2026-08-27T12:00:54Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 27: describe widget step 27.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a54\",\"timestamp\":\"2026-08-27T12:00:55Z\",\"message\":{\"id\":\"msg-54\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 27 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u56\",\"timestamp\":\"2026-08-27T12:00:56Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 28: describe widget step 28.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a56\",\"timestamp\":\"2026-08-27T12:00:57Z\",\"message\":{\"id\":\"msg-56\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 28 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u58\",\"timestamp\":\"2026-08-27T12:00:58Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 29: describe widget step 29.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a58\",\"timestamp\":\"2026-08-27T12:00:59Z\",\"message\":{\"id\":\"msg-58\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 29 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u60\",\"timestamp\":\"2026-08-27T12:01:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 30: describe widget step 30.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a60\",\"timestamp\":\"2026-08-27T12:01:01Z\",\"message\":{\"id\":\"msg-60\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 30 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u62\",\"timestamp\":\"2026-08-27T12:01:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 31: describe widget step 31.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a62\",\"timestamp\":\"2026-08-27T12:01:03Z\",\"message\":{\"id\":\"msg-62\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 31 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u64\",\"timestamp\":\"2026-08-27T12:01:04Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 32: describe widget step 32.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a64\",\"timestamp\":\"2026-08-27T12:01:05Z\",\"message\":{\"id\":\"msg-64\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 32 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u66\",\"timestamp\":\"2026-08-27T12:01:06Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 33: describe widget step 33.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a66\",\"timestamp\":\"2026-08-27T12:01:07Z\",\"message\":{\"id\":\"msg-66\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 33 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u68\",\"timestamp\":\"2026-08-27T12:01:08Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 34: describe widget step 34.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a68\",\"timestamp\":\"2026-08-27T12:01:09Z\",\"message\":{\"id\":\"msg-68\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 34 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u70\",\"timestamp\":\"2026-08-27T12:01:10Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 35: describe widget step 35.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a70\",\"timestamp\":\"2026-08-27T12:01:11Z\",\"message\":{\"id\":\"msg-70\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 35 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u72\",\"timestamp\":\"2026-08-27T12:01:12Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 36: describe widget step 36.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a72\",\"timestamp\":\"2026-08-27T12:01:13Z\",\"message\":{\"id\":\"msg-72\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 36 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u74\",\"timestamp\":\"2026-08-27T12:01:14Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 37: describe widget step 37.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a74\",\"timestamp\":\"2026-08-27T12:01:15Z\",\"message\":{\"id\":\"msg-74\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 37 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u76\",\"timestamp\":\"2026-08-27T12:01:16Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 38: describe widget step 38.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a76\",\"timestamp\":\"2026-08-27T12:01:17Z\",\"message\":{\"id\":\"msg-76\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 38 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u78\",\"timestamp\":\"2026-08-27T12:01:18Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 39: describe widget step 39.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a78\",\"timestamp\":\"2026-08-27T12:01:19Z\",\"message\":{\"id\":\"msg-78\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 39 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u80\",\"timestamp\":\"2026-08-27T12:01:20Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 40: describe widget step 40.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a80\",\"timestamp\":\"2026-08-27T12:01:21Z\",\"message\":{\"id\":\"msg-80\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 40 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u82\",\"timestamp\":\"2026-08-27T12:01:22Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 41: describe widget step 41.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a82\",\"timestamp\":\"2026-08-27T12:01:23Z\",\"message\":{\"id\":\"msg-82\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 41 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u84\",\"timestamp\":\"2026-08-27T12:01:24Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 42: describe widget step 42.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a84\",\"timestamp\":\"2026-08-27T12:01:25Z\",\"message\":{\"id\":\"msg-84\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 42 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u86\",\"timestamp\":\"2026-08-27T12:01:26Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 43: describe widget step 43.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a86\",\"timestamp\":\"2026-08-27T12:01:27Z\",\"message\":{\"id\":\"msg-86\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 43 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u88\",\"timestamp\":\"2026-08-27T12:01:28Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 44: describe widget step 44.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a88\",\"timestamp\":\"2026-08-27T12:01:29Z\",\"message\":{\"id\":\"msg-88\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 44 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u90\",\"timestamp\":\"2026-08-27T12:01:30Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 45: describe widget step 45.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a90\",\"timestamp\":\"2026-08-27T12:01:31Z\",\"message\":{\"id\":\"msg-90\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 45 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u92\",\"timestamp\":\"2026-08-27T12:01:32Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 46: describe widget step 46.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a92\",\"timestamp\":\"2026-08-27T12:01:33Z\",\"message\":{\"id\":\"msg-92\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 46 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u94\",\"timestamp\":\"2026-08-27T12:01:34Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 47: describe widget step 47.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a94\",\"timestamp\":\"2026-08-27T12:01:35Z\",\"message\":{\"id\":\"msg-94\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 47 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u96\",\"timestamp\":\"2026-08-27T12:01:36Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 48: describe widget step 48.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a96\",\"timestamp\":\"2026-08-27T12:01:37Z\",\"message\":{\"id\":\"msg-96\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 48 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u98\",\"timestamp\":\"2026-08-27T12:01:38Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 49: describe widget step 49.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a98\",\"timestamp\":\"2026-08-27T12:01:39Z\",\"message\":{\"id\":\"msg-98\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 49 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u100\",\"timestamp\":\"2026-08-27T12:01:40Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 50: describe widget step 50.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a100\",\"timestamp\":\"2026-08-27T12:01:41Z\",\"message\":{\"id\":\"msg-100\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 50 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u102\",\"timestamp\":\"2026-08-27T12:01:42Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 51: describe widget step 51.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a102\",\"timestamp\":\"2026-08-27T12:01:43Z\",\"message\":{\"id\":\"msg-102\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 51 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u104\",\"timestamp\":\"2026-08-27T12:01:44Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 52: describe widget step 52.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a104\",\"timestamp\":\"2026-08-27T12:01:45Z\",\"message\":{\"id\":\"msg-104\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 52 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u106\",\"timestamp\":\"2026-08-27T12:01:46Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 53: describe widget step 53.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a106\",\"timestamp\":\"2026-08-27T12:01:47Z\",\"message\":{\"id\":\"msg-106\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 53 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u108\",\"timestamp\":\"2026-08-27T12:01:48Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 54: describe widget step 54.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a108\",\"timestamp\":\"2026-08-27T12:01:49Z\",\"message\":{\"id\":\"msg-108\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 54 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u110\",\"timestamp\":\"2026-08-27T12:01:50Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 55: describe widget step 55.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a110\",\"timestamp\":\"2026-08-27T12:01:51Z\",\"message\":{\"id\":\"msg-110\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 55 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u112\",\"timestamp\":\"2026-08-27T12:01:52Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 56: describe widget step 56.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a112\",\"timestamp\":\"2026-08-27T12:01:53Z\",\"message\":{\"id\":\"msg-112\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 56 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u114\",\"timestamp\":\"2026-08-27T12:01:54Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 57: describe widget step 57.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a114\",\"timestamp\":\"2026-08-27T12:01:55Z\",\"message\":{\"id\":\"msg-114\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 57 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u116\",\"timestamp\":\"2026-08-27T12:01:56Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 58: describe widget step 58.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a116\",\"timestamp\":\"2026-08-27T12:01:57Z\",\"message\":{\"id\":\"msg-116\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 58 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u118\",\"timestamp\":\"2026-08-27T12:01:58Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 59: describe widget step 59.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a118\",\"timestamp\":\"2026-08-27T12:01:59Z\",\"message\":{\"id\":\"msg-118\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 59 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u120\",\"timestamp\":\"2026-08-27T12:02:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 60: describe widget step 60.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a120\",\"timestamp\":\"2026-08-27T12:02:01Z\",\"message\":{\"id\":\"msg-120\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 60 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u122\",\"timestamp\":\"2026-08-27T12:02:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 61: describe widget step 61.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a122\",\"timestamp\":\"2026-08-27T12:02:03Z\",\"message\":{\"id\":\"msg-122\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 61 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u124\",\"timestamp\":\"2026-08-27T12:02:04Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 62: describe widget step 62.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a124\",\"timestamp\":\"2026-08-27T12:02:05Z\",\"message\":{\"id\":\"msg-124\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 62 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u126\",\"timestamp\":\"2026-08-27T12:02:06Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 63: describe widget step 63.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a126\",\"timestamp\":\"2026-08-27T12:02:07Z\",\"message\":{\"id\":\"msg-126\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 63 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u128\",\"timestamp\":\"2026-08-27T12:02:08Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 64: describe widget step 64.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a128\",\"timestamp\":\"2026-08-27T12:02:09Z\",\"message\":{\"id\":\"msg-128\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 64 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u130\",\"timestamp\":\"2026-08-27T12:02:10Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 65: describe widget step 65.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a130\",\"timestamp\":\"2026-08-27T12:02:11Z\",\"message\":{\"id\":\"msg-130\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 65 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u132\",\"timestamp\":\"2026-08-27T12:02:12Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 66: describe widget step 66.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a132\",\"timestamp\":\"2026-08-27T12:02:13Z\",\"message\":{\"id\":\"msg-132\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 66 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u134\",\"timestamp\":\"2026-08-27T12:02:14Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 67: describe widget step 67.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a134\",\"timestamp\":\"2026-08-27T12:02:15Z\",\"message\":{\"id\":\"msg-134\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 67 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u136\",\"timestamp\":\"2026-08-27T12:02:16Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 68: describe widget step 68.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a136\",\"timestamp\":\"2026-08-27T12:02:17Z\",\"message\":{\"id\":\"msg-136\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 68 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u138\",\"timestamp\":\"2026-08-27T12:02:18Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 69: describe widget step 69.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a138\",\"timestamp\":\"2026-08-27T12:02:19Z\",\"message\":{\"id\":\"msg-138\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 69 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u140\",\"timestamp\":\"2026-08-27T12:02:20Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 70: describe widget step 70.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a140\",\"timestamp\":\"2026-08-27T12:02:21Z\",\"message\":{\"id\":\"msg-140\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 70 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u142\",\"timestamp\":\"2026-08-27T12:02:22Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 71: describe widget step 71.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a142\",\"timestamp\":\"2026-08-27T12:02:23Z\",\"message\":{\"id\":\"msg-142\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 71 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u144\",\"timestamp\":\"2026-08-27T12:02:24Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 72: describe widget step 72.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a144\",\"timestamp\":\"2026-08-27T12:02:25Z\",\"message\":{\"id\":\"msg-144\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 72 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u146\",\"timestamp\":\"2026-08-27T12:02:26Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 73: describe widget step 73.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a146\",\"timestamp\":\"2026-08-27T12:02:27Z\",\"message\":{\"id\":\"msg-146\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 73 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u148\",\"timestamp\":\"2026-08-27T12:02:28Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 74: describe widget step 74.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a148\",\"timestamp\":\"2026-08-27T12:02:29Z\",\"message\":{\"id\":\"msg-148\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 74 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u150\",\"timestamp\":\"2026-08-27T12:02:30Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 75: describe widget step 75.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a150\",\"timestamp\":\"2026-08-27T12:02:31Z\",\"message\":{\"id\":\"msg-150\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 75 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u152\",\"timestamp\":\"2026-08-27T12:02:32Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 76: describe widget step 76.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a152\",\"timestamp\":\"2026-08-27T12:02:33Z\",\"message\":{\"id\":\"msg-152\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 76 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u154\",\"timestamp\":\"2026-08-27T12:02:34Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 77: describe widget step 77.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a154\",\"timestamp\":\"2026-08-27T12:02:35Z\",\"message\":{\"id\":\"msg-154\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 77 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u156\",\"timestamp\":\"2026-08-27T12:02:36Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 78: describe widget step 78.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a156\",\"timestamp\":\"2026-08-27T12:02:37Z\",\"message\":{\"id\":\"msg-156\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 78 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u158\",\"timestamp\":\"2026-08-27T12:02:38Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 79: describe widget step 79.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a158\",\"timestamp\":\"2026-08-27T12:02:39Z\",\"message\":{\"id\":\"msg-158\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 79 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u160\",\"timestamp\":\"2026-08-27T12:02:40Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 80: describe widget step 80.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a160\",\"timestamp\":\"2026-08-27T12:02:41Z\",\"message\":{\"id\":\"msg-160\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 80 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u162\",\"timestamp\":\"2026-08-27T12:02:42Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 81: describe widget step 81.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a162\",\"timestamp\":\"2026-08-27T12:02:43Z\",\"message\":{\"id\":\"msg-162\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 81 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u164\",\"timestamp\":\"2026-08-27T12:02:44Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 82: describe widget step 82.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a164\",\"timestamp\":\"2026-08-27T12:02:45Z\",\"message\":{\"id\":\"msg-164\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 82 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u166\",\"timestamp\":\"2026-08-27T12:02:46Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 83: describe widget step 83.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a166\",\"timestamp\":\"2026-08-27T12:02:47Z\",\"message\":{\"id\":\"msg-166\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 83 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u168\",\"timestamp\":\"2026-08-27T12:02:48Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 84: describe widget step 84.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a168\",\"timestamp\":\"2026-08-27T12:02:49Z\",\"message\":{\"id\":\"msg-168\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 84 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u170\",\"timestamp\":\"2026-08-27T12:02:50Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 85: describe widget step 85.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a170\",\"timestamp\":\"2026-08-27T12:02:51Z\",\"message\":{\"id\":\"msg-170\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 85 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u172\",\"timestamp\":\"2026-08-27T12:02:52Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 86: describe widget step 86.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a172\",\"timestamp\":\"2026-08-27T12:02:53Z\",\"message\":{\"id\":\"msg-172\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 86 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u174\",\"timestamp\":\"2026-08-27T12:02:54Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 87: describe widget step 87.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a174\",\"timestamp\":\"2026-08-27T12:02:55Z\",\"message\":{\"id\":\"msg-174\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 87 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u176\",\"timestamp\":\"2026-08-27T12:02:56Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 88: describe widget step 88.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a176\",\"timestamp\":\"2026-08-27T12:02:57Z\",\"message\":{\"id\":\"msg-176\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 88 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u178\",\"timestamp\":\"2026-08-27T12:02:58Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 89: describe widget step 89.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a178\",\"timestamp\":\"2026-08-27T12:02:59Z\",\"message\":{\"id\":\"msg-178\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 89 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u180\",\"timestamp\":\"2026-08-27T12:03:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 90: describe widget step 90.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a180\",\"timestamp\":\"2026-08-27T12:03:01Z\",\"message\":{\"id\":\"msg-180\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 90 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u182\",\"timestamp\":\"2026-08-27T12:03:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 91: describe widget step 91.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a182\",\"timestamp\":\"2026-08-27T12:03:03Z\",\"message\":{\"id\":\"msg-182\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 91 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u184\",\"timestamp\":\"2026-08-27T12:03:04Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 92: describe widget step 92.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a184\",\"timestamp\":\"2026-08-27T12:03:05Z\",\"message\":{\"id\":\"msg-184\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 92 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u186\",\"timestamp\":\"2026-08-27T12:03:06Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 93: describe widget step 93.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a186\",\"timestamp\":\"2026-08-27T12:03:07Z\",\"message\":{\"id\":\"msg-186\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 93 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u188\",\"timestamp\":\"2026-08-27T12:03:08Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 94: describe widget step 94.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a188\",\"timestamp\":\"2026-08-27T12:03:09Z\",\"message\":{\"id\":\"msg-188\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 94 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u190\",\"timestamp\":\"2026-08-27T12:03:10Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 95: describe widget step 95.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a190\",\"timestamp\":\"2026-08-27T12:03:11Z\",\"message\":{\"id\":\"msg-190\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 95 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u192\",\"timestamp\":\"2026-08-27T12:03:12Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 96: describe widget step 96.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a192\",\"timestamp\":\"2026-08-27T12:03:13Z\",\"message\":{\"id\":\"msg-192\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 96 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u194\",\"timestamp\":\"2026-08-27T12:03:14Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 97: describe widget step 97.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a194\",\"timestamp\":\"2026-08-27T12:03:15Z\",\"message\":{\"id\":\"msg-194\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 97 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u196\",\"timestamp\":\"2026-08-27T12:03:16Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 98: describe widget step 98.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a196\",\"timestamp\":\"2026-08-27T12:03:17Z\",\"message\":{\"id\":\"msg-196\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 98 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u198\",\"timestamp\":\"2026-08-27T12:03:18Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 99: describe widget step 99.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a198\",\"timestamp\":\"2026-08-27T12:03:19Z\",\"message\":{\"id\":\"msg-198\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 99 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u200\",\"timestamp\":\"2026-08-27T12:03:20Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 100: describe widget step 100.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a200\",\"timestamp\":\"2026-08-27T12:03:21Z\",\"message\":{\"id\":\"msg-200\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 100 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u202\",\"timestamp\":\"2026-08-27T12:03:22Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 101: describe widget step 101.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a202\",\"timestamp\":\"2026-08-27T12:03:23Z\",\"message\":{\"id\":\"msg-202\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 101 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u204\",\"timestamp\":\"2026-08-27T12:03:24Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 102: describe widget step 102.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a204\",\"timestamp\":\"2026-08-27T12:03:25Z\",\"message\":{\"id\":\"msg-204\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 102 done.\"}]}}\n"
+        }
+      ],
+      "sessions": {
+        "synthetic-session": {
+          "source": "claude",
+          "transcript": "work/long.jsonl"
+        },
+        "synthetic-remote": {
+          "source": "claude",
+          "transcript": "work/long.jsonl",
+          "machine_id": "remote"
+        }
+      },
+      "queries": [
+        {
+          "limit": null
+        },
+        {
+          "limit": 500
+        },
+        {
+          "limit": 200
+        },
+        {
+          "limit": 0
+        },
+        {
+          "limit": -3
+        },
+        {
+          "limit": 1
+        },
+        {
+          "limit": 5,
+          "offset": 200
+        },
+        {
+          "limit": 10,
+          "offset": 1000
+        },
+        {
+          "limit": 5,
+          "offset": -4
+        },
+        {
+          "session_id": "synthetic-missing",
+          "limit": 5
+        },
+        {
+          "session_id": "synthetic-remote",
+          "limit": 5
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "query": {
+              "limit": null
+            },
+            "answer": {
+              "returned": 200,
+              "first_id": "synthetic-session-user-0",
+              "last_id": "synthetic-session-assistant-msg-198"
+            }
+          },
+          {
+            "query": {
+              "limit": 500
+            },
+            "answer": {
+              "returned": 200,
+              "first_id": "synthetic-session-user-0",
+              "last_id": "synthetic-session-assistant-msg-198"
+            }
+          },
+          {
+            "query": {
+              "limit": 200
+            },
+            "answer": {
+              "returned": 200,
+              "first_id": "synthetic-session-user-0",
+              "last_id": "synthetic-session-assistant-msg-198"
+            }
+          },
+          {
+            "query": {
+              "limit": 0
+            },
+            "answer": {
+              "returned": 0,
+              "first_id": null,
+              "last_id": null
+            }
+          },
+          {
+            "query": {
+              "limit": -3
+            },
+            "answer": {
+              "returned": 0,
+              "first_id": null,
+              "last_id": null
+            }
+          },
+          {
+            "query": {
+              "limit": 1
+            },
+            "answer": {
+              "returned": 1,
+              "first_id": "synthetic-session-user-0",
+              "last_id": "synthetic-session-user-0"
+            }
+          },
+          {
+            "query": {
+              "limit": 5,
+              "offset": 200
+            },
+            "answer": {
+              "returned": 5,
+              "first_id": "synthetic-session-user-200",
+              "last_id": "synthetic-session-user-204"
+            }
+          },
+          {
+            "query": {
+              "limit": 10,
+              "offset": 1000
+            },
+            "answer": {
+              "returned": 0,
+              "first_id": null,
+              "last_id": null
+            }
+          },
+          {
+            "query": {
+              "limit": 5,
+              "offset": -4
+            },
+            "answer": {
+              "returned": 5,
+              "first_id": "synthetic-session-user-0",
+              "last_id": "synthetic-session-user-4"
+            }
+          },
+          {
+            "query": {
+              "session_id": "synthetic-missing",
+              "limit": 5
+            },
+            "answer": {
+              "returned": 0,
+              "first_id": null,
+              "last_id": null
+            }
+          },
+          {
+            "query": {
+              "session_id": "synthetic-remote",
+              "limit": 5
+            },
+            "answer": {
+              "error": "RemoteSessionOwnershipError",
+              "message": "Session synthetic-remote belongs to remote machine synthetic-remote-machine; local machine is synthetic-machine"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "window_gzip_archive_equals_full_render",
+      "kind": "window",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "operation": "gzip",
+      "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: run widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-0\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}]}}\n{\"type\":\"user\",\"uuid\":\"r0\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-0\",\"content\":\"step 0\"}]}}\n{\"type\":\"user\",\"uuid\":\"u3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: run widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:04Z\",\"message\":{\"id\":\"msg-3\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-3\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 1\"}}]}}\n{\"type\":\"user\",\"uuid\":\"r3\",\"timestamp\":\"2026-08-27T12:00:05Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-3\",\"content\":\"step 1\"}]}}\n{\"type\":\"user\",\"uuid\":\"u6\",\"timestamp\":\"2026-08-27T12:00:06Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 2: run widget step 2.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a6\",\"timestamp\":\"2026-08-27T12:00:07Z\",\"message\":{\"id\":\"msg-6\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-6\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 2\"}}]}}\n{\"type\":\"user\",\"uuid\":\"r6\",\"timestamp\":\"2026-08-27T12:00:08Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-6\",\"content\":\"step 2\"}]}}\n{\"type\":\"user\",\"uuid\":\"u9\",\"timestamp\":\"2026-08-27T12:00:09Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 3: run widget step 3.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a9\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"id\":\"msg-9\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-9\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 3\"}}]}}\n{\"type\":\"user\",\"uuid\":\"r9\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-9\",\"content\":\"step 3\"}]}}\n",
+      "block_size": 600,
+      "limit": 3,
+      "external_id": "archived",
+      "sessions": {
+        "synthetic-session": {
+          "source": "claude",
+          "transcript": "work/expired.jsonl",
+          "external_id": "archived"
+        }
+      },
+      "reader_windows": [
+        {
+          "limit": 3,
+          "offset": 0,
+          "order": "tail"
+        },
+        {
+          "limit": 4,
+          "offset": 2,
+          "order": "head"
+        },
+        {
+          "limit": 50,
+          "offset": 0,
+          "order": "head"
+        }
+      ],
+      "expect": {
+        "blocks": 3,
+        "total_groups": 8,
+        "pages": [
+          {
+            "offset": 0,
+            "groups": [
+              {
+                "id": "synthetic-session-assistant-msg-6",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:07+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-6",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 2"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 2",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 7,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-user-9",
+                "role": "user",
+                "content": "Prompt 3: run widget step 3.",
+                "timestamp": "2026-08-27T12:00:09+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 3: run widget step 3.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 9,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-9",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:10+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-9",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 3"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 3",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 10,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 3,
+            "total_groups": 8,
+            "parsed_message_count": 12,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "offset": 3,
+            "groups": [
+              {
+                "id": "synthetic-session-user-3",
+                "role": "user",
+                "content": "Prompt 1: run widget step 1.",
+                "timestamp": "2026-08-27T12:00:03+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 1: run widget step 1.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 3,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-3",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:04+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-3",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 1"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 1",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 4,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-user-6",
+                "role": "user",
+                "content": "Prompt 2: run widget step 2.",
+                "timestamp": "2026-08-27T12:00:06+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 2: run widget step 2.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 6,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 3,
+            "total_groups": 8,
+            "parsed_message_count": 12,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "offset": 6,
+            "groups": [
+              {
+                "id": "synthetic-session-user-0",
+                "role": "user",
+                "content": "Prompt 0: run widget step 0.",
+                "timestamp": "2026-08-27T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 0: run widget step 0.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 0,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-0",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:01+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-0",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 0"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 0",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 1,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 8,
+            "parsed_message_count": 12,
+            "degraded": false,
+            "degraded_reason": null
+          }
+        ],
+        "pages_equal_full_render": true,
+        "reader_windows": [
+          {
+            "query": {
+              "limit": 3,
+              "offset": 0,
+              "order": "tail"
+            },
+            "groups": [
+              {
+                "id": "synthetic-session-assistant-msg-6",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:07+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-6",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 2"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 2",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 7,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-user-9",
+                "role": "user",
+                "content": "Prompt 3: run widget step 3.",
+                "timestamp": "2026-08-27T12:00:09+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 3: run widget step 3.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 9,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-9",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:10+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-9",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 3"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 3",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 10,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 3,
+            "total_groups": 8,
+            "parsed_message_count": 12,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "query": {
+              "limit": 4,
+              "offset": 2,
+              "order": "head"
+            },
+            "groups": [
+              {
+                "id": "synthetic-session-user-3",
+                "role": "user",
+                "content": "Prompt 1: run widget step 1.",
+                "timestamp": "2026-08-27T12:00:03+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 1: run widget step 1.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 3,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-3",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:04+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-3",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 1"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 1",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 4,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-user-6",
+                "role": "user",
+                "content": "Prompt 2: run widget step 2.",
+                "timestamp": "2026-08-27T12:00:06+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 2: run widget step 2.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 6,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-6",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:07+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-6",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 2"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 2",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 7,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 4,
+            "total_groups": 8,
+            "parsed_message_count": 12,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "query": {
+              "limit": 50,
+              "offset": 0,
+              "order": "head"
+            },
+            "groups": [
+              {
+                "id": "synthetic-session-user-0",
+                "role": "user",
+                "content": "Prompt 0: run widget step 0.",
+                "timestamp": "2026-08-27T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 0: run widget step 0.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 0,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-0",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:01+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-0",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 0"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 0",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 1,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-user-3",
+                "role": "user",
+                "content": "Prompt 1: run widget step 1.",
+                "timestamp": "2026-08-27T12:00:03+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 1: run widget step 1.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 3,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-3",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:04+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-3",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 1"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 1",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 4,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-user-6",
+                "role": "user",
+                "content": "Prompt 2: run widget step 2.",
+                "timestamp": "2026-08-27T12:00:06+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 2: run widget step 2.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 6,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-6",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:07+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-6",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 2"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 2",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 7,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-user-9",
+                "role": "user",
+                "content": "Prompt 3: run widget step 3.",
+                "timestamp": "2026-08-27T12:00:09+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Prompt 3: run widget step 3.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 9,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-9",
+                "role": "assistant",
+                "content": "",
+                "timestamp": "2026-08-27T12:00:10+00:00",
+                "content_blocks": [
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "tool-9",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "echo step 3"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "step 3",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 10,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 8,
+            "total_groups": 8,
+            "parsed_message_count": 12,
+            "degraded": false,
+            "degraded_reason": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "edge_above_rendered_size_limit",
+      "kind": "window",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "edge_case": "above_rendered_size_limit",
+      "operation": "budget",
+      "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Start the long widget job.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Calling the long job.\"},{\"type\":\"tool_use\",\"id\":\"d1\",\"name\":\"Bash\",\"input\":{\"command\":\"widget-job\"}}]}}\n{\"type\":\"user\",\"uuid\":\"f0\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 0 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f1\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 1 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f2\",\"timestamp\":\"2026-08-27T12:00:04Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 2 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f3\",\"timestamp\":\"2026-08-27T12:00:05Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 3 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f4\",\"timestamp\":\"2026-08-27T12:00:06Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 4 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f5\",\"timestamp\":\"2026-08-27T12:00:07Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 5 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f6\",\"timestamp\":\"2026-08-27T12:00:08Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 6 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f7\",\"timestamp\":\"2026-08-27T12:00:09Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 7 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f8\",\"timestamp\":\"2026-08-27T12:00:10Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 8 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f9\",\"timestamp\":\"2026-08-27T12:00:11Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 9 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f10\",\"timestamp\":\"2026-08-27T12:00:12Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 10 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f11\",\"timestamp\":\"2026-08-27T12:00:13Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 11 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f12\",\"timestamp\":\"2026-08-27T12:00:14Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 12 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f13\",\"timestamp\":\"2026-08-27T12:00:15Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 13 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f14\",\"timestamp\":\"2026-08-27T12:00:16Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 14 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f15\",\"timestamp\":\"2026-08-27T12:00:17Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 15 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f16\",\"timestamp\":\"2026-08-27T12:00:18Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 16 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f17\",\"timestamp\":\"2026-08-27T12:00:19Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 17 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f18\",\"timestamp\":\"2026-08-27T12:00:20Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 18 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"f19\",\"timestamp\":\"2026-08-27T12:00:21Z\",\"message\":{\"role\":\"user\",\"content\":\"filler chunk number 19 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n{\"type\":\"user\",\"uuid\":\"r30\",\"timestamp\":\"2026-08-27T12:00:30Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"d1\",\"content\":\"the result arrives late\"}]}}\n",
+      "max_span": 600,
+      "limit": 4,
+      "windows": [
+        {
+          "limit": 1,
+          "offset": 1,
+          "order": "head"
+        },
+        {
+          "limit": 1,
+          "offset": 1,
+          "order": "head",
+          "max_span": 8388608
+        },
+        {
+          "limit": 6,
+          "offset": 0,
+          "order": "tail"
+        },
+        {
+          "limit": 6,
+          "offset": 0,
+          "order": "head"
+        }
+      ],
+      "expect": {
+        "text_bytes": 4656,
+        "total_groups": 22,
+        "windows": [
+          {
+            "query": {
+              "limit": 1,
+              "offset": 1,
+              "order": "head"
+            },
+            "groups": [
+              {
+                "id": "synthetic-session-assistant-msg-1",
+                "role": "assistant",
+                "content": "Calling the long job.",
+                "timestamp": "2026-08-27T12:00:01+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Calling the long job.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 1,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "d1",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "widget-job"
+                        },
+                        "result": null,
+                        "status": "pending",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 2,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 1,
+            "total_groups": 22,
+            "parsed_message_count": 24,
+            "degraded": true,
+            "degraded_reason": "max_span_exceeded"
+          },
+          {
+            "query": {
+              "limit": 1,
+              "offset": 1,
+              "order": "head",
+              "max_span": 8388608
+            },
+            "groups": [
+              {
+                "id": "synthetic-session-assistant-msg-1",
+                "role": "assistant",
+                "content": "Calling the long job.",
+                "timestamp": "2026-08-27T12:00:01+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Calling the long job.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 1,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "d1",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "widget-job"
+                        },
+                        "result": {
+                          "content": {
+                            "content": "the result arrives late",
+                            "is_error": false
+                          },
+                          "kind": "json",
+                          "truncated": false,
+                          "metadata": {
+                            "exit_code": null,
+                            "stdout_lines": 0,
+                            "stderr_lines": 0
+                          }
+                        },
+                        "status": "completed",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 2,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 1,
+            "total_groups": 22,
+            "parsed_message_count": 24,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "query": {
+              "limit": 6,
+              "offset": 0,
+              "order": "tail"
+            },
+            "groups": [
+              {
+                "id": "synthetic-session-user-21",
+                "role": "user",
+                "content": "filler chunk number 18 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                "timestamp": "2026-08-27T12:00:20+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "filler chunk number 18 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 21,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-user-22",
+                "role": "user",
+                "content": "filler chunk number 19 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                "timestamp": "2026-08-27T12:00:21+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "filler chunk number 19 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 22,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 2,
+            "total_groups": 22,
+            "parsed_message_count": 24,
+            "degraded": false,
+            "degraded_reason": null
+          },
+          {
+            "query": {
+              "limit": 6,
+              "offset": 0,
+              "order": "head"
+            },
+            "groups": [
+              {
+                "id": "synthetic-session-user-0",
+                "role": "user",
+                "content": "Start the long widget job.",
+                "timestamp": "2026-08-27T12:00:00+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Start the long widget job.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 0,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-assistant-msg-1",
+                "role": "assistant",
+                "content": "Calling the long job.",
+                "timestamp": "2026-08-27T12:00:01+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "Calling the long job.",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 1,
+                    "block_type": null
+                  },
+                  {
+                    "type": "tool_chain",
+                    "content": null,
+                    "tool_calls": [
+                      {
+                        "id": "d1",
+                        "tool_name": "Bash",
+                        "server_name": "unknown",
+                        "tool_type": "bash",
+                        "arguments": {
+                          "command": "widget-job"
+                        },
+                        "result": null,
+                        "status": "pending",
+                        "error": null
+                      }
+                    ],
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 2,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              },
+              {
+                "id": "synthetic-session-user-3",
+                "role": "user",
+                "content": "filler chunk number 0 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                "timestamp": "2026-08-27T12:00:02+00:00",
+                "content_blocks": [
+                  {
+                    "type": "text",
+                    "content": "filler chunk number 0 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                    "tool_calls": null,
+                    "tool_name": null,
+                    "server_name": null,
+                    "source": null,
+                    "raw": null,
+                    "source_line": 3,
+                    "block_type": null
+                  }
+                ],
+                "model": null,
+                "usage": null
+              }
+            ],
+            "returned_count": 3,
+            "total_groups": 22,
+            "parsed_message_count": 24,
+            "degraded": true,
+            "degraded_reason": "max_span_exceeded"
+          }
+        ],
+        "paged": {
+          "head": {
+            "returned_counts": [
+              3,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              1
+            ],
+            "degraded_pages": [
+              0
+            ],
+            "covers_every_group": true
+          },
+          "tail": {
+            "returned_counts": [
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2,
+              2
+            ],
+            "degraded_pages": [
+              20
+            ],
+            "covers_every_group": true
+          }
+        }
+      }
+    }
+  ]
+}

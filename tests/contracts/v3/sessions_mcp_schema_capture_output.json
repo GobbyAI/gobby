@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_capture_output",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "capture_output",
+      "project_id": "c44e2dec-2e35-5f20-b0c5-50305aa4666a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"capture_output\",\n    \"description\": \"Take a one-shot diagnostic snapshot of the last N lines of a session's terminal output. Useful for inspecting permission dialogs, trust prompts, or other state not visible through hooks. For terminal-pattern waits, use gobby-agents:wait_for_output instead of repeated capture_output calls.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"session_id\": {\n          \"type\": \"string\"\n        },\n        \"lines\": {\n          \"type\": \"integer\",\n          \"default\": 50\n        }\n      },\n      \"required\": [\n        \"session_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "capture_output",
+          "description": "Take a one-shot diagnostic snapshot of the last N lines of a session's terminal output. Useful for inspecting permission dialogs, trust prompts, or other state not visible through hooks. For terminal-pattern waits, use gobby-agents:wait_for_output instead of repeated capture_output calls.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "string"
+              },
+              "lines": {
+                "type": "integer",
+                "default": 50
+              }
+            },
+            "required": [
+              "session_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

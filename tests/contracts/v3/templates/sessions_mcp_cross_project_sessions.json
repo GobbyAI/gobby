@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_cross_project_sessions",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-hub:list_cross_project_sessions",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_cross_project_sessions",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_mcp_cross_project_sessions.sql"
+    }
+  ],
+  "mask": []
+}

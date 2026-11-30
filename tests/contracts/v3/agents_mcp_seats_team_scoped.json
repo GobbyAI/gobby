@@ -1,0 +1,129 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_seats_team_scoped",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-agents:check_runbook_seats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "check_runbook_seats",
+    "arguments": {
+      "requested": "synthetic-seat",
+      "catalogue": [
+        {
+          "name": "synthetic-seat",
+          "title": "Synthetic seat",
+          "agent": "synthetic-team-seat"
+        }
+      ],
+      "workspace": "46d16b14-7afc-5c43-8c44-bae53f50f47b",
+      "team_id": "4de47580-56d3-5844-9837-b8b9bb340915"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "team": {
+        "pipeline": "synthetic-team-flow",
+        "seats": {
+          "synthetic-seat": {
+            "label": "seat",
+            "agent": "synthetic-team-seat"
+          }
+        },
+        "holder": "synthetic-seat"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    },
+    {
+      "sql": "agents_mcp_seats_team_scoped.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "workspace_id": "46d16b14-7afc-5c43-8c44-bae53f50f47b",
+      "seats": [
+        {
+          "name": "synthetic-seat",
+          "title": "Synthetic seat",
+          "agent": "synthetic-team-seat"
+        }
+      ],
+      "launch": [
+        "synthetic-seat"
+      ],
+      "live": {
+        "synthetic-seat": "@uuid:1@"
+      },
+      "tab_title": null,
+      "tab_exists": false
+    }
+  },
+  "db_delta": [
+    {
+      "table": "pipeline_executions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "pipeline_name",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "step_executions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "step_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "seq_rank"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/live/synthetic-seat": "uuid_ordinal"
+  },
+  "mask": []
+}

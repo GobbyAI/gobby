@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_seats_not_pipeline_child",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-agents:check_runbook_seats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "check_runbook_seats",
+    "arguments": {
+      "requested": "synthetic-seat",
+      "catalogue": [
+        {
+          "name": "synthetic-seat",
+          "title": "Synthetic seat",
+          "agent": "synthetic-team-seat"
+        }
+      ],
+      "workspace": "synthetic-workspace"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/error": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+      "sample": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  "mask": []
+}

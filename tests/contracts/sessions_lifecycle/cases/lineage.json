@@ -1,0 +1,245 @@
+{
+  "cases": [
+    {
+      "id": "lineage_parent",
+      "kind": "lineage",
+      "operation": "is_ancestor",
+      "sessions": [
+        {
+          "name": "synthetic-root",
+          "parent": null
+        },
+        {
+          "name": "synthetic-child",
+          "parent": "synthetic-root"
+        },
+        {
+          "name": "synthetic-sibling",
+          "parent": "synthetic-root"
+        }
+      ],
+      "queries": [
+        {
+          "ancestor": "synthetic-root",
+          "descendant": "synthetic-child"
+        },
+        {
+          "ancestor": "synthetic-root",
+          "descendant": "synthetic-sibling"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "ancestor": "synthetic-root",
+            "descendant": "synthetic-child",
+            "is_ancestor": true
+          },
+          {
+            "ancestor": "synthetic-root",
+            "descendant": "synthetic-sibling",
+            "is_ancestor": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "lineage_deeper_ancestor",
+      "kind": "lineage",
+      "operation": "is_ancestor",
+      "sessions": [
+        {
+          "name": "synthetic-root",
+          "parent": null
+        },
+        {
+          "name": "synthetic-middle",
+          "parent": "synthetic-root"
+        },
+        {
+          "name": "synthetic-leaf",
+          "parent": "synthetic-middle"
+        },
+        {
+          "name": "synthetic-deep-leaf",
+          "parent": "synthetic-leaf"
+        }
+      ],
+      "queries": [
+        {
+          "ancestor": "synthetic-root",
+          "descendant": "synthetic-leaf"
+        },
+        {
+          "ancestor": "synthetic-root",
+          "descendant": "synthetic-deep-leaf"
+        },
+        {
+          "ancestor": "synthetic-middle",
+          "descendant": "synthetic-deep-leaf"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "ancestor": "synthetic-root",
+            "descendant": "synthetic-leaf",
+            "is_ancestor": true
+          },
+          {
+            "ancestor": "synthetic-root",
+            "descendant": "synthetic-deep-leaf",
+            "is_ancestor": true
+          },
+          {
+            "ancestor": "synthetic-middle",
+            "descendant": "synthetic-deep-leaf",
+            "is_ancestor": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "lineage_self",
+      "kind": "lineage",
+      "operation": "is_ancestor",
+      "sessions": [
+        {
+          "name": "synthetic-root",
+          "parent": null
+        },
+        {
+          "name": "synthetic-child",
+          "parent": "synthetic-root"
+        }
+      ],
+      "queries": [
+        {
+          "ancestor": "synthetic-root",
+          "descendant": "synthetic-root"
+        },
+        {
+          "ancestor": "synthetic-child",
+          "descendant": "synthetic-child"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "ancestor": "synthetic-root",
+            "descendant": "synthetic-root",
+            "is_ancestor": false
+          },
+          {
+            "ancestor": "synthetic-child",
+            "descendant": "synthetic-child",
+            "is_ancestor": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "lineage_unrelated",
+      "kind": "lineage",
+      "operation": "is_ancestor",
+      "sessions": [
+        {
+          "name": "synthetic-root",
+          "parent": null
+        },
+        {
+          "name": "synthetic-child",
+          "parent": "synthetic-root"
+        },
+        {
+          "name": "synthetic-other-root",
+          "parent": null
+        },
+        {
+          "name": "synthetic-other-child",
+          "parent": "synthetic-other-root"
+        }
+      ],
+      "queries": [
+        {
+          "ancestor": "synthetic-child",
+          "descendant": "synthetic-root"
+        },
+        {
+          "ancestor": "synthetic-other-root",
+          "descendant": "synthetic-child"
+        },
+        {
+          "ancestor": "synthetic-child",
+          "descendant": "synthetic-other-child"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "ancestor": "synthetic-child",
+            "descendant": "synthetic-root",
+            "is_ancestor": false
+          },
+          {
+            "ancestor": "synthetic-other-root",
+            "descendant": "synthetic-child",
+            "is_ancestor": false
+          },
+          {
+            "ancestor": "synthetic-child",
+            "descendant": "synthetic-other-child",
+            "is_ancestor": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "lineage_parent_cycle",
+      "kind": "lineage",
+      "operation": "is_ancestor",
+      "sessions": [
+        {
+          "name": "synthetic-loop-first",
+          "parent": "synthetic-loop-second"
+        },
+        {
+          "name": "synthetic-loop-second",
+          "parent": "synthetic-loop-third"
+        },
+        {
+          "name": "synthetic-loop-third",
+          "parent": "synthetic-loop-first"
+        },
+        {
+          "name": "synthetic-outside",
+          "parent": null
+        }
+      ],
+      "queries": [
+        {
+          "ancestor": "synthetic-outside",
+          "descendant": "synthetic-loop-first"
+        },
+        {
+          "ancestor": "synthetic-outside",
+          "descendant": "synthetic-loop-third"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "ancestor": "synthetic-outside",
+            "descendant": "synthetic-loop-first",
+            "is_ancestor": false
+          },
+          {
+            "ancestor": "synthetic-outside",
+            "descendant": "synthetic-loop-third",
+            "is_ancestor": false
+          }
+        ]
+      }
+    }
+  ]
+}

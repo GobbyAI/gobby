@@ -1,0 +1,3 @@
+-- A local session whose transcript file is absent and has no archive.
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity, transcript_path)
+SELECT 'd4291189-f229-59e6-adc4-f55b876238be', 'sessions_http_restore_transcript_no_file/subject', '21000000-0000-4000-8000-000000000002', 'claude', 'f5087810-27fe-5299-9326-171536db28fe', 'expired', 1, TRUE, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', (SELECT root_path || '/synthetic/transcript.jsonl' FROM project_checkouts WHERE project_id = 'f5087810-27fe-5299-9326-171536db28fe' AND machine_id = '21000000-0000-4000-8000-000000000002');

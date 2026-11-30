@@ -1,0 +1,393 @@
+{
+  "cases": [
+    {
+      "id": "replay_on_turn_end_statuses_only",
+      "kind": "replay",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "open"
+        },
+        {
+          "op": "seed_message",
+          "to": "synthetic-session",
+          "content": "synthetic owed wake"
+        },
+        {
+          "op": "on_status_transition",
+          "status": "active"
+        },
+        {
+          "op": "on_status_transition",
+          "status": "interrupted"
+        },
+        {
+          "op": "on_status_transition",
+          "status": "idle"
+        },
+        {
+          "op": "on_status_transition",
+          "status": "paused"
+        },
+        {
+          "op": "on_status_transition",
+          "status": "waiting"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "open",
+            "result": null,
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "seed_message"
+          },
+          {
+            "op": "on_status_transition",
+            "result": null,
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "on_status_transition",
+            "result": null,
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "on_status_transition",
+            "result": null,
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "Wake replay did not dispatch for session @synthetic-session@: {'session_id': '@synthetic-session@', 'delivered': False, 'method': None, 'error': 'no_live_wake_channel', 'error_code': 'no_live_wake_channel', 'error_message': 'Session has no live terminal binding for wake'}"
+              ]
+            ]
+          },
+          {
+            "op": "on_status_transition",
+            "result": null,
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "Wake replay did not dispatch for session @synthetic-session@: {'session_id': '@synthetic-session@', 'delivered': False, 'method': None, 'error': 'no_live_wake_channel', 'error_code': 'no_live_wake_channel', 'error_message': 'Session has no live terminal binding for wake'}"
+              ]
+            ]
+          },
+          {
+            "op": "on_status_transition",
+            "result": null,
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "Wake replay did not dispatch for session @synthetic-session@: {'session_id': '@synthetic-session@', 'delivered': False, 'method': None, 'error': 'no_live_wake_channel', 'error_code': 'no_live_wake_channel', 'error_message': 'Session has no live terminal binding for wake'}"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "replay_pending_before_open_and_close_keeps_intent",
+      "kind": "replay",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_message",
+          "to": "synthetic-session",
+          "content": "synthetic owed wake"
+        },
+        {
+          "op": "on_status_transition",
+          "status": "idle"
+        },
+        {
+          "op": "request_replay"
+        },
+        {
+          "op": "open"
+        },
+        {
+          "op": "close"
+        },
+        {
+          "op": "on_status_transition",
+          "status": "waiting"
+        },
+        {
+          "op": "request_replay"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_message"
+          },
+          {
+            "op": "on_status_transition",
+            "result": null,
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "request_replay",
+            "result": null,
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "open",
+            "result": null,
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "Wake replay did not dispatch for session @synthetic-session@: {'session_id': '@synthetic-session@', 'delivered': False, 'method': None, 'error': 'no_live_wake_channel', 'error_code': 'no_live_wake_channel', 'error_message': 'Session has no live terminal binding for wake'}"
+              ]
+            ]
+          },
+          {
+            "op": "close",
+            "result": null,
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "on_status_transition",
+            "result": null,
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "request_replay",
+            "result": null,
+            "calls": [],
+            "db": {},
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "replay_dispatches_once_per_session_including_fanout",
+      "kind": "replay",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session-a",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-b",
+          "source": "codex"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-c",
+          "source": "codex"
+        },
+        {
+          "op": "seed_message",
+          "to": "synthetic-session-a",
+          "broadcast": "synthetic-broadcast",
+          "content": "synthetic fanout"
+        },
+        {
+          "op": "seed_message",
+          "to": "synthetic-session-b",
+          "broadcast": "synthetic-broadcast",
+          "content": "synthetic fanout"
+        },
+        {
+          "op": "seed_message",
+          "to": "synthetic-session-b",
+          "content": "synthetic direct"
+        },
+        {
+          "op": "seed_message",
+          "to": "synthetic-session-c",
+          "wake_requested": false,
+          "content": "synthetic queued"
+        },
+        {
+          "op": "open"
+        },
+        {
+          "op": "request_replay",
+          "session": "synthetic-session-c"
+        },
+        {
+          "op": "request_replay",
+          "session": "synthetic-session-b"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_message"
+          },
+          {
+            "op": "seed_message"
+          },
+          {
+            "op": "seed_message"
+          },
+          {
+            "op": "seed_message"
+          },
+          {
+            "op": "open",
+            "result": null,
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-session-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-session-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "Wake replay did not dispatch for session @synthetic-session-a@: {'session_id': '@synthetic-session-a@', 'delivered': False, 'method': None, 'error': 'no_live_wake_channel', 'error_code': 'no_live_wake_channel', 'error_message': 'Session has no live terminal binding for wake'}"
+              ],
+              [
+                "WARNING",
+                "Wake replay did not dispatch for session @synthetic-session-b@: {'session_id': '@synthetic-session-b@', 'delivered': False, 'method': None, 'error': 'no_live_wake_channel', 'error_code': 'no_live_wake_channel', 'error_message': 'Session has no live terminal binding for wake'}"
+              ]
+            ]
+          },
+          {
+            "op": "request_replay",
+            "result": null,
+            "calls": [],
+            "db": {},
+            "logs": [
+              [
+                "DEBUG",
+                "Wake replay found no pending rows for session @synthetic-session-c@"
+              ]
+            ]
+          },
+          {
+            "op": "request_replay",
+            "result": {
+              "session_id": "@synthetic-session-b@",
+              "delivered": false,
+              "method": null,
+              "error": "no_live_wake_channel",
+              "error_code": "no_live_wake_channel",
+              "error_message": "Session has no live terminal binding for wake"
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "dispatch_live_wake",
+                "args": [
+                  "@synthetic-session-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "Wake replay did not dispatch for session @synthetic-session-b@: {'session_id': '@synthetic-session-b@', 'delivered': False, 'method': None, 'error': 'no_live_wake_channel', 'error_code': 'no_live_wake_channel', 'error_message': 'Session has no live terminal binding for wake'}"
+              ]
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

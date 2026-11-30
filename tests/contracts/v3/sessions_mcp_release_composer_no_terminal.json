@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_release_composer_no_terminal",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-sessions:release_composer",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "release_composer",
+    "arguments": {
+      "session_id": "fc99d2ff-ea6f-55ec-9417-770b1c5744dc"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_mcp_release_composer_no_terminal.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Session fc99d2ff-ea6f-55ec-9417-770b1c5744dc has no live terminal",
+    "error_code": "no_live_terminal"
+  },
+  "mask": []
+}

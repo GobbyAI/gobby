@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_get_inter_session_message_case",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "get_inter_session_message",
+      "project_id": "6e6dc59b-bcbc-5691-a843-046a3eba534c"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"get_inter_session_message\",\n    \"description\": \"Retrieve one complete stored inter-session message by ID. The calling session must be the sender or recipient.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"message_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"message_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "get_inter_session_message",
+          "description": "Retrieve one complete stored inter-session message by ID. The calling session must be the sender or recipient.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "message_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "message_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

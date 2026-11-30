@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_attention_entry_id_metadata_none",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/metadata",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:94077f74-7582-58df-857c-cdc4f6d856f5/metadata",
+    "query": {},
+    "headers": {},
+    "body": {
+      "text": "Synthetic chip.",
+      "ttl_ms": 1000
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

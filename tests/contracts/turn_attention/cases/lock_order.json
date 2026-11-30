@@ -1,0 +1,154 @@
+{
+  "cases": [
+    {
+      "id": "lock_order_contender_waits_for_row_lock",
+      "kind": "lock_order",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_attention_row",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 1,
+              "provider_turn_key": "synthetic-turn-1",
+              "turn_state": "open",
+              "prior_status": "idle"
+            }
+          }
+        }
+      ],
+      "holder": {
+        "generation": 4,
+        "provider_turn_key": "synthetic-turn-held"
+      },
+      "contender": {
+        "op": "begin_turn",
+        "evidence": {
+          "source": "codex",
+          "provider_turn_key": "synthetic-turn-2",
+          "event_time": "2026-11-23T12:00:01+00:00"
+        }
+      },
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_attention_row"
+          }
+        ],
+        "barrier": [
+          "holder_locked_row",
+          "contender_waiting_on_holder",
+          "holder_committed",
+          "contender_returned"
+        ],
+        "contender": {
+          "op": "begin_turn",
+          "result": {
+            "applied": true,
+            "session_id": "@session@",
+            "generation": 5,
+            "status": "active",
+            "reason": null,
+            "queued_prompt_adopted": false,
+            "lifecycle": {
+              "generation": 5,
+              "provider_turn_key": "synthetic-turn-2",
+              "outstanding_wait_tokens": [],
+              "turn_state": "open",
+              "disposition": null,
+              "prior_status": "active",
+              "request_ids": [],
+              "evidence_source": "codex",
+              "cursor": null,
+              "provider_error": null,
+              "started_at": "2026-11-23T12:00:01+00:00",
+              "open_tools": []
+            }
+          },
+          "attention_row": {
+            "entry_id": "session:@session@",
+            "run_id": null,
+            "session_id": "@session@",
+            "attention_id": "@uuid:1@",
+            "state": null,
+            "reason": null,
+            "kind": null,
+            "fingerprint": null,
+            "payload": {
+              "turn_lifecycle": {
+                "cursor": null,
+                "generation": 5,
+                "open_tools": [],
+                "started_at": "2026-11-23T12:00:01+00:00",
+                "turn_state": "open",
+                "disposition": null,
+                "request_ids": [],
+                "prior_status": "active",
+                "provider_error": null,
+                "evidence_source": "codex",
+                "provider_turn_key": "synthetic-turn-2",
+                "outstanding_wait_tokens": []
+              }
+            },
+            "since": null,
+            "seen_at": null,
+            "updated_at": "2026-11-23T12:00:00+00:00"
+          },
+          "session": {
+            "status": "active",
+            "transcript_processed": true,
+            "last_activity": "2026-11-23T12:00:00+00:00",
+            "updated_at": "2026-11-23T12:00:00+00:00"
+          },
+          "calls": [
+            {
+              "collaborator": "attention_events",
+              "method": "publish",
+              "args": [
+                {
+                  "epoch": "synthetic-epoch",
+                  "seq": 1,
+                  "entry_id": "session:@session@",
+                  "run_id": null,
+                  "session_id": "@session@",
+                  "attention_id": "@uuid:1@",
+                  "state": null,
+                  "reason": null,
+                  "kind": null,
+                  "fingerprint": null,
+                  "payload": {
+                    "turn_lifecycle": {
+                      "cursor": null,
+                      "generation": 5,
+                      "open_tools": [],
+                      "started_at": "2026-11-23T12:00:01+00:00",
+                      "turn_state": "open",
+                      "disposition": null,
+                      "request_ids": [],
+                      "prior_status": "active",
+                      "provider_error": null,
+                      "evidence_source": "codex",
+                      "provider_turn_key": "synthetic-turn-2",
+                      "outstanding_wait_tokens": []
+                    }
+                  },
+                  "since": null,
+                  "seen_at": null
+                }
+              ],
+              "kwargs": {},
+              "outcome": "ok"
+            }
+          ],
+          "logs": []
+        }
+      }
+    }
+  ]
+}

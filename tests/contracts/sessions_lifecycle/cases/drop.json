@@ -1,0 +1,186 @@
+{
+  "cases": [
+    {
+      "id": "drop_cli_sessions_renumber",
+      "kind": "drop",
+      "operation": "cli",
+      "surface": "CLI gobby sessions renumber",
+      "decision": "#25253",
+      "sessions": [
+        {
+          "name": "synthetic-renumber-oldest",
+          "seq_num": 3,
+          "created_minutes_ago": 300
+        },
+        {
+          "name": "synthetic-renumber-deleted",
+          "status": "deleted",
+          "seq_num": 5,
+          "created_minutes_ago": 250
+        },
+        {
+          "name": "synthetic-renumber-middle",
+          "seq_num": 7,
+          "created_minutes_ago": 200
+        },
+        {
+          "name": "synthetic-renumber-newest",
+          "seq_num": 12,
+          "created_minutes_ago": 100
+        }
+      ],
+      "invocations": [
+        [
+          "renumber",
+          "--project",
+          "@project@"
+        ]
+      ],
+      "observe": [
+        "seq_num"
+      ],
+      "expect": {
+        "invocations": [
+          {
+            "arguments": [
+              "renumber",
+              "--project",
+              "@project@"
+            ],
+            "exit_code": 0,
+            "stdout": "Dry run: scanned 4 session(s) for project @synthetic-project@.\nMapping count: 4\nChanged refs: 4\nOld ref range: #3..#12\nNew ref range: #1..#4\nFinal max ref: #4\nNo changes written. Re-run with --apply to mutate refs.\n",
+            "stderr": ""
+          }
+        ],
+        "sessions": {
+          "synthetic-renumber-deleted": {
+            "seq_num": 5
+          },
+          "synthetic-renumber-middle": {
+            "seq_num": 7
+          },
+          "synthetic-renumber-newest": {
+            "seq_num": 12
+          },
+          "synthetic-renumber-oldest": {
+            "seq_num": 3
+          }
+        }
+      }
+    },
+    {
+      "id": "drop_cli_sessions_backfill_context_windows",
+      "kind": "drop",
+      "operation": "cli",
+      "surface": "CLI gobby sessions backfill-context-windows",
+      "decision": "#25253",
+      "context_window_overrides": {
+        "synthetic-model": 400000
+      },
+      "sessions": [
+        {
+          "name": "synthetic-undersized-window",
+          "model": "synthetic-model",
+          "context_window": 100000,
+          "context_used_tokens": 50000
+        },
+        {
+          "name": "synthetic-sized-window",
+          "model": "synthetic-model",
+          "context_window": 500000,
+          "context_used_tokens": 50000
+        },
+        {
+          "name": "synthetic-no-usage",
+          "model": "synthetic-model",
+          "context_window": 100000
+        }
+      ],
+      "invocations": [
+        [
+          "backfill-context-windows",
+          "--dry-run"
+        ],
+        [
+          "backfill-context-windows"
+        ]
+      ],
+      "observe": [
+        "context_window",
+        "context_usage_ratio"
+      ],
+      "expect": {
+        "invocations": [
+          {
+            "arguments": [
+              "backfill-context-windows",
+              "--dry-run"
+            ],
+            "exit_code": 0,
+            "stdout": "Would update 1 of 2 session(s) (1 unchanged).\n",
+            "stderr": ""
+          },
+          {
+            "arguments": [
+              "backfill-context-windows"
+            ],
+            "exit_code": 0,
+            "stdout": "Updated 1 of 2 session(s) (1 unchanged).\n",
+            "stderr": ""
+          }
+        ],
+        "sessions": {
+          "synthetic-no-usage": {
+            "context_window": 100000,
+            "context_usage_ratio": null
+          },
+          "synthetic-sized-window": {
+            "context_window": 500000,
+            "context_usage_ratio": null
+          },
+          "synthetic-undersized-window": {
+            "context_window": 400000,
+            "context_usage_ratio": 0.125
+          }
+        }
+      }
+    },
+    {
+      "id": "drop_http_session_rename",
+      "kind": "drop",
+      "operation": "http",
+      "surface": "HTTP POST /api/sessions/{session_id}/rename",
+      "decision": "#25485",
+      "request": {
+        "method": "POST",
+        "path": "/api/sessions/5e55a11f-0000-4000-8000-0000000000aa/rename",
+        "json": {
+          "title": "synthetic-title"
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": {
+          "detail": "Not Found"
+        },
+        "routes": []
+      }
+    },
+    {
+      "id": "drop_mcp_set_title",
+      "kind": "drop",
+      "operation": "mcp",
+      "surface": "MCP gobby-sessions:set_title",
+      "decision": "#25485",
+      "tool": "set_title",
+      "arguments": {
+        "session_id": "5e55a11f-0000-4000-8000-0000000000aa",
+        "title": "synthetic-title"
+      },
+      "expect": {
+        "registered": false,
+        "error": "Tool 'set_title' not found on 'gobby-sessions'."
+      }
+    }
+  ]
+}

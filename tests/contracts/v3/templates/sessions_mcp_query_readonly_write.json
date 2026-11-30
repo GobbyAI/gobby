@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_query_readonly_write",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:query_readonly",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "query_readonly",
+    "arguments": {
+      "sql": "DELETE FROM sessions"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

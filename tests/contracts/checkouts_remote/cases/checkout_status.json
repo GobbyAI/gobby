@@ -1,0 +1,207 @@
+{
+  "cases": [
+    {
+      "id": "status-connected-node-sends-checkout-status",
+      "kind": "checkout_status",
+      "provenance": "synthetic",
+      "description": "The status of a connected node's checkout sends one checkout.status frame with the checkout root and returns the node's git state.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          },
+          "clones": {
+            "main": {}
+          }
+        },
+        "connected": true,
+        "script": {
+          "command": "checkout.status",
+          "result": {
+            "current_branch": "synthetic/trunk",
+            "branch_count": 3,
+            "ahead": 1,
+            "behind": 0
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "current_branch": "synthetic/trunk",
+          "branch_count": 3,
+          "ahead": 1,
+          "behind": 0,
+          "worktree_count": 1,
+          "clone_count": 1,
+          "repo_path": "/node-only/@remote-machine@/checkout"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "checkout.status",
+            "payload": {
+              "project_id": "@project@",
+              "root_path": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 15000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "status-disconnected-node-answers-null-git-without-a-frame",
+      "kind": "checkout_status",
+      "provenance": "synthetic",
+      "description": "A disconnected node is not asked: its cache entry is dropped and the status answers a null git state.",
+      "input": {
+        "connected": false
+      },
+      "expect": {
+        "result": {
+          "current_branch": null,
+          "branch_count": 0,
+          "ahead": null,
+          "behind": null,
+          "worktree_count": 0,
+          "clone_count": 0,
+          "repo_path": "/node-only/@remote-machine@/checkout"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "status-cached-answer-sends-no-frame",
+      "kind": "checkout_status",
+      "provenance": "synthetic",
+      "description": "A connected node with a fresh cached status answers from the cache and sends no frame.",
+      "input": {
+        "connected": true,
+        "cached": {
+          "current_branch": "synthetic/cached",
+          "branch_count": 2,
+          "ahead": 0,
+          "behind": 4
+        }
+      },
+      "expect": {
+        "result": {
+          "current_branch": "synthetic/cached",
+          "branch_count": 2,
+          "ahead": 0,
+          "behind": 4,
+          "worktree_count": 0,
+          "clone_count": 0,
+          "repo_path": "/node-only/@remote-machine@/checkout"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "status-node-error-keeps-null-git",
+      "kind": "checkout_status",
+      "provenance": "synthetic",
+      "description": "A node error on checkout.status keeps the git state null and caches nothing.",
+      "input": {
+        "connected": true,
+        "script": {
+          "command": "checkout.status",
+          "code": "node_offline",
+          "stage": "none"
+        }
+      },
+      "expect": {
+        "result": {
+          "current_branch": null,
+          "branch_count": 0,
+          "ahead": null,
+          "behind": null,
+          "worktree_count": 0,
+          "clone_count": 0,
+          "repo_path": "/node-only/@remote-machine@/checkout"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "checkout.status",
+            "payload": {
+              "project_id": "@project@",
+              "root_path": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 15000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
