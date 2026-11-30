@@ -13,6 +13,7 @@ mod serial_db {
     use crate::graph::code_graph::CodeGraph;
     use crate::graph::code_graph::hold_observer::observe_holds;
     use crate::index::api;
+    use crate::index::import_resolution::UNPARSED_IMPORT_PREFIX;
     use crate::models::{ImportRelation, IndexedFile};
     use crate::projection::sync::pinned;
     use crate::visibility::grant_fixture::{
@@ -599,6 +600,18 @@ mod serial_db {
         path: &str,
         hash: &str,
     ) -> anyhow::Result<()> {
+        symbol_free_version(fixture, project, path, hash, "imported_module")
+    }
+
+    /// Records a version of `path` in `project` with no symbols and a single import row naming
+    /// `module`, selected on this machine.
+    fn symbol_free_version(
+        fixture: &mut PinFixture,
+        project: &str,
+        path: &str,
+        hash: &str,
+        module: &str,
+    ) -> anyhow::Result<()> {
         let file = IndexedFile {
             id: IndexedFile::make_id(project, path, hash),
             project_id: project.to_string(),
@@ -624,7 +637,7 @@ mod serial_db {
             hash,
             &[ImportRelation {
                 file_path: path.to_string(),
-                module_name: "imported_module".to_string(),
+                module_name: module.to_string(),
             }],
         )?;
         Ok(())
@@ -724,6 +737,225 @@ mod serial_db {
             ),
             (set(&["hash-lost"]), (true, false), (true, false), Some(0)),
             "once the copy is back the second claimed repair requeues nothing"
+        );
+        Ok(())
+    }
+
+    /// A symbol-free version whose only import row is unparsed, or names an empty module, writes
+    /// no IMPORTS edge: the graph writer drops both kinds of row. Its projected pin therefore has
+    /// no copy the graph read can find, and no claimed repair run may requeue it.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_never_requeues_a_pin_whose_only_imports_write_no_edge() -> anyhow::Result<()> {
+        let Some((config, mut live)) = live_graph("gcode_repair_unparsed_pin")? else {
+            return Ok(());
+        };
+        let worktree_path = format!(
+            "/tmp/gcode-repair-unparsed-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut fixture = PinFixture::with_overlay_id(path_overlay_id(&worktree_path))?;
+        let overlay = fixture.ctx.project_id.clone();
+        let parent = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        let unparsed_module = format!("{UNPARSED_IMPORT_PREFIX}use broken::{{");
+        for (path, hash, module) in [
+            ("unparsed.rs", "hash-unparsed", unparsed_module.as_str()),
+            ("blank.rs", "hash-blank", ""),
+        ] {
+            symbol_free_version(&mut fixture, &parent, path, hash, module)?;
+            fixture.pin(&parent, path, hash)?;
+            project_pin(&mut fixture.conn, &mut live.0, &overlay, path)?;
+        }
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &overlay)?;
+        for path in ["unparsed.rs", "blank.rs"] {
+            assert_eq!(
+                (
+                    pin_flags(&mut fixture.conn, &overlay, path)?,
+                    graph_hashes(&mut live.0, &overlay, path)?,
+                ),
+                ((true, false), BTreeSet::new()),
+                "the pin of {path} is projected and leaves no DEFINES or IMPORTS edge"
+            );
+        }
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let _worktree = RegisteredWorktree::register(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            &worktree_path,
+        )?;
+        let claimed = MaintenancePrincipal::issue(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            Some(&overlay),
+        )?;
+        let ctx = Context {
+            database_url: claimed.database_url.clone(),
+            falkordb: Some(config),
+            ..fixture.ctx.clone()
+        };
+
+        for run in ["first", "second"] {
+            let output = run_locked(&ctx, Instant::now())
+                .map_err(|error| anyhow::anyhow!("{run} claimed repair failed: {error:#}"))?;
+            assert_eq!(
+                (
+                    output.mode,
+                    output.graph_reconcile.skipped_reason.clone(),
+                    output
+                        .graph_reconcile
+                        .backstop
+                        .as_ref()
+                        .and_then(|backstop| backstop.requeued_pins),
+                    pin_flags(&mut fixture.conn, &overlay, "unparsed.rs")?,
+                    pin_flags(&mut fixture.conn, &overlay, "blank.rs")?,
+                ),
+                (
+                    RepairMode::Repair,
+                    None,
+                    Some(0),
+                    (true, false),
+                    (true, false)
+                ),
+                "the {run} claimed repair runs the pin requeue and requeues neither pin whose \
+                 only imports write no edge"
+            );
+        }
+        Ok(())
+    }
+
+    /// Repair's drift check of a registry project sees every synced version that writes a DEFINES
+    /// or an IMPORTS edge. An import-only file whose IMPORTS copy is missing is reported and reset,
+    /// like a file with symbols whose DEFINES copy is missing. An import-only file whose copy is
+    /// present, and symbol-free files whose only import row is unparsed or names an empty module
+    /// (they write no edge), are not reported and keep their projection flag.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_drift_reports_an_import_only_file_whose_copy_is_missing() -> anyhow::Result<()> {
+        let Some((config, mut live)) = live_graph("gcode_repair_import_drift")? else {
+            return Ok(());
+        };
+        let mut fixture = PinFixture::new()?;
+        let registry = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        import_only_version(
+            &mut fixture,
+            &registry,
+            "imports_lost.rs",
+            "hash-imports-lost",
+        )?;
+        import_only_version(
+            &mut fixture,
+            &registry,
+            "imports_kept.rs",
+            "hash-imports-kept",
+        )?;
+        project_version(
+            &mut fixture.conn,
+            &mut live.0,
+            &registry,
+            &registry,
+            "imports_kept.rs",
+            "hash-imports-kept",
+        )?;
+        let unparsed_module = format!("{UNPARSED_IMPORT_PREFIX}use broken::{{");
+        symbol_free_version(
+            &mut fixture,
+            &registry,
+            "unparsed.rs",
+            "hash-unparsed",
+            &unparsed_module,
+        )?;
+        symbol_free_version(&mut fixture, &registry, "blank.rs", "hash-blank", "")?;
+        for (path, hash) in [("unparsed.rs", "hash-unparsed"), ("blank.rs", "hash-blank")] {
+            project_version(
+                &mut fixture.conn,
+                &mut live.0,
+                &registry,
+                &registry,
+                path,
+                hash,
+            )?;
+        }
+        fixture.version(&registry, "defines_lost.rs", "hash-defines-lost", "fn_lost")?;
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &registry)?;
+        assert_eq!(
+            [
+                "imports_lost.rs",
+                "imports_kept.rs",
+                "unparsed.rs",
+                "blank.rs",
+                "defines_lost.rs"
+            ]
+            .iter()
+            .map(|path| graph_hashes(&mut live.0, &registry, path))
+            .collect::<anyhow::Result<Vec<_>>>()?,
+            vec![
+                BTreeSet::new(),
+                set(&["hash-imports-kept"]),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            ],
+            "only the kept import-only file has a graph copy before the repair"
+        );
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let principal =
+            MaintenancePrincipal::issue(&mut fixture.conn, &owner_database_url, &registry, None)?;
+        let ctx = Context {
+            database_url: principal.database_url.clone(),
+            project_id: registry.clone(),
+            falkordb: Some(config),
+            index_scope: ProjectIndexScope::Single,
+            ..fixture.ctx.clone()
+        };
+
+        let output = run_locked(&ctx, Instant::now())
+            .map_err(|error| anyhow::anyhow!("repair failed: {error:#}"))?;
+
+        assert_eq!(
+            (output.mode, output.graph_reconcile.skipped_reason.clone()),
+            (RepairMode::Repair, None),
+            "repair takes its incremental branch and reads the graph: {output:?}"
+        );
+        assert_eq!(
+            (
+                output.marked_for_resync.graph_drift,
+                sync_flags(
+                    &mut fixture.conn,
+                    &registry,
+                    "imports_lost.rs",
+                    "hash-imports-lost"
+                )?,
+                sync_flags(
+                    &mut fixture.conn,
+                    &registry,
+                    "imports_kept.rs",
+                    "hash-imports-kept"
+                )?,
+                sync_flags(&mut fixture.conn, &registry, "unparsed.rs", "hash-unparsed")?,
+                sync_flags(&mut fixture.conn, &registry, "blank.rs", "hash-blank")?,
+                sync_flags(
+                    &mut fixture.conn,
+                    &registry,
+                    "defines_lost.rs",
+                    "hash-defines-lost"
+                )?,
+            ),
+            (
+                2,
+                (false, true),
+                (true, false),
+                (true, false),
+                (true, false),
+                (false, true),
+            ),
+            "drift reports the import-only and the symbol file whose copies are missing, and \
+             neither the present copy nor the files that write no edge"
         );
         Ok(())
     }
