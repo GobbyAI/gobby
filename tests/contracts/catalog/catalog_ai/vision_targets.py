@@ -181,6 +181,20 @@ def hostile_filename() -> dict[str, str]:
     raise AssertionError("The multipart policy accepted an escaping filename")
 
 
+def upload_parent_segment_filename() -> dict[str, object]:
+    with (
+        tempfile.TemporaryDirectory() as directory,
+        patch.object(tempfile, "gettempdir", return_value=directory),
+    ):
+        image = llm._write_temp_image(PNG, "../x.png")
+        return {
+            "in_vision_temp_directory": image.parent == Path(directory) / "gobby-vision",
+            "generated_filename": image.name.startswith("vision-"),
+            "suffix": image.suffix,
+            "image_bytes_match": image.read_bytes() == PNG,
+        }
+
+
 async def temp_mode_and_cleanup() -> dict[str, object]:
     app = FastAPI()
     server = Mock(config=DaemonConfig())

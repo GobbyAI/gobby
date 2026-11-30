@@ -85,6 +85,20 @@
       }
     },
     {
+      "id": "vision_upload_parent_segment_filename",
+      "kind": "vector",
+      "classification": "python_observed",
+      "target": "tests.contracts.catalog.catalog_ai.vision_targets:upload_parent_segment_filename",
+      "expect": {
+        "result": {
+          "in_vision_temp_directory": true,
+          "generated_filename": true,
+          "suffix": ".png",
+          "image_bytes_match": true
+        }
+      }
+    },
+    {
       "id": "vision_temp_mode_and_cleanup",
       "kind": "vector",
       "target": "tests.contracts.catalog.catalog_ai.vision_targets:temp_mode_and_cleanup",
