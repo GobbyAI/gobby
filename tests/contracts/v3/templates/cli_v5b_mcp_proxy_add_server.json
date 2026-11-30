@@ -5,6 +5,7 @@
   "family": "cli_v5b",
   "backend": "up",
   "credential": "none",
+  "daemon": "own",
   "ledger_key": "CLI gobby mcp-proxy add-server",
   "invocation": {
     "argv": [

@@ -12,7 +12,8 @@
       "list"
     ],
     "stdin": null,
-    "sandbox": "test_hub"
+    "sandbox": "test_hub",
+    "cwd": "project"
   },
   "seed": [
     {

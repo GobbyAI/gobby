@@ -16,7 +16,8 @@ keyed on a unique column. Every case
 that lists, shows, exports or checks rule or pipeline definitions is scoped to the synthetic
 definitions the family startup declares, and that startup is synthetic-only. Every case passes
 the CLI send policy and names no bundled definition, and the family's pin module lists its case
-files.
+files. Every golden was recorded from the template, seeds and startup committed at its recording
+head as they are now.
 
 Each test first requires the family's recorded cases, so none passes on an absent corpus.
 """
@@ -33,6 +34,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests.contracts import pilot_family, pilot_policy
+from tests.contracts.cli_golden_drift import stale_goldens
 from tests.contracts.cli_send_policy import check_cli_send
 from tests.contracts.recorder_v3_startup import SYNTHETIC_TAG
 
@@ -449,3 +451,9 @@ def test_cli_v5a_cases_pass_the_send_policy_and_name_no_bundled_definition(
         check_cli_send(case, home=home, cwd=cwd, database_url=RUN_DATABASE_URL)
     findings = pilot_family.bundled_name_findings(cases, [FAMILY])
     assert not findings, f"cli_v5a files name bundled definitions: {findings}"
+
+
+def test_every_cli_v5a_golden_is_recorded_from_its_current_inputs() -> None:
+    _cases()
+    stale = stale_goldens(FAMILY)
+    assert not stale, f"{len(stale)} {FAMILY} goldens to re-record: {stale}"

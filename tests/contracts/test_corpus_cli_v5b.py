@@ -13,8 +13,12 @@ fixture server among them, so every mcp-proxy case that names a server or a temp
 of the family's own, and the tool listing is filtered to one of them. The comms cases name the
 startup's channels, and the startup turns communications on. Each successful write records the
 state it changes, and each row or channel a successful write names in its argv is named by that
-case alone, because the family shares one daemon. Every case passes the CLI send policy and names no
-bundled definition, and the family's pin module lists its case files.
+case alone, because the family shares one daemon. A success that changes a server or channel the
+shared daemon holds runs on a daemon of its own, so no case's answer depends on the order the
+family runs in. Every machine a golden records is the one the isolated daemon runs as, which the
+sandboxed CLI runs as too. Every case passes the CLI send policy and names no bundled definition,
+and the family's pin module lists its case files. Every golden was recorded from the template,
+seeds and startup committed at its recording head as they are now.
 
 Each test first requires the family's recorded cases, so none passes on an absent corpus.
 """
@@ -30,6 +34,7 @@ from typing import Any
 import pytest
 
 from tests.contracts import pilot_family, pilot_policy
+from tests.contracts.cli_golden_drift import stale_goldens
 from tests.contracts.cli_send_policy import check_cli_send
 
 pytestmark = pytest.mark.unit
@@ -85,6 +90,17 @@ FAMILY_NAME_PREFIX = "cli-v5b-"
 RUN_DATABASE_URL = "postgresql://cli:cli@127.0.0.1:5432/cli_v5b_probe"
 COMMS_ENABLED_KEY = "communications.enabled"
 KNOWN_BAD_TAG = "known_bad_candidate:"
+MACHINE_IDENTITY = pilot_family.REPO_ROOT / "tests" / "contracts" / "cli_machine_identity.json"
+MACHINE_COLUMN = "machine_id"
+# Rows whose success changes an MCP server or a comms channel the shared daemon holds, which the
+# list and status cases read: each such success runs on a daemon of its own.
+OWN_DAEMON_WRITES = (
+    "CLI gobby comms channels add",
+    "CLI gobby comms channels remove",
+    "CLI gobby mcp-proxy add-server",
+    "CLI gobby mcp-proxy import-server",
+    "CLI gobby mcp-proxy remove-server",
+)
 # Rows whose success writes state: the db_delta table or side-effect channel each must record.
 WRITE_EFFECTS = {
     "CLI gobby comms attach": ("db_delta", "comms_messages"),
@@ -387,3 +403,40 @@ def test_cli_v5b_cases_pass_the_send_policy_and_name_no_bundled_definition(
         check_cli_send(case, home=home, cwd=cwd, database_url=RUN_DATABASE_URL)
     findings = pilot_family.bundled_name_findings(cases, [FAMILY])
     assert not findings, f"cli_v5b files name bundled definitions: {findings}"
+
+
+def _machine_values(node: Any) -> list[str]:
+    """Every value a ``machine_id`` key holds anywhere under ``node``."""
+    if isinstance(node, Mapping):
+        found = [str(node[MACHINE_COLUMN])] if MACHINE_COLUMN in node else []
+        return found + [value for child in node.values() for value in _machine_values(child)]
+    if isinstance(node, list):
+        return [value for child in node for value in _machine_values(child)]
+    return []
+
+
+def test_writes_to_state_the_shared_daemon_holds_run_on_a_daemon_of_their_own() -> None:
+    cases = _cases()
+    shared = [
+        str(case["name"])
+        for key in OWN_DAEMON_WRITES
+        for case in _successes(cases, key)
+        if case.get("daemon") != "own"
+    ]
+    assert not shared, f"server and channel writes on the shared daemon: {shared}"
+
+
+def test_every_recorded_machine_is_the_isolated_daemons_machine() -> None:
+    machine = json.loads(MACHINE_IDENTITY.read_text(encoding="utf-8"))[MACHINE_COLUMN]
+    rebinds = _successes(_cases(), "CLI gobby projects rebind")
+    assert rebinds, "no projects rebind success is recorded"
+    recorded = {str(case["name"]): _machine_values(case.get("db_delta")) for case in _cases()}
+    assert all(recorded[str(case["name"])] for case in rebinds), "a rebind records no machine"
+    foreign = {name: values for name, values in recorded.items() if set(values) - {machine}}
+    assert not foreign, f"goldens that record a machine other than {machine}: {foreign}"
+
+
+def test_every_cli_v5b_golden_is_recorded_from_its_current_inputs() -> None:
+    _cases()
+    stale = stale_goldens(FAMILY)
+    assert not stale, f"{len(stale)} {FAMILY} goldens to re-record: {stale}"
