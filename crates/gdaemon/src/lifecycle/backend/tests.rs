@@ -574,6 +574,105 @@ async fn a_python_mode_drain_keeps_the_whole_grace_after_its_runner_exits() -> R
     Ok(())
 }
 
+/// Starts `command` as a backend and returns it with the PID its shell wrote to `descendant`.
+async fn spawn_with_descendant(
+    home: &tempfile::TempDir,
+    command: &str,
+    generation: Option<&GenerationSource>,
+) -> Result<(BackendChild, i32)> {
+    let config = BackendConfig::from_command_json(home.path(), Some(command))?;
+    let backend = BackendChild::spawn(&config, generation).await?;
+    let path = home.path().join("descendant");
+    let descendant = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                return pid;
+            }
+            // test-quality: allow SLEEP_IN_TEST -- a poll for a file the shell writes; there is no change wait on it
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    Ok((backend, descendant))
+}
+
+/// Whether `pid` exists, as signal 0 reports it.
+fn pid_exists(pid: i32) -> bool {
+    // SAFETY: signal 0 only probes whether the pid exists; it sends nothing.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Waits up to five seconds for `pid` to be gone; init reaps a killed orphan with no wait to await.
+async fn gone_within_five_seconds(pid: i32) -> bool {
+    let by = std::time::Instant::now() + Duration::from_secs(5);
+    while pid_exists(pid) && std::time::Instant::now() < by {
+        // test-quality: allow SLEEP_IN_TEST -- the killed orphan is reaped by init, which offers no wait
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    !pid_exists(pid)
+}
+
+/// Reaping the leader frees its PID, and with it the group ID. Nothing then proves the ID still
+/// names the group the supervisor spawned, so it is never signalled again, even while a former
+/// member lives: a reused ID would name an unrelated group.
+#[tokio::test]
+async fn a_reaped_leader_s_group_id_is_never_signalled() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (mut backend, descendant) = spawn_with_descendant(
+        &home,
+        r#"["/bin/sh","-c","(trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; exit 0"]"#,
+        None,
+    )
+    .await?;
+    let status = timeout(Duration::from_secs(10), backend.child.wait()).await??;
+    assert!(status.success(), "the leader exited with {status}");
+    let signalled = backend.signal_owned_group(libc::SIGKILL);
+    let survived = pid_exists(descendant);
+    // SAFETY: the descendant is this test's own process; SIGKILL ends it whatever the assertions say.
+    unsafe { libc::kill(descendant, libc::SIGKILL) };
+    assert!(
+        matches!(signalled, Ok(false)),
+        "the saved group ID was signalled after its leader was reaped: {signalled:?}"
+    );
+    assert!(survived, "a signal reached the reaped leader's group ID");
+    Ok(())
+}
+
+/// A Rust-mode drain whose worker leaves inside the grace kills the descendant the worker left at
+/// the worker's exit. It signals the group while the exited leader still holds the group ID, and
+/// reaps the leader after.
+#[tokio::test]
+async fn a_rust_mode_drain_kills_the_descendant_its_worker_left_at_the_worker_s_exit() -> Result<()>
+{
+    let home = tempfile::tempdir()?;
+    let (mut backend, descendant) = spawn_with_descendant(
+        &home,
+        r#"["/bin/sh","-c","(trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; trap 'exit 0' TERM; while :; do sleep 0.1; done"]"#,
+        Some(&GenerationSource::default()),
+    )
+    .await?;
+    assert!(backend.worker_generation().is_some(), "a Rust-mode child");
+    let grace = Duration::from_secs(20);
+    let started = std::time::Instant::now();
+    let drained = timeout(Duration::from_secs(10), backend.drain(grace)).await??;
+    assert!(
+        started.elapsed() < grace / 2,
+        "the drain waited {:?} after its worker exited",
+        started.elapsed()
+    );
+    assert_eq!(drained.status.code(), Some(0), "the worker exited on its own");
+    assert!(!drained.leader_killed);
+    let killed = gone_within_five_seconds(descendant).await;
+    if !killed {
+        // SAFETY: the descendant is this test's own process; the kill only cleans up after a failure.
+        unsafe { libc::kill(descendant, libc::SIGKILL) };
+    }
+    assert!(killed, "the descendant outlived its worker's drain");
+    Ok(())
+}
+
 /// Opens a generation for `command`'s worker, stops the supervisor, and watches admission until
 /// it closes. The worker never answers its handshake, so only the stop drain ends it.
 async fn observe_stop_drain(command: &str, drain_timeout: Duration) -> Result<ObservedDrain> {
