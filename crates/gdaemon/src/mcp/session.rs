@@ -786,7 +786,7 @@ async fn judge_ping(response: Response<Body>, id: &Value) -> PingAnswer {
         _ => return PingAnswer::Other,
     }
     match correlated(response, id, PROBE_LIMIT).await {
-        Some(message) if message.get("result").is_some() => PingAnswer::Result,
+        Some(message) if success(&message).is_some() => PingAnswer::Result,
         _ => PingAnswer::Other,
     }
 }
@@ -815,10 +815,17 @@ pub(crate) async fn correlated(
     None
 }
 
-/// Whether `message` is an `initialize` result: a result carrying a protocol version.
-fn initialize_result(message: &Value) -> bool {
+/// The `result` member of a JSON-RPC success: a response carrying a result and no error
+/// member. `None` for an error, for a malformed response carrying both, or for anything else.
+fn success(message: &Value) -> Option<&Value> {
     message
         .get("result")
+        .filter(|_| message.get("error").is_none())
+}
+
+/// Whether `message` is an `initialize` result: a success carrying a protocol version.
+fn initialize_result(message: &Value) -> bool {
+    success(message)
         .and_then(|result| result.get("protocolVersion"))
         .is_some_and(Value::is_string)
 }
