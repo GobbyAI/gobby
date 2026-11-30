@@ -123,7 +123,7 @@ const HUB_CODES: [&str; 13] = [
     "unknown_operation",
 ];
 
-/// The node's inbound request, as far as the session checks read it.
+/// The node's inbound request, as far as the selector checks read it.
 pub struct NodeInbound<'a> {
     /// The request headers.
     pub headers: &'a HeaderMap,
@@ -171,8 +171,11 @@ pub async fn check(
         return Err(mismatch());
     }
     let refused = match admitted.session_id.as_deref() {
-        Some(session) => !session_bound_holds(inbound, &request.project_id, session),
-        None => admitted.class == BROWSER_TESTING_CLASS,
+        Some(session) => !selectors_hold(inbound, &request.project_id, Some(session)),
+        None => {
+            admitted.class == BROWSER_TESTING_CLASS
+                || !selectors_hold(inbound, &request.project_id, None)
+        }
     };
     if refused {
         return Err(mismatch());
@@ -180,11 +183,12 @@ pub async fn check(
     Ok(admitted)
 }
 
-/// The confinement checks of a session-bound result, applied to the node's inbound
-/// request. Every session header, and every project and session selector in the query
-/// and body, must equal the admitted project and session. A repeated header passes only
-/// when every value is equal.
-fn session_bound_holds(inbound: &NodeInbound<'_>, project_id: &str, session_id: &str) -> bool {
+/// The selector checks of the node's inbound request. Every project selector the request
+/// names, in a project header, the query or the body, must equal `project_id`, for every
+/// admitted result. A session-bound result adds its session: every session header and
+/// session selector must equal `session_id`. A repeated header passes only when every
+/// value is equal.
+fn selectors_hold(inbound: &NodeInbound<'_>, project_id: &str, session_id: Option<&str>) -> bool {
     let header_is = |name: &str, want: &str| {
         inbound
             .headers
@@ -192,24 +196,25 @@ fn session_bound_holds(inbound: &NodeInbound<'_>, project_id: &str, session_id: 
             .iter()
             .all(|value| value.as_bytes() == want.as_bytes())
     };
-    let headers = header_is(SESSION_HEADER, session_id)
-        && PROJECT_HEADERS
-            .into_iter()
-            .all(|name| header_is(name, project_id));
+    let headers = PROJECT_HEADERS
+        .into_iter()
+        .all(|name| header_is(name, project_id))
+        && session_id.is_none_or(|session| header_is(SESSION_HEADER, session));
     let query = inbound.query.is_none_or(|query| {
         query_pairs(query).iter().all(|(key, value)| {
             if PROJECT_KEYS.contains(&key.as_str()) {
                 value == project_id
-            } else if SESSION_KEYS.contains(&key.as_str()) {
-                value == session_id
             } else {
-                true
+                match session_id {
+                    Some(session) if SESSION_KEYS.contains(&key.as_str()) => value == session,
+                    _ => true,
+                }
             }
         })
     });
     let body = inbound
         .body
-        .is_none_or(|body| selectors_match(body, project_id, Some(session_id)));
+        .is_none_or(|body| selectors_match(body, project_id, session_id));
     headers && query && body
 }
 
