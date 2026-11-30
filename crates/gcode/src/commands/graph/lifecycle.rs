@@ -354,7 +354,8 @@ fn retire_replaced_versions(
     if matches!(
         outcome,
         GraphFileSyncOutcome::Synced { .. } | GraphFileSyncOutcome::SkippedNoGraphFacts
-    ) && let Err(failure) = retire::retire_overlay_paths(ctx, &[file_path.to_string()])
+    ) && let Err(failure) =
+        retire::retire_overlay_paths(ctx, &[file_path.to_string()], db::connect_readwrite)
     {
         anyhow::bail!(
             "retire the graph versions {} no longer selects: {}",

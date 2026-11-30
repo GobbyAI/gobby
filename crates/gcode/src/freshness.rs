@@ -7,6 +7,7 @@ use crate::db;
 use crate::index::{api, hasher};
 use crate::index_lock::{self, IndexLockPolicy, IndexLockResult};
 use crate::models::Symbol;
+use crate::projection::retire;
 use crate::visibility;
 
 const INFLIGHT_ENV: &str = "GCODE_FRESHNESS_INFLIGHT";
@@ -174,7 +175,7 @@ fn project_read_freshness(ctx: &Context) -> anyhow::Result<ReadFreshness> {
     }
     let status = refresh_project(ctx)?;
     // A completed refresh leaves nothing for grep to read live. A degraded refresh
-    // changed no rows, so the stale set stands.
+    // may have stopped before changing rows, so the stale set stands.
     let stale = match status {
         FreshnessStatus::Degraded(_) => stale,
         _ => Vec::new(),
@@ -298,8 +299,11 @@ fn degraded_detail(error: &anyhow::Error) -> String {
     format!("{error:#}")
 }
 
+/// Runs the freshness index pass under the caller's lock, then retires the graph versions of the
+/// overlay paths the pass deselected. No later index run sees such a path, because its selector
+/// is gone, so this is the only point that can retire it. A retire failure degrades the read.
 fn refresh_files(ctx: &Context, explicit_files: Vec<PathBuf>) -> anyhow::Result<()> {
-    api::index_files_for_freshness(
+    let outcome = api::index_files_for_freshness(
         api::IndexRequest {
             project_root: ctx.project_root.clone(),
             path_filter: None,
@@ -311,7 +315,18 @@ fn refresh_files(ctx: &Context, explicit_files: Vec<PathBuf>) -> anyhow::Result<
         ctx,
         api::IndexOptions::default(),
     )?;
-    Ok(())
+    retire::retire_overlay_paths(
+        ctx,
+        &outcome.deselected_paths,
+        db::connect_freshness_readwrite,
+    )
+    .map_err(|failure| {
+        anyhow::anyhow!(
+            "retire the graph versions of deselected {}: {}",
+            failure.file_path,
+            failure.message
+        )
+    })
 }
 
 fn freshness_from_lock(result: IndexLockResult<Result<(), String>>) -> FreshnessStatus {

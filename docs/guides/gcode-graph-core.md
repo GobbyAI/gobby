@@ -125,9 +125,11 @@ versions, their facts, and their code graph and Qdrant projections stay for
 other machines that reference them and for `gcode prune` content GC, which
 deletes a version's projections before its hub rows. An overlay (worktree)
 namespace is the exception for the code graph: while it still holds the lock,
-the index run that deletes an overlay selector, or replaces it with a
+the index pass that deletes an overlay selector, or replaces it with a
 tombstone, deletes the path's graph versions that no selector on any machine
-and no pin references, and resets their `graph_synced`. A graph sync of an
+and no pin references, and resets their `graph_synced`. That holds for a
+`gcode index` run and for a read's freshness refresh alike; a retire failure
+degrades the index run or the read. A graph sync of an
 edited overlay file does the same for the version the edit replaced, and so
 does a sync handed an overlay path that lost its selector.
 

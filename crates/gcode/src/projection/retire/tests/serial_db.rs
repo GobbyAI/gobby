@@ -499,11 +499,11 @@ fn retired_version_selected_again_is_projected_again() -> anyhow::Result<()> {
 }
 
 /// A retired overlay path causes bounded work. The overlay indexes and projects two versions of
-/// an untracked file (the edit retires the first), the file is deleted and a whole-tree index run
-/// deselects it, and the path is retired. Then three whole-tree index runs, each with a changed tracked file so the graph
-/// sync has work, sync the paths the index run hands them. None of the three projects anything
-/// of the retired path, its rows stay reset, and the third sync's report names only the changed
-/// file: the retired path is no longer in the set a sync visits.
+/// an untracked file (the edit retires the first), the file is deleted, and the whole-tree index
+/// run that deselects it retires the path. Then three whole-tree index runs, each with a changed
+/// tracked file so the graph sync has work, sync the paths the index run hands them. None of the
+/// three projects anything of the retired path, its rows stay reset, and the third sync's report
+/// names only the changed file: the retired path is no longer in the set a sync visits.
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
@@ -589,9 +589,11 @@ fn three_syncs_after_retire_project_nothing_and_stop_visiting_the_path() -> anyh
 
     std::fs::remove_file(overlay_root.join(PATH))?;
     index_and_sync()?;
-    code_graph::with_code_graph(&ctx, |graph| {
-        retire_unreferenced_path_versions(graph, &mut conn, &overlay_id, PATH)
-    })?;
+    assert_eq!(
+        path_node_count(&mut live.0, &overlay_id, PATH)?,
+        0,
+        "the index run that deselects the deleted file retires the path"
+    );
 
     let mut reports = Vec::new();
     for round in 1..=3 {

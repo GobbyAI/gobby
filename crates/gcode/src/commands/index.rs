@@ -1,5 +1,6 @@
 use crate::commands::vector::reconcile as vector_reconcile;
 use crate::config::Context;
+use crate::db;
 use crate::graph::report::hotspot_snapshot;
 use crate::index::api::{
     self, IndexDegradation, IndexOutcome, IndexProgressSink, IndexRequest, UnsupportedFileType,
@@ -443,7 +444,9 @@ pub(crate) fn run_index_locked(
     )?;
     // The index pass committed its selector deletes on its own connection, and this run still
     // holds the lock that keeps every selector of those paths where the pass left it.
-    if let Err(failure) = retire::retire_overlay_paths(ctx, &outcome.deselected_paths) {
+    if let Err(failure) =
+        retire::retire_overlay_paths(ctx, &outcome.deselected_paths, db::connect_readwrite)
+    {
         outcome
             .degraded
             .push(IndexDegradation::ProjectionCleanupFailed {

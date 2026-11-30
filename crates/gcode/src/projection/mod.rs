@@ -18,7 +18,8 @@ pub struct ProjectionReconcileFailure {
 /// stale, and content GC deletes those versions once no machine references them and they have
 /// aged out of git retention.
 pub fn reconcile_deleted_file(ctx: &Context, file_path: &str) -> Vec<ProjectionReconcileFailure> {
-    match retire::retire_overlay_paths(ctx, &[file_path.to_string()]) {
+    match retire::retire_overlay_paths(ctx, &[file_path.to_string()], crate::db::connect_readwrite)
+    {
         Ok(()) => Vec::new(),
         Err(failure) => vec![ProjectionReconcileFailure {
             target: sync::ProjectionTarget::Graph,

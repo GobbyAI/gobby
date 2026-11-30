@@ -125,12 +125,17 @@ pub(crate) fn retire_after_event(
 /// failure stops the pass, so a wedged store costs one failure rather than one per path; the
 /// failed path and every path after it keep their versions until the overlay's namespace is
 /// cleared. The caller holds the exclusive lock of every path or the exclusive project lock.
-pub(crate) fn retire_overlay_paths(ctx: &Context, paths: &[String]) -> Result<(), RetireFailure> {
+/// `connect` opens the hub connection, so a freshness refresh keeps its bounded lock waits.
+pub(crate) fn retire_overlay_paths(
+    ctx: &Context,
+    paths: &[String],
+    connect: fn(&str) -> anyhow::Result<postgres::Client>,
+) -> Result<(), RetireFailure> {
     if paths.is_empty() || !retires_on_events(ctx) || ctx.falkordb.is_none() {
         return Ok(());
     }
     let mut current = paths[0].as_str();
-    let result = db::connect_readwrite(&ctx.database_url).and_then(|mut conn| {
+    let result = connect(&ctx.database_url).and_then(|mut conn| {
         code_graph::with_code_graph(ctx, |graph| {
             for path in paths {
                 current = path.as_str();

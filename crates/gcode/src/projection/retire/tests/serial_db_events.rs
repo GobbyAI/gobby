@@ -13,6 +13,7 @@ use super::{
 use crate::commands::index::{RunIndexLockedOutput, run_index_locked};
 use crate::config::{Context, FalkorConfig, ProjectIndexScope};
 use crate::db;
+use crate::freshness::{self, FreshnessScope, FreshnessStatus};
 use crate::index::hasher;
 use crate::index::indexer::IndexRequest;
 use crate::output::Format;
@@ -22,6 +23,9 @@ use gobby_core::falkor::GraphClient;
 
 /// The registry project's own file, kept apart from `PATH` so the overlay never inherits it.
 const REGISTRY_PATH: &str = "registry_retired.rs";
+
+/// A second untracked overlay file, so one refresh can be shown to leave another path alone.
+const OTHER_PATH: &str = "other_retired.rs";
 
 const FIRST: &[u8] = b"pub fn first_version() -> u8 { 1 }\n";
 const SECOND: &[u8] = b"pub fn second_version() -> u8 { 2 }\n";
@@ -136,6 +140,67 @@ fn index_and_sync(ctx: &Context) -> anyhow::Result<()> {
 fn write_and_sync(ctx: &Context, root: &Path, rel: &str, contents: &[u8]) -> anyhow::Result<()> {
     std::fs::write(root.join(rel), contents)?;
     index_and_sync(ctx)
+}
+
+/// A read's freshness refresh that deselects a deleted overlay file deletes the file's versions
+/// from the overlay's namespace, in an explicit-file refresh and in a whole-project refresh
+/// alike: no later index run sees a path whose selector is gone.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn freshness_refresh_retires_deleted_overlay_file_versions() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_freshness")? else {
+        return Ok(());
+    };
+    let tree = Worktree::new(config)?;
+    let mut conn = tree.conn()?;
+    let first_hash = hasher::content_hash(FIRST);
+    let second_hash = hasher::content_hash(SECOND);
+
+    let overlay = &tree.overlay.project_id;
+    std::fs::write(tree.overlay_root.join(PATH), FIRST)?;
+    write_and_sync(&tree.overlay, &tree.overlay_root, OTHER_PATH, SECOND)?;
+    assert!(
+        graph_hashes(&mut live.0, overlay, PATH)?.contains(&first_hash)
+            && graph_hashes(&mut live.0, overlay, OTHER_PATH)?.contains(&second_hash),
+        "both overlay files are projected before they are deleted"
+    );
+    std::fs::remove_file(tree.overlay_root.join(PATH))?;
+    std::fs::remove_file(tree.overlay_root.join(OTHER_PATH))?;
+
+    let status = freshness::ensure_fresh(
+        &tree.overlay,
+        FreshnessScope::Files(vec![PathBuf::from(PATH)]),
+    )?;
+    assert_eq!(status, FreshnessStatus::Checked, "the file refresh ran");
+    assert_eq!(
+        path_node_count(&mut live.0, overlay, PATH)?,
+        0,
+        "the explicit-file refresh that deselects the deleted file leaves no node of it"
+    );
+    assert_eq!(
+        sync_flags(&mut conn, overlay, PATH, &first_hash)?,
+        (false, true),
+        "the version the file refresh retired no longer claims a graph copy"
+    );
+    assert!(
+        graph_hashes(&mut live.0, overlay, OTHER_PATH)?.contains(&second_hash),
+        "the file refresh leaves the paths it did not refresh alone"
+    );
+
+    let status = freshness::ensure_fresh(&tree.overlay, FreshnessScope::Project)?;
+    assert_eq!(status, FreshnessStatus::Checked, "the project refresh ran");
+    assert_eq!(
+        path_node_count(&mut live.0, overlay, OTHER_PATH)?,
+        0,
+        "the whole-project refresh that deselects the deleted file leaves no node of it"
+    );
+    assert_eq!(
+        sync_flags(&mut conn, overlay, OTHER_PATH, &second_hash)?,
+        (false, true),
+        "the version the project refresh retired no longer claims a graph copy"
+    );
+    Ok(())
 }
 
 /// A registry project's edit and deletion leave every version in its namespace. An overlay file
