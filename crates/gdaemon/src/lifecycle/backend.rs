@@ -505,12 +505,22 @@ impl BackendSupervisor {
             reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The first intent this backend announced, and when the supervisor first saw it.
             let mut announced: Option<(Intent, Instant)> = None;
+            // The leader's own exit is observed without reaping it, so the exited leader still
+            // holds the group ID while the group it leaves is killed; only then is it reaped.
+            let leader_exit = backend.leader_exit();
+            tokio::pin!(leader_exit);
             let (status, reaped): (ExitStatus, bool) = loop {
                 tokio::select! { biased;
                     _ = shutdown_signal(shutdown) => {
                         return self.drain_for_shutdown(&mut backend, &mut markers, pulse).await;
                     }
-                    status = backend.child.wait() => break (status?, false),
+                    exited = &mut leader_exit => {
+                        exited?;
+                        // The leader may exit while descendants retain sockets or stderr.
+                        // Retain process-group ownership through reaping, including exit 78.
+                        backend.kill_group()?;
+                        break (pulse.through(None, backend.child.wait()).await?, false);
+                    }
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
@@ -566,9 +576,7 @@ impl BackendSupervisor {
             // No caller reaches the dead worker's generation through any backoff.
             self.end_generation();
             if !reaped {
-                // The leader may exit while descendants retain sockets or stderr.
-                // Retain process-group ownership through reaping, including exit 78.
-                backend.kill_group()?;
+                // Each arm that breaks here killed the group before it reaped the leader.
                 pulse.through(None, backend.finish_stderr()).await;
             }
             // The leader is reaped and its group is killed: the worker it opened is gone.
