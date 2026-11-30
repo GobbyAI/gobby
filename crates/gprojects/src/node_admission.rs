@@ -8,10 +8,11 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use gobby_core::admission::{
     NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport, NodeAdmitted, Refusal,
-    query_pairs, selectors_match,
+    RepeatedJson, json_media_type, json_text, query_pairs,
 };
 use serde_json::Value;
 
@@ -101,7 +102,7 @@ const PROJECT_HEADERS: [&str; 2] = ["x-gobby-project-id", "x-gobby-caller-projec
 const PROJECT_KEYS: [&str; 2] = ["project_id", "projectId"];
 
 /// The query keys that name a session. The body's session keys are checked by
-/// `selectors_match`, which reads them at every depth.
+/// [`RepeatedJson::selectors_match`], which reads every occurrence at every depth.
 const SESSION_KEYS: [&str; 3] = ["session_id", "sessionId", "conversation_id"];
 
 /// The refusal codes the hub sends that the node passes through. A refusal's code is a
@@ -123,26 +124,15 @@ const HUB_CODES: [&str; 13] = [
     "unknown_operation",
 ];
 
-/// The state of the node's inbound request body, as far as the selector checks read it.
-#[derive(Clone, Copy, Debug)]
-pub enum NodeBody<'a> {
-    /// The request has no body, or an empty one.
-    Absent,
-    /// The request body is JSON.
-    Json(&'a Value),
-    /// The request body is not empty and not JSON, so its selectors cannot be read. The
-    /// project check reads the body for every admitted result, so this state is refused.
-    Unparsed,
-}
-
 /// The node's inbound request, as far as the selector checks read it.
 pub struct NodeInbound<'a> {
     /// The request headers.
     pub headers: &'a HeaderMap,
     /// The raw query string, without the `?`.
     pub query: Option<&'a str>,
-    /// The request body's state.
-    pub body: NodeBody<'a>,
+    /// The request body as received, empty when there is none. The checker parses it
+    /// itself, so a repeated member is seen in every occurrence.
+    pub body: &'a [u8],
 }
 
 /// Checks the hub's answer to `request` before any local I/O. The request is admitted only
@@ -198,8 +188,10 @@ pub async fn check(
 /// The selector checks of the node's inbound request. Every project selector the request
 /// names, in a project header, the query or the body, must equal `project_id`, for every
 /// admitted result. A session-bound result adds its session: every session header and
-/// session selector must equal `session_id`. A repeated header passes only when every
-/// value is equal. A body that is not JSON cannot be checked, so it never passes.
+/// session selector must equal `session_id`. A repeated header, query key or body member
+/// passes only when every value is equal. A non-empty body that is not JSON cannot be
+/// checked, so it never passes; for a session-bound result it must also be a JSON object
+/// with a JSON media type, R20's body rule.
 fn selectors_hold(inbound: &NodeInbound<'_>, project_id: &str, session_id: Option<&str>) -> bool {
     let header_is = |name: &str, want: &str| {
         inbound
@@ -224,12 +216,29 @@ fn selectors_hold(inbound: &NodeInbound<'_>, project_id: &str, session_id: Optio
             }
         })
     });
-    let body = match inbound.body {
-        NodeBody::Absent => true,
-        NodeBody::Json(body) => selectors_match(body, project_id, session_id),
-        NodeBody::Unparsed => false,
-    };
+    let body = inbound.body.is_empty() || body_holds(inbound, project_id, session_id);
     headers && query && body
+}
+
+/// The checks of a non-empty body: it parses as `json.loads` decodes and parses it, and
+/// every selector in every occurrence matches. A session-bound result also needs a JSON
+/// media type and a JSON object.
+fn body_holds(inbound: &NodeInbound<'_>, project_id: &str, session_id: Option<&str>) -> bool {
+    if session_id.is_some() {
+        let content_type = inbound
+            .headers
+            .get(CONTENT_TYPE)
+            .map(|value| value.as_bytes())
+            .unwrap_or_default();
+        if !json_media_type(content_type) {
+            return false;
+        }
+    }
+    let Some(parsed) = json_text(inbound.body).and_then(|text| RepeatedJson::parse(&text)) else {
+        return false;
+    };
+    (session_id.is_none() || parsed.value.is_object())
+        && parsed.selectors_match(project_id, session_id)
 }
 
 /// The hub's own 4xx answer, passed through with its status and code. A body that is not

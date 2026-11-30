@@ -1727,7 +1727,7 @@ fn unreadable_hub_machine_is_unavailable_before_any_lookup() {
 fn unreachable_hub_is_hub_unavailable_through_the_checker() {
     use gobby_core::bootstrap::parse_hub_database_bootstrap;
     use gobby_daemon::state::NodeServices;
-    use gobby_projects::node_admission::{NodeBody, NodeInbound, check};
+    use gobby_projects::node_admission::{NodeInbound, check};
 
     let rt = runtime();
     rt.block_on(async {
@@ -1764,7 +1764,7 @@ fn unreachable_hub_is_hub_unavailable_through_the_checker() {
         let inbound = NodeInbound {
             headers: &headers,
             query: None,
-            body: NodeBody::Absent,
+            body: &[],
         };
         match check(&transport, NODE, &inbound, &question).await {
             Err(refusal) => {

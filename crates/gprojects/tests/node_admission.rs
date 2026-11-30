@@ -19,7 +19,7 @@ use gobby_core::admission::{
 use gobby_core::route_family::BoxFut;
 use gobby_projects::inventory::ROUTES;
 use gobby_projects::node_admission::{
-    Access, HUB_TIMEOUT, NODE_ADMISSION_OPERATIONS, NodeBody, NodeInbound, check, operation,
+    Access, HUB_TIMEOUT, NODE_ADMISSION_OPERATIONS, NodeInbound, check, operation,
 };
 use serde_json::{Value, json};
 
@@ -119,8 +119,7 @@ impl NodeAdmissionTransport for Silent {
 struct Inbound {
     headers: HeaderMap,
     query: Option<String>,
-    body: Option<Value>,
-    unparsed: bool,
+    body: Vec<u8>,
 }
 
 impl Inbound {
@@ -135,36 +134,30 @@ impl Inbound {
         self
     }
 
-    fn body(mut self, body: Value) -> Self {
-        self.body = Some(body);
-        self
+    /// A JSON body sent as `application/json`.
+    fn body(self, body: Value) -> Self {
+        let raw = serde_json::to_string(&body).expect("a JSON body");
+        self.header("content-type", "application/json")
+            .raw_body(&raw)
     }
 
     /// A body as raw bytes on the wire, the way a node handler receives it.
     fn raw_body(mut self, raw: &str) -> Self {
-        self.body = Some(serde_json::from_str(raw).expect("a JSON body"));
+        self.body = raw.as_bytes().to_vec();
         self
     }
 
     /// A non-empty body that is not JSON.
-    fn unparsed_body(mut self) -> Self {
-        self.unparsed = true;
-        self
+    fn unparsed_body(self) -> Self {
+        self.header("content-type", "text/plain")
+            .raw_body("not json")
     }
 
     fn view(&self) -> NodeInbound<'_> {
-        let body = if self.unparsed {
-            NodeBody::Unparsed
-        } else {
-            match &self.body {
-                Some(body) => NodeBody::Json(body),
-                None => NodeBody::Absent,
-            }
-        };
         NodeInbound {
             headers: &self.headers,
             query: self.query.as_deref(),
-            body,
+            body: &self.body,
         }
     }
 }
