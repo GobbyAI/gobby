@@ -9,19 +9,12 @@ from tests.contracts.catalog import corpus
 from tests.contracts.catalog.catalog_ai import llm_cases
 from tests.contracts.catalog.catalog_ai.replay import CASES, FAMILY, recorded_name
 
-CRASH_RECORDED = (
-    "crash_flip_before_alias",
-    "crash_flip_after_memory_alias",
-    "crash_flip_after_tool_alias",
-    "crash_complete_before_active",
-    "crash_gc_delete",
-)
+CRASH_GAPS = {
+    "crash_promote_staged_vectors": "The recorder has no isolated graph store or graph hold.",
+    "crash_gc_before_journal_delete": "Python clears the journal in complete_switch before GC.",
+}
 DEFERRED = {
-    **{
-        f"{FAMILY}_switch_start_{name}": llm_cases.CRASH_DEFERRED_REASON
-        for name in llm_cases.CRASH_POINTS
-        if name not in CRASH_RECORDED
-    },
+    **{f"{FAMILY}_switch_start_{name}": reason for name, reason in CRASH_GAPS.items()},
     **{
         f"{FAMILY}_chat_{name}": "Session-bound grant seeding is credential work for a Claude seat."
         for name in llm_cases.BEHAVIOUR["chat"]
@@ -62,7 +55,8 @@ EXPECTED = {
     },
     **{
         f"{FAMILY}_switch_start_{name}": llm_cases.SURFACES["switch_resume"]
-        for name in CRASH_RECORDED
+        for name in llm_cases.CRASH_POINTS
+        if name not in CRASH_GAPS
     },
 }
 RECORDED = {

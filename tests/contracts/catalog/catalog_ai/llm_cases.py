@@ -160,7 +160,3 @@ BEHAVIOUR = {
 }
 
 CRASH_POINTS = tuple(name for name in BEHAVIOUR["switch_start"] if name.startswith("crash_"))
-CRASH_DEFERRED_REASON = (
-    "The daemon case harness has no same-case kill and restart step that preserves the "
-    "database, loopback fakes, and Qdrant fixture."
-)
