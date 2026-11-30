@@ -124,6 +124,7 @@ def test_purge_refuses_revived_project(code_storage: CodeIndexStorage, revival: 
            VALUES (%s, %s, %s, %s, %s)""",
         (require_machine_id(), revived_id, "src/pinned.py", parent_id, "pinned-hash"),
     )
+    _insert_gap(code_storage, require_machine_id(), revived_id, "src/unpinned.py")
     # The local selector goes, so the sweep lists the id as an orphan; then it comes back
     # alive before the purge runs.
     code_storage.delete_project_index(revived_id)
@@ -139,10 +140,49 @@ def test_purge_refuses_revived_project(code_storage: CodeIndexStorage, revival: 
     assert _hub_row_ids(code_storage, [revived_id]) == {revived_id}
     assert _count(code_storage, _FILES_SQL, revived_id) == 1
     assert _count(code_storage, _PINS_SQL, revived_id) == 1, "a revived overlay keeps its pins"
+    assert _count(code_storage, _GAPS_SQL, revived_id) == 1, "a revived overlay keeps its gaps"
+
+
+def test_purge_deletes_the_overlays_gap_rows_on_every_machine(
+    code_storage: CodeIndexStorage,
+) -> None:
+    """A purged overlay's pin gaps go with its hub row, whichever machine recorded them.
+
+    Gap rows have no foreign key to the overlay's hub row, so nothing cascades to them.
+    Another overlay's gaps stay.
+    """
+    purged_id = str(uuid.uuid4())
+    other_id = str(uuid.uuid4())
+    with code_storage.db.transaction() as conn:
+        for overlay_id in (purged_id, other_id):
+            conn.execute("INSERT INTO code_indexed_projects (id) VALUES (%s)", (overlay_id,))
+    _insert_gap(code_storage, require_machine_id(), purged_id, "src/unpinned.py")
+    _insert_gap(code_storage, _REMOTE_MACHINE_ID, purged_id, "src/unpinned.py")
+    _insert_gap(code_storage, require_machine_id(), other_id, "src/unpinned.py")
+
+    counts = code_storage.purge_index_project(purged_id)
+
+    assert counts["projects"] == 1, "an orphan nothing selects or registers is purged"
+    assert _hub_row_ids(code_storage, [purged_id]) == set()
+    assert _count(code_storage, _GAPS_SQL, other_id) == 1, "another overlay's gaps stay"
+    assert _count(code_storage, _GAPS_SQL, purged_id) == 0, (
+        "the purged overlay's gap rows are deleted on every machine with its hub row"
+    )
 
 
 _FILES_SQL = "SELECT COUNT(*) AS cnt FROM code_indexed_files WHERE project_id = %s"
 _PINS_SQL = "SELECT COUNT(*) AS cnt FROM code_overlay_pins WHERE overlay_project_id = %s"
+_GAPS_SQL = "SELECT COUNT(*) AS cnt FROM code_overlay_pin_gaps WHERE overlay_project_id = %s"
+
+
+def _insert_gap(
+    storage: CodeIndexStorage, machine_id: str, overlay_project_id: str, file_path: str
+) -> None:
+    storage.db.execute(
+        """INSERT INTO code_overlay_pin_gaps (machine_id, overlay_project_id, file_path)
+           VALUES (%s, %s, %s)""",
+        (machine_id, overlay_project_id, file_path),
+    )
 
 
 def _count(storage: CodeIndexStorage, sql: str, project_id: str) -> int:

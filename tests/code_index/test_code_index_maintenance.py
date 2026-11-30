@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Protocol, TypeVar, cast
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -1065,6 +1065,89 @@ async def test_orphan_sweep_deletes_a_purged_overlays_pins_and_keeps_a_failed_cl
     )
     assert _pin_count(code_storage, purged_id) == 0, (
         "the purged overlay's pin rows are deleted with its hub row"
+    )
+
+
+def _gap_count(storage: CodeIndexStorage, overlay_project_id: str) -> int:
+    row = storage.db.fetchone(
+        "SELECT COUNT(*) AS cnt FROM code_overlay_pin_gaps WHERE overlay_project_id = %s",
+        (overlay_project_id,),
+    )
+    return int(row["cnt"]) if row else -1
+
+
+@pytest.mark.parametrize("failing_step", ["vector_clear", "purge"])
+async def test_orphan_sweep_converges_after_a_failed_step_following_the_graph_clear(
+    code_storage: CodeIndexStorage, failing_step: str
+) -> None:
+    """A pass whose graph clear succeeded but whose vector clear or purge failed is retried.
+
+    The overlay stays an orphan with its pins still flagged projected; the next pass clears
+    it again, purges it and removes its pin and gap rows.
+    """
+    parent_id = str(uuid.uuid4())
+    overlay_id = str(uuid.uuid4())
+    code_storage.upsert_project_stats(
+        IndexedProject(id=parent_id, root_path="/tmp/gobby-orphan-retry-parent"),
+        mode=IndexWriteMode.OVERLAY,
+    )
+    code_storage.upsert_file(
+        IndexedFile(
+            id=IndexedFile.make_id(parent_id, "src/pinned.py", "pinned-hash"),
+            project_id=parent_id,
+            file_path="src/pinned.py",
+            language="python",
+            content_hash="pinned-hash",
+        ),
+        root_path="/tmp/gobby-orphan-retry-parent",
+        mode=IndexWriteMode.OVERLAY,
+    )
+    with code_storage.db.transaction() as conn:
+        conn.execute("INSERT INTO code_indexed_projects (id) VALUES (%s)", (overlay_id,))
+        conn.execute(
+            """INSERT INTO code_overlay_pins
+               (machine_id, overlay_project_id, file_path, source_project_id, content_hash,
+                graph_projected)
+               VALUES (%s, %s, %s, %s, %s, true)""",
+            (require_machine_id(), overlay_id, "src/pinned.py", parent_id, "pinned-hash"),
+        )
+        conn.execute(
+            """INSERT INTO code_overlay_pin_gaps (machine_id, overlay_project_id, file_path)
+               VALUES (%s, %s, %s)""",
+            (require_machine_id(), overlay_id, "src/unpinned.py"),
+        )
+    if failing_step == "vector_clear":
+        gateway = RecordingGcodeGateway(
+            vector_clear_result={"success": False, "error": "qdrant unavailable"}
+        )
+        context = _orphan_sweep_context(code_storage, gateway)
+        assert await _sweep_orphaned_index_projects(context) == 0
+        gateway.vector_clear_result = {"success": True}
+    else:
+        gateway = RecordingGcodeGateway()
+        context = _orphan_sweep_context(code_storage, gateway)
+        with (
+            patch.object(
+                code_storage,
+                "purge_index_project",
+                side_effect=RuntimeError("purge transaction failed"),
+            ),
+            pytest.raises(RuntimeError, match="purge transaction failed"),
+        ):
+            await _sweep_orphaned_index_projects(context)
+    assert gateway.graph_cleared[0] == overlay_id, "the first pass's graph clear ran"
+    assert _hub_row_exists(code_storage, overlay_id), "the failed pass keeps the hub row"
+    assert _pin_count(code_storage, overlay_id) == 1, "the failed pass keeps the pins"
+    assert _gap_count(code_storage, overlay_id) == 1, "the failed pass keeps the gaps"
+
+    purged = await _sweep_orphaned_index_projects(context)
+
+    assert purged == 1
+    assert gateway.graph_cleared.count(overlay_id) == 2, "the next pass clears the graph again"
+    assert not _hub_row_exists(code_storage, overlay_id), "the next pass purges the hub row"
+    assert _pin_count(code_storage, overlay_id) == 0, "the next pass deletes the pin rows"
+    assert _gap_count(code_storage, overlay_id) == 0, (
+        "the next pass deletes the overlay's gap rows with its pin rows"
     )
 
 
