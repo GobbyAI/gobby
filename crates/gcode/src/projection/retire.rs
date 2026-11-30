@@ -29,7 +29,7 @@ pub(crate) struct RetirePlan {
 pub(crate) struct RetireReport {
     /// The content versions deleted from the graph.
     pub(crate) retired_hashes: Vec<String>,
-    /// True when the path's bare file node was deleted.
+    /// True when no graph version of the path survived, so its bare file node was deleted.
     pub(crate) file_node_deleted: bool,
 }
 
@@ -37,13 +37,6 @@ pub(crate) struct RetireReport {
 /// and row resets would hit one project while its graph deletes hit another, so it is refused
 /// before anything is read or deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(all(test, gcode_postgres_tests)),
-    expect(
-        dead_code,
-        reason = "the retire primitive constructs it once it compares the two namespaces"
-    )
-)]
 pub(crate) struct NamespaceMismatch {
     /// The project whose references and rows the retirement reads and resets.
     pub(crate) project: String,
@@ -63,8 +56,9 @@ impl std::fmt::Display for NamespaceMismatch {
 
 impl std::error::Error for NamespaceMismatch {}
 
-/// Decides which of `graph_hashes` to delete given the `referenced` content hashes. A path
-/// with no graph version needs no work, so its plan is empty.
+/// Decides which of `graph_hashes` to delete given the `referenced` content hashes. The bare
+/// file node goes whenever no graph version survives, including for a path with no graph
+/// version at all: a version that writes no DEFINES or IMPORTS edge leaves only that node.
 pub(crate) fn plan_retirement(
     graph_hashes: &[String],
     referenced: &BTreeSet<String>,
@@ -74,7 +68,7 @@ pub(crate) fn plan_retirement(
         .filter(|hash| !referenced.contains(*hash))
         .cloned()
         .collect();
-    let delete_file_node = !graph_hashes.is_empty() && retired_hashes.len() == graph_hashes.len();
+    let delete_file_node = retired_hashes.len() == graph_hashes.len();
     RetirePlan {
         retired_hashes,
         delete_file_node,
@@ -84,16 +78,22 @@ pub(crate) fn plan_retirement(
 /// Deletes from the graph every version of `path` in `project` that no selector on any
 /// machine and no pin references, resetting each one's `graph_synced`. The caller holds the
 /// exclusive lock for the path or the exclusive project lock, so no selector moves meanwhile.
+/// A `graph` session on another namespace than `project` is refused with [`NamespaceMismatch`]
+/// before anything is read or deleted.
 pub(crate) fn retire_unreferenced_path_versions(
     graph: &mut CodeGraph<'_>,
     conn: &mut impl GenericClient,
     project: &str,
     path: &str,
 ) -> anyhow::Result<RetireReport> {
-    let graph_hashes = graph.path_version_hashes(path)?;
-    if graph_hashes.is_empty() {
-        return Ok(RetireReport::default());
+    if graph.project_id() != project {
+        return Err(NamespaceMismatch {
+            project: project.to_string(),
+            graph_namespace: graph.project_id().to_string(),
+        }
+        .into());
     }
+    let graph_hashes = graph.path_version_hashes(path)?;
     let project_param = db::id_param(project)?;
     let plan = plan_retirement(
         &graph_hashes,

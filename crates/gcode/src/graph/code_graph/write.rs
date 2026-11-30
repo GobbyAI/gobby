@@ -71,6 +71,11 @@ impl<'a> CodeGraph<'a> {
         Self { project_id, client }
     }
 
+    /// The namespace this session reads and writes.
+    pub(crate) fn project_id(&self) -> &str {
+        self.project_id
+    }
+
     // Eighth argument is the inheritance slice loaded by read_graph_file_facts.
     #[allow(clippy::too_many_arguments)]
     pub fn sync_file(
