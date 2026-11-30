@@ -20,13 +20,15 @@ use gobby_projects::inventory::{ROUTES, RouteRow};
 const PROJECTS_SOURCES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../gprojects/src");
 
 /// The text a Projects source must not contain. A cookie reader names the cookie header,
-/// the `http` constant for it, or one of the two cookie names; a verifier needs the
-/// signing primitive or the class A table.
+/// the `http` constant for it, one of the two cookie names, or a cookie jar or the cookie
+/// crate that parses them; a verifier needs the signing primitive or the class A table.
 fn forbidden() -> Vec<&'static str> {
     vec![
         "\"cookie\"",
         "\"Cookie\"",
         "COOKIE",
+        "CookieJar",
+        "cookie::",
         SESSION_COOKIE,
         BROWSER_COOKIE_PREFIX,
         "auth_sessions",
@@ -67,6 +69,7 @@ fn shared_verifier_is_the_only_cookie_authority() {
         "let raw = headers.get(\"cookie\");\n\
          let other = headers.get(\"Cookie\");\n\
          let name = header::COOKIE;\n\
+         let jar = cookie::CookieJar::new();\n\
          let class_a = \"{SESSION_COOKIE}\";\n\
          let class_b = \"{BROWSER_COOKIE_PREFIX}\";\n\
          let mac = hmac::Hmac::<Sha256>::new(key);\n\
