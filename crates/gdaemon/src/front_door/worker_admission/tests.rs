@@ -918,6 +918,7 @@ async fn periodic_admission_waits_for_open_and_superseded_generations_start_no_g
                 generation,
                 port: Arc::new(Port(tx.clone())),
                 succeeded: Default::default(),
+                held: Default::default(),
             },
             handle.clone(),
             generation,

@@ -329,10 +329,21 @@ def create_cron_registry(
         """
         if await _restricted_caller():
             return _agent_forbidden()
+        # At call time, so a process that never runs a manual job loads no worker module.
+        from gobby.worker.periodic.cron import CronReconciliationPending, refuse_unless_reconciled
+
         try:
             if cron_scheduler is not None:
                 try:
+                    refuse_unless_reconciled()
                     run = await cron_scheduler.run_now(job_id)
+                except CronReconciliationPending as exc:
+                    return {
+                        "success": False,
+                        "error_code": exc.code,
+                        "error": str(exc),
+                        "retryable": True,
+                    }
                 except CronRunRejected as exc:
                     return {"success": False, "error_code": exc.code, "error": str(exc)}
                 if not run:

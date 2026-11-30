@@ -4,7 +4,7 @@
 //! the driver's monotonic time, and runs each segment for its scripted time. Group and step
 //! names are synthetic.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -458,6 +458,7 @@ fn attach(handle: &DriverHandle, generation: u64, worker: &FakeWorker) {
         generation,
         port: Arc::new(worker.clone()),
         succeeded: BTreeSet::new(),
+        held: BTreeMap::new(),
     });
 }
 

@@ -59,8 +59,10 @@ const COMPLETION: &str = "recovery.completion_subscriber_recovery";
 const MONITOR: &str = "recovery.agent_lifecycle_monitor";
 const PIPELINE: &str = "recovery.pipeline_recovery";
 const COMMUNICATIONS: &str = "services.communications_start";
+/// The cron slot's op, sent past a complete barrier and a succeeded agent run step.
+const CRON: &str = super::cron::CRON_RECONCILE_OP;
 /// The worker ops of the order at this head, in order.
-const ORDER_OPS: [&str; 15] = [
+const ORDER_OPS: [&str; 16] = [
     FEEDBACK,
     DREAM,
     WORKTREE,
@@ -74,6 +76,7 @@ const ORDER_OPS: [&str; 15] = [
     SANDBOX,
     COMPLETION,
     MONITOR,
+    CRON,
     PIPELINE,
     READY,
 ];
@@ -1641,22 +1644,23 @@ async fn a_job_gated_on_a_failed_slot_does_not_start_case() {
 async fn a_job_gated_on_an_unpublished_slot_does_not_start() {
     let mut rig = Rig::rust(json!({}));
     let home = rig.home.path().to_path_buf();
-    let job = gated_job(&rig.progress, &[RecoverySlot::CronScheduler], &home);
+    let job = gated_job(&rig.progress, &[RecoverySlot::CommunicationsStart], &home);
     let (reached, warnings) = capturing(supervise_past_readiness(&mut rig, NO_START_WATCH)).await;
     assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
     assert!(reached, "spawn 1 called the readiness op");
     assert_eq!(
         lock(&job).clone(),
         Some(JobOutcome::NotStarted(
-            RecoverySlot::CronScheduler,
+            RecoverySlot::CommunicationsStart,
             format!(
-                "recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started"
+                "recovery prerequisite communications_start did not succeed; {GATED_JOB} not started"
             ),
         )),
         "the released job names the reserved slot and does not start"
     );
-    let logged =
-        format!("recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started");
+    let logged = format!(
+        "recovery prerequisite communications_start did not succeed; {GATED_JOB} not started"
+    );
     assert!(
         warnings.contains(&logged),
         "the job logs its line at warn: {warnings:?}"

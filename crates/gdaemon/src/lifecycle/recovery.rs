@@ -7,6 +7,9 @@
 use gobby_core::recovery_step::RecoverySlot;
 
 pub mod carry;
+pub mod cron;
+#[cfg(all(test, unix))]
+mod cron_tests;
 #[cfg(unix)]
 pub mod driver;
 #[cfg(all(test, unix))]
@@ -164,6 +167,8 @@ pub static RECOVERY_ORDER: &[SlotSpec] = &[
             "service:agent_lifecycle_monitor",
         ],
     ),
+    // No Python op of the table: the driver sends the cron startup reconcile here by slot
+    // name, only past a complete barrier and a succeeded agent run reconciliation.
     reserved(
         RecoverySlot::CronScheduler,
         "R4",

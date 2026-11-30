@@ -258,6 +258,7 @@ def test_op_table_at_this_head() -> None:
         "recovery.completion_subscriber_recovery",
         "recovery.agent_lifecycle_monitor",
         "recovery.pipeline_recovery",
+        "cron.startup_reconcile",
         "periodic.schedule",
         "periodic.start",
         "periodic.poll",

@@ -6,7 +6,7 @@
 //! finished segment returns the retained result and runs nothing), so a test can count how often
 //! the segment's effect happened across generations. Group and op names are synthetic.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1211,6 +1211,7 @@ fn attach(handle: &periodic::DriverHandle, rig: &Rig, generation: u64) {
         generation,
         port: Arc::new(rig.client.clone()),
         succeeded: BTreeSet::new(),
+        held: BTreeMap::new(),
     });
 }
 

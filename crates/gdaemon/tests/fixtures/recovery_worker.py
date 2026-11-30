@@ -50,6 +50,7 @@ from gobby.worker.channel import (
 from gobby.worker.facade import WorkerFacade
 from gobby.worker.gate import phase_scope
 from gobby.worker.ops import OPS, DomainOp
+from gobby.worker.periodic.cron import CronReconcileOutput
 from gobby.worker.phase_ids import PHASE_ORDER, InitPhase
 
 DRAIN = "recovery.hook_inbox_drain"
@@ -68,6 +69,7 @@ MONITOR = "recovery.agent_lifecycle_monitor"
 PIPELINE = "recovery.pipeline_recovery"
 COMMUNICATIONS = "services.communications_start"
 START_PREFIX = "services.start."
+CRON = "cron.startup_reconcile"
 SERVED = (
     COMMUNICATIONS,
     DRAIN,
@@ -318,12 +320,20 @@ def _function_name(name: str) -> str:
     return name.removeprefix("recovery.").removeprefix("services.")
 
 
+async def startup_reconcile() -> object:
+    # The real op's output type, which the facade encodes with its type tag.
+    default = CronReconcileOutput(linked=0, held=(), interrupted=0, requeued=0)
+    return await _worker().answer(CRON, {}, default)
+
+
 # The real ops' names and param specs, each served by this module's function for that op.
 SYNTHETIC_OPS = {
     name: DomainOp(name=name, func=f"{__name__}:{_function_name(name)}", params=op.params)
     for name, op in OPS.items()
     if name in SERVED or name.startswith(START_PREFIX)
 }
+# The cron slot's op, which the order sends by slot name.
+SYNTHETIC_OPS[CRON] = DomainOp(name=CRON, func=f"{__name__}:startup_reconcile", params={})
 
 
 async def serve(worker: _Worker, channel_fd: int, credential: str) -> None:
