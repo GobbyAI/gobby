@@ -1,0 +1,180 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_handoff_clear_session_true",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-sessions:set_handoff",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "set_handoff",
+    "arguments": {
+      "current_state": "Synthetic state.",
+      "next_steps": [
+        "Synthetic step."
+      ],
+      "clear_session": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid arguments: [\"Unknown parameter 'clear_session'. Valid parameters: ['current_state', 'next_steps', 'what_was_accomplished', 'key_decisions', 'problems_encountered', 'what_didnt_work', 'blockers', 'notes', 'references', 'found_work']\"]",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown parameter 'clear_session'. Valid parameters: ['current_state', 'next_steps', 'what_was_accomplished', 'key_decisions', 'problems_encountered', 'what_didnt_work', 'blockers', 'notes', 'references', 'found_work']"
+    ],
+    "server_name": "gobby-sessions",
+    "tool_name": "set_handoff",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "current_state": {
+          "type": "string",
+          "minLength": 1
+        },
+        "next_steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "what_was_accomplished": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "key_decisions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "problems_encountered": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "what_didnt_work": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "blockers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "found_work": {
+          "type": "array",
+          "default": [],
+          "description": "Findings this epoch placed on the found-work ladder. Each entry names the finding, its disposition, and the ref that proves it: 'fixed' with the #N task this session or a spawned descendant claimed or closed; 'escalated' with the active owner session ref after send_message; 'filed-task' with the #N rung-3 task this session created carrying needs-decision, needs-planning, or clean-window. A finding without a disposition belongs in the ladder, not the handoff. Entries render under Notes; a consumed handoff with an entry not marked fixed arms the continuing session's found-work gate.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "finding": {
+                "type": "string",
+                "minLength": 1
+              },
+              "disposition": {
+                "type": "string",
+                "enum": [
+                  "fixed",
+                  "escalated",
+                  "filed-task"
+                ]
+              },
+              "ref": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "finding",
+              "disposition",
+              "ref"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "current_state",
+        "next_steps"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_handoffs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "current_state"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_claim_unknown",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-worktrees:claim_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-worktrees",
+    "tool": "claim_worktree",
+    "arguments": {
+      "worktree_id": "5e55ea11-0000-4000-8000-00000000dead",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_bulk_move_none",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP POST /api/sessions/bulk-move",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/bulk-move",
+    "query": {},
+    "headers": {},
+    "body": {
+      "session_ids": [
+        "247639b3-c14e-5bd4-a63c-aa4ce2840dd5",
+        "80fce288-f153-5ff7-9877-4f356190bb6a",
+        "synthetic-not-a-uuid"
+      ],
+      "target_project_id": "78d6a324-e1ea-5943-85a7-66d800c2d77a"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_bulk_move_none.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ]
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

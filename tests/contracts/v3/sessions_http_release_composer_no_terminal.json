@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_release_composer_no_terminal",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/release-composer",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/3f193d76-7adf-51db-81c5-6dfa2257ed20/release-composer",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_release_composer_no_terminal.sql"
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Session 3f193d76-7adf-51db-81c5-6dfa2257ed20 has no live terminal"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

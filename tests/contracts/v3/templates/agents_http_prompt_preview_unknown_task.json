@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_prompt_preview_unknown_task",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/agents/spawn/prompt-preview",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn/prompt-preview",
+    "query": {
+      "task_id": "5e55ea11-0000-4000-8000-00000000dead"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

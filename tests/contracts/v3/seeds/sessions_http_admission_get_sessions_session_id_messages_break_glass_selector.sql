@@ -1,0 +1,3 @@
+-- A local session with a two-message transcript in its checkout.
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity, transcript_path)
+SELECT '80508cbc-dcf4-56c2-9d24-9e4238ee4d11', 'sessions_http_admission_get_sessions_session_id_messages_break_glass_selector/subject', '21000000-0000-4000-8000-000000000002', 'claude', 'f776ce8d-279b-5922-9b71-bcbb1bc67593', 'expired', 1, TRUE, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', (SELECT root_path || '/synthetic/transcript.jsonl' FROM project_checkouts WHERE project_id = 'f776ce8d-279b-5922-9b71-bcbb1bc67593' AND machine_id = '21000000-0000-4000-8000-000000000002');

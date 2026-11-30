@@ -1,0 +1,297 @@
+{
+  "cases": [
+    {
+      "id": "archive_backup_writes_blocked_gzip",
+      "kind": "archive",
+      "provenance": "synthetic",
+      "operation": "backup",
+      "files": [
+        {
+          "path": "work/session-a.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-0\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}],\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r0\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-0\",\"content\":\"step 0\"}]}}\n{\"type\":\"user\",\"uuid\":\"u3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: summarise widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:04Z\",\"message\":{\"id\":\"msg-3\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-3\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 1\"}}],\"usage\":{\"input_tokens\":14,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r3\",\"timestamp\":\"2026-08-27T12:00:05Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-3\",\"content\":\"step 1\"}]}}\n"
+        }
+      ],
+      "backups": [
+        {
+          "external_id": "session-a",
+          "transcript": "work/session-a.jsonl"
+        },
+        {
+          "external_id": "session-a",
+          "transcript": "work/session-a.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"u30\",\"timestamp\":\"2026-08-27T12:00:30Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a30\",\"timestamp\":\"2026-08-27T12:00:31Z\",\"message\":{\"id\":\"msg-30\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-30\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}],\"usage\":{\"input_tokens\":41,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r30\",\"timestamp\":\"2026-08-27T12:00:32Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-30\",\"content\":\"step 0\"}]}}\n"
+        },
+        {
+          "external_id": "session-b",
+          "transcript": "work/missing.jsonl"
+        },
+        {
+          "external_id": "session-c",
+          "transcript": "work/session-a.jsonl",
+          "archive_dir": "custom/archive"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "backup": {
+              "external_id": "session-a",
+              "transcript": "work/session-a.jsonl"
+            },
+            "dest": "<home>/.gobby/session_transcripts/session-a.jsonl.gz",
+            "decompressed_equals_source": true,
+            "block_index": {
+              "schema_version": 1,
+              "source_path": "<home>/.gobby/session_transcripts/session-a.jsonl.gz",
+              "mtime_ns": "<mtime_ns>",
+              "size": "<size>",
+              "block_size": 8388608,
+              "uncompressed_size": 1284,
+              "raw_line_count": 6,
+              "blocks": [
+                {
+                  "compressed_start": "<compressed_start>",
+                  "compressed_end": "<compressed_end>",
+                  "uncompressed_start": 0,
+                  "uncompressed_end": 1284,
+                  "raw_line_start": 0,
+                  "raw_line_end": 6
+                }
+              ]
+            }
+          },
+          {
+            "backup": {
+              "external_id": "session-a",
+              "transcript": "work/session-a.jsonl",
+              "text": "{\"type\":\"user\",\"uuid\":\"u30\",\"timestamp\":\"2026-08-27T12:00:30Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a30\",\"timestamp\":\"2026-08-27T12:00:31Z\",\"message\":{\"id\":\"msg-30\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-30\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}],\"usage\":{\"input_tokens\":41,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r30\",\"timestamp\":\"2026-08-27T12:00:32Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-30\",\"content\":\"step 0\"}]}}\n"
+            },
+            "dest": "<home>/.gobby/session_transcripts/session-a.jsonl.gz",
+            "decompressed_equals_source": true,
+            "block_index": {
+              "schema_version": 1,
+              "source_path": "<home>/.gobby/session_transcripts/session-a.jsonl.gz",
+              "mtime_ns": "<mtime_ns>",
+              "size": "<size>",
+              "block_size": 8388608,
+              "uncompressed_size": 648,
+              "raw_line_count": 3,
+              "blocks": [
+                {
+                  "compressed_start": "<compressed_start>",
+                  "compressed_end": "<compressed_end>",
+                  "uncompressed_start": 0,
+                  "uncompressed_end": 648,
+                  "raw_line_start": 0,
+                  "raw_line_end": 3
+                }
+              ]
+            }
+          },
+          {
+            "backup": {
+              "external_id": "session-b",
+              "transcript": "work/missing.jsonl"
+            },
+            "dest": null
+          },
+          {
+            "backup": {
+              "external_id": "session-c",
+              "transcript": "work/session-a.jsonl",
+              "archive_dir": "custom/archive"
+            },
+            "dest": "<home>/custom/archive/session-c.jsonl.gz",
+            "decompressed_equals_source": true,
+            "block_index": {
+              "schema_version": 1,
+              "source_path": "<home>/custom/archive/session-c.jsonl.gz",
+              "mtime_ns": "<mtime_ns>",
+              "size": "<size>",
+              "block_size": 8388608,
+              "uncompressed_size": 648,
+              "raw_line_count": 3,
+              "blocks": [
+                {
+                  "compressed_start": "<compressed_start>",
+                  "compressed_end": "<compressed_end>",
+                  "uncompressed_start": 0,
+                  "uncompressed_end": 648,
+                  "raw_line_start": 0,
+                  "raw_line_end": 3
+                }
+              ]
+            }
+          }
+        ],
+        "home_files": [
+          ".gobby/session_transcripts/session-a.jsonl.gz",
+          ".gobby/session_transcripts/session-a.jsonl.gz.gobby-gzip-index.json",
+          "custom/archive/session-c.jsonl.gz",
+          "custom/archive/session-c.jsonl.gz.gobby-gzip-index.json",
+          "work/session-a.jsonl"
+        ]
+      }
+    },
+    {
+      "id": "archive_restore_outcomes",
+      "kind": "archive",
+      "provenance": "synthetic",
+      "operation": "restore",
+      "files": [
+        {
+          "path": ".gobby/session_transcripts/present.jsonl.gz",
+          "gzip_text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-0\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}],\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r0\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-0\",\"content\":\"step 0\"}]}}\n{\"type\":\"user\",\"uuid\":\"u3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: summarise widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:04Z\",\"message\":{\"id\":\"msg-3\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-3\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 1\"}}],\"usage\":{\"input_tokens\":14,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r3\",\"timestamp\":\"2026-08-27T12:00:05Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-3\",\"content\":\"step 1\"}]}}\n"
+        },
+        {
+          "path": "work/present-original.jsonl",
+          "text": "original\n"
+        },
+        {
+          "path": ".gobby/session_transcripts/corrupt.jsonl.gz",
+          "raw_text": "not a gzip archive\n"
+        },
+        {
+          "path": ".gobby/session_transcripts/truncated.jsonl.gz",
+          "truncated_gzip_text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-0\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}],\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r0\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-0\",\"content\":\"step 0\"}]}}\n{\"type\":\"user\",\"uuid\":\"u3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: summarise widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:04Z\",\"message\":{\"id\":\"msg-3\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-3\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 1\"}}],\"usage\":{\"input_tokens\":14,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r3\",\"timestamp\":\"2026-08-27T12:00:05Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-3\",\"content\":\"step 1\"}]}}\n"
+        },
+        {
+          "path": "custom/archive/custom.jsonl.gz",
+          "gzip_text": "custom archive\n"
+        }
+      ],
+      "restores": [
+        {
+          "external_id": "present",
+          "target": "work/present-original.jsonl"
+        },
+        {
+          "external_id": "absent",
+          "target": "work/absent.jsonl"
+        },
+        {
+          "external_id": "present",
+          "target": "restored/deep/present.jsonl"
+        },
+        {
+          "external_id": "corrupt",
+          "target": "restored/corrupt.jsonl"
+        },
+        {
+          "external_id": "truncated",
+          "target": "restored/truncated.jsonl"
+        },
+        {
+          "external_id": "custom",
+          "target": "restored/custom.jsonl",
+          "archive_dir": "custom/archive"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "restore": {
+              "external_id": "present",
+              "target": "work/present-original.jsonl"
+            },
+            "restored": false,
+            "target_text": "original\n",
+            "target_unchanged": true
+          },
+          {
+            "restore": {
+              "external_id": "absent",
+              "target": "work/absent.jsonl"
+            },
+            "restored": false,
+            "target_text": null,
+            "target_unchanged": true
+          },
+          {
+            "restore": {
+              "external_id": "present",
+              "target": "restored/deep/present.jsonl"
+            },
+            "restored": true,
+            "target_text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: summarise widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-0\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 0\"}}],\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r0\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-0\",\"content\":\"step 0\"}]}}\n{\"type\":\"user\",\"uuid\":\"u3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: summarise widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:04Z\",\"message\":{\"id\":\"msg-3\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tool-3\",\"name\":\"Bash\",\"input\":{\"command\":\"echo step 1\"}}],\"usage\":{\"input_tokens\":14,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n{\"type\":\"user\",\"uuid\":\"r3\",\"timestamp\":\"2026-08-27T12:00:05Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-3\",\"content\":\"step 1\"}]}}\n",
+            "target_unchanged": false
+          },
+          {
+            "restore": {
+              "external_id": "corrupt",
+              "target": "restored/corrupt.jsonl"
+            },
+            "restored": false,
+            "target_text": null,
+            "target_unchanged": true
+          },
+          {
+            "restore": {
+              "external_id": "truncated",
+              "target": "restored/truncated.jsonl"
+            },
+            "restored": false,
+            "target_text": null,
+            "target_unchanged": true
+          },
+          {
+            "restore": {
+              "external_id": "custom",
+              "target": "restored/custom.jsonl",
+              "archive_dir": "custom/archive"
+            },
+            "restored": true,
+            "target_text": "custom archive\n",
+            "target_unchanged": false
+          }
+        ],
+        "home_files": [
+          ".gobby/session_transcripts/corrupt.jsonl.gz",
+          ".gobby/session_transcripts/present.jsonl.gz",
+          ".gobby/session_transcripts/truncated.jsonl.gz",
+          "custom/archive/custom.jsonl.gz",
+          "restored/custom.jsonl",
+          "restored/deep/present.jsonl",
+          "work/present-original.jsonl"
+        ]
+      }
+    },
+    {
+      "id": "archive_dir_resolution",
+      "kind": "archive",
+      "provenance": "synthetic",
+      "operation": "archive_dir",
+      "overrides": [
+        null,
+        "",
+        "~/custom/archives",
+        "~/nested/a/b"
+      ],
+      "expect": {
+        "answers": [
+          {
+            "override": null,
+            "dir": "<home>/.gobby/session_transcripts",
+            "is_dir": true
+          },
+          {
+            "override": "",
+            "dir": "<home>/.gobby/session_transcripts",
+            "is_dir": true
+          },
+          {
+            "override": "~/custom/archives",
+            "dir": "<home>/custom/archives",
+            "is_dir": true
+          },
+          {
+            "override": "~/nested/a/b",
+            "dir": "<home>/nested/a/b",
+            "is_dir": true
+          }
+        ],
+        "home_files": []
+      }
+    }
+  ]
+}

@@ -172,7 +172,7 @@ impl SubscriptionState {
                     .and_then(Value::as_str)
                     .is_some_and(|event_type| !event_type.is_empty() && subs.contains(event_type)))
     }
-    /// Browser-testing connections receive only server-granted exact selectors.
+    /// Class B cookie connections receive only server-granted exact selectors.
     pub fn matches_confined(&self, message: &Value) -> bool {
         let Self::Initialized(subs) = self else {
             return false;

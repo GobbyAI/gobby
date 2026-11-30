@@ -6,6 +6,13 @@ shutdown at 0% CPU. The stdlib watchdog armed here dumps every thread's stack
 and exits the process instead. The exit has three phases with separate bounds: pytest's
 cleanup stack, the thread join, and atexit. Only the thread join gets the short bound;
 the other two are bounded work that can run slow under load.
+
+An xdist worker arms none of them. A worker that finishes its tests early stays alive,
+idle in execnet, until the controller ends the run, which waits for the slowest worker; a
+timer started at the worker's own exit counted that wait as a hang. The controller bounds a
+worker's exit instead: each test it waits on has the per-test timeout, and its teardown
+kills a worker that has not come down 10 s after it is told to exit. The controller's own
+exit keeps every bound here.
 """
 
 from __future__ import annotations
@@ -43,8 +50,14 @@ def _arm_exit_watchdog(seconds: float) -> None:
     faulthandler.dump_traceback_later(seconds, exit=True, file=_STDERR_FD)
 
 
+def _is_xdist_worker(config: pytest.Config) -> bool:
+    return hasattr(config, "workerinput")
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
+    if _is_xdist_worker(config):
+        return
     # Registered before the other configure-time cleanups, so it runs after them: the
     # thread-join bound starts only once pytest's cleanup stack, including the gc passes
     # of the unraisable-exception cleanup, has finished.
@@ -69,6 +82,8 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     # on a clean run. Freezing first moves those objects to the permanent generation so
     # the exit passes skip them; the guards then bound only the exit work that remains.
     gc.freeze()
+    if _is_xdist_worker(config):
+        return
     # Bounds pytest's cleanup stack, which runs after this hook.
     teardown_timeout = float(config.getini("teardown_watchdog_timeout"))
     _arm_exit_watchdog(teardown_timeout)

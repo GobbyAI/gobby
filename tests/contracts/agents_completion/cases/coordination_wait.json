@@ -1,0 +1,1326 @@
+{
+  "cases": [
+    {
+      "id": "coordination-wait-keyed-release-is-released",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "A keyed wait released by its owner's coordination_release message settles released, and the delivery worker wakes the waiter once and marks the wait delivered.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "coordination_key": "synthetic-key"
+            }
+          },
+          {
+            "op": "release",
+            "key": "synthetic-key"
+          },
+          {
+            "op": "process"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "wait_id": "@uuid:1@",
+          "outcome": "waiting",
+          "expires_at": "<datetime>"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@uuid:1@",
+              [
+                "@session:waiter@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:waiter@",
+              "Coordination wait @uuid:1@: released"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:owner@",
+              "to_session": "@session:waiter@",
+              "content": "Released",
+              "message_type": "coordination_release",
+              "priority": "normal",
+              "metadata": "{\"coordination_key\":\"synthetic-key\"}"
+            }
+          ],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": "synthetic-key",
+              "statuses": null,
+              "reply": false,
+              "outcome": "released",
+              "matched_status": null,
+              "message_id": "@uuid:2@",
+              "expires_at": "<datetime>",
+              "completed_at": "<datetime>",
+              "delivered_at": "<datetime>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-wait-status-set-matched-later-is-status-matched",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "A status-set wait whose owner later reaches a listed status settles status_matched with that status, and the delivery worker wakes the waiter once.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "statuses": [
+                "paused"
+              ]
+            }
+          },
+          {
+            "op": "owner_status",
+            "status": "paused"
+          },
+          {
+            "op": "process"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "wait_id": "@uuid:1@",
+          "outcome": "waiting",
+          "expires_at": "<datetime>"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@uuid:1@",
+              [
+                "@session:waiter@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:waiter@",
+              "Coordination wait @uuid:1@: status_matched"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "paused",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": null,
+              "statuses": "[\"paused\"]",
+              "reply": false,
+              "outcome": "status_matched",
+              "matched_status": "paused",
+              "message_id": null,
+              "expires_at": "<datetime>",
+              "completed_at": "<datetime>",
+              "delivered_at": "<datetime>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-wait-status-matched-at-registration-completes-at-once",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "A status-set wait whose owner already holds a listed status answers status_matched at registration.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "paused"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "statuses": [
+                "paused"
+              ]
+            }
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "wait_id": "@uuid:1@",
+          "outcome": "status_matched",
+          "expires_at": "<datetime>",
+          "matched_status": "paused"
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "paused",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": null,
+              "statuses": "[\"paused\"]",
+              "reply": false,
+              "outcome": "status_matched",
+              "matched_status": "paused",
+              "message_id": null,
+              "expires_at": "<datetime>",
+              "completed_at": "<datetime>",
+              "delivered_at": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-wait-reply-defaults-to-the-spawning-parent",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "A reply wait that names no owner waits on the session that spawned the waiter.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "parent_of": {
+          "waiter": "owner"
+        },
+        "wake": "scripted",
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "reply": true
+            }
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "wait_id": "@uuid:1@",
+          "outcome": "waiting",
+          "expires_at": "<datetime>"
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": "@session:owner@",
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": null,
+              "statuses": null,
+              "reply": true,
+              "outcome": "waiting",
+              "matched_status": null,
+              "message_id": null,
+              "expires_at": "<datetime>",
+              "completed_at": null,
+              "delivered_at": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-wait-past-its-deadline-delivers-a-timeout",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "A keyed wait past its deadline settles timeout when the delivery worker processes it, and the waiter is woken once with the timeout.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "coordination_key": "synthetic-key"
+            }
+          },
+          {
+            "op": "expire"
+          },
+          {
+            "op": "process"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "wait_id": "@uuid:1@",
+          "outcome": "waiting",
+          "expires_at": "<datetime>"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@uuid:1@",
+              [
+                "@session:waiter@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:waiter@",
+              "Coordination wait @uuid:1@: timeout"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": "synthetic-key",
+              "statuses": null,
+              "reply": false,
+              "outcome": "timeout",
+              "matched_status": null,
+              "message_id": null,
+              "expires_at": "<datetime>",
+              "completed_at": "<datetime>",
+              "delivered_at": "<datetime>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-wait-owner-end-is-owner-ended",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "A keyed wait whose owner session completes settles owner_ended, and the delivery worker wakes the waiter once.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "coordination_key": "synthetic-key"
+            }
+          },
+          {
+            "op": "owner_status",
+            "status": "completed"
+          },
+          {
+            "op": "process"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "wait_id": "@uuid:1@",
+          "outcome": "waiting",
+          "expires_at": "<datetime>"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@uuid:1@",
+              [
+                "@session:waiter@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:waiter@",
+              "Coordination wait @uuid:1@: owner_ended"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "completed",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": "synthetic-key",
+              "statuses": null,
+              "reply": false,
+              "outcome": "owner_ended",
+              "matched_status": null,
+              "message_id": null,
+              "expires_at": "<datetime>",
+              "completed_at": "<datetime>",
+              "delivered_at": "<datetime>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-wait-cancel-by-its-waiter-is-cancelled",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "The waiter cancelling its own waiting wait answers and records cancelled.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "coordination_key": "synthetic-key"
+            }
+          },
+          {
+            "op": "cancel"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "wait_id": "@uuid:1@",
+          "owner_session_id": "@session:owner@",
+          "outcome": "cancelled",
+          "completed": true,
+          "notification_registered": false,
+          "expires_at": "<datetime>",
+          "matched_status": null,
+          "message_id": null
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": "synthetic-key",
+              "statuses": null,
+              "reply": false,
+              "outcome": "cancelled",
+              "matched_status": null,
+              "message_id": null,
+              "expires_at": "<datetime>",
+              "completed_at": "<datetime>",
+              "delivered_at": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-wait-repeated-registration-returns-the-original-wait",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "Registering the same owner and key again while the first wait is waiting answers the original wait and writes no second row.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "collect_answers": true,
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "coordination_key": "synthetic-key"
+            }
+          },
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "coordination_key": "synthetic-key",
+              "timeout": 1800
+            }
+          }
+        ]
+      },
+      "expect": {
+        "result": [
+          {
+            "wait_id": "@uuid:1@",
+            "outcome": "waiting",
+            "expires_at": "<datetime>"
+          },
+          {
+            "wait_id": "@uuid:1@",
+            "outcome": "waiting",
+            "expires_at": "<datetime>"
+          }
+        ],
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": "synthetic-key",
+              "statuses": null,
+              "reply": false,
+              "outcome": "waiting",
+              "matched_status": null,
+              "message_id": null,
+              "expires_at": "<datetime>",
+              "completed_at": null,
+              "delivered_at": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-delivery-unacked-first-wake-is-retried",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "A released wait whose first wake is not acknowledged is scheduled again, and the retried, acknowledged wake marks it delivered.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "wake_outcomes": {
+          "waiter": [
+            {
+              "ism_persisted": false
+            },
+            {
+              "ism_persisted": true
+            }
+          ]
+        },
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "coordination_key": "synthetic-key"
+            }
+          },
+          {
+            "op": "release",
+            "key": "synthetic-key"
+          },
+          {
+            "op": "process"
+          },
+          {
+            "op": "fire_scheduled"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "wait_id": "@uuid:1@",
+          "outcome": "waiting",
+          "expires_at": "<datetime>"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@uuid:1@",
+              [
+                "@session:waiter@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:waiter@",
+              "Coordination wait @uuid:1@: released"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "coordination",
+            "method": "coordination_delivery.schedule",
+            "args": [
+              "@uuid:1@"
+            ],
+            "kwargs": {
+              "delay": "pending"
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@uuid:1@",
+              [
+                "@session:waiter@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:waiter@",
+              "Coordination wait @uuid:1@: released"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:owner@",
+              "to_session": "@session:waiter@",
+              "content": "Released",
+              "message_type": "coordination_release",
+              "priority": "normal",
+              "metadata": "{\"coordination_key\":\"synthetic-key\"}"
+            }
+          ],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": "synthetic-key",
+              "statuses": null,
+              "reply": false,
+              "outcome": "released",
+              "matched_status": null,
+              "message_id": "@uuid:2@",
+              "expires_at": "<datetime>",
+              "completed_at": "<datetime>",
+              "delivered_at": "<datetime>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-delivery-recovers-a-wait-settled-while-disconnected",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "A wait released while no listener ran is found by the worker's recovery of undelivered waits and woken once.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "coordination_key": "synthetic-key"
+            }
+          },
+          {
+            "op": "release",
+            "key": "synthetic-key"
+          },
+          {
+            "op": "recover"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "wait_id": "@uuid:1@",
+          "outcome": "waiting",
+          "expires_at": "<datetime>"
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.wake_sessions",
+            "args": [
+              "@uuid:1@",
+              [
+                "@session:waiter@"
+              ]
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "wake",
+            "method": "wake",
+            "args": [
+              "@session:waiter@",
+              "Coordination wait @uuid:1@: released"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:owner@",
+              "to_session": "@session:waiter@",
+              "content": "Released",
+              "message_type": "coordination_release",
+              "priority": "normal",
+              "metadata": "{\"coordination_key\":\"synthetic-key\"}"
+            }
+          ],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": "synthetic-key",
+              "statuses": null,
+              "reply": false,
+              "outcome": "released",
+              "matched_status": null,
+              "message_id": "@uuid:2@",
+              "expires_at": "<datetime>",
+              "completed_at": "<datetime>",
+              "delivered_at": "<datetime>"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-delivery-start-rearms-a-lapsed-wait",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "A wait whose deadline lapsed while no worker ran gets a fresh grace window when the worker starts, keeps waiting and wakes nobody.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "coordination_key": "synthetic-key"
+            }
+          },
+          {
+            "op": "expire"
+          },
+          {
+            "op": "start"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "wait_id": "@uuid:1@",
+          "outcome": "waiting",
+          "expires_at": "<datetime>"
+        },
+        "calls": [
+          {
+            "collaborator": "listener",
+            "method": "execute",
+            "args": [
+              "LISTEN gobby_coordination_wait"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "coordination",
+            "method": "coordination_delivery.schedule",
+            "args": [
+              "@uuid:1@"
+            ],
+            "kwargs": {
+              "delay": "pending"
+            },
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": "synthetic-key",
+              "statuses": null,
+              "reply": false,
+              "outcome": "waiting",
+              "matched_status": null,
+              "message_id": null,
+              "expires_at": "<datetime>",
+              "completed_at": null,
+              "delivered_at": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "coordination-delivery-waiting-wait-schedules-its-deadline",
+      "kind": "coordination_wait",
+      "provenance": "synthetic",
+      "description": "Processing a wait that is still waiting schedules its deadline and wakes nobody.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "owner": {
+              "status": "active"
+            },
+            "waiter": {
+              "status": "active"
+            }
+          }
+        },
+        "wake": "scripted",
+        "steps": [
+          {
+            "op": "register",
+            "args": {
+              "owner_session": "owner",
+              "coordination_key": "synthetic-key"
+            }
+          },
+          {
+            "op": "process"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "wait_id": "@uuid:1@",
+          "outcome": "waiting",
+          "expires_at": "<datetime>"
+        },
+        "calls": [
+          {
+            "collaborator": "coordination",
+            "method": "coordination_delivery.schedule",
+            "args": [
+              "@uuid:1@"
+            ],
+            "kwargs": {
+              "delay": "pending"
+            },
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:owner@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:waiter@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "coordination_waits": [
+            {
+              "id": "@uuid:1@",
+              "waiter_session_id": "@session:waiter@",
+              "owner_session_id": "@session:owner@",
+              "coordination_key": "synthetic-key",
+              "statuses": null,
+              "reply": false,
+              "outcome": "waiting",
+              "matched_status": null,
+              "message_id": null,
+              "expires_at": "<datetime>",
+              "completed_at": null,
+              "delivered_at": null
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,114 @@
+{
+  "cases": [
+    {
+      "id": "capture-conflict-sync-competing-terminator",
+      "kind": "capture_barrier",
+      "provenance": "synthetic",
+      "description": "A synchronous capture-before-kill that loses its capture slot to a competing terminator is refused as a conflict with no kill.",
+      "input": {
+        "fault": "competing",
+        "mode": "sync"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "capture_conflict",
+          "error": "capture slot compare-and-set rejected",
+          "kill_outcome": null,
+          "run_status": "running"
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "storage",
+            "method": "record_termination_intent",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "competitor",
+            "method": "replace_capture_slot",
+            "args": [
+              "@run@",
+              0
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "storage",
+            "method": "replace_capture_slot",
+            "args": [
+              "@run@",
+              0,
+              false
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "machine_id": "@local-machine@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@terminal@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": "--- GOBBY TERMINAL CAPTURE @uuid:1@ ---\n{\"truncated\":false,\"dropped_bytes\":0,\"total_bytes\":null}\nsynthetic competing terminator capture\n\n--- END GOBBY TERMINAL CAPTURE @uuid:1@ ---"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "machine_id": "@local-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "live",
+              "spawn_key": "synthetic-spawn-key",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": "@run@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    }
+  ]
+}

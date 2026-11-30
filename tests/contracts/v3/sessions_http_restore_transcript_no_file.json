@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_restore_transcript_no_file",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/restore-transcript",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/d4291189-f229-59e6-adc4-f55b876238be/restore-transcript",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_restore_transcript_no_file.sql"
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "No transcript archive found or original still exists"
+    }
+  },
+  "mask": []
+}

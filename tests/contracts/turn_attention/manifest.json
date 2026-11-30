@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "layer": "turn_attention",
+  "case_kinds": [
+    "reducer",
+    "lock_order",
+    "observer",
+    "transition",
+    "event",
+    "roster",
+    "respond",
+    "fingerprint"
+  ],
+  "step_ops": {
+    "reducer": [
+      "get",
+      "begin_turn",
+      "enter_wait",
+      "resolve_wait",
+      "resumed_work",
+      "end_turn",
+      "record_provider_failure",
+      "block_provider_failure"
+    ],
+    "observer": [
+      "record_mediated_input",
+      "observe_output",
+      "observe_run_output",
+      "clear_terminal",
+      "clear_session"
+    ],
+    "seed": [
+      "set_session_status",
+      "arm_coordination_wait",
+      "write_queued_prompt",
+      "seed_attention_row",
+      "advance_clock"
+    ],
+    "attention": [
+      "transition",
+      "snapshot",
+      "set_metadata",
+      "clear_metadata",
+      "read_roster",
+      "respond",
+      "pane_fingerprint"
+    ],
+    "attention_seed": [
+      "seed_row",
+      "open_prompt",
+      "seed_metadata",
+      "advance_clock",
+      "restart_manager",
+      "seed_seat",
+      "seed_run",
+      "seed_terminal",
+      "seed_task",
+      "set_variables",
+      "bind_caller"
+    ]
+  },
+  "collaborators": [
+    "attention_events",
+    "attention_notifications",
+    "session_status_writes",
+    "session_change_notifications",
+    "coordination_waits",
+    "transcript_cursor",
+    "terminal_store",
+    "metadata_events",
+    "terminal_writes",
+    "pane_captures",
+    "capability_catalog",
+    "node_frames"
+  ],
+  "not_recorded": {
+    "async_ordering": "the observer's async wrappers order input before output with locks and worker threads; only their outcomes are checkable, and the sync methods record those",
+    "native_expected_payload": "compare-on-payload transitions have no Python emitter, so no case records them",
+    "insert_race": "the insert's ON CONFLICT DO NOTHING branch needs two writers racing on one absent row; only single-order outcomes are recorded",
+    "runner_agent_event": "the agent event the daemon publishes for each attention event is a closure inside its orchestration wiring and cannot be called in process",
+    "attention_http_routes": "the seen and metadata routes, the project-cookie roster filter and the unavailable-service answers (respond with no prompt detector among them) belong to the attention HTTP route cases, not to these in-process vectors"
+  },
+  "platform_record": {
+    "macos": "recorded and replayed on macOS arm64",
+    "linux": "not recorded or replayed at this commit",
+    "windows-x64": "not recorded or replayed at this commit",
+    "windows-arm64": "not recorded or replayed at this commit"
+  }
+}

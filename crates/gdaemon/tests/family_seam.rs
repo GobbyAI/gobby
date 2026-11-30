@@ -534,10 +534,11 @@ async fn after_claim_waits_for_authenticate() {
     let families: [&'static dyn RouteFamily<FrontDoorState>; 1] = [fixture];
     let state = FrontDoorState::new(common::refused_addr().await, BackendState::Down, auth(None));
     let door = door(state, &families, &BTreeMap::new());
+    // A bare Authorization word that names no bearer is refused by authentication itself.
     let request = Request::get("/fixture/after")
-        .header("authorization", "Bearer not-a-key")
+        .header("authorization", "Token")
         .body(Body::empty())
-        .expect("malformed bearer request");
+        .expect("refused authorization request");
 
     let response = send(&door, request, loopback_peer()).await;
 
@@ -726,6 +727,50 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
 }
 
+/// No registered family declares preflight ownership, so every route-table family's
+/// preflights still reach Python. A family that answers its own preflights overrides
+/// `preflight_owned` and changes this list in the same commit.
+#[test]
+fn no_registered_family_owns_its_route_table_preflights() {
+    let methods: Vec<Method> = [
+        "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "QUERY",
+    ]
+    .into_iter()
+    .map(|method| Method::from_bytes(method.as_bytes()).expect("a method"))
+    .collect();
+    let mut owning: Vec<(&str, String, &str)> = Vec::new();
+    for family in FAMILIES.iter().copied().chain(surfaces()) {
+        let claimed = family.route_claims().iter().map(|claim| match claim.path {
+            PathMatch::Exact(path) | PathMatch::Segment(path) | PathMatch::RawPrefix(path) => path,
+            PathMatch::Any => "/",
+        });
+        for path in family.prefixes().iter().copied().chain(claimed) {
+            for method in &methods {
+                if family.preflight_owned(method, path) {
+                    owning.push((family.name(), method.to_string(), path));
+                }
+            }
+        }
+    }
+    assert_eq!(owning, Vec::<(&str, String, &str)>::new());
+}
+
+/// Only the families answering a route Python serves to a caller a class B cookie
+/// confines declare a browser scope; every other registered family refuses that caller on
+/// all of its routes. A family that serves a confined caller overrides `browser_scope` and
+/// changes this list in the same commit.
+#[test]
+fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
+    let scoped: Vec<&str> = FAMILIES
+        .iter()
+        .copied()
+        .chain(surfaces())
+        .filter(|family| family.browser_scope().is_some())
+        .map(|family| family.name())
+        .collect();
+    assert_eq!(scoped, ["health", "ws_native"]);
+}
+
 #[test]
 fn families_list_holds_no_surface() {
     let names: Vec<&str> = FAMILIES.iter().map(|family| family.name()).collect();
@@ -912,34 +957,43 @@ async fn terminal_relay_stays_splice_for_unclaimed_upgrades() {
 }
 
 #[tokio::test]
-async fn encoded_spelling_of_a_claimed_path_is_proxied() {
+async fn encoded_spelling_of_a_claimed_path_is_served_as_its_plain_spelling() {
     let state = FrontDoorState::new(stub_backend().await, BackendState::Down, auth(None));
     let door = door(state, FAMILIES, &BTreeMap::new());
 
-    let encoded = send(
-        &door,
-        Request::post("/api/runtime/handshake/%63hallenge")
-            .body(Body::empty())
-            .expect("encoded request"),
-        loopback_peer(),
-    )
-    .await;
-    assert_eq!(encoded.status(), StatusCode::OK);
-    assert_eq!(body_text(encoded).await, "backend");
-
-    let plain = send(
-        &door,
-        Request::post("/api/runtime/handshake/challenge")
-            .body(Body::empty())
-            .expect("plain request"),
-        loopback_peer(),
-    )
-    .await;
-    // The challenge handler refuses an empty body itself; the spelling is never proxied.
-    assert_eq!(plain.status(), StatusCode::BAD_REQUEST);
+    let mut actual = Vec::new();
+    for target in [
+        "/api/runtime/handshake/challenge",
+        "/api/runtime/handshake/%63hallenge",
+    ] {
+        let response = send(
+            &door,
+            Request::post(target)
+                .body(Body::empty())
+                .expect("challenge request"),
+            loopback_peer(),
+        )
+        .await;
+        let status = response.status();
+        actual.push((target, status, body_text(response).await));
+    }
+    // The challenge handler refuses an empty body itself, under either spelling; neither is
+    // proxied, as Python routes the decoded path to the same handler.
+    let refused = r#"{"detail":"invalid challenge request"}"#.to_owned();
     assert_eq!(
-        body_text(plain).await,
-        r#"{"detail":"invalid challenge request"}"#
+        actual,
+        [
+            (
+                "/api/runtime/handshake/challenge",
+                StatusCode::BAD_REQUEST,
+                refused.clone()
+            ),
+            (
+                "/api/runtime/handshake/%63hallenge",
+                StatusCode::BAD_REQUEST,
+                refused
+            ),
+        ]
     );
 }
 
@@ -954,12 +1008,17 @@ async fn lease_admin_wrong_method_keeps_the_handler_answer() {
     );
     let keyed = format!("Bearer {}", common::channel::KEY);
 
+    // A request with no credential on a protected path is refused by admission before the
+    // handler runs, with Python's login guidance.
     let headerless = send(&door, get("/api/admin/lease/promote"), loopback_peer()).await;
     assert_eq!(headerless.status(), StatusCode::UNAUTHORIZED);
-    assert!(
-        body_text(headerless)
-            .await
-            .contains("authentication_required")
+    assert_eq!(
+        body_text(headerless).await,
+        serde_json::json!({
+            "error": gobby_core::admission::LOGIN_GUIDANCE,
+            "code": "missing_auth",
+        })
+        .to_string()
     );
 
     for method in [Method::POST, Method::GET] {

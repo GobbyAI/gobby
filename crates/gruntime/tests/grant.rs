@@ -13,6 +13,7 @@ use axum::http::header::CACHE_CONTROL;
 use axum::http::request::Parts;
 use axum::http::{Method, Request, Response, StatusCode};
 use futures_util::FutureExt;
+use gobby_core::admission::{Admission, Caller};
 use gobby_core::grant::presentation::sign_grant;
 use gobby_core::grant::{
     EXPECTED_API_CONTRACT, GRANT_HEADER, GrantBundle, PostgresCapability, PrincipalKind,
@@ -95,12 +96,21 @@ fn b64url(bytes: &[u8]) -> String {
     out
 }
 
+/// The admission the front door attaches for a resolved API key.
+fn api_key_admission() -> Admission {
+    Admission::Admitted(Caller::ApiKey {
+        user_id: "user-1".into(),
+        machine_id: "machine-1".into(),
+        key_id: "key-1".into(),
+    })
+}
+
 fn config_request(grant: &GrantBundle) -> Request<Body> {
     let header = encode_grant_header(grant).expect("encode");
     Request::builder()
         .method(Method::GET)
         .uri("/api/runtime/config")
-        .header("x-gobby-key-id", "key-1")
+        .extension(api_key_admission())
         .header(GRANT_HEADER, header)
         .body(Body::empty())
         .expect("request")
@@ -110,7 +120,7 @@ fn config_parts(header: Option<String>) -> Parts {
     let builder = Request::builder()
         .method(Method::GET)
         .uri("/api/runtime/config")
-        .header("x-gobby-key-id", "key-1");
+        .extension(api_key_admission());
     let builder = match header {
         Some(value) => builder.header(GRANT_HEADER, value),
         None => builder,

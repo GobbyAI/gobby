@@ -1,0 +1,562 @@
+{
+  "cases": [
+    {
+      "id": "delete-node-worktree-removed-deletes-the-row",
+      "kind": "remote_remove",
+      "provenance": "synthetic",
+      "description": "delete_worktree of a node-owned worktree sends workspace.remove; a removed reply deletes the row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.remove",
+          "result": {
+            "outcome": "removed"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.remove",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "force": false,
+              "force_delete_branch": false,
+              "merged_into": null
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delete-node-worktree-removed-clears-session-workspace-paths",
+      "kind": "remote_remove",
+      "provenance": "synthetic",
+      "description": "Deleting a removed node worktree clears the workspace path of the node's sessions in it and bumps their generation.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          },
+          "sessions": {
+            "inside": {
+              "machine": "remote",
+              "status": "active"
+            }
+          },
+          "workspace_sessions": {
+            "inside": "main"
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.remove",
+          "result": {
+            "outcome": "removed"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.remove",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "force": false,
+              "force_delete_branch": false,
+              "merged_into": null
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            },
+            {
+              "id": "@session:inside@",
+              "machine_id": "@remote-machine@",
+              "workspace_path": null,
+              "workspace_generation": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delete-node-clone-removed-deletes-the-row",
+      "kind": "remote_remove",
+      "provenance": "synthetic",
+      "description": "delete_clone of a node-owned clone sends workspace.remove in clone mode; a removed reply deletes the clone row.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "delete_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        },
+        "script": {
+          "command": "workspace.remove",
+          "result": {
+            "outcome": "removed"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.remove",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "clone",
+              "path": "/node-only/@remote-machine@/clones/main",
+              "branch_name": "synthetic/main",
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "force": false,
+              "force_delete_branch": false,
+              "merged_into": null
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delete-node-worktree-dirty-keeps-the-row",
+      "kind": "remote_remove",
+      "provenance": "synthetic",
+      "description": "A dirty reply answers error_code dirty and keeps the worktree row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.remove",
+          "result": {
+            "outcome": "dirty"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "dirty"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.remove",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "force": false,
+              "force_delete_branch": false,
+              "merged_into": null
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delete-node-worktree-unmerged-keeps-the-row",
+      "kind": "remote_remove",
+      "provenance": "synthetic",
+      "description": "An unmerged reply answers error_code unmerged and keeps the worktree row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.remove",
+          "result": {
+            "outcome": "unmerged"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "unmerged"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.remove",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "force": false,
+              "force_delete_branch": false,
+              "merged_into": null
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delete-node-clone-busy-is-refused",
+      "kind": "remote_remove",
+      "provenance": "synthetic",
+      "description": "A busy reply to a node clone delete answers error_code workspace_busy and keeps the clone row.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "delete_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        },
+        "script": {
+          "command": "workspace.remove",
+          "result": {
+            "outcome": "busy"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "workspace_busy"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.remove",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "clone",
+              "path": "/node-only/@remote-machine@/clones/main",
+              "branch_name": "synthetic/main",
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "force": false,
+              "force_delete_branch": false,
+              "merged_into": null
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delete-flags-reach-the-remove-frame",
+      "kind": "remote_remove",
+      "provenance": "synthetic",
+      "description": "force, force_delete_branch and merged_into on a node worktree delete reach the workspace.remove payload.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@",
+          "force": true,
+          "force_delete_branch": true,
+          "merged_into": "synthetic/landing"
+        },
+        "script": {
+          "command": "workspace.remove",
+          "result": {
+            "outcome": "removed"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.remove",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "force": true,
+              "force_delete_branch": true,
+              "merged_into": "synthetic/landing"
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delete-detached-worktree-is-refused-branch-required",
+      "kind": "remote_remove",
+      "provenance": "synthetic",
+      "description": "A node worktree row with no branch is refused branch_required before the checkout lookup and before any frame.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {
+              "branch": null
+            }
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "branch_required"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": null,
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "delete-without-node-checkout-is-refused-checkout-unresolved",
+      "kind": "remote_remove",
+      "provenance": "synthetic",
+      "description": "A delete of a row on a node with no registered checkout for the project is refused checkout_unresolved before any frame.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          },
+          "remote_checkout": false
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "checkout_unresolved"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
