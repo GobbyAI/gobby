@@ -288,6 +288,24 @@ def test_loader_accepts_a_qdrant_state_wait(tmp_path: Path) -> None:
     assert _load(tmp_path, side_effects=[effect]) == [_case(side_effects=[effect])]
 
 
+@pytest.mark.parametrize("state", ["staged", "promoted"])
+def test_loader_accepts_switch_graph_seed_with_a_qdrant_wait(tmp_path: Path, state: str) -> None:
+    effect = {
+        **STATE,
+        "match": {
+            "wait_for_absent": {"collection": "retired", "deadline_seconds": 30},
+            "switch_graph": state,
+        },
+    }
+    assert _load(tmp_path, side_effects=[effect]) == [_case(side_effects=[effect])]
+
+
+def test_loader_refuses_switch_graph_seed_without_a_qdrant_wait(tmp_path: Path) -> None:
+    effect = {**STATE, "match": {"switch_graph": "promoted"}}
+    with pytest.raises(CorpusError, match=rf"{CASE}.*qdrant_state.*requires wait_for_absent"):
+        _load(tmp_path, side_effects=[effect])
+
+
 @pytest.mark.parametrize("deadline", [True, 0, -1, float("inf"), "30"])
 def test_loader_refuses_a_qdrant_state_wait_without_a_positive_deadline(
     tmp_path: Path, deadline: object
