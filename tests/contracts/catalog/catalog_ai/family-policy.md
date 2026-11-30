@@ -33,3 +33,4 @@ Rust replay must honor restart_daemon by waiting for the declared held request, 
 | `catalog_ai_switch_resume_legacy_flip` | Keep the already-installed aliases and their physical targets when resuming the interrupted flip. |
 | `catalog_ai_switch_resume_gc_legacy_alias` | Keep the bare legacy name as an active alias while deleting the other retired physical collection. |
 | `catalog_ai_switch_resume_gc_generation_ack` | Collect the retired physical collection with a compatible acknowledgement for the committed generation and revision. |
+| `catalog_ai_switch_start_crash_flip_before_alias` | Crash the daemon on the alias read before either alias is created, then resume the persisted flip on the replacement daemon. The completed switch replaces the journal, both aliases point to the staged collections, and the retired collections are removed. |

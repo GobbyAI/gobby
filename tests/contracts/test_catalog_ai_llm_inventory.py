@@ -13,6 +13,7 @@ DEFERRED = {
     **{
         f"{FAMILY}_switch_start_{name}": llm_cases.CRASH_DEFERRED_REASON
         for name in llm_cases.CRASH_POINTS
+        if name != "crash_flip_before_alias"
     },
     **{
         f"{FAMILY}_chat_{name}": "Session-bound grant seeding is credential work for a Claude seat."
@@ -47,9 +48,12 @@ CANNOT_RECORD = {
     f"{FAMILY}_switch_abort_running_staging": "switch_abort_running_staging",
 }
 EXPECTED = {
-    f"{FAMILY}_{surface}_{name}": llm_cases.SURFACES[surface]
-    for surface, names in llm_cases.BEHAVIOUR.items()
-    for name in names
+    **{
+        f"{FAMILY}_{surface}_{name}": llm_cases.SURFACES[surface]
+        for surface, names in llm_cases.BEHAVIOUR.items()
+        for name in names
+    },
+    f"{FAMILY}_switch_start_crash_flip_before_alias": llm_cases.SURFACES["switch_resume"],
 }
 RECORDED = {
     name: key

@@ -207,4 +207,5 @@ CATALOG_AI: tuple[str, ...] = (
     "catalog_ai_switch_resume_legacy_flip.json",
     "catalog_ai_switch_resume_gc_legacy_alias.json",
     "catalog_ai_switch_resume_gc_generation_ack.json",
+    "catalog_ai_switch_start_crash_flip_before_alias.json",
 )

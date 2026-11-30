@@ -1774,6 +1774,7 @@
     "catalog_ai_switch_resume_legacy_flip.json",
     "catalog_ai_switch_resume_gc_legacy_alias.json",
     "catalog_ai_switch_resume_gc_generation_ack.json",
+    "catalog_ai_switch_start_crash_flip_before_alias.json",
     "sessions_http_list_project.json",
     "sessions_http_list_limit_invalid.json",
     "sessions_http_list_resumability_exact_page.json",
@@ -8369,6 +8370,27 @@
           "mcp.tool_embeddings.scoped_payload_version": 4
         },
         "loopback_fakes": {}
+      },
+      "catalog_ai_switch_start_crash_flip_before_alias": {
+        "qdrant": {
+          "collections": {
+            "memories": 384,
+            "tool_embeddings": 384,
+            "memories@1024-cafe4080": 1024,
+            "tool_embeddings@1024-cafe4080": 1024,
+            "gobby_github_issues@retired": 384
+          }
+        },
+        "config": {
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:switch@/v1",
+          "ai.embeddings.model": "synthetic-switch-model",
+          "ai.embeddings.dim": 1024,
+          "ai.embeddings.catalog_key": "qwen3-0.6b-q8"
+        },
+        "loopback_fakes": {
+          "switch": {"replies": []}
+        }
       },
       "llm_switch_complete": {
         "qdrant": {
