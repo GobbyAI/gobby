@@ -61,8 +61,13 @@ pub(super) fn end_group_blocking(leader: i32, within: Duration) -> io::Result<()
     // exited, unreaped leader has no effect.
     if unsafe { libc::kill(leader, libc::SIGKILL) } != 0 {
         let error = io::Error::last_os_error();
-        kill_remaining(leader)?;
-        return Err(error);
+        return Err(match kill_remaining(leader) {
+            Ok(()) => error,
+            Err(also) => io::Error::new(
+                error.kind(),
+                format!("{error}; killing the rest of the group also failed: {also}"),
+            ),
+        });
     }
     while !group_is_empty(leader)? {
         if std::time::Instant::now() >= deadline {
@@ -176,8 +181,17 @@ fn group_is_empty(group: i32) -> io::Result<bool> {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        if live_member(&stat, group) {
-            return Ok(false);
+        match member_state(&stat, group) {
+            None => {}
+            // A process whose main thread has exited reads as a zombie while its other threads
+            // still run; its task directory then lists more than that main thread.
+            Some("Z") => {
+                let threads = std::fs::read_dir(format!("/proc/{pid}/task")).map(Iterator::count);
+                if threads.is_ok_and(|count| count > 1) {
+                    return Ok(false);
+                }
+            }
+            Some(_) => return Ok(false),
         }
     }
     Ok(true)
@@ -199,36 +213,32 @@ fn group_is_empty(group: i32) -> io::Result<bool> {
     }
 }
 
-/// Whether a `/proc/<pid>/stat` line is a live (non-zombie) process in `group`. Per proc(5), the
-/// fields after the parenthesised command name, which may itself contain spaces and parentheses,
-/// are state, ppid and pgrp.
+/// The state of the process a `/proc/<pid>/stat` line describes, when it is in `group`. Per
+/// proc(5), the fields after the parenthesised command name, which may itself contain spaces and
+/// parentheses, are state, ppid and pgrp.
 #[cfg(any(target_os = "linux", test))]
-fn live_member(stat: &str, group: i32) -> bool {
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return false;
-    };
+fn member_state(stat: &str, group: i32) -> Option<&str> {
+    let (_, rest) = stat.rsplit_once(')')?;
     let mut fields = rest.split_whitespace();
-    let (Some(state), Some(_ppid), Some(pgrp)) = (fields.next(), fields.next(), fields.next())
-    else {
-        return false;
-    };
-    state != "Z" && pgrp.parse::<i32>() == Ok(group)
+    let (state, _ppid, pgrp) = (fields.next()?, fields.next()?, fields.next()?);
+    (pgrp.parse::<i32>() == Ok(group)).then_some(state)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::live_member;
+    use super::member_state;
 
     #[test]
-    fn a_stat_line_counts_only_a_live_process_in_the_group() {
+    fn a_stat_line_gives_the_state_of_a_process_in_the_group() {
         let line = |state: &str, pgrp: i32| format!("42 (a (b) c) {state} 1 {pgrp} 42 0 -1");
-        assert!(live_member(&line("S", 7), 7));
-        assert!(live_member(&line("R", 7), 7));
-        assert!(
-            !live_member(&line("Z", 7), 7),
-            "a zombie is not a live member"
+        assert_eq!(member_state(&line("S", 7), 7), Some("S"));
+        assert_eq!(member_state(&line("R", 7), 7), Some("R"));
+        assert_eq!(member_state(&line("Z", 7), 7), Some("Z"));
+        assert_eq!(
+            member_state(&line("S", 8), 7),
+            None,
+            "another group's process"
         );
-        assert!(!live_member(&line("S", 8), 7), "another group's process");
-        assert!(!live_member("42 (truncated", 7));
+        assert_eq!(member_state("42 (truncated", 7), None);
     }
 }
