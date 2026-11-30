@@ -8,9 +8,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -274,8 +274,29 @@ fn hub_authority(
     ))
 }
 
-/// The family context the Projects family starts with, carrying `authority` when given.
-fn context(authority: Option<Arc<dyn NodeAdmissionAuthority>>) -> FamilyContext {
+/// The Gobby home of the hub, whose `machine_id` is `HUB` as the hub's daemon reads it.
+fn hub_home() -> &'static Path {
+    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+    HOME.get_or_init(|| machine_home(Some(HUB))).path()
+}
+
+/// A Gobby home with no `machine_id`, so the hub's own machine cannot be read from it.
+fn unreadable_home() -> &'static Path {
+    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+    HOME.get_or_init(|| machine_home(None)).path()
+}
+
+fn machine_home(machine: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a Gobby home");
+    if let Some(machine) = machine {
+        std::fs::write(dir.path().join("machine_id"), machine).expect("write machine_id");
+    }
+    dir
+}
+
+/// The family context the Projects family starts with, carrying `authority` when given and
+/// the Gobby home `home`.
+fn context(authority: Option<Arc<dyn NodeAdmissionAuthority>>, home: &Path) -> FamilyContext {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = ContextExtensions::new();
     if let Some(authority) = authority {
@@ -288,7 +309,7 @@ fn context(authority: Option<Arc<dyn NodeAdmissionAuthority>>) -> FamilyContext 
         budget: None,
         serve_pool: None,
         config,
-        home: PathBuf::new(),
+        home: home.to_path_buf(),
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,
@@ -296,10 +317,19 @@ fn context(authority: Option<Arc<dyn NodeAdmissionAuthority>>) -> FamilyContext 
     })
 }
 
-/// A Projects family started with `authority` in its context, as the daemon starts it.
+/// A Projects family started with `authority` in its context, as the daemon starts it, in the
+/// hub's home.
 async fn started(authority: Option<Arc<dyn NodeAdmissionAuthority>>) -> &'static ProjectsFamily {
+    started_in(authority, hub_home()).await
+}
+
+/// A Projects family started with `authority` and the Gobby home `home` in its context.
+async fn started_in(
+    authority: Option<Arc<dyn NodeAdmissionAuthority>>,
+    home: &Path,
+) -> &'static ProjectsFamily {
     let family: &'static ProjectsFamily = Box::leak(Box::new(ProjectsFamily::new()));
-    <ProjectsFamily as RouteFamily<FrontDoorState>>::start(family, &context(authority))
+    <ProjectsFamily as RouteFamily<FrontDoorState>>::start(family, &context(authority, home))
         .await
         .expect("the Projects family starts");
     family
@@ -1658,6 +1688,45 @@ fn node_transport_sends_the_question_under_the_node_key() {
             seen[0].body,
             serde_json::to_value(&question).expect("the question")
         );
+    });
+}
+
+#[test]
+fn hub_own_key_is_refused_before_any_authority_is_needed() {
+    let rt = runtime();
+    rt.block_on(async {
+        // No authority is installed. The hub's own key is a node credential for no one, and the
+        // hub's machine is read from the home, so the refusal does not wait for an authority.
+        let hub_key = api_key_format::generate();
+        let keys = Keys::arc(&[(&hub_key, HUB)], false);
+        let door = native_door("127.0.0.1:1".parse().expect("an address"), keys, None).await;
+        let question = ask("api_key", &"ab".repeat(32), "files.read", PROJECT);
+        let answer = send(&door, post(Some(&hub_key), &[], question)).await;
+        assert_refusal(&answer, 403, "node_credential_required");
+    });
+}
+
+#[test]
+fn unreadable_hub_machine_is_unavailable_before_any_lookup() {
+    let rt = runtime();
+    rt.block_on(async {
+        // The hub's machine cannot be read from the home, so no key can be told apart from the
+        // hub's own. The question is unavailable before the authority is asked anything.
+        let (counting, authority) = Counting::arc(false);
+        let family = started_in(Some(authority), unreadable_home()).await;
+        let mut request = post(
+            None,
+            &[],
+            ask("api_key", &"ab".repeat(32), "files.read", PROJECT),
+        );
+        request.extensions_mut().insert(Admission::Admitted(Caller::ApiKey {
+            user_id: USER.into(),
+            machine_id: NODE.into(),
+            key_id: "key".into(),
+        }));
+        let answer = answer_of(family, request).await;
+        assert_refusal(&answer, 503, "admission_unavailable");
+        assert_eq!(counting.lookups(), 0, "an unreadable hub machine looks nothing up");
     });
 }
 
