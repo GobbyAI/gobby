@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
-use gobby_core::admission::{Refusal, query_pairs, selectors_match};
+use gobby_core::admission::{BROWSER_PROJECT_MISMATCH, Refusal, query_pairs, selectors_match};
 use serde_json::Value;
 
 use super::browser::BrowserSession;
@@ -14,7 +14,6 @@ use super::cookie::{latin1, py_strip};
 
 const SESSION_MISMATCH: &str = "Browser session mismatch";
 const BODY_REFUSED: &str = "Browser body refused";
-const PROJECT_MISMATCH: &str = "Browser project mismatch";
 
 /// The confinement checks for an admitted session, in Python's order: session headers,
 /// then the body, then the project selectors.
@@ -61,7 +60,7 @@ pub fn confine(
         }
     }
     if selectors.iter().any(|value| value != &claims.project_id) {
-        return Err(refused(PROJECT_MISMATCH));
+        return Err(refused(BROWSER_PROJECT_MISMATCH));
     }
     Ok(())
 }

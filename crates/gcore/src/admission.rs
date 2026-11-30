@@ -37,6 +37,10 @@ pub const REQUEST_REJECTED: &str = "Request rejected";
 /// The code an absent admission reads with.
 pub const ADMISSION_UNAVAILABLE: &str = "admission_unavailable";
 
+/// The message for a class B session's refusal that names another project. It carries no
+/// code, as Python's middleware renders it.
+pub const BROWSER_PROJECT_MISMATCH: &str = "Browser project mismatch";
+
 /// The admission decision for one request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Admission {

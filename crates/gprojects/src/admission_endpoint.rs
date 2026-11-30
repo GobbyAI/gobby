@@ -13,7 +13,8 @@ use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
 use gobby_core::admission::{
-    ADMISSION_UNAVAILABLE, Admission, Caller, ClassBLookup, NODE_ADMISSION_PATH,
+    ADMISSION_UNAVAILABLE, Admission, BROWSER_PROJECT_MISMATCH, Caller, ClassBLookup,
+    NODE_ADMISSION_PATH,
     NodeAdmissionAuthority, NodeAdmissionRequest, NodeCredentialKind, Refusal,
     browser_route_allowed, of,
 };
@@ -25,10 +26,6 @@ use crate::services::ProjectServices;
 
 /// The largest question the endpoint reads. A question is a few hundred bytes.
 pub const BODY_LIMIT: usize = 16 * 1024;
-
-/// The message a class B session's refusal carries when it names another project. It has no
-/// code, as the front door's own project refusal has none.
-const PROJECT_MISMATCH: &str = "Browser project mismatch";
 
 /// The one row the family claims: `POST /api/nodes/admission`, answered after the refusal
 /// gate and the credential check.
@@ -170,7 +167,7 @@ async fn decide(
                     return Err(Refusal {
                         status: StatusCode::FORBIDDEN,
                         code: None,
-                        message: Cow::Borrowed(PROJECT_MISMATCH),
+                        message: Cow::Borrowed(BROWSER_PROJECT_MISMATCH),
                     });
                 }
                 Ok(Decision::Admitted {
