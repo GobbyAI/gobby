@@ -25,21 +25,6 @@ DEFERRED = {
             "droid_tool_callback",
         )
     },
-    **{
-        f"{FAMILY}_switch_start_{name}": (
-            "The daemon harness needs a Qdrant hold seed and a post-answer Qdrant state capture."
-        )
-        for name in (
-            "complete",
-            "legacy_bare_flip",
-            "legacy_resume_flip",
-            "gc_legacy_alias",
-            "gc_generation_acks",
-        )
-    },
-    f"{FAMILY}_switch_abort_already_flipping": (
-        "The daemon harness needs a Qdrant hold seed to pause the flip before abort."
-    ),
 }
 CANNOT_RECORD = {
     f"{FAMILY}_chat_claude_tool_callback": "chat_claude_tool_callback",

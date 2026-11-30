@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_switch_resume_gc_legacy_alias",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "group": "llm_switch_gc_legacy_alias",
+  "tags": [
+    "head:5ac7ed7b93fe442d6a56531bb5781745231aeaf8"
+  ],
+  "ledger_key": "HTTP POST /api/embeddings/switch/resume",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings/switch/resume",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "catalog_ai_switch_resume_gc.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "run_id": "1024-cafe4080",
+      "status": "resumed",
+      "message": "Embedding switch resumed"
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "qdrant_state",
+      "match": {
+        "wait_for_absent": {
+          "collection": "tool_embeddings@384-old",
+          "deadline_seconds": 30
+        }
+      },
+      "recorded": [
+        {
+          "aliases": [
+            {
+              "alias_name": "memories",
+              "collection_name": "memories@1024-cafe4080"
+            },
+            {
+              "alias_name": "tool_embeddings",
+              "collection_name": "tool_embeddings@1024-cafe4080"
+            }
+          ],
+          "collections": [
+            {
+              "name": "memories@1024-cafe4080",
+              "points_count": 0
+            },
+            {
+              "name": "tool_embeddings@1024-cafe4080",
+              "points_count": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

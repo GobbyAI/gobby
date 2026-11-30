@@ -201,4 +201,10 @@ CATALOG_AI: tuple[str, ...] = (
     "catalog_ai_switch_start_vllm_detect_and_start.json",
     "catalog_ai_switch_start_lmstudio_loaded_model.json",
     "catalog_ai_switch_start_lmstudio_model_count.json",
+    "catalog_ai_switch_abort_already_flipping.json",
+    "catalog_ai_switch_start_complete.json",
+    "catalog_ai_switch_start_legacy_bare_flip.json",
+    "catalog_ai_switch_resume_legacy_flip.json",
+    "catalog_ai_switch_resume_gc_legacy_alias.json",
+    "catalog_ai_switch_resume_gc_generation_ack.json",
 )

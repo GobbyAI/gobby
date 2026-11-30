@@ -8,7 +8,7 @@ from tests.contracts.catalog.catalog_ai.replay import CurrentReplayGroup, replay
 from tests.contracts.catalog.catalog_ai.replay import fixed_port_groups as fixed_port_groups
 from tests.contracts.catalog.catalog_ai.replay import replay_group as replay_group
 
-REPLAY_NAMES = replay_names("catalog_ai/llm_qdrant")
+REPLAY_NAMES = replay_names("catalog_ai/llm_qdrant", "catalog_ai/llm_switch_abort_flipping")
 
 
 @pytest.mark.parametrize("name", REPLAY_NAMES)

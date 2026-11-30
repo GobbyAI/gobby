@@ -20,3 +20,14 @@ Rust replay must poll the disposable Qdrant in qdrant_state until the declared c
 | --- | --- |
 | `catalog_ai_switch_start_lmstudio_loaded_model` | Select the sole loaded embedding model, measure 768 dimensions despite the 1024-dimensional catalog entry, and start the switch with a persisted journal. The run-local CLI stub ends background staging before a second provider probe. |
 | `catalog_ai_switch_start_lmstudio_model_count` | Return HTTP 400 when no embedding model is loaded, even if a chat model is loaded. |
+
+## Qdrant embedding switch recordings
+
+| Case | Replay expectation |
+| --- | --- |
+| `catalog_ai_switch_abort_already_flipping` | Return HTTP 409 with `too_late` while the resumed flip's Qdrant alias read is held. |
+| `catalog_ai_switch_start_complete` | Stage and build an empty 1024-dimensional generation, repoint the active aliases, commit the config and remove the retired collections. The project seed isolates the rollover from unrelated tool embeddings. |
+| `catalog_ai_switch_start_legacy_bare_flip` | Replace the two bare legacy collections with aliases pointing at the new physical collections. |
+| `catalog_ai_switch_resume_legacy_flip` | Keep the already-installed aliases and their physical targets when resuming the interrupted flip. |
+| `catalog_ai_switch_resume_gc_legacy_alias` | Keep the bare legacy name as an active alias while deleting the other retired physical collection. |
+| `catalog_ai_switch_resume_gc_generation_ack` | Collect the retired physical collection with a compatible acknowledgement for the committed generation and revision. |

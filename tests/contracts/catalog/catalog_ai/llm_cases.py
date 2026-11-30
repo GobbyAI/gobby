@@ -138,9 +138,6 @@ BEHAVIOUR = {
         "active_conflict",
         "complete",
         "legacy_bare_flip",
-        "legacy_resume_flip",
-        "gc_legacy_alias",
-        "gc_generation_acks",
         "journal_round_trip",
         "crash_staging_journal",
         "crash_stage_checks",
@@ -158,7 +155,7 @@ BEHAVIOUR = {
         "running_staging",
         "already_flipping",
     ),
-    "switch_resume": ("empty_or_running",),
+    "switch_resume": ("empty_or_running", "legacy_flip", "gc_legacy_alias", "gc_generation_ack"),
     "config": ("switch_mutation_blocked",),
 }
 
