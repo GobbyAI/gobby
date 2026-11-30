@@ -13,6 +13,8 @@ pub(crate) mod graph_versions;
 mod selectors;
 
 #[cfg(test)]
+pub(crate) mod grant_fixture;
+#[cfg(test)]
 pub(crate) mod pin_fixture;
 
 pub(crate) use selectors::{

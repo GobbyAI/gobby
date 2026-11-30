@@ -1,0 +1,454 @@
+//! Repair's backstop against the PostgreSQL test hub and the isolated graph store
+//! (`gobby_test_support::falkor_store`), run as the managed role of a maintenance principal so
+//! row-level security applies. The backstop takes no snapshot hold, so the store's save schedule is
+//! not touched. Skipped when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+
+mod serial_db {
+    use std::collections::{BTreeSet, HashMap};
+    use std::time::Instant;
+
+    use super::super::{RepairMode, run_locked};
+    use crate::config::{Context, FalkorConfig, ProjectIndexScope};
+    use crate::db;
+    use crate::graph::code_graph::CodeGraph;
+    use crate::graph::code_graph::hold_observer::observe_holds;
+    use crate::index::api;
+    use crate::models::{ImportRelation, IndexedFile};
+    use crate::visibility::grant_fixture::{
+        MaintenancePrincipal, RegisteredWorktree, path_overlay_id,
+    };
+    use crate::visibility::pin_fixture::PinFixture;
+    use gobby_core::falkor::GraphClient;
+
+    /// Drops the uniquely named graph when the test ends, assertion failures included.
+    struct LiveGraph(GraphClient);
+
+    impl Drop for LiveGraph {
+        fn drop(&mut self) {
+            if let Err(error) = self.0.delete_graph() {
+                eprintln!("could not delete the repair backstop test graph: {error:#}");
+            }
+        }
+    }
+
+    /// The isolated store's config with a graph unique to this test, and a client on it, or
+    /// `None` when the isolated store is unconfigured and the test skips.
+    fn live_graph(prefix: &str) -> anyhow::Result<Option<(FalkorConfig, LiveGraph)>> {
+        let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
+            return Ok(None);
+        };
+        let config = FalkorConfig {
+            host: store.host,
+            port: store.port,
+            password: Some(store.password),
+            graph_name: gobby_test_support::falkor_store::unique_graph_name(prefix),
+        };
+        let client = GraphClient::from_config(&config.connection_config(), &config.graph_name)?;
+        Ok(Some((config, LiveGraph(client))))
+    }
+
+    fn path_params(project: &str, path: &str) -> HashMap<String, String> {
+        HashMap::from([
+            ("project".to_string(), format!("'{project}'")),
+            ("path".to_string(), format!("'{path}'")),
+        ])
+    }
+
+    /// The content hashes of `path`'s DEFINES and IMPORTS edges in `project`'s namespace.
+    fn graph_hashes(
+        client: &mut GraphClient,
+        project: &str,
+        path: &str,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        Ok(client
+            .query(
+                "MATCH (:CodeFile {project: $project, path: $path})-[r:DEFINES|IMPORTS]->()
+                 RETURN DISTINCT r.content_hash AS h",
+                Some(path_params(project, path)),
+            )?
+            .iter()
+            .filter_map(|row| row.get("h").and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// The number of `path` nodes in `project`'s namespace: its file node and its symbols.
+    fn path_node_count(client: &mut GraphClient, project: &str, path: &str) -> anyhow::Result<i64> {
+        Ok(client
+            .query(
+                "MATCH (n {project: $project}) WHERE n.path = $path OR n.file_path = $path
+                 RETURN count(n) AS c",
+                Some(path_params(project, path)),
+            )?
+            .first()
+            .and_then(|row| row.get("c"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1))
+    }
+
+    /// Writes the SQL facts of `(source, path, hash)` into `namespace`'s graph through the
+    /// production writer, as a projection of that version (or a pinned copy of it) would.
+    fn project_version(
+        conn: &mut postgres::Client,
+        client: &mut GraphClient,
+        namespace: &str,
+        source: &str,
+        path: &str,
+        hash: &str,
+    ) -> anyhow::Result<()> {
+        let facts = db::read_version_graph_facts(conn, source, path, hash)?;
+        CodeGraph::new(namespace, client).sync_file(
+            &facts.file_path,
+            &facts.content_hash,
+            &facts.imports,
+            &facts.definitions,
+            &facts.calls,
+            &facts.inheritance,
+            false,
+        )?;
+        Ok(())
+    }
+
+    /// Seeds each of `hashes` as a version of `path` in `project` in that order, so the last one
+    /// holds this machine's selector, and projects each into `project`'s namespace.
+    fn seed_versions(
+        fixture: &mut PinFixture,
+        client: &mut GraphClient,
+        project: &str,
+        path: &str,
+        hashes: &[&str],
+    ) -> anyhow::Result<()> {
+        for hash in hashes {
+            fixture.version(
+                project,
+                path,
+                hash,
+                &format!("fn_{}", hash.replace('-', "_")),
+            )?;
+            project_version(&mut fixture.conn, client, project, project, path, hash)?;
+        }
+        Ok(())
+    }
+
+    /// Records every version row of `project` as projected and stamps this binary's indexer
+    /// version on its state row, so repair takes its incremental branch.
+    fn mark_projected_and_current(
+        conn: &mut postgres::Client,
+        machine_id: &str,
+        project: &str,
+    ) -> anyhow::Result<()> {
+        let project = db::id_param(project)?;
+        conn.execute(
+            "UPDATE code_indexed_files SET graph_synced = true, graph_sync_attempted_at = now()
+             WHERE project_id = $1",
+            &[&project],
+        )?;
+        conn.execute(
+            "UPDATE code_indexed_project_states SET indexer_version = $3
+             WHERE machine_id = $1 AND project_id = $2",
+            &[
+                &db::id_param(machine_id)?,
+                &project,
+                &env!("CARGO_PKG_VERSION"),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// `(graph_synced, graph_sync_attempted_at IS NULL)` of one version row.
+    fn sync_flags(
+        conn: &mut postgres::Client,
+        project: &str,
+        path: &str,
+        hash: &str,
+    ) -> anyhow::Result<(bool, bool)> {
+        let row = conn.query_one(
+            "SELECT graph_synced, graph_sync_attempted_at IS NULL FROM code_indexed_files
+             WHERE project_id = $1 AND file_path = $2 AND content_hash = $3",
+            &[&db::id_param(project)?, &path, &hash],
+        )?;
+        Ok((row.get(0), row.get(1)))
+    }
+
+    /// `(graph_projected, graph_attempted_at IS NULL)` of `overlay`'s pin of `path`.
+    fn pin_flags(
+        conn: &mut postgres::Client,
+        overlay: &str,
+        path: &str,
+    ) -> anyhow::Result<(bool, bool)> {
+        let row = conn.query_one(
+            "SELECT graph_projected, graph_attempted_at IS NULL FROM code_overlay_pins
+             WHERE overlay_project_id = $1 AND file_path = $2",
+            &[&db::id_param(overlay)?, &path],
+        )?;
+        Ok((row.get(0), row.get(1)))
+    }
+
+    fn set(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    /// The registry path with versions referenced in every way the backstop must honour.
+    const PATH: &str = "backstop.rs";
+    /// A registry path whose selector is gone.
+    const DELETED: &str = "deleted.rs";
+    /// A registry path the graph holds from earlier history with no hub row at all.
+    const RESIDUE: &str = "residue.rs";
+    /// A registry path the graph holds only as IMPORTS edges, with no hub row.
+    const IMPORTS_ONLY: &str = "imports_only.rs";
+
+    /// Nightly repair of a registry project, under the maintenance grant it runs with, retires
+    /// every graph version no selector on any machine and no pin names: the replaced version of
+    /// a selected file (its row reset), a file whose selector is gone, and graph-only residue
+    /// whether it carries DEFINES or only IMPORTS edges. The versions selected here or on another
+    /// machine and the version an overlay pins stay, and the run takes no snapshot hold.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_backstop_deletes_unselected_versions() -> anyhow::Result<()> {
+        let Some((config, mut live)) = live_graph("gcode_repair_backstop")? else {
+            return Ok(());
+        };
+        let mut fixture = PinFixture::new()?;
+        let registry = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        seed_versions(
+            &mut fixture,
+            &mut live.0,
+            &registry,
+            PATH,
+            &["hash-old", "hash-pinned", "hash-elsewhere", "hash-current"],
+        )?;
+        fixture.pin(&registry, PATH, "hash-pinned")?;
+        let foreign = uuid::Uuid::new_v4().to_string();
+        crate::test_env::seed_test_machine(&mut fixture.conn, &foreign)
+            .map_err(anyhow::Error::msg)?;
+        let root = std::path::Path::new("/tmp/pin-test");
+        api::upsert_project_seed(
+            &mut fixture.conn,
+            &foreign,
+            &registry,
+            root,
+            api::IndexWriteMode::Overlay,
+        )?;
+        api::file_state::upsert_file_state(
+            &mut fixture.conn,
+            &foreign,
+            &IndexedFile {
+                id: IndexedFile::make_id(&registry, PATH, "hash-elsewhere"),
+                project_id: registry.clone(),
+                file_path: PATH.to_string(),
+                language: "rust".to_string(),
+                content_hash: "hash-elsewhere".to_string(),
+                symbol_count: 1,
+                byte_size: 1,
+                indexed_at: String::new(),
+            },
+            root,
+            api::IndexWriteMode::Overlay,
+        )?;
+        seed_versions(
+            &mut fixture,
+            &mut live.0,
+            &registry,
+            DELETED,
+            &["hash-gone"],
+        )?;
+        fixture.conn.execute(
+            "DELETE FROM code_indexed_file_states WHERE project_id = $1 AND file_path = $2",
+            &[&db::id_param(&registry)?, &DELETED],
+        )?;
+        live.0.query(
+            &format!(
+                "CREATE (:CodeFile {{project: '{registry}', path: '{RESIDUE}'}})
+                        -[:DEFINES {{content_hash: 'hash-residue'}}]->
+                        (:CodeSymbol {{project: '{registry}', id: 'residue-symbol',
+                                       file_path: '{RESIDUE}'}})"
+            ),
+            None,
+        )?;
+        CodeGraph::new(&registry, &mut live.0).sync_file(
+            IMPORTS_ONLY,
+            "hash-imports",
+            &[ImportRelation {
+                file_path: IMPORTS_ONLY.to_string(),
+                module_name: "imported_module".to_string(),
+            }],
+            &[],
+            &[],
+            &[],
+            false,
+        )?;
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &registry)?;
+        assert_eq!(
+            graph_hashes(&mut live.0, &registry, IMPORTS_ONLY)?,
+            set(&["hash-imports"]),
+            "the imports-only residue is in the graph before the repair"
+        );
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let principal =
+            MaintenancePrincipal::issue(&mut fixture.conn, &owner_database_url, &registry, None)?;
+        let ctx = Context {
+            database_url: principal.database_url.clone(),
+            project_id: registry.clone(),
+            falkordb: Some(config),
+            index_scope: ProjectIndexScope::Single,
+            ..fixture.ctx.clone()
+        };
+
+        let (result, events) = observe_holds(|| run_locked(&ctx, Instant::now()));
+
+        let output = result.map_err(|error| anyhow::anyhow!("repair failed: {error:#}"))?;
+        assert_eq!(
+            (output.mode, output.graph_reconcile.skipped_reason.clone()),
+            (RepairMode::Repair, None),
+            "repair takes its incremental branch and reads the graph: {output:?}"
+        );
+        assert!(
+            events.is_empty(),
+            "the backstop takes no snapshot hold: {events:?}"
+        );
+        let kept = graph_hashes(&mut live.0, &registry, PATH)?;
+        assert!(
+            ["hash-pinned", "hash-elsewhere", "hash-current"]
+                .iter()
+                .all(|hash| kept.contains(*hash)),
+            "the pinned version, the one another machine selects and the selected one stay: \
+             {kept:?}"
+        );
+        assert_eq!(
+            sync_flags(&mut fixture.conn, &registry, PATH, "hash-current")?,
+            (true, false),
+            "the selected version keeps its projection flag"
+        );
+        assert_eq!(
+            kept,
+            set(&["hash-pinned", "hash-elsewhere", "hash-current"]),
+            "the version nothing references is retired from the graph"
+        );
+        assert_eq!(
+            sync_flags(&mut fixture.conn, &registry, PATH, "hash-old")?,
+            (false, true),
+            "the retired version's row no longer claims a graph copy and records no attempt"
+        );
+        for path in [DELETED, RESIDUE, IMPORTS_ONLY] {
+            assert_eq!(
+                path_node_count(&mut live.0, &registry, path)?,
+                0,
+                "no file node or symbol of unreferenced {path} is left in the graph"
+            );
+            assert!(
+                graph_hashes(&mut live.0, &registry, path)?.is_empty(),
+                "no version of unreferenced {path} is left in the graph"
+            );
+        }
+        Ok(())
+    }
+
+    /// Repair of an overlay requeues the projected pins whose copy the graph lacks only when its
+    /// session claims that overlay. Under the overlay's maintenance grant with no claim (the
+    /// orphan sweep's grant shape) the step is skipped and the run succeeds with the pins
+    /// untouched. Under a binding that claims the overlay the pin whose copy is missing is
+    /// requeued and the one whose copy is there stays projected. Neither run retires the overlay's
+    /// own replaced version: live overlays get no periodic backstop.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_requeues_projected_pins_missing_from_graph_only_under_overlay_claim()
+    -> anyhow::Result<()> {
+        let Some((config, mut live)) = live_graph("gcode_repair_pin_requeue")? else {
+            return Ok(());
+        };
+        let worktree_path = format!("/tmp/gcode-repair-claim-{}", uuid::Uuid::new_v4().simple());
+        let mut fixture = PinFixture::with_overlay_id(path_overlay_id(&worktree_path))?;
+        let overlay = fixture.ctx.project_id.clone();
+        let parent = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        fixture.version(&parent, "kept.rs", "hash-kept", "fn_kept")?;
+        fixture.version(&parent, "moved.rs", "hash-moved", "fn_moved")?;
+        fixture.pin(&parent, "kept.rs", "hash-kept")?;
+        fixture.pin(&parent, "moved.rs", "hash-moved")?;
+        project_version(
+            &mut fixture.conn,
+            &mut live.0,
+            &overlay,
+            &parent,
+            "kept.rs",
+            "hash-kept",
+        )?;
+        fixture.conn.execute(
+            "UPDATE code_overlay_pins SET graph_projected = true, graph_attempted_at = now()
+             WHERE overlay_project_id = $1",
+            &[&db::id_param(&overlay)?],
+        )?;
+        seed_versions(
+            &mut fixture,
+            &mut live.0,
+            &overlay,
+            "own.rs",
+            &["hash-own-old", "hash-own-new"],
+        )?;
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &overlay)?;
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let repair_as = |database_url: &str| {
+            let ctx = Context {
+                database_url: database_url.to_string(),
+                falkordb: Some(config.clone()),
+                ..fixture.ctx.clone()
+            };
+            run_locked(&ctx, Instant::now())
+                .map(|output| output.mode)
+                .map_err(|error| format!("{error:#}"))
+        };
+
+        let unclaimed =
+            MaintenancePrincipal::issue(&mut fixture.conn, &owner_database_url, &overlay, None)?;
+        assert_eq!(
+            repair_as(&unclaimed.database_url),
+            Ok(RepairMode::Repair),
+            "repair under the overlay's grant with no claim succeeds"
+        );
+        drop(unclaimed);
+        for path in ["kept.rs", "moved.rs"] {
+            assert_eq!(
+                pin_flags(&mut fixture.conn, &overlay, path)?,
+                (true, false),
+                "a session without the overlay's claim leaves the pin of {path} untouched"
+            );
+        }
+
+        let _worktree = RegisteredWorktree::register(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            &worktree_path,
+        )?;
+        let claimed = MaintenancePrincipal::issue(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            Some(&overlay),
+        )?;
+        assert_eq!(
+            repair_as(&claimed.database_url),
+            Ok(RepairMode::Repair),
+            "repair under a binding that claims the overlay succeeds"
+        );
+        assert_eq!(
+            graph_hashes(&mut live.0, &overlay, "own.rs")?,
+            set(&["hash-own-old", "hash-own-new"]),
+            "repair retires nothing in a live overlay's namespace"
+        );
+        assert_eq!(
+            pin_flags(&mut fixture.conn, &overlay, "kept.rs")?,
+            (true, false),
+            "the pin whose copy the graph holds stays projected"
+        );
+        assert_eq!(
+            pin_flags(&mut fixture.conn, &overlay, "moved.rs")?,
+            (false, true),
+            "the pin whose copy the graph lacks is requeued with no attempt recorded"
+        );
+        Ok(())
+    }
+}

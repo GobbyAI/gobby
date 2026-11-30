@@ -18,6 +18,9 @@ use crate::index_lock::{self, IndexLockPolicy, IndexLockResult};
 use crate::output::{self, Format};
 use crate::projection::sync::{ProjectionStatus, ProjectionSyncReport};
 
+#[allow(dead_code, reason = "repair does not run the backstop yet")]
+mod backstop;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RepairMode {
@@ -285,7 +288,15 @@ fn projection_status_text(report: &ProjectionSyncReport) -> String {
 mod hold_tests;
 
 #[cfg(test)]
+#[path = "repair/backstop_tests.rs"]
+mod backstop_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::backstop::{
+        BACKSTOP_RETIRE_LIMIT, GraphVersion, PinRequeue, ProjectedPin, plan_backstop,
+        plan_pin_requeue,
+    };
     use super::*;
     use crate::index::api::IndexOutcome;
     use crate::projection::sync::{ProjectionSyncError, ProjectionSyncReports};
@@ -411,5 +422,125 @@ mod tests {
             BTreeSet::from(["hash-old".to_string(), "hash-new".to_string()]),
         )]);
         assert!(graph_drift(&hub, &graph).is_empty());
+    }
+
+    fn version(path: &str, hash: &str) -> GraphVersion {
+        GraphVersion {
+            file_path: path.to_string(),
+            content_hash: hash.to_string(),
+        }
+    }
+
+    fn pin(path: &str, hash: &str) -> ProjectedPin {
+        ProjectedPin {
+            file_path: path.to_string(),
+            content_hash: hash.to_string(),
+        }
+    }
+
+    /// One run retires at most 500 unreferenced versions, counting versions rather than paths and
+    /// counting only versions it retires: 300 fully referenced paths sort ahead of 260 paths with
+    /// two unreferenced versions each, and the run still retires 500 of those 520 in path then
+    /// hash order, leaving 20 for the next run.
+    #[test]
+    fn backstop_caps_versions_per_run() {
+        let mut graph = GraphFileHashes::new();
+        let mut referenced = BTreeSet::new();
+        for index in 0..300 {
+            let path = format!("a{index:03}.rs");
+            graph.insert(path.clone(), BTreeSet::from(["hash-kept".to_string()]));
+            referenced.insert(version(&path, "hash-kept"));
+        }
+        for index in 0..260 {
+            let path = format!("b{index:03}.rs");
+            graph.insert(
+                path.clone(),
+                ["hash-a", "hash-b", "hash-c"]
+                    .map(str::to_string)
+                    .into_iter()
+                    .collect(),
+            );
+            referenced.insert(version(&path, "hash-b"));
+        }
+
+        let plan = plan_backstop(&graph, &referenced, BACKSTOP_RETIRE_LIMIT);
+
+        assert_eq!(
+            (plan.retire.len(), plan.deferred),
+            (500, 20),
+            "the run retires 500 of the 520 unreferenced versions and defers the rest"
+        );
+        assert_eq!(
+            (plan.retire.first(), plan.retire.get(1), plan.retire.last()),
+            (
+                Some(&version("b000.rs", "hash-a")),
+                Some(&version("b000.rs", "hash-c")),
+                Some(&version("b249.rs", "hash-c")),
+            ),
+            "the retired versions follow path then hash order"
+        );
+        assert!(
+            plan.retire
+                .iter()
+                .all(|retired| !referenced.contains(retired)),
+            "no referenced version is retired"
+        );
+    }
+
+    /// Under the overlay's own claim, repair reads its projected pins and requeues the ones whose
+    /// content hash the graph lacks: a pin whose copy is there stays projected.
+    #[test]
+    fn requeues_projected_pins_missing_from_graph() {
+        let overlay = uuid::Uuid::new_v4();
+        let graph = GraphFileHashes::from([
+            (
+                "kept.rs".to_string(),
+                BTreeSet::from(["hash-kept".to_string()]),
+            ),
+            (
+                "moved.rs".to_string(),
+                BTreeSet::from(["hash-overlay-own".to_string()]),
+            ),
+        ]);
+        let pins = vec![
+            pin("gone.rs", "hash-gone"),
+            pin("kept.rs", "hash-kept"),
+            pin("moved.rs", "hash-moved"),
+        ];
+
+        let requeue = plan_pin_requeue(Some(overlay), overlay, &graph, || Ok(pins))
+            .expect("plan the pin requeue");
+
+        assert_eq!(
+            requeue,
+            PinRequeue::Requeue(vec![
+                pin("gone.rs", "hash-gone"),
+                pin("moved.rs", "hash-moved")
+            ]),
+            "the pins whose copy the graph lacks are requeued, the one it holds is not"
+        );
+    }
+
+    /// A session with no overlay claim, or one claiming another overlay, skips the pin requeue
+    /// without reading the pins: row-level security would refuse it the writes.
+    #[test]
+    fn pin_requeue_is_skipped_without_the_overlay_claim() {
+        let project = uuid::Uuid::new_v4();
+        let graph = GraphFileHashes::new();
+        for claim in [None, Some(uuid::Uuid::new_v4())] {
+            let attempted = std::cell::Cell::new(false);
+
+            let requeue = plan_pin_requeue(claim, project, &graph, || {
+                attempted.set(true);
+                Ok(vec![pin("gone.rs", "hash-gone")])
+            })
+            .expect("plan the pin requeue");
+
+            assert_eq!(
+                (requeue, attempted.get()),
+                (PinRequeue::Skipped, false),
+                "a session claiming {claim:?} instead of {project} neither reads nor requeues pins"
+            );
+        }
     }
 }
