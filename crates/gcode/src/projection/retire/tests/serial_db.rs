@@ -243,6 +243,71 @@ fn retire_of_every_version_deletes_the_file_node() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Once a deselected path is retired, a second graph sync of that path projects nothing: no
+/// selector and no pin names it, so the sync skips it with no graph write, the retired rows stay
+/// reset and nothing of the path comes back into the graph.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn second_sync_after_retire_projects_nothing() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_second_sync")? else {
+        return Ok(());
+    };
+    let mut fixture = PinFixture::new()?;
+    let overlay = seed_overlay_versions(&mut fixture, &mut live.0, &["hash-old", "hash-new"])?;
+    fixture.conn.execute(
+        "DELETE FROM code_indexed_file_states WHERE project_id = $1 AND file_path = $2",
+        &[&db::id_param(&overlay)?, &PATH],
+    )?;
+    assert_eq!(
+        graph_hashes(&mut live.0, &overlay, PATH)?,
+        set(&["hash-old", "hash-new"]),
+        "both versions are projected before the retire"
+    );
+    let ctx = crate::config::Context {
+        falkordb: Some(config),
+        ..fixture.ctx.clone()
+    };
+
+    retire_unreferenced_path_versions(
+        &mut CodeGraph::new(&overlay, &mut live.0),
+        &mut fixture.conn,
+        &overlay,
+        PATH,
+    )?;
+    let second = sync_after_index(
+        &ctx,
+        &[PATH.to_string()],
+        &[],
+        &mut SilentProjectionProgress,
+    )?;
+
+    assert_eq!(
+        (
+            second.graph.synced_files,
+            second.graph.skipped_files,
+            second.graph.failed_files,
+            second.graph.error.is_none(),
+        ),
+        (0, 1, 0, true),
+        "the second sync skips the retired path with no graph write and no error: {:?}",
+        second.graph
+    );
+    assert_eq!(
+        path_node_count(&mut live.0, &overlay, PATH)?,
+        0,
+        "nothing of the retired path is in the graph after the second sync"
+    );
+    for hash in ["hash-old", "hash-new"] {
+        assert_eq!(
+            sync_flags(&mut fixture.conn, &overlay, PATH, hash)?,
+            (false, true),
+            "the second sync leaves retired version {hash} reset with no attempt"
+        );
+    }
+    Ok(())
+}
+
 /// A version another machine still selects keeps its graph copy and its flag; the unreferenced
 /// version beside it is retired.
 #[test]
