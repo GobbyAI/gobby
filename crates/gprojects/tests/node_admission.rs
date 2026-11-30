@@ -140,6 +140,12 @@ impl Inbound {
         self
     }
 
+    /// A body as raw bytes on the wire, the way a node handler receives it.
+    fn raw_body(mut self, raw: &str) -> Self {
+        self.body = Some(serde_json::from_str(raw).expect("a JSON body"));
+        self
+    }
+
     /// A non-empty body that is not JSON.
     fn unparsed_body(mut self) -> Self {
         self.unparsed = true;
@@ -656,6 +662,94 @@ async fn conflicting_body_session_selectors_are_refused() {
     for inbound in cases {
         let transport = Scripted::one(reply(200, &admitted("browser_testing", Some(SESSION))));
         let home = FilesHome::default();
+        let result = decide(
+            &transport,
+            NodeCredentialKind::BrowserTestingCookie,
+            &inbound,
+            &home,
+        )
+        .await;
+        assert_refused(result, 403, Some("node_admission_mismatch"), &home);
+    }
+}
+
+#[tokio::test]
+async fn repeated_body_selector_members_are_refused_in_either_order() {
+    // JSON text can repeat an object member. A parse that keeps one of the values would
+    // discard the conflict before the check, so every order, at any depth, is refused,
+    // including a selector inside a repeated member that a later repeat displaces.
+    let raws = [
+        r#"{"session_id": "s-1", "session_id": "s-2"}"#,
+        r#"{"session_id": "s-2", "session_id": "s-1"}"#,
+        r#"{"items": [{"conversation_id": "s-1", "conversation_id": "s-2"}]}"#,
+        r#"{"items": [{"conversation_id": "s-2", "conversation_id": "s-1"}]}"#,
+        r#"{"project_id": "p-1", "project_id": "p-2"}"#,
+        r#"{"project_id": "p-2", "project_id": "p-1"}"#,
+        r#"{"meta": {"session_id": "s-2"}, "meta": {"session_id": "s-1"}}"#,
+    ];
+    for raw in raws {
+        let transport = Scripted::one(reply(200, &admitted("browser_testing", Some(SESSION))));
+        let home = FilesHome::default();
+        let inbound = Inbound::default()
+            .header("content-type", "application/json")
+            .raw_body(raw);
+        let result = decide(
+            &transport,
+            NodeCredentialKind::BrowserTestingCookie,
+            &inbound,
+            &home,
+        )
+        .await;
+        assert_refused(result, 403, Some("node_admission_mismatch"), &home);
+    }
+}
+
+#[tokio::test]
+async fn repeated_equal_selectors_and_unrelated_repeated_members_are_admitted() {
+    // Only a conflict is refused: a selector repeated with the admitted value, and a
+    // repeated member that names no selector, pass as they do under `json.loads`.
+    let raws = [
+        r#"{"session_id": "s-1", "session_id": "s-1"}"#,
+        r#"{"project_id": "p-1", "items": [{"project_id": "p-1", "project_id": "p-1"}]}"#,
+        r#"{"path": "a.txt", "path": "b.txt", "session_id": "s-1"}"#,
+    ];
+    for raw in raws {
+        let transport = Scripted::one(reply(200, &admitted("browser_testing", Some(SESSION))));
+        let home = FilesHome::default();
+        let inbound = Inbound::default()
+            .header("content-type", "application/json")
+            .raw_body(raw);
+        let result = decide(
+            &transport,
+            NodeCredentialKind::BrowserTestingCookie,
+            &inbound,
+            &home,
+        )
+        .await;
+        assert_served(result, &home);
+    }
+}
+
+#[tokio::test]
+async fn session_bound_body_needs_a_json_media_type_and_an_object() {
+    // R20's body rule for a session-bound result: a non-empty body has an application
+    // media type whose subtype is json or ends in +json, and it parses as a JSON object.
+    let object = r#"{"session_id": "s-1", "project_id": "p-1"}"#;
+    let cases = [
+        (None, object),
+        (Some("text/plain"), object),
+        (Some("application/x-www-form-urlencoded"), object),
+        (Some("application/json"), r#"[{"session_id": "s-1"}]"#),
+        (Some("application/json"), r#""s-1""#),
+    ];
+    for (content_type, raw) in cases {
+        let transport = Scripted::one(reply(200, &admitted("browser_testing", Some(SESSION))));
+        let home = FilesHome::default();
+        let mut inbound = Inbound::default();
+        if let Some(content_type) = content_type {
+            inbound = inbound.header("content-type", content_type);
+        }
+        let inbound = inbound.raw_body(raw);
         let result = decide(
             &transport,
             NodeCredentialKind::BrowserTestingCookie,
