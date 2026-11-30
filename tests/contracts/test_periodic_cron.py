@@ -2,7 +2,7 @@
 
 The startup reconcile op runs on this machine's active cron rows in one admission-locked
 transaction: a spawn-identity pre-pass links an unlinked agent spawn row to the one verified
-live agent run launched under its cron session, holds the row as failed when the candidates
+agent run launched under its cron session, holds the row as failed when the candidates
 cannot be verified, and leaves every other row to Python's unchanged reconcile, which
 interrupts and requeues it. The op's cases run the real op on the isolated test hub; the
 startup reconcile corpus cases compare its outcome per seeded row with Python's startup
@@ -307,10 +307,11 @@ class Seeded:
     candidate: str | None = None
 
 
-def seed_verified(world: World) -> Seeded:
+def seed_verified(world: World, terminal_state: str = "live") -> Seeded:
     job = world.job()
     run = world.run(job)
-    candidate = world.live_agent_run(world.cron_session(job, run))
+    terminal = world.terminal(state=terminal_state)
+    candidate = world.agent_run(world.cron_session(job, run), terminal=terminal)
     return Seeded(pairs=((job, run),), candidate=candidate)
 
 
@@ -406,11 +407,12 @@ async def test_startup_reconcile_case_matches_python_but_for_its_named_differenc
 # The spawn-identity pre-pass, through the real op.
 
 
+@pytest.mark.parametrize("terminal_state", ["live", "pending"])
 async def test_one_verified_candidate_is_linked_dispatched_and_not_requeued(
-    temp_db: HubDatabase,
+    terminal_state: str, temp_db: HubDatabase
 ) -> None:
     world = World(temp_db)
-    seeded = seed_verified(world)
+    seeded = seed_verified(world, terminal_state)
     ((job, run),) = seeded.pairs
     next_run_at = world.row("cron_jobs", job)["next_run_at"]
     candidate_before = world.row("agent_runs", str(seeded.candidate))
@@ -488,7 +490,6 @@ HELD_CASES = [
     pytest.param(HeldCase(name, build), id=name)
     for name, build in (
         ("no-terminal", _no_terminal),
-        ("pending-terminal", _terminal_in("pending")),
         ("exited-terminal", _terminal_in("exited")),
         ("orphaned-terminal", _terminal_in("orphaned")),
         ("terminal-bound-to-another-run", _terminal_bound_elsewhere),

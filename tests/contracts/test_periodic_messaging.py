@@ -215,6 +215,16 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Home:
     return resolved
 
 
+@pytest.fixture(autouse=True)
+def _case_mailbox_view_dropped(temp_db: HubDatabase) -> Iterator[None]:
+    """Drop the view the zombie-message case seed creates. The per-test schema reset empties
+    tables only, so the view would outlive the test; this runs after every test, pass or fail."""
+    try:
+        yield
+    finally:
+        temp_db.execute("DROP VIEW IF EXISTS periodic_case_mailbox")
+
+
 def _root(home: _Home, name: str) -> Path:
     match name:
         case "inbox":

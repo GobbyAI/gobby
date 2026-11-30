@@ -158,7 +158,7 @@ UPDATE cron_runs
 def _unverified_reason(candidate: dict[str, Any], machine_id: str) -> str | None:
     """Why ``candidate`` cannot be linked, or ``None`` when it is verified: its terminal is
     recorded, exists, is bound to no other run, lives on this machine in the job's project and
-    is live, and the run is not fenced for reconciliation."""
+    is pending or live, and the run is not fenced for reconciliation."""
     if candidate["terminal_id"] is None:
         return "no_terminal"
     if candidate["terminal_row"] is None:
@@ -171,7 +171,7 @@ def _unverified_reason(candidate: dict[str, Any], machine_id: str) -> str | None
         return "terminal_on_another_machine"
     if candidate["terminal_project_id"] not in (None, candidate["project_id"]):
         return "terminal_in_another_project"
-    if candidate["terminal_state"] != "live":
+    if candidate["terminal_state"] not in ("pending", "live"):
         return f"terminal_{candidate['terminal_state']}"
     return None
 
