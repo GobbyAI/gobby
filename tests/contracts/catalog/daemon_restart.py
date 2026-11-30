@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
-from threading import TIMEOUT_MAX
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -27,8 +26,8 @@ def restart_problem(step: object) -> str | None:
     ):
         return "needs fake, count and timeout_seconds, or qdrant and timeout_seconds"
     timeout = step["timeout_seconds"]
-    if type(timeout) not in (int, float) or not 0 < timeout <= TIMEOUT_MAX:
-        return "timeout_seconds must be positive and within the platform's wait limit"
+    if type(timeout) not in (int, float) or not 0 < timeout <= 30:
+        return "timeout_seconds must be greater than 0 and at most 30"
     if "qdrant" in step:
         return None if step["qdrant"] is True else "qdrant must be true"
     if not isinstance(step["fake"], str) or not step["fake"]:
