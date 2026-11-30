@@ -75,6 +75,13 @@ def test_loader_requires_a_restart_case_to_declare_its_own_daemon(tmp_path: Path
         _load(tmp_path, {RESTART: PROVIDER}, own=False)
 
 
+@pytest.mark.parametrize("body", [PROVIDER, QDRANT])
+def test_restart_timeout_is_capped_at_thirty_seconds(body: dict[str, Any]) -> None:
+    assert daemon_restart.restart_problem({**body, "timeout_seconds": 30}) is None
+    problem = daemon_restart.restart_problem({**body, "timeout_seconds": 30.01})
+    assert problem is not None and "timeout_seconds" in problem and "30" in problem
+
+
 @pytest.mark.parametrize(
     ("step", "diagnostic"),
     [
