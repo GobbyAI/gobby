@@ -136,6 +136,7 @@ async fn signal_race(signal_first: bool) {
     let status = supervisor.subscribe();
     let lines = logs();
     let since = std::time::Instant::now();
+    let http_t0 = std::sync::OnceLock::new();
     let (exit, observed) = life
         .run(&mut supervisor, async {
             if serving_generation(&life, &status, &admission, &ops, None)
@@ -175,9 +176,13 @@ async fn signal_race(signal_first: bool) {
             if response.status() != StatusCode::OK {
                 return Err(format!("HTTP winner: replied {}", response.status()));
             }
-            if !stop.in_progress() || stop.exit_intent().borrow().is_none() {
+            let Some(budget) = *stop.exit_intent().borrow() else {
                 return Err("HTTP restart answered before committing its stop".to_owned());
+            };
+            if !stop.in_progress() {
+                return Err("HTTP restart answered without its reservation".to_owned());
             }
+            http_t0.get_or_init(|| budget.t0);
             // serve.rs ends the front door on SIGTERM and then latches this watch.
             // The concurrent signal loses the reservation, while the process still exits.
             life.signal();
@@ -214,13 +219,18 @@ async fn signal_race(signal_first: bool) {
         ));
     } else {
         assert_eq!(lines.phases_since(since), PHASES);
-        // Only stop.rs::stop_end's committed Restart arm calls finish_generation here,
-        // clearing both in_progress and exit_intent before returning Respawn.
+        // stop.rs::stop_end's committed Restart arm finishes the generation and returns
+        // Respawn. The latched signal then reserves its own markerless stop between workers
+        // (monitor.rs::signal_without_worker), so the reservation at exit is a fresh one.
+        let last = stop.exit_intent().borrow().map(|budget| budget.t0);
         assert!(
-            !stop.in_progress(),
+            stop.in_progress(),
+            "the signal's stop holds the reservation"
+        );
+        assert!(
+            last.is_some() && last != http_t0.get().copied(),
             "W5 chose the restart's Respawn outcome"
         );
-        assert!(stop.exit_intent().borrow().is_none());
         assert!(!admission.is_open());
         assert!(ops.current().is_none());
         assert!(
