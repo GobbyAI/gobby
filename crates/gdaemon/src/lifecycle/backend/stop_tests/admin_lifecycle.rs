@@ -6,6 +6,7 @@ use super::*;
 use crate::admin_lifecycle::RESTART_PATH;
 use crate::front_door::admission::{AdmissionHandle, AdmissionState, AdmissionWriter};
 use crate::front_door::registry::FAMILIES;
+use crate::lifecycle::stop::budget::NOTICE;
 use crate::lifecycle::worker_ops::{OpError, WorkerOpClient};
 
 use crate::admin_lifecycle::tests::support::{
@@ -40,6 +41,19 @@ async fn serving_generation(
         })
         .await;
     found.then_some(ready).flatten()
+}
+
+/// Spawn `spawn`'s DAEMON BACK notices. The supervisor sends `NOTICE` as decimal text; the
+/// test's own notice carries another budget.
+fn backs(home: &Path, spawn: u64) -> usize {
+    let budget = json!(NOTICE.as_secs_f64().to_string());
+    spawn_ops(home, spawn)
+        .iter()
+        .filter(|record| {
+            record["name"] == json!("restart_notice")
+                && record["params"]["timeout_seconds"] == budget
+        })
+        .count()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -99,6 +113,10 @@ async fn two_http_restarts_in_one_process() {
                 records(home.path()).last(),
             ));
         };
+        // Plan 5.3: each restart follows its generation's BACK.
+        if !life.wait(ADMIT_WAIT, || backs(home.path(), 1) == 1).await {
+            return Err(format!("worker {pid1} sent no BACK: {:?}", spawn_ops(home.path(), 1)));
+        }
         let response = restart().await;
         if response.status() != StatusCode::OK {
             return Err(format!("first HTTP restart answered {}", response.status()));
@@ -127,7 +145,10 @@ async fn two_http_restarts_in_one_process() {
         });
         let stale = old.invoke("admit_managed_activation", signed_request.clone(), Instant::now() + OP_DEADLINE).await;
         let signed = fresh.invoke("admit_managed_activation", signed_request, Instant::now() + OP_DEADLINE).await;
-        let notice = fresh.invoke("restart_notice", json!({"notice":"fixture","timeout_seconds":4}), Instant::now() + OP_DEADLINE).await;
+        if !life.wait(ADMIT_WAIT, || backs(home.path(), 2) == 1).await {
+            return Err(format!("worker {pid2} sent no BACK: {:?}", spawn_ops(home.path(), 2)));
+        }
+        let notice = fresh.invoke("restart_notice", json!({"notice":"back","timeout_seconds":"4"}), Instant::now() + OP_DEADLINE).await;
         let response = restart().await;
         let status = response.status();
         let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
@@ -148,5 +169,8 @@ async fn two_http_restarts_in_one_process() {
     assert_eq!(body["backend_pid"], pid2);
     assert_eq!(frames(home.path(), 1, "admit_managed_activation"), 0);
     assert_eq!(frames(home.path(), 2, "admit_managed_activation"), 1);
-    assert_eq!(frames(home.path(), 2, "restart_notice"), 1);
+    // BACK is sent exactly twice: once by each generation before its restart.
+    assert_eq!(backs(home.path(), 1), 1);
+    assert_eq!(backs(home.path(), 2), 1);
+    assert_eq!(frames(home.path(), 2, "restart_notice"), 2);
 }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import recovery_worker as base
 import stop_worker
 
-from gobby.worker.decode import Int, Str
+from gobby.worker.decode import Int, Literal, Str
 from gobby.worker.ops import DomainOp
 
 
@@ -27,7 +27,7 @@ async def admit_managed_activation(
     )
 
 
-async def restart_notice(*, notice: str, timeout_seconds: int) -> object:
+async def restart_notice(*, notice: str, timeout_seconds: str) -> object:
     worker = base._worker()
     return await worker.answer(
         "restart_notice",
@@ -54,7 +54,8 @@ if __name__ == "__main__":
             "restart_notice": DomainOp(
                 name="restart_notice",
                 func="__main__:restart_notice",
-                params={"notice": Str(), "timeout_seconds": Int()},
+                # The production decoders, so the supervisor's own BACK is recorded too.
+                params={"notice": Literal(values=("back",)), "timeout_seconds": Str()},
             ),
         }
     )
