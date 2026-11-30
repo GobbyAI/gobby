@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
   ],
   "ledger_key": "CLI gobby projects list",
   "invocation": {
@@ -15,7 +15,8 @@
       "list"
     ],
     "stdin": null,
-    "sandbox": "test_hub"
+    "sandbox": "test_hub",
+    "cwd": "project"
   },
   "seed": [
     {
@@ -24,7 +25,7 @@
   ],
   "response": {
     "exit": 0,
-    "stdout": "Found 8 project(s):\n\n  cli-v5b-delete       c5b00000-000\n  cli-v5b-other        c5b00000-000\n  cli-v5b-plan-project 5a4db0c5-000\n  cli-v5b-project      c5b00000-000\n  cli-v5b-purge        c5b00000-000\n  cli-v5b-rename       c5b00000-000\n  cli-v5b-source       c5b00000-000\n  E2E Test Project     00000000-000\n",
+    "stdout": "Found 8 project(s):\n\n  cli-v5b-delete       c5b00000-000\n  cli-v5b-other        c5b00000-000\n  cli-v5b-plan-project 5a4db0c5-000\n  cli-v5b-project      c5b00000-000\n  cli-v5b-purge        c5b00000-000\n  cli-v5b-rename       c5b00000-000\n  cli-v5b-source       c5b00000-000\n  E2E Test Project     00000000-000  @root:cwd@\n",
     "stderr": ""
   },
   "mask": []

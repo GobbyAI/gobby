@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:bc0866b73219fec9860f8083d809b766b87ae8cc"
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
   ],
   "ledger_key": "CLI gobby comms channels list",
   "invocation": {
