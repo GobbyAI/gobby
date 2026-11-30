@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_promote_memory_to_global_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp_global",
+  "ledger_key": "MCP gobby-memory:promote_memory_to_global",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "promote_memory_to_global",
+    "arguments": {
+      "memory_id": "dd835398-1ba5-54e3-81dc-0983b354a4b7"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_promote_memory_to_global_ok.sql"
+    }
+  ],
+  "mask": []
+}

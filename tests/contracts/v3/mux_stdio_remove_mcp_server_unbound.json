@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "mux_stdio_remove_mcp_server_unbound",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5",
+    "known_bad_candidate:stdio-mcp-registry-tools-refused"
+  ],
+  "ledger_key": "MCP stdio gobby:remove_mcp_server",
+  "invocation": {
+    "transport": "stdio",
+    "server": "gobby",
+    "tool": "remove_mcp_server",
+    "arguments": {
+      "name": "mux-stdio",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": false,\n  \"error_code\": \"session_credential_unbound\",\n  \"error\": \"no session credential is bound to this CLI process; the session's SessionStart hook must run from this CLI before its MCP tools can act. A Codex TUI attached to Codex's shared app-server daemon cannot be bound to one session: relaunch it with `codex resume --no-daemon <session id>` (or `codex --no-daemon`)\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": false,
+        "error_code": "session_credential_unbound",
+        "error": "no session credential is bound to this CLI process; the session's SessionStart hook must run from this CLI before its MCP tools can act. A Codex TUI attached to Codex's shared app-server daemon cannot be bound to one session: relaunch it with `codex resume --no-daemon <session id>` (or `codex --no-daemon`)"
+      }
+    }
+  },
+  "mask": []
+}

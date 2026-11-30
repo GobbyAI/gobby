@@ -1,0 +1,380 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_graph_entities_rebuilt",
+  "kind": "http",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:797471ed5753ddc33e4a8fea36b42c0ee048d2be"
+  ],
+  "ledger_key": "HTTP GET /api/memories/graph/entities",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/entities",
+    "query": {
+      "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_engines_graph_queue_settled.sql"
+    },
+    {
+      "sql": "memory_engines_graph_entities_rebuilt.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/memories/graph/rebuild",
+        "credential": "operator",
+        "query": {
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "entities": [
+        {
+          "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:10:postgresql",
+          "name": "PostgreSQL",
+          "entity_type": "tool",
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+          "properties": {
+            "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:10:postgresql",
+            "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+            "entity_type": "tool",
+            "is_global": false,
+            "name": "PostgreSQL",
+            "created_at": "@mask@",
+            "updated_at": "@mask@",
+            "embedding_dim": 64
+          },
+          "memory_count": 1,
+          "memory_preview": "Qdrant, FalkorDB and PostgreSQL hold the corpus memory stores."
+        },
+        {
+          "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:4:faro",
+          "name": "Faro",
+          "entity_type": "place",
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+          "properties": {
+            "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:4:faro",
+            "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+            "entity_type": "place",
+            "is_global": false,
+            "name": "Faro",
+            "created_at": "@mask@",
+            "updated_at": "@mask@",
+            "embedding_dim": 64
+          },
+          "memory_count": 1,
+          "memory_preview": "Faro and Coimbra are further corpus cities."
+        },
+        {
+          "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:5:braga",
+          "name": "Braga",
+          "entity_type": "place",
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+          "properties": {
+            "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:5:braga",
+            "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+            "entity_type": "place",
+            "is_global": false,
+            "name": "Braga",
+            "created_at": "@mask@",
+            "updated_at": "@mask@",
+            "embedding_dim": 64
+          },
+          "memory_count": 1,
+          "memory_preview": "Lisbon, Porto and Braga are corpus cities."
+        },
+        {
+          "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:5:porto",
+          "name": "Porto",
+          "entity_type": "place",
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+          "properties": {
+            "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:5:porto",
+            "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+            "entity_type": "place",
+            "is_global": false,
+            "name": "Porto",
+            "created_at": "@mask@",
+            "updated_at": "@mask@",
+            "embedding_dim": 64
+          },
+          "memory_count": 1,
+          "memory_preview": "Lisbon, Porto and Braga are corpus cities."
+        },
+        {
+          "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:5:redis",
+          "name": "Redis",
+          "entity_type": "tool",
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+          "properties": {
+            "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:5:redis",
+            "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+            "entity_type": "tool",
+            "is_global": false,
+            "name": "Redis",
+            "created_at": "@mask@",
+            "updated_at": "@mask@",
+            "embedding_dim": 64
+          },
+          "memory_count": 1,
+          "memory_preview": "Redis and SQLite serve the corpus caches."
+        },
+        {
+          "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:6:lisbon",
+          "name": "Lisbon",
+          "entity_type": "place",
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+          "properties": {
+            "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:6:lisbon",
+            "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+            "entity_type": "place",
+            "is_global": false,
+            "name": "Lisbon",
+            "created_at": "@mask@",
+            "updated_at": "@mask@",
+            "embedding_dim": 64
+          },
+          "memory_count": 1,
+          "memory_preview": "Lisbon, Porto and Braga are corpus cities."
+        },
+        {
+          "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:6:qdrant",
+          "name": "Qdrant",
+          "entity_type": "tool",
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+          "properties": {
+            "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:6:qdrant",
+            "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+            "entity_type": "tool",
+            "is_global": false,
+            "name": "Qdrant",
+            "created_at": "@mask@",
+            "updated_at": "@mask@",
+            "embedding_dim": 64
+          },
+          "memory_count": 1,
+          "memory_preview": "Qdrant, FalkorDB and PostgreSQL hold the corpus memory stores."
+        },
+        {
+          "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:6:sqlite",
+          "name": "SQLite",
+          "entity_type": "tool",
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+          "properties": {
+            "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:6:sqlite",
+            "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+            "entity_type": "tool",
+            "is_global": false,
+            "name": "SQLite",
+            "created_at": "@mask@",
+            "updated_at": "@mask@",
+            "embedding_dim": 64
+          },
+          "memory_count": 1,
+          "memory_preview": "Redis and SQLite serve the corpus caches."
+        },
+        {
+          "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:7:coimbra",
+          "name": "Coimbra",
+          "entity_type": "place",
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+          "properties": {
+            "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:7:coimbra",
+            "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+            "entity_type": "place",
+            "is_global": false,
+            "name": "Coimbra",
+            "created_at": "@mask@",
+            "updated_at": "@mask@",
+            "embedding_dim": 64
+          },
+          "memory_count": 1,
+          "memory_preview": "Faro and Coimbra are further corpus cities."
+        },
+        {
+          "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:8:falkordb",
+          "name": "FalkorDB",
+          "entity_type": "tool",
+          "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+          "properties": {
+            "entity_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:8:falkordb",
+            "project_id": "3eba2064-9df1-5cd3-8ff2-818822398378",
+            "entity_type": "tool",
+            "is_global": false,
+            "name": "FalkorDB",
+            "created_at": "@mask@",
+            "updated_at": "@mask@",
+            "embedding_dim": 64
+          },
+          "memory_count": 1,
+          "memory_preview": "Qdrant, FalkorDB and PostgreSQL hold the corpus memory stores."
+        }
+      ],
+      "relationships": [
+        {
+          "source_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:10:postgresql",
+          "target_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:6:qdrant",
+          "type": "BACKS",
+          "properties": {}
+        },
+        {
+          "source_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:4:faro",
+          "target_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:7:coimbra",
+          "type": "SOUTH_OF",
+          "properties": {}
+        },
+        {
+          "source_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:5:redis",
+          "target_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:6:sqlite",
+          "type": "CACHES",
+          "properties": {}
+        },
+        {
+          "source_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:8:falkordb",
+          "target_key": "p:36:3eba2064-9df1-5cd3-8ff2-818822398378|n:6:qdrant",
+          "type": "STORES_GRAPH_FOR",
+          "properties": {}
+        }
+      ]
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "memory_engines_graph.json"
+      },
+      "recorded": [
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 0,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 0,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 1,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 1,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 2,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 2,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "entity_extraction",
+          "page": 3,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "route": "relation_extraction",
+          "page": 3,
+          "status": 200,
+          "response_format": {
+            "type": "json_object"
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/entities": {
+      "name": "unordered",
+      "key": "entity_key"
+    },
+    "/response/body/relationships": {
+      "name": "unordered",
+      "key": "source_key"
+    }
+  },
+  "mask": [
+    "/response/body/entities/0/properties/created_at",
+    "/response/body/entities/0/properties/updated_at",
+    "/response/body/entities/1/properties/created_at",
+    "/response/body/entities/1/properties/updated_at",
+    "/response/body/entities/2/properties/created_at",
+    "/response/body/entities/2/properties/updated_at",
+    "/response/body/entities/3/properties/created_at",
+    "/response/body/entities/3/properties/updated_at",
+    "/response/body/entities/4/properties/created_at",
+    "/response/body/entities/4/properties/updated_at",
+    "/response/body/entities/5/properties/created_at",
+    "/response/body/entities/5/properties/updated_at",
+    "/response/body/entities/6/properties/created_at",
+    "/response/body/entities/6/properties/updated_at",
+    "/response/body/entities/7/properties/created_at",
+    "/response/body/entities/7/properties/updated_at",
+    "/response/body/entities/8/properties/created_at",
+    "/response/body/entities/8/properties/updated_at",
+    "/response/body/entities/9/properties/created_at",
+    "/response/body/entities/9/properties/updated_at"
+  ]
+}

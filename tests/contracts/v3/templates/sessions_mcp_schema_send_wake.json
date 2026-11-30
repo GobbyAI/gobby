@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_send_wake",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "send_wake",
+      "project_id": "a691621b-0466-5966-a397-fba87497155c"
+    }
+  },
+  "mask": []
+}

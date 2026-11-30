@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_chat_message_codex",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:fb1076401280d0d6256fb5f1fcb3d777eef98b78"
+  ],
+  "ledger_key": "WS message chat_message",
+  "invocation": {
+    "frames": [
+      "{\"type\": \"chat_message\", \"conversation_id\": \"chat-ws-codex\", \"request_id\": \"chat-ws-codex-request\", \"provider\": \"codex\", \"content\": \"Say hello.\"}"
+    ],
+    "until": {
+      "type": "chat_stream",
+      "done": true
+    }
+  },
+  "response": [
+    "{\"client_id\":\"@uuid:1@\",\"conversation_ids\":[],\"latency\":0.0,\"type\":\"connection_established\",\"user_id\":\"20000000-0000-4000-8000-000000000001\"}",
+    "{\"conversation_id\":\"chat-ws-codex\",\"status\":\"idle\",\"type\":\"tts_status\"}",
+    "{\"conversation_id\":\"chat-ws-codex\",\"mode\":\"plan\",\"reason\":\"session_restored\",\"type\":\"mode_changed\"}",
+    "{\"agent_name\":\"default\",\"chat_mode\":\"plan\",\"conversation_id\":\"chat-ws-codex\",\"current_branch\":\"main\",\"db_session_id\":\"@uuid:2@\",\"plan_auto_switch\":false,\"request_id\":\"chat-ws-codex-request\",\"session_ref\":\"@alias:1@\",\"type\":\"session_info\",\"worktree_path\":\".\"}",
+    "{\"content\":\"hello from the fake codex agent\",\"content_blocks\":[],\"conversation_id\":\"chat-ws-codex\",\"done\":false,\"message_id\":\"@alias:2@\",\"request_id\":\"chat-ws-codex-request\",\"type\":\"chat_stream\"}",
+    "{\"content\":\"\",\"conversation_id\":\"chat-ws-codex\",\"done\":true,\"message_id\":\"@alias:2@\",\"request_id\":\"chat-ws-codex-request\",\"sdk_session_id\":\"thread-1\",\"session_ref\":\"@alias:1@\",\"tool_calls_count\":0,\"type\":\"chat_stream\"}"
+  ],
+  "db_delta": [
+    {
+      "table": "chat_messages",
+      "key": [
+        "conversation_id",
+        "seq"
+      ],
+      "columns": [
+        "conversation_id",
+        "seq",
+        "content"
+      ],
+      "normalizers": {
+        "conversation_id": "uuid_ordinal"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "conversation_id",
+        "seq"
+      ],
+      "recorded": {
+        "added": [
+          {
+            "conversation_id": "@uuid:1@",
+            "seq": 1,
+            "content": "Say hello."
+          },
+          {
+            "conversation_id": "@uuid:1@",
+            "seq": 2,
+            "content": "hello from the fake codex agent"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal",
+    "/response/3/db_session_id": "uuid_ordinal",
+    "/response/3/session_ref": "alias",
+    "/response/4/message_id": "alias",
+    "/response/5/message_id": "alias",
+    "/response/5/session_ref": "alias"
+  },
+  "mask": []
+}

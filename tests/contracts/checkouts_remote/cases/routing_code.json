@@ -1,0 +1,282 @@
+{
+  "cases": [
+    {
+      "id": "code-node-offline-on-merge-keeps-the-row",
+      "kind": "routing_code",
+      "provenance": "synthetic",
+      "description": "node_offline raised for workspace.merge answers the code with stage none and keeps the row unmerged.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "code": "node_offline",
+          "stage": "none"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "node_offline",
+          "error_code": "node_offline",
+          "stage": "none"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "code-node-routing-unavailable-on-delete-keeps-the-row",
+      "kind": "routing_code",
+      "provenance": "synthetic",
+      "description": "node_routing_unavailable raised for workspace.remove answers the code and keeps the row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.remove",
+          "code": "node_routing_unavailable",
+          "stage": "none"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "node_routing_unavailable",
+          "error_code": "node_routing_unavailable",
+          "stage": "none"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.remove",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "force": false,
+              "force_delete_branch": false,
+              "merged_into": null
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "code-node-reply-lost-on-merge-keeps-the-row",
+      "kind": "routing_code",
+      "provenance": "synthetic",
+      "description": "node_reply_lost after a partial delivery of workspace.merge answers the code and keeps the row unmerged.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "code": "node_reply_lost",
+          "stage": "partial"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "node_reply_lost",
+          "error_code": "node_reply_lost",
+          "stage": "partial"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "code-node-error-code-and-stage-pass-through",
+      "kind": "routing_code",
+      "provenance": "synthetic",
+      "description": "A node error code the hub does not name passes through unchanged with its partial stage.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "code": "synthetic_node_failure",
+          "stage": "partial"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "synthetic_node_failure",
+          "error_code": "synthetic_node_failure",
+          "stage": "partial"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

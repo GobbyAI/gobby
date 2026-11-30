@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_session_id_expire_api_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/expire",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/1aeae7c4-c06d-576b-8d6f-830df8ffbc66/expire",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "1aeae7c4-c06d-576b-8d6f-830df8ffbc66"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_session_id_expire_api_key_selector.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

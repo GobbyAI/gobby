@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_resolve_operator_conversation_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-communications:resolve_operator_conversation",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "resolve_operator_conversation",
+    "arguments": {"channel": "corpus-telegram"}
+  },
+  "seed": [
+    {"sql": "comms_ext_mcp_resolve_operator_conversation_ok.sql"}
+  ],
+  "normalizers": {},
+  "mask": []
+}

@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "mux_call_refusing_breaker_open",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:dd21ccf1cb43e0468c4b863a390e3b9681d4b404"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server_name": "mux-stdio-refusing",
+      "tool_name": "echo",
+      "arguments": {
+        "text": "hello"
+      }
+    }
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/refresh",
+        "credential": "operator",
+        "body": {
+          "server": "mux-stdio-refusing"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": false,
+      "error": "Circuit breaker open for 'mux-stdio-refusing'. Recovery attempt in @secs@",
+      "error_code": "CONNECTION_ERROR",
+      "server_name": "mux-stdio-refusing",
+      "tool_name": "echo",
+      "fallback_suggestions": []
+    }
+  },
+  "normalizers": {
+    "/response/body/error": "seconds_text"
+  },
+  "mask": []
+}

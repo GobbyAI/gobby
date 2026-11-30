@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "memory_dream_dry_run_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "jobs",
+  "ledger_key": "HTTP POST /memory/dream",
+  "request": {
+    "method": "POST",
+    "path": "/memory/dream",
+    "query": {},
+    "headers": {},
+    "body": {
+      "dry_run": true
+    }
+  },
+  "normalizers": {
+    "/response/body/run_id": "uuid_ordinal"
+  },
+  "mask": []
+}

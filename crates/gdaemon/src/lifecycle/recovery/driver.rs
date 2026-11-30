@@ -31,7 +31,7 @@ use super::carry::{
     queued_hold_params, session_params,
 };
 use crate::front_door::FrontDoorState;
-use crate::front_door::admission::{AdmissionHandle, AdmissionState, AdmissionWriter};
+use crate::front_door::worker_admission::{AdmissionHandle, AdmissionState, AdmissionWriter};
 use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,

@@ -1,0 +1,2 @@
+-- One live memory of the case project, which the listing returns.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('4c8d087c-f583-5d38-8e74-147b20c02537', 'bcdd14b7-21d7-582b-97fc-8330f621dabb', false, 'fact', 'Corpus memory for the memory_mcp_list_memories_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

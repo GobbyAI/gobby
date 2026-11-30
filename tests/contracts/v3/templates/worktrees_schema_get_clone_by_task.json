@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_get_clone_by_task",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-clones",
+      "tool_name": "get_clone_by_task",
+      "project_id": "f28ef46f-91e8-5726-bde4-13b2445d5dda"
+    }
+  },
+  "mask": []
+}

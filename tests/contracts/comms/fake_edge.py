@@ -21,7 +21,10 @@ stage and the error type, never the error message. What such a request never rev
 as a fixed placeholder. A tunnel that carries no byte of a request, fresh or reused, logs
 nothing, and the CONNECT itself is not logged. A Telegram bot token in a path is replaced before
 the log keeps the path. Any host or path no script names answers HTTP 200 with a generic JSON
-body.
+body. A recorder may declare JSON pointers for one host (``declare_fields``); the strings the
+host's JSON bodies hold there are kept apart from the log and read back with ``field_values``.
+A run may set the JSON reply for one host, method and path (``serve_reply``), such as a key set it
+generated; that reply is answered ahead of every script and its body is never logged.
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ import socket
 import ssl
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
@@ -173,6 +176,24 @@ def http_semantics(method: str, path: str, headers: dict[str, str], body: bytes)
             payload = body
     semantic["payload_sha256"] = payload_digest(payload)
     return semantic
+
+
+def _at_pointer(document: Any, pointer: str) -> Any:
+    """The value at a JSON pointer (RFC 6901) of ``document``, or None where nothing is."""
+    value = document
+    for token in pointer.split("/")[1:]:
+        token = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(value, dict):
+            value = value.get(token)
+        elif isinstance(value, list) and token.isdigit() and int(token) < len(value):
+            value = value[int(token)]
+        else:
+            return None
+    return value
+
+
+# The same pointer reading for a harness module that fills a send from a wire body.
+at_pointer = _at_pointer
 
 
 def _decode_error(stage: str, error: BaseException) -> str:
@@ -442,6 +463,13 @@ class FakeEdge:
         self._hits: list[dict[str, Any]] = []
         self._generation = 0
         self._hits_lock = threading.Lock()
+        # Declared pointers and the values kept at them, per host, apart from the log.
+        self._declared: dict[str, tuple[str, ...]] = {}
+        self._kept: dict[str, dict[str, str]] = {}
+        self._fields_lock = threading.Lock()
+        # Replies a run set for one (host, method, path), answered ahead of every script.
+        self._run_replies: dict[tuple[str, str, str], _Reply] = {}
+        self._run_replies_lock = threading.Lock()
         self._closing = False
 
     def start(self) -> None:
@@ -499,6 +527,51 @@ class FakeEdge:
         with self._hits_lock:
             return [{**hit, "semantic": dict(hit["semantic"])} for hit in self._hits]
 
+    def declare_fields(self, host: str, pointers: Sequence[str]) -> None:
+        """Keep the value at each JSON pointer of the bodies ``host`` receives from now on.
+
+        The declaration replaces ``host``'s earlier one and drops the values kept for it. The
+        first JSON body that holds a string at a pointer fixes that pointer's value.
+        """
+        with self._fields_lock:
+            self._declared[host] = tuple(pointers)
+            self._kept[host] = {}
+
+    def field_values(self, host: str) -> dict[str, str]:
+        """The values kept for ``host``'s declared pointers, keyed by pointer; never in ``hits``."""
+        with self._fields_lock:
+            return dict(self._kept.get(host, {}))
+
+    def serve_reply(self, host: str, method: str, path: str, body: Any) -> None:
+        """Answer ``method path`` on ``host`` with the JSON ``body`` from now on, in place of any
+        script; a run sets what it generated, such as a key set, without writing it to a script."""
+        reply = _Reply(int(HTTPStatus.OK), "application/json", _encode_body(body))
+        with self._run_replies_lock:
+            self._run_replies[(host, method, path)] = reply
+
+    def _keep_fields(self, host: str, headers: dict[str, str], body: bytes) -> None:
+        """Keep the string at each of ``host``'s declared pointers that this body is first to hold.
+
+        Only a JSON body is read, and a body that is not JSON keeps nothing.
+        """
+        with self._fields_lock:
+            pointers = self._declared.get(host, ())
+        content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if not pointers or content_type != "application/json":
+            return
+        try:
+            document = json.loads(body)
+        except ValueError:
+            return
+        found = {pointer: _at_pointer(document, pointer) for pointer in pointers}
+        with self._fields_lock:
+            if self._declared.get(host) != pointers:
+                return
+            kept = self._kept.setdefault(host, {})
+            for pointer, value in found.items():
+                if isinstance(value, str) and pointer not in kept:
+                    kept[pointer] = value
+
     def clear(self) -> None:
         """End the current generation and empty the log, atomically under the log lock.
 
@@ -538,6 +611,10 @@ class FakeEdge:
             threading.Thread(target=handler, args=(conn,), daemon=True).start()
 
     def _reply_for(self, host: str, method: str, path: str) -> _Reply:
+        with self._run_replies_lock:
+            run_reply = self._run_replies.get((host, method, path))
+        if run_reply is not None:
+            return run_reply
         for script in self._scripts:
             if host not in script.hosts:
                 continue
@@ -641,6 +718,7 @@ class FakeEdge:
             body = _read_body(reader, headers)
             stage = "payload"
             semantic = http_semantics(method, path, headers, body)
+            self._keep_fields(host, headers, body)
         except Exception as error:  # every failure completes the request with its stage marker
             failure = error
         finally:

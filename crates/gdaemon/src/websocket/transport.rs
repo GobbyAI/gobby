@@ -36,8 +36,8 @@ use super::transport_support::{
     canonical, close_after_upgrade, close_frame, close_leg, close_unregistered, handshake,
     is_loopback, same_bytes, send_leg,
 };
-use crate::front_door::admission::{self, AdmissionHandle, LegFence};
 use crate::front_door::health::{BackendState, unavailable, unavailable_with_admission};
+use crate::front_door::worker_admission::{self, AdmissionHandle, LegFence};
 use crate::lifecycle::backend::BackendStatus;
 
 /// Connect, handshake and the first private frame share this budget.
@@ -247,7 +247,7 @@ impl NativeWs {
         peer: SocketAddr,
         backend_state: BackendState,
     ) -> Response<Body> {
-        let (fence, refusal) = match admission::admit(
+        let (fence, refusal) = match worker_admission::admit(
             self.admission.as_ref(),
             request.method(),
             request.uri().path(),
@@ -592,7 +592,7 @@ impl NativeWs {
         captured: &Captured,
         fence: Option<&LegFence>,
     ) -> Option<(Bridge, Ready)> {
-        let stream = admission::connect_leg(self.inner.backend, fence)
+        let stream = worker_admission::connect_leg(self.inner.backend, fence)
             .await
             .ok()?;
         let (mut leg, _) =

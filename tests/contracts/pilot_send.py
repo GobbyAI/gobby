@@ -16,18 +16,20 @@ so every route, credential and header rule still applies.
 from __future__ import annotations
 
 import base64
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.request import Request
 
 import httpx
 
-from tests.contracts import pilot_policy, platform_http
+from tests.contracts import pilot_policy, pilot_signing, platform_http
 
 LOOPBACK = "127.0.0.1"
+SIGNER_SECRET_KIND = "signer_key"
 # The tool-carrying and pipeline routes, whose body the send policy must read as JSON.
 _JSON_ONLY_ROUTES = frozenset(
     {
@@ -37,6 +39,12 @@ _JSON_ONLY_ROUTES = frozenset(
         pilot_policy.SERVER_LISTING_ROUTE,
     }
 )
+
+
+class SecretSink(Protocol):
+    """Where a run's secrets are registered, so every form of each is redacted on write."""
+
+    def register(self, value: str | bytes, kind: str) -> None: ...
 
 
 class _KeepNoCookies(DefaultCookiePolicy):
@@ -95,6 +103,7 @@ class PolicyTransport(httpx.BaseTransport):
         origin: str,
         policy: Mapping[str, Any] | None = None,
         families: Mapping[str, Mapping[str, Any]] | None = None,
+        keys: Mapping[str, pilot_signing.SignerKey] | None = None,
     ) -> None:
         self._inner = inner
         self._case: Mapping[str, Any] = case
@@ -102,6 +111,7 @@ class PolicyTransport(httpx.BaseTransport):
         self._origin = origin
         self._policy = policy
         self._families = families
+        self._keys = keys
 
     def bind(self, case: Mapping[str, Any]) -> None:
         """Check the following requests against ``case``."""
@@ -136,13 +146,29 @@ class PolicyTransport(httpx.BaseTransport):
             self._case = owner
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        families = self._families
+        if self._keys:
+            # The run's signed headers are computed over the bytes that leave, then checked
+            # with the rest of the request. A streamed body (multipart) is read first.
+            if families is None:
+                families = pilot_policy.load_family_policies(policy=self._policy)
+            signed = pilot_signing.send_time_headers(
+                families,
+                self._case,
+                method=request.method.upper(),
+                path=request.url.path,
+                body=request.read(),
+                timestamp=int(time.time()),
+                keys=self._keys,
+            )
+            request.headers.update(signed)
         pilot_policy.check_send(
             declared_body_view(request, case=self._case, origin=self._origin),
             case=self._case,
             run_root=self._run_root,
             origin=self._origin,
             policy=self._policy,
-            families=self._families,
+            families=families,
         )
         return self._inner.handle_request(request)
 
@@ -161,12 +187,16 @@ class ClientPool:
         transport: httpx.BaseTransport | None = None,
         timeout: float = 30.0,
         policy: Mapping[str, Any] | None = None,
+        families: Mapping[str, Mapping[str, Any]] | None = None,
+        keys: Mapping[str, pilot_signing.SignerKey] | None = None,
     ) -> None:
         self._origin = origin
         self._run_root = run_root
         self._inner = transport if transport is not None else httpx.HTTPTransport()
         self._timeout = timeout
         self._policy = policy
+        self._families = families
+        self._keys = keys
         self._clients: dict[tuple[str, bool], httpx.Client] = {}
 
     def client(self, case: Mapping[str, Any]) -> httpx.Client:
@@ -186,6 +216,8 @@ class ClientPool:
                 run_root=self._run_root,
                 origin=self._origin,
                 policy=self._policy,
+                families=self._families,
+                keys=self._keys,
             )
             client = httpx.Client(
                 base_url=self._origin,
@@ -204,6 +236,29 @@ class ClientPool:
             client.close()
         self._clients.clear()
         self._inner.close()
+
+
+def run_pool(
+    daemon: Any,
+    origin: str,
+    registry: SecretSink,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> ClientPool:
+    """The pool a case sends through on ``origin``, signing with the daemon's run keys.
+
+    Both halves of every key are registered first: the daemon's half, and the signing half the
+    harness keeps (an ed25519 private seed differs from the public key the daemon holds), so
+    neither can reach a recording unredacted.
+    """
+    keys: Mapping[str, pilot_signing.SignerKey] = getattr(daemon, "signer_keys", None) or {}
+    for key in keys.values():
+        registry.register(key.daemon_value, SIGNER_SECRET_KIND)
+        registry.register(key.signing, SIGNER_SECRET_KIND)
+    return ClientPool(
+        origin, run_root=daemon.home.parent, transport=transport, families=families, keys=keys
+    )
 
 
 def transport_of(client: httpx.Client) -> PolicyTransport:

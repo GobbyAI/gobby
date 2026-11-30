@@ -278,6 +278,7 @@ class ToolFallbackResolver:
         error_message: str,
         project_id: str,
         top_k: int = 3,
+        server_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """
         Convenience method for call_tool integration.
@@ -290,12 +291,13 @@ class ToolFallbackResolver:
             error_message: Error message from the failure
             project_id: Project ID
             top_k: Number of suggestions to return
+            server_id: The definition the call was dispatched to; its cached tool
+                description joins the query. Without one the query has none.
 
         Returns:
             List of suggestion dictionaries ready for JSON response
         """
-        # Try to get tool description from cached tools
-        description = await self._get_tool_description(server_name, tool_name)
+        description = await self._get_tool_description(server_id, tool_name) if server_id else None
 
         suggestions = await self.find_alternatives(
             failed_tool_name=tool_name,
@@ -308,35 +310,35 @@ class ToolFallbackResolver:
 
         return [s.to_dict() for s in suggestions]
 
-    async def _get_tool_description(self, server_name: str, tool_name: str) -> str | None:
+    async def _get_tool_description(self, server_id: str, tool_name: str) -> str | None:
         """
-        Get tool description from semantic search's cached data.
+        Get a tool's cached description from one server definition.
+
+        A server name is shared by definitions in different projects, so the lookup
+        reads the dispatched definition by id; by name it could read a tool the
+        caller cannot see.
 
         Args:
-            server_name: Server name
+            server_id: The server definition's id
             tool_name: Tool name
 
         Returns:
             Tool description or None
         """
-        # Look up tool description from the database
-        # We don't have project_id here, so we search all
         try:
             row = self._semantic_search.db.fetchone(
                 """
-                SELECT t.description
-                FROM tools t
-                JOIN mcp_servers s ON t.mcp_server_id = s.id
-                WHERE s.name = %s AND t.name = %s
-                LIMIT 1
+                SELECT description
+                FROM tools
+                WHERE mcp_server_id = %s AND name = %s
                 """,
-                (server_name, tool_name),
+                (server_id, tool_name),
             )
             return row["description"] if row else None
         except (psycopg.Error, PoolTimeout) as exc:
             logger.debug(
                 "Failed to look up description for %s.%s: %s",
-                server_name,
+                server_id,
                 tool_name,
                 exc,
                 exc_info=True,

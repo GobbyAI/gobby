@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_search_knowledge_graph",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "search_knowledge_graph",
+      "project_id": "b9cf30b8-5a9d-55f5-85d7-9b85f61bc143"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"search_knowledge_graph\",\n    \"description\": \"Search the knowledge graph backend for entities matching a query.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"query\": {\n          \"type\": \"string\"\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 10\n        }\n      },\n      \"required\": [\n        \"query\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "search_knowledge_graph",
+          "description": "Search the knowledge graph backend for entities matching a query.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "default": 10
+              }
+            },
+            "required": [
+              "query"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

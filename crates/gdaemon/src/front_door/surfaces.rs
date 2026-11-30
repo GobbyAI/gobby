@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, Response};
+use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
@@ -360,6 +361,9 @@ impl RouteFamily<FrontDoorState> for WsNativeFamily {
     fn route_claims(&self) -> &'static [RouteClaim] {
         WS_NATIVE_CLAIMS
     }
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&WsNativeScope)
+    }
     fn serve_claim<'a>(
         &'a self,
         state: &'a FrontDoorState,
@@ -379,5 +383,15 @@ impl RouteFamily<FrontDoorState> for WsNativeFamily {
                 .accept_with_backend_state(request, entry, peer, state.backend_state)
                 .await)
         })
+    }
+}
+
+/// Python's `/ws` endpoint takes the upgrade of a caller a class B cookie confines. The
+/// upgrade handler owns WebSocket admission, so the selector checks are the route's scope.
+struct WsNativeScope;
+
+impl BrowserScope for WsNativeScope {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        (path == "/ws" && method == Method::GET).then_some(ObjectScope::ProjectSelector)
     }
 }

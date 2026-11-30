@@ -1,0 +1,73 @@
+{
+  "cases": [
+    {
+      "id": "observation_claude_unknown_block",
+      "kind": "observation",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Report the widget.\"}}\n{\"type\":\"widget-telemetry\",\"uuid\":\"w1\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"payload\":{\"k\":1}}\n{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"id\":\"msg-2\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[{\"type\":\"text\",\"text\":\"before\"},{\"type\":\"mystery\",\"content\":\"middle\"}],\"usage\":{\"input_tokens\":12,\"output_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n",
+      "expect": {
+        "observations": [
+          {
+            "collaborator": "observation_store",
+            "method": "record",
+            "args": [
+              {
+                "session_id": null,
+                "source": "claude",
+                "kind": "block_type",
+                "name": "widget-telemetry",
+                "sample": {
+                  "type": "widget-telemetry",
+                  "uuid": "w1",
+                  "timestamp": "2026-08-27T12:00:01Z",
+                  "payload": {
+                    "k": 1
+                  }
+                },
+                "server_name": "",
+                "tool_type": "",
+                "source_ref": "1",
+                "source_line": 1
+              }
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "observation_store",
+            "method": "record",
+            "args": [
+              {
+                "session_id": null,
+                "source": "claude",
+                "kind": "block_type",
+                "name": "mystery",
+                "sample": {
+                  "type": "mystery",
+                  "content": "middle"
+                },
+                "server_name": "",
+                "tool_type": "",
+                "source_ref": "2",
+                "source_line": 2
+              }
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rendered": [
+          {
+            "id": "synthetic-session-user-0",
+            "role": "user"
+          },
+          {
+            "id": "synthetic-session-assistant-msg-2",
+            "role": "assistant"
+          }
+        ]
+      }
+    }
+  ]
+}

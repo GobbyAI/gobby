@@ -1,0 +1,90 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_own_session_token",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_ref}/native-terminal-binding",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/897e497a-b395-5b0e-b83a-631bf1245387/native-terminal-binding",
+    "query": {},
+    "headers": {},
+    "body": {
+      "terminal_id": "b5f0533b-63f6-5e23-bd1e-4440bc172e38"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_own_session_token.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "route_not_permitted"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

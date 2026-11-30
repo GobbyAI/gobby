@@ -68,7 +68,7 @@ pub(crate) async fn admit_generation(
     succeeded: &BTreeSet<RecoverySlot>,
     registry: &Registry,
     deps: AdmissionDeps,
-    gate: Option<(crate::front_door::admission::AdmissionHandle, u64)>,
+    gate: Option<(crate::front_door::worker_admission::AdmissionHandle, u64)>,
 ) -> Option<Admission> {
     if let Some((admission, round)) = gate {
         admission.wait_open(round).await.ok()?;

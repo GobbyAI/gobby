@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_import_no_source",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/servers/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/servers/import",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "success": false,
+        "error": "Specify at least one: from_project, github_url, or query"
+      }
+    }
+  },
+  "mask": []
+}

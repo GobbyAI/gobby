@@ -114,6 +114,20 @@ class MemoryGraphMixin(MemoryStoreBase):
             rows = self.db.fetchall("SELECT id FROM memories WHERE deleted_at IS NULL ORDER BY id")
         return [row["id"] for row in rows]
 
+    def is_graph_pending(self, memory_id: str) -> bool:
+        """Whether a memory still waits for queue extraction."""
+        row = self.db.fetchone(
+            """
+            SELECT 1 FROM memories
+            WHERE id = %s
+              AND graph_processed IS FALSE
+              AND graph_status = 'pending'
+              AND deleted_at IS NULL
+            """,
+            (memory_id,),
+        )
+        return row is not None
+
     def get_pending_graph_memories(self, limit: int = 20) -> list[Memory]:
         """Get memories pending KG graph processing."""
         rows = self.db.fetchall(

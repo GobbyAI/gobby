@@ -128,10 +128,25 @@ async def get_tool_schema(
     *,
     project_id: str | None = None,
     scope: str | None = None,
+    server_id: str | None = None,
 ) -> dict[str, Any]:
-    """Get full schema for a specific tool."""
+    """Get full schema for a specific tool.
+
+    ``server_id`` pins the lookup to a definition the caller already resolved and
+    dispatches to; resolving the name again could select another definition
+    registered under it in the meantime. The pinned definition must still be
+    visible in the caller's project.
+    """
     server_name = service._resolve_server_name(server_name)
     project_id = caller_project_id(service, project_id=project_id, scope=scope)
+    if server_id is not None:
+        pinned = resolve_server(service, server_id=server_id, project_id=project_id)
+        if pinned is None:
+            return {
+                "success": False,
+                "error": f"Server '{server_name}' not found in project scope {project_id}",
+            }
+        return await _external_tool_schema(service, pinned.id, server_name, tool_name)
     if service._is_proxy_namespace(server_name):
         resolved = service._resolve_server_for_tool(tool_name)
         if resolved:
@@ -175,9 +190,14 @@ async def get_tool_schema(
         if suggestion:
             error_msg += f". Did you mean '{suggestion}'?"
         return {"success": False, "error": error_msg}
+    return await _external_tool_schema(service, config.id, server_name, tool_name)
 
+
+async def _external_tool_schema(
+    service: Any, server_id: str, server_name: str, tool_name: str
+) -> dict[str, Any]:
     try:
-        tool_info = await service._mcp_manager.get_tool_info(config.id, tool_name)
+        tool_info = await service._mcp_manager.get_tool_info(server_id, tool_name)
         return {"success": True, "tool": cast("dict[str, Any]", tool_info)}
     except Exception as e:
         error, counts = clean_untrusted_value(str(e))

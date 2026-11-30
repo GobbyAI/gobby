@@ -1,0 +1,33 @@
+{
+  "server": {"name": "mux-http", "version": "1.0.0"},
+  "tools": [
+    {
+      "name": "echo",
+      "description": "Echo the text argument.",
+      "input_schema": {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"]
+      },
+      "reply": {"echo": "text"}
+    },
+    {
+      "name": "fixed",
+      "description": "Answer with fixed text.",
+      "input_schema": {"type": "object", "properties": {}},
+      "reply": {"text": "fixed-reply"}
+    },
+    {
+      "name": "shaped",
+      "description": "Answer with structured content.",
+      "input_schema": {"type": "object", "properties": {}},
+      "reply": {"structured": {"n": 1}}
+    },
+    {
+      "name": "broken",
+      "description": "Answer with an error result.",
+      "input_schema": {"type": "object", "properties": {"why": {"type": "string"}}},
+      "reply": {"error": "scripted"}
+    }
+  ]
+}

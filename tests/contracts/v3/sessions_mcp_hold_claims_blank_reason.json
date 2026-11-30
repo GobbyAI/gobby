@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_hold_claims_blank_reason",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-sessions:hold_session_claims",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "hold_session_claims",
+    "arguments": {
+      "session_id": "5e55ea11-0000-4000-8000-00000000dead",
+      "reason": "  "
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "A hold needs a reason.",
+    "error_code": "claim_hold_reason_required"
+  },
+  "mask": []
+}

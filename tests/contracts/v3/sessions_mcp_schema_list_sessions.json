@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_list_sessions",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "list_sessions",
+      "project_id": "d1f6d7a2-799f-5536-ba3b-9dd2d983ac14"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"list_sessions\",\n    \"description\": \"List sessions with optional filtering.\\n\\nWARNING: Do NOT use this to find your own session_id!\\n- `list_sessions(status=\\\"active\\\", limit=1)` will NOT reliably return YOUR session\\n- Multiple sessions can be active simultaneously (parallel agents, multiple terminals)\\n- Use `get_current_session(external_id, source)` instead - it uses your unique session key\\n\\nThis tool is for browsing/listing sessions, not for self-identification.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"project_id\": {\n          \"type\": \"string\"\n        },\n        \"status\": {\n          \"type\": \"string\"\n        },\n        \"source\": {\n          \"type\": \"string\"\n        },\n        \"machine_id\": {\n          \"type\": \"string\"\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 20\n        },\n        \"agent_type\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "list_sessions",
+          "description": "List sessions with optional filtering.\n\nWARNING: Do NOT use this to find your own session_id!\n- `list_sessions(status=\"active\", limit=1)` will NOT reliably return YOUR session\n- Multiple sessions can be active simultaneously (parallel agents, multiple terminals)\n- Use `get_current_session(external_id, source)` instead - it uses your unique session key\n\nThis tool is for browsing/listing sessions, not for self-identification.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "machine_id": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "default": 20
+              },
+              "agent_type": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

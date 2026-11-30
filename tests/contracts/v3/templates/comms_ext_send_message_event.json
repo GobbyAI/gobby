@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_send_message_event",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/comms/send",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/send",
+    "query": {},
+    "headers": {},
+    "body": {
+      "channel_name": "corpus-slack",
+      "content": "corpus event message"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": ["id"],
+      "columns": ["id", "channel_id", "direction", "content", "content_type", "platform_message_id", "status"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {"hosts": ["slack.com"]}
+    },
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["communications_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/message/id": "uuid_ordinal",
+        "/message/created_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/created_at": "ts_rank"
+  },
+  "mask": []
+}

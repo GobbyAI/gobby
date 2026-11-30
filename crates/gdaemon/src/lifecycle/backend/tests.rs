@@ -411,7 +411,7 @@ async fn assert_admission_resets_on_exit(
     lease: Option<ActiveDaemonLease>,
     expected_exit: SupervisorExit,
 ) -> Result<()> {
-    use crate::front_door::admission::{AdmissionState, AdmissionWriter};
+    use crate::front_door::worker_admission::{AdmissionState, AdmissionWriter};
     use gobby_core::bootstrap::RunMode;
     use gobby_core::family::FamilyContext;
     use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
@@ -587,7 +587,7 @@ async fn observe_armed_stop_drain(
     drain_timeout: Duration,
     armed: Option<&str>,
 ) -> Result<ObservedDrain> {
-    use crate::front_door::admission::{AdmissionState, AdmissionWriter};
+    use crate::front_door::worker_admission::{AdmissionState, AdmissionWriter};
     use gobby_core::bootstrap::RunMode;
     use gobby_core::family::FamilyContext;
     use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};

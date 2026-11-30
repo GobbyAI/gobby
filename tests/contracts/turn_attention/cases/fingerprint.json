@@ -1,0 +1,167 @@
+{
+  "cases": [
+    {
+      "id": "pane_fingerprint_line_window",
+      "kind": "fingerprint",
+      "provenance": "synthetic",
+      "steps": [
+        {
+          "op": "pane_fingerprint",
+          "label": "empty",
+          "text": ""
+        },
+        {
+          "op": "pane_fingerprint",
+          "label": "one_line",
+          "text": "synthetic line"
+        },
+        {
+          "op": "pane_fingerprint",
+          "label": "twelve_lines",
+          "text": "line 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13"
+        },
+        {
+          "op": "pane_fingerprint",
+          "label": "thirteen_lines",
+          "text": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13"
+        },
+        {
+          "op": "pane_fingerprint",
+          "label": "fifteen_line_capture",
+          "text": "head 1\nhead 2\nhead 3\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\n"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "pane_fingerprint",
+            "result": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "calls": []
+          },
+          {
+            "op": "pane_fingerprint",
+            "result": "bc2fa8420cc08c582696451cf8937a11e5f1b1cdcb943b1d4482f145c8408cf6",
+            "calls": []
+          },
+          {
+            "op": "pane_fingerprint",
+            "result": "95c4625b0e7cd8a628e86192261cf0ed1afe80a4bf291fcfc79ac6d20f8de7c9",
+            "calls": []
+          },
+          {
+            "op": "pane_fingerprint",
+            "result": "95c4625b0e7cd8a628e86192261cf0ed1afe80a4bf291fcfc79ac6d20f8de7c9",
+            "calls": []
+          },
+          {
+            "op": "pane_fingerprint",
+            "result": "95c4625b0e7cd8a628e86192261cf0ed1afe80a4bf291fcfc79ac6d20f8de7c9",
+            "calls": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "pane_fingerprint_whitespace_and_case",
+      "kind": "fingerprint",
+      "provenance": "synthetic",
+      "steps": [
+        {
+          "op": "pane_fingerprint",
+          "label": "blank_lines_between",
+          "text": "\n\nPick a synthetic path?\n\n   \n❯ 1. Synthetic yes\n\n  2. Synthetic no\n\n"
+        },
+        {
+          "op": "pane_fingerprint",
+          "label": "compact_lines",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n2. Synthetic no"
+        },
+        {
+          "op": "pane_fingerprint",
+          "label": "mixed_case",
+          "text": "PICK A Synthetic PATH?\n❯ 1. SYNTHETIC Yes\n  2. synthetic NO"
+        },
+        {
+          "op": "pane_fingerprint",
+          "label": "tabs_and_unicode_spaces",
+          "text": "\tPick\ta  synthetic path? \n❯ 1.   Synthetic yes\t\n  2.　Synthetic no"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "pane_fingerprint",
+            "result": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+            "calls": []
+          },
+          {
+            "op": "pane_fingerprint",
+            "result": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+            "calls": []
+          },
+          {
+            "op": "pane_fingerprint",
+            "result": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+            "calls": []
+          },
+          {
+            "op": "pane_fingerprint",
+            "result": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+            "calls": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "pane_fingerprint_line_boundaries",
+      "kind": "fingerprint",
+      "provenance": "synthetic",
+      "steps": [
+        {
+          "op": "pane_fingerprint",
+          "label": "crlf_endings",
+          "text": "Pick a synthetic path?\r\n❯ 1. Synthetic yes\r\n  2. Synthetic no\r\n"
+        },
+        {
+          "op": "pane_fingerprint",
+          "label": "lf_endings",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "pane_fingerprint",
+          "label": "splitlines_boundaries",
+          "text": "one\rtwo\u000bthree\ffour\u001cfive\u001dsix\u001eseveneight nine ten"
+        },
+        {
+          "op": "pane_fingerprint",
+          "label": "space_joined_boundaries",
+          "text": "one two three four five six seven eight nine ten"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "pane_fingerprint",
+            "result": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+            "calls": []
+          },
+          {
+            "op": "pane_fingerprint",
+            "result": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+            "calls": []
+          },
+          {
+            "op": "pane_fingerprint",
+            "result": "92632e6f05f3fd972257dc8cbd0261b175cc575839b57bcde07858471d6406f8",
+            "calls": []
+          },
+          {
+            "op": "pane_fingerprint",
+            "result": "92632e6f05f3fd972257dc8cbd0261b175cc575839b57bcde07858471d6406f8",
+            "calls": []
+          }
+        ]
+      }
+    }
+  ]
+}

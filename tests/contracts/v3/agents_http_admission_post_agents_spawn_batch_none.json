@@ -1,0 +1,101 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_spawn_batch_none",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/agents/spawn/batch",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn/batch",
+    "query": {},
+    "headers": {},
+    "body": {
+      "spawns": [
+        {
+          "task_id": "abc613d8-2813-5932-bdaf-67a55f947f4b",
+          "web_chat": true,
+          "claim": false,
+          "prompt": "Synthetic prompt."
+        }
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_agents_spawn_batch_none.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "source",
+        "status",
+        "project_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

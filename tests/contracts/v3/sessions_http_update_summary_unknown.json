@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_update_summary_unknown",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/update_summary",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/update_summary",
+    "query": {},
+    "headers": {},
+    "body": {
+      "session_id": "14792ca8-6ad5-5f6e-8029-544b1685d213",
+      "summary_path": "synthetic/summary.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Session not found"
+    }
+  },
+  "mask": []
+}

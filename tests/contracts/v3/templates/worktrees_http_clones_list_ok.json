@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_clones_list_ok",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/source-control/clones",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/clones",
+    "query": {
+      "project_id": "b60e426a-f5d9-5bec-9cfe-59c2aa4fbb2a"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_http_clones_list_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_http_clones_list_ok.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/clones/0/clone_path"
+  ]
+}

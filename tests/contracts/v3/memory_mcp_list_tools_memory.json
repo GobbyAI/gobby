@@ -1,0 +1,145 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_list_tools_memory",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:list_tools",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_tools",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "project_id": "7f1b225b-2564-5023-9b9a-e6644e94118c"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"create_memory\",\n      \"brief\": \"Create a new memory. Requires: content, rationale\"\n    },\n    {\n      \"name\": \"update_memory\",\n      \"brief\": \"Update an existing memory's content or tags. Requires: memory_id\"\n    },\n    {\n      \"name\": \"delete_memory\",\n      \"brief\": \"Delete a memory by ID. Requires: memory_id\"\n    },\n    {\n      \"name\": \"restore_memory\",\n      \"brief\": \"Restore a soft-hidden (dream-flagged) memory back to active visibility. Requires: memory_id\"\n    },\n    {\n      \"name\": \"review_task_memories\",\n      \"brief\": \"Search project/global memories related to a task closed by the calling session or one of its spawned\"\n    },\n    {\n      \"name\": \"surface_memories\",\n      \"brief\": \"Search project/global memories related to a block of text and return the ranked hits as a compact in\"\n    },\n    {\n      \"name\": \"search_memories\",\n      \"brief\": \"Hybrid search (semantic + keyword + graph) over memories with tag filtering.\"\n    },\n    {\n      \"name\": \"promote_memory_to_global\",\n      \"brief\": \"Promote a project-scoped memory to global memory scope. Requires: memory_id\"\n    },\n    {\n      \"name\": \"demote_memory_from_global\",\n      \"brief\": \"Restrict a globally visible memory to its owning project. Requires: memory_id\"\n    },\n    {\n      \"name\": \"move_memory\",\n      \"brief\": \"Move memory ownership to another concrete project. Requires: memory_id, new_project_id\"\n    },\n    {\n      \"name\": \"list_memories\",\n      \"brief\": \"List all memories with optional filtering.\"\n    },\n    {\n      \"name\": \"get_memory\",\n      \"brief\": \"Get details of a specific memory by ID. Requires: memory_id, session_id\"\n    },\n    {\n      \"name\": \"get_related_memories\",\n      \"brief\": \"Get memories related to a specific memory via cross-references. Requires: memory_id\"\n    },\n    {\n      \"name\": \"memory_stats\",\n      \"brief\": \"Get statistics about the memory system.\"\n    },\n    {\n      \"name\": \"search_knowledge_graph\",\n      \"brief\": \"Search the knowledge graph backend for entities matching a query. Requires: query\"\n    },\n    {\n      \"name\": \"recluster_knowledge_graph_entities\",\n      \"brief\": \"Run offline HDBSCAN clustering over knowledge-graph entity embeddings and persist _Entity.\"\n    },\n    {\n      \"name\": \"densify_knowledge_graph_cooccurrence\",\n      \"brief\": \"Bulk-materialize derived CO_OCCURS edges over the existing knowledge graph from MENTIONED_IN structu\"\n    },\n    {\n      \"name\": \"rebuild_crossrefs\",\n      \"brief\": \"Rebuild cross-references between all memories based on semantic similarity.\"\n    },\n    {\n      \"name\": \"rebuild_knowledge_graph\",\n      \"brief\": \"Extract entities and relationships from all memories into the FalkorDB knowledge graph.\"\n    },\n    {\n      \"name\": \"reindex_embeddings\",\n      \"brief\": \"Regenerate embedding vectors for all stored memories.\"\n    },\n    {\n      \"name\": \"restore_memories\",\n      \"brief\": \"Restore memories from ~/.\"\n    },\n    {\n      \"name\": \"backup_memories\",\n      \"brief\": \"Write current live memories to ~/.\"\n    },\n    {\n      \"name\": \"memory_dream\",\n      \"brief\": \"Start an asynchronous memory dream run and return its run ID; use memory_dream_status for bounded pr\"\n    },\n    {\n      \"name\": \"memory_dream_status\",\n      \"brief\": \"Return status, durable checkpoint, and summary for a memory dream run. Requires: run_id\"\n    },\n    {\n      \"name\": \"memory_dream_decisions\",\n      \"brief\": \"Read a page of proposed Dream decisions, effective actions, snapshots and outcomes. Requires: run_id\"\n    },\n    {\n      \"name\": \"memory_dream_revert\",\n      \"brief\": \"Revert a completed memory dream run from snapshots. Requires: run_id\"\n    }\n  ],\n  \"tool_count\": 26\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tools": [
+          {
+            "name": "create_memory",
+            "brief": "Create a new memory. Requires: content, rationale"
+          },
+          {
+            "name": "update_memory",
+            "brief": "Update an existing memory's content or tags. Requires: memory_id"
+          },
+          {
+            "name": "delete_memory",
+            "brief": "Delete a memory by ID. Requires: memory_id"
+          },
+          {
+            "name": "restore_memory",
+            "brief": "Restore a soft-hidden (dream-flagged) memory back to active visibility. Requires: memory_id"
+          },
+          {
+            "name": "review_task_memories",
+            "brief": "Search project/global memories related to a task closed by the calling session or one of its spawned"
+          },
+          {
+            "name": "surface_memories",
+            "brief": "Search project/global memories related to a block of text and return the ranked hits as a compact in"
+          },
+          {
+            "name": "search_memories",
+            "brief": "Hybrid search (semantic + keyword + graph) over memories with tag filtering."
+          },
+          {
+            "name": "promote_memory_to_global",
+            "brief": "Promote a project-scoped memory to global memory scope. Requires: memory_id"
+          },
+          {
+            "name": "demote_memory_from_global",
+            "brief": "Restrict a globally visible memory to its owning project. Requires: memory_id"
+          },
+          {
+            "name": "move_memory",
+            "brief": "Move memory ownership to another concrete project. Requires: memory_id, new_project_id"
+          },
+          {
+            "name": "list_memories",
+            "brief": "List all memories with optional filtering."
+          },
+          {
+            "name": "get_memory",
+            "brief": "Get details of a specific memory by ID. Requires: memory_id, session_id"
+          },
+          {
+            "name": "get_related_memories",
+            "brief": "Get memories related to a specific memory via cross-references. Requires: memory_id"
+          },
+          {
+            "name": "memory_stats",
+            "brief": "Get statistics about the memory system."
+          },
+          {
+            "name": "search_knowledge_graph",
+            "brief": "Search the knowledge graph backend for entities matching a query. Requires: query"
+          },
+          {
+            "name": "recluster_knowledge_graph_entities",
+            "brief": "Run offline HDBSCAN clustering over knowledge-graph entity embeddings and persist _Entity."
+          },
+          {
+            "name": "densify_knowledge_graph_cooccurrence",
+            "brief": "Bulk-materialize derived CO_OCCURS edges over the existing knowledge graph from MENTIONED_IN structu"
+          },
+          {
+            "name": "rebuild_crossrefs",
+            "brief": "Rebuild cross-references between all memories based on semantic similarity."
+          },
+          {
+            "name": "rebuild_knowledge_graph",
+            "brief": "Extract entities and relationships from all memories into the FalkorDB knowledge graph."
+          },
+          {
+            "name": "reindex_embeddings",
+            "brief": "Regenerate embedding vectors for all stored memories."
+          },
+          {
+            "name": "restore_memories",
+            "brief": "Restore memories from ~/."
+          },
+          {
+            "name": "backup_memories",
+            "brief": "Write current live memories to ~/."
+          },
+          {
+            "name": "memory_dream",
+            "brief": "Start an asynchronous memory dream run and return its run ID; use memory_dream_status for bounded pr"
+          },
+          {
+            "name": "memory_dream_status",
+            "brief": "Return status, durable checkpoint, and summary for a memory dream run. Requires: run_id"
+          },
+          {
+            "name": "memory_dream_decisions",
+            "brief": "Read a page of proposed Dream decisions, effective actions, snapshots and outcomes. Requires: run_id"
+          },
+          {
+            "name": "memory_dream_revert",
+            "brief": "Revert a completed memory dream run from snapshots. Requires: run_id"
+          }
+        ],
+        "tool_count": 26
+      }
+    }
+  },
+  "mask": []
+}

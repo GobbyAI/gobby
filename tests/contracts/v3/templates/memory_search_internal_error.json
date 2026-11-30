@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "memory_search_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.http-search.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP GET /api/memories/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/search",
+    "query": {
+      "q": "Corpus memory for the memory_search_internal_error case",
+      "project_id": "2141459d-c3a3-5ce3-a727-9f85fff7ef48"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_search_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

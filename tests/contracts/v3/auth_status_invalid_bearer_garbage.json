@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "invalid:bearer_garbage",
   "tags": [
-    "head:161ac1e440ace08d6b8cfe645d6d786a81c7dccf"
+    "head:8d878d2299dc04ef12f2095fe9b750531f6ecac8"
   ],
   "ledger_key": "HTTP GET /api/auth/status",
   "request": {

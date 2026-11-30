@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_delete_api_memories_memory_id_local_operator",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/memories/{memory_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/memories/00000000-0000-4000-8000-0000000000aa",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_changes_diff",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes/diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/46d62c97-3c73-598f-88c0-1bebaf63ea88/changes/diff",
+    "query": {
+      "path": "README.md"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "README.md": "Synthetic base.\nSynthetic dirty line.\n"
+      }
+    },
+    {
+      "sql": "sessions_http_changes_diff.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "diff": "diff --git a/README.md b/README.md\nindex d2790bdb946d..a43a1e037e76 100644\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n Synthetic base.\n+Synthetic dirty line.",
+      "path": "README.md"
+    }
+  },
+  "mask": []
+}

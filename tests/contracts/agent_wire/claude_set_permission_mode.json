@@ -1,0 +1,78 @@
+{
+  "session": "claude_set_permission_mode",
+  "client": "claude",
+  "argv": [
+    "claude",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--system-prompt",
+    "You are the agent wire recording.",
+    "--allowedTools",
+    "mcp__wire__*",
+    "--permission-prompt-tool",
+    "stdio",
+    "--permission-mode",
+    "default",
+    "--include-partial-messages",
+    "--setting-sources=",
+    "--input-format",
+    "stream-json"
+  ],
+  "env": {
+    "CLAUDE_AGENT_SDK_VERSION": "@MASKED@",
+    "CLAUDE_CODE_ENTRYPOINT": "@MASKED@",
+    "MCP_TIMEOUT": "@MASKED@",
+    "PWD": "@MASKED@"
+  },
+  "lines": [
+    {
+      "dir": "stdin",
+      "json": {
+        "type": "control_request",
+        "request_id": "req_1_@HEX@",
+        "request": {
+          "subtype": "initialize",
+          "hooks": null
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "req_1_@HEX@",
+          "response": {
+            "commands": [],
+            "output_style": "default"
+          }
+        }
+      }
+    },
+    {
+      "dir": "stdin",
+      "json": {
+        "type": "control_request",
+        "request_id": "req_2_@HEX@",
+        "request": {
+          "subtype": "set_permission_mode",
+          "mode": "acceptEdits"
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "type": "control_response",
+        "response": {
+          "subtype": "success",
+          "request_id": "req_2_@HEX@",
+          "response": {}
+        }
+      }
+    }
+  ],
+  "exit": 0
+}

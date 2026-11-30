@@ -1,0 +1,102 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_attention_entry_id_respond_api_key",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/respond",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:1b7d5399-059d-525c-923e-2091f3cfbe30/respond",
+    "query": {},
+    "headers": {},
+    "body": {
+      "attention_id": "aaa599b1-dd67-5795-b077-d68164639280",
+      "fingerprint": "8053c453977a7bee65cb39ead28c15eb76017998f863643266d9d228e90386bd",
+      "answer": {
+        "option": 3
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_attention_entry_id_respond_api_key.sql"
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "code": "invalid_option",
+        "options": [
+          1,
+          2
+        ]
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "attention_states",
+      "key": [
+        "entry_id"
+      ],
+      "columns": [
+        "entry_id",
+        "attention_id",
+        "state",
+        "reason",
+        "kind",
+        "fingerprint"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

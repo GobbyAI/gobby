@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_get_memory_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:get_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "get_memory",
+    "arguments": {
+      "memory_id": "5093aa33-8704-58d4-941d-a4961d1b88d2",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_get_memory_ok.sql"
+    }
+  ],
+  "mask": []
+}

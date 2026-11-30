@@ -1,0 +1,5 @@
+-- Pin the caller principal: a seq_num past the seeded rows, and fixed timestamps no
+-- expiry sweep reaches, so its credential's session stays live.
+UPDATE sessions SET seq_num = 900, created_at = '2100-01-01T00:00:00+00:00', updated_at = '2100-01-01T00:00:00+00:00', last_activity = '2100-01-01T00:00:00+00:00' WHERE id = 'cd1a3ef4-e2bd-5aee-80c1-6bad29ce4479';
+-- One active worktree row in the case project.
+INSERT INTO worktrees (id, project_id, machine_id, task_id, branch_name, worktree_path, base_branch, agent_session_id, status, created_at, updated_at) SELECT '0563523a-5105-5a5d-8cb1-61ed0396bc8c', c.project_id, c.machine_id, NULL, 'synthetic-candidate', regexp_replace(c.root_path, '/\.gobby-home/projects/[^/]+$', '') || '/.gobby-home/.gobby/worktrees/worktrees_admission_get_source_control_worktrees_stats_own_session_token/synthetic-candidate', 'trunk', NULL, 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z' FROM project_checkouts c WHERE c.project_id = '4b571b9c-cd6e-58d7-8a35-638f4d1e60db';

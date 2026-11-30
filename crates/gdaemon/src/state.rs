@@ -28,11 +28,11 @@ pub(crate) fn worker_admission(
     form: crate::startup::StartForm,
     mode: RunnerMode,
 ) -> Option<(
-    crate::front_door::admission::AdmissionWriter,
-    crate::front_door::admission::AdmissionHandle,
+    crate::front_door::worker_admission::AdmissionWriter,
+    crate::front_door::worker_admission::AdmissionHandle,
 )> {
     (form == crate::startup::StartForm::Worker && mode == RunnerMode::Rust)
-        .then(crate::front_door::admission::AdmissionWriter::new)
+        .then(crate::front_door::worker_admission::AdmissionWriter::new)
 }
 
 /// Enrollment and hub destination for a node's front door.

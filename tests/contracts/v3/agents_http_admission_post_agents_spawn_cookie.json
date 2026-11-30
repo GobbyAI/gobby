@@ -1,0 +1,109 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_spawn_cookie",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/agents/spawn",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn",
+    "query": {},
+    "headers": {},
+    "body": {
+      "task_id": "40b19ec8-b9bd-51aa-ad74-a86e646e13e8",
+      "web_chat": true,
+      "claim": false,
+      "prompt": "Synthetic prompt."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_agents_spawn_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "claim": false,
+      "conversation_id": "@uuid:1@",
+      "prompt": "Synthetic prompt."
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "source",
+        "status",
+        "project_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "source": "claude",
+            "status": "active",
+            "project_id": "7cc85b68-35c8-5c47-be96-cbd7c66cf2c7"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/conversation_id": "uuid_ordinal"
+  },
+  "mask": []
+}

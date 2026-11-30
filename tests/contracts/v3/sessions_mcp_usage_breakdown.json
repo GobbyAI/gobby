@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_usage_breakdown",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-sessions:get_usage_breakdown",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_usage_breakdown",
+    "arguments": {
+      "project_id": "1aab1a35-8122-53d8-831c-f0ab00b87329",
+      "days": 1
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "total_input_tokens": 0,
+      "total_output_tokens": 0,
+      "total_cache_creation_tokens": 0,
+      "total_cache_read_tokens": 0,
+      "session_count": 0,
+      "usage_by_model": {},
+      "usage_by_source": {},
+      "period_days": 1
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_machine_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/{session_ref}/native-terminal-binding",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/21435600-9c1d-5f97-b802-70e2782ab0b0/native-terminal-binding",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "21435600-9c1d-5f97-b802-70e2782ab0b0"
+    },
+    "body": {
+      "terminal_id": "35bb6552-82e9-5e82-ad23-230a6a222c3a"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_session_ref_native_terminal_binding_machine_key_selector.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

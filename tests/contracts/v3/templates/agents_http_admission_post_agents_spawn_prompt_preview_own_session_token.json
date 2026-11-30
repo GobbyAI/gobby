@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_spawn_prompt_preview_own_session_token",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP POST /api/agents/spawn/prompt-preview",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn/prompt-preview",
+    "query": {
+      "task_id": "6df327e8-c80a-55a3-ba1c-a688a5e62332"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "agents_http_admission_post_agents_spawn_prompt_preview_own_session_token.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

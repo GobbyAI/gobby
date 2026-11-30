@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_promote_memory_to_global_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.mcp-promote-memory-to-global.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:promote_memory_to_global",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "promote_memory_to_global",
+    "arguments": {
+      "memory_id": "e03d38d9-bc2b-57c6-9fb0-63bba800ccd4"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_promote_memory_to_global_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

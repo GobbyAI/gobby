@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_send_attachment_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "session:seat",
+  "ledger_key": "MCP gobby-communications:send_attachment",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "send_attachment",
+    "arguments": {
+      "channel": "corpus-slack",
+      "file_path": "@checkout@/.gobby/project.json",
+      "caption": "corpus project marker"
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "seat", "agent": "synthetic-comms-seat"}}
+  ],
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": ["id"],
+      "columns": ["id", "channel_id", "direction", "content", "content_type", "platform_message_id", "status", "session_id"],
+      "normalizers": {"id": "uuid_ordinal", "session_id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {"hosts": ["slack.com", "upload.corpus.test"]}
+    }
+  ],
+  "normalizers": {
+    "/response/result/message/id": "uuid_ordinal",
+    "/response/result/attachment/id": "uuid_ordinal",
+    "/response/result/attachment/message_id": "uuid_ordinal"
+  },
+  "mask": []
+}

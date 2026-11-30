@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_search_memories",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "search_memories",
+      "project_id": "5694f187-8d29-51c6-903c-e74b13a00530"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"search_memories\",\n    \"description\": \"Hybrid search (semantic + keyword + graph) over memories with tag filtering. Scores are for the agent's judgment: raw cosine on the live corpus sits in a narrow band (p10 0.62 / p50 0.69 / p90 0.75), so read each hit's rationale and content rather than expecting a bimodal score. Results alternate two orders, similarity first: undecayed similarity, and the fused score of the three searches. A hit several searches confirm can therefore outrank one with higher similarity. Near-duplicate hits are folded into the best-ranked one (collapsed_duplicates).\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"query\": {\n          \"type\": \"string\"\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 10\n        },\n        \"min_score\": {\n          \"type\": \"number\",\n          \"default\": 0.0\n        },\n        \"memory_type\": {\n          \"type\": \"string\"\n        },\n        \"tags_all\": {\n          \"type\": \"array\"\n        },\n        \"tags_any\": {\n          \"type\": \"array\"\n        },\n        \"tags_none\": {\n          \"type\": \"array\"\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "search_memories",
+          "description": "Hybrid search (semantic + keyword + graph) over memories with tag filtering. Scores are for the agent's judgment: raw cosine on the live corpus sits in a narrow band (p10 0.62 / p50 0.69 / p90 0.75), so read each hit's rationale and content rather than expecting a bimodal score. Results alternate two orders, similarity first: undecayed similarity, and the fused score of the three searches. A hit several searches confirm can therefore outrank one with higher similarity. Near-duplicate hits are folded into the best-ranked one (collapsed_duplicates).",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "default": 10
+              },
+              "min_score": {
+                "type": "number",
+                "default": 0.0
+              },
+              "memory_type": {
+                "type": "string"
+              },
+              "tags_all": {
+                "type": "array"
+              },
+              "tags_any": {
+                "type": "array"
+              },
+              "tags_none": {
+                "type": "array"
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

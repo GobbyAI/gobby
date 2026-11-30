@@ -6,8 +6,10 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderValue, Response, StatusCode};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, Method, Response, StatusCode};
 use axum::routing::get;
+use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::route_family::RouteFamily;
 use serde_json::json;
 
@@ -53,7 +55,7 @@ pub(crate) fn unavailable_with_admission(
     target: impl std::fmt::Display,
     state: BackendState,
     wait: Option<&str>,
-    admission: Option<super::admission::Admission>,
+    admission: Option<super::worker_admission::Admission>,
 ) -> Response<Body> {
     let mut backend = json!({"state": state.as_str(), "target": target.to_string()});
     if let Some(wait) = wait {
@@ -115,6 +117,27 @@ impl RouteFamily<FrontDoorState> for HealthFamily {
     fn router(&self) -> Router<FrontDoorState> {
         Router::new().route("/api/health", get(native_health))
     }
+
+    /// Only `/api/health` itself; every deeper path under the prefix is Python's, so a
+    /// refused admission there is Python's to answer too.
+    fn claims(&self, parts: &Parts) -> bool {
+        parts.uri.path() == "/api/health"
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&HealthScope)
+    }
+}
+
+/// Python serves `/api/health` to a caller a class B cookie confines, on GET only: its
+/// FastAPI route adds no HEAD. The answer names no project, so the selector checks are its
+/// scope.
+struct HealthScope;
+
+impl BrowserScope for HealthScope {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        (path == "/api/health" && method == Method::GET).then_some(ObjectScope::ProjectSelector)
+    }
 }
 
 async fn native_health(State(state): State<FrontDoorState>, request: Request) -> Response<Body> {
@@ -128,7 +151,7 @@ async fn native_health(State(state): State<FrontDoorState>, request: Request) ->
 /// Adds native diagnostics to the public health response after any Compare diff.
 pub(super) async fn with_admission_report(
     response: Response<Body>,
-    admission: &super::admission::AdmissionHandle,
+    admission: &super::worker_admission::AdmissionHandle,
     degraded: &gobby_core::family::DegradedServices,
 ) -> Response<Body> {
     let (mut parts, body) = response.into_parts();

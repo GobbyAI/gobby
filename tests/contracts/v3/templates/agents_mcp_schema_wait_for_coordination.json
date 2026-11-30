@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_wait_for_coordination",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "wait_for_coordination",
+      "project_id": "bcccf486-fa15-512b-bffb-5ca24693f99d"
+    }
+  },
+  "mask": []
+}

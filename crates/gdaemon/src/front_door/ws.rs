@@ -8,9 +8,9 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::FrontDoorState;
-use super::admission;
 use super::health::bad_gateway;
 use super::proxy::filter_response;
+use super::worker_admission;
 
 /// True when the request asks to switch protocols (`Connection: upgrade` plus `Upgrade`).
 pub fn is_upgrade(headers: &HeaderMap) -> bool {
@@ -30,7 +30,7 @@ pub async fn splice(state: &FrontDoorState, request: Request<Body>) -> Response<
     if !state.client.forwards() {
         return state.backend_unavailable();
     }
-    let Ok(fence) = admission::admit(
+    let Ok(fence) = worker_admission::admit(
         state.admission.as_ref(),
         request.method(),
         request.uri().path(),
@@ -39,7 +39,7 @@ pub async fn splice(state: &FrontDoorState, request: Request<Body>) -> Response<
         return state.backend_unavailable();
     };
     let target = state.target;
-    let stream = match admission::connect_leg(target, fence.as_ref()).await {
+    let stream = match worker_admission::connect_leg(target, fence.as_ref()).await {
         Ok(stream) => stream,
         Err(_) => return state.backend_unavailable(),
     };
@@ -59,6 +59,7 @@ where
     tokio::spawn(connection.with_upgrades());
 
     let (mut parts, body) = request.into_parts();
+    super::request_path::restore(&mut parts.uri, &mut parts.extensions);
     if let Some(path_and_query) = parts.uri.path_and_query() {
         parts.uri = Uri::from(path_and_query.clone());
     }

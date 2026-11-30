@@ -71,6 +71,8 @@ EXPECTED_TARGETS = {
     CONTRACTS / "secret_dispositions.json",
     CONTRACTS / "pilot_policy.json",
     CONTRACTS / "pilot_normalizer_vectors.json",
+    CONTRACTS / "code_index" / "reconcile_vectors.json",
+    CONTRACTS / "comms" / "retention_vectors.json",
 }
 EXPLICIT_SHOWS = {
     ("public", "config_store", "is_secret"),
@@ -1260,6 +1262,48 @@ def test_registry_seeded_from_run_home_before_first_case(tmp_path: Path) -> None
     assert started and KINDS_BEFORE_FIRST_CASE <= started[0], "a secret is missing at start"
     unchanged = len(keys) >= 2 and len(set(keys)) == 1
     assert unchanged, "the capability signing key changed"
+
+
+def test_registry_seeding_registers_a_falkordb_password_override_and_not_the_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.contracts.recorder_v3_stores import (
+        FALKOR_PASSWORD_VARIABLES,
+        FALKOR_TEST_PASSWORD_DEFAULT,
+    )
+
+    home = tmp_path / ".gobby-home"
+    home.mkdir()
+    for variable in FALKOR_PASSWORD_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+    default = SecretRegistry()
+    recorder_v3_redact.seed_from_run_home(default, run_home=home, database_url=_run_url())
+    assert FALKOR_TEST_PASSWORD_DEFAULT not in _values(default), "the public default is a secret"
+    override = secrets.token_urlsafe(24)
+    monkeypatch.setenv(FALKOR_PASSWORD_VARIABLES[0], override)
+    registry = SecretRegistry()
+    recorder_v3_redact.seed_from_run_home(registry, run_home=home, database_url=_run_url())
+    assert override in _values(registry), "the FalkorDB password override is not registered"
+
+
+def test_registry_seeding_confines_a_short_falkordb_password_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.contracts.recorder_v3_stores import FALKOR_PASSWORD_VARIABLES
+
+    home = tmp_path / ".gobby-home"
+    home.mkdir()
+    for variable in FALKOR_PASSWORD_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+    short = "localpass1"
+    monkeypatch.setenv(FALKOR_PASSWORD_VARIABLES[0], short)
+    registry = SecretRegistry()
+    recorder_v3_redact.seed_from_run_home(registry, run_home=home, database_url=_run_url())
+    confined = [entry.value for entry in registry.confined()]
+    hits = registry.remaining_hits(f"graph auth {short} answered")
+    assert (confined, hits) == ([short], ["falkordb_password"]), (
+        "a short FalkorDB password override is not confined so a recording holding it is refused"
+    )
 
 
 def test_realdata_rules_admit_no_text_as_typed_and_name_their_provenance(tmp_path: Path) -> None:

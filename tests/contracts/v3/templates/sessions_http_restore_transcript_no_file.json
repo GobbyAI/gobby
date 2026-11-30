@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_restore_transcript_no_file",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/restore-transcript",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/d4291189-f229-59e6-adc4-f55b876238be/restore-transcript",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_restore_transcript_no_file.sql"
+    }
+  ],
+  "mask": []
+}

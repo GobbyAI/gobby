@@ -18,8 +18,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpStream;
 
 use super::FrontDoorState;
-use super::admission::{self, LegFence};
 use super::health::bad_gateway;
+use super::worker_admission::{self, LegFence};
 use crate::startup::StartForm;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -50,7 +50,7 @@ impl tower_service::Service<Uri> for FencedConnector {
         Box::pin(async move {
             let io = connecting.await?;
             if fence.is_some_and(|fence| !fence.holds()) {
-                return Err(admission::generation_ended().into());
+                return Err(worker_admission::generation_ended().into());
             }
             Ok(io)
         })
@@ -153,6 +153,11 @@ pub async fn forward(state: &FrontDoorState, request: Request<Body>) -> Response
     }
 }
 
+/// A response extension marking a response the backend produced. Python's CORS layer
+/// already decorated it, so the front door passes it through untouched.
+#[derive(Clone, Copy, Debug)]
+pub struct FromBackend;
+
 /// Why the backend gave no answer.
 #[derive(Debug)]
 pub enum ForwardError {
@@ -181,11 +186,13 @@ pub async fn try_forward(
     if !state.client.forwards() {
         return Err(ForwardError::Unavailable);
     }
-    let Ok(fence) = admission::admit(
+    let (mut parts, body) = request.into_parts();
+    super::request_path::restore(&mut parts.uri, &mut parts.extensions);
+    let Ok(fence) = worker_admission::admit(
         state.admission.as_ref(),
-        request.method(),
-        request.uri().path(),
-        request.headers(),
+        &parts.method,
+        parts.uri.path(),
+        &parts.headers,
     ) else {
         return Err(ForwardError::Unavailable);
     };
@@ -193,7 +200,6 @@ pub async fn try_forward(
         return Err(ForwardError::Unavailable);
     };
     let target = state.target;
-    let (mut parts, body) = request.into_parts();
     let removed = strip_hop_by_hop(&mut parts.headers);
     let body = strip_trailers(body, removed);
     let path_and_query = parts
@@ -213,7 +219,11 @@ pub async fn try_forward(
 
     let request = Request::from_parts(parts, body);
     match http.request(request).await {
-        Ok(response) => Ok(filter_response(response)),
+        Ok(response) => {
+            let mut response = filter_response(response);
+            response.extensions_mut().insert(FromBackend);
+            Ok(response)
+        }
         Err(error) if error.is_connect() => Err(ForwardError::Unavailable),
         Err(error) => Err(ForwardError::BadGateway(error.into())),
     }

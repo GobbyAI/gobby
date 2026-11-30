@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "chat_history_delete_attachment_sweep",
+  "kind": "http",
+  "family": "chat_history",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/chat/{conversation_id}/messages",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/chat/corpus-chat-sweep/messages",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "chat_history_delete_attachment_sweep.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "chat_messages",
+      "key": ["id"],
+      "columns": ["id", "conversation_id", "role", "content", "seq"],
+      "order": "set"
+    },
+    {
+      "table": "chat_attachments",
+      "key": ["id"],
+      "columns": ["id", "project_id", "conversation_id", "message_id", "filename", "local_path"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "files_home_write",
+      "match": {
+        "root": "files",
+        "glob": "_personal/attachments/**/*"
+      }
+    }
+  ],
+  "mask": []
+}

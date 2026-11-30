@@ -1,0 +1,33 @@
+{
+  "family": "chat_history",
+  "cannot_record": [
+    {
+      "item": "HTTP GET /api/chat/{conversation_id}/messages remote-files read of the local rows with nothing forwarded",
+      "reason": "An isolated recorder daemon cannot run in remote files mode. is_remote_files_mode reads the bootstrap datastore_mode 'remote' (src/gobby/files_home_http.py:47-50); remote mode refuses a loopback database_url (src/gobby/config/bootstrap.py:551-569), and the recorder may use only the loopback isolated hub; the recorder writes a fixed local bootstrap with no override (tests/contracts/recorder_daemon_v3.py:157-170); and the owner forward goes through DaemonClient with trust_env=False (src/gobby/utils/daemon_client.py:175, :412, :455), so no proxy-based fake edge can stand in for the owner hub. Python oracle: none; no Python test calls the GET history route in either mode, which is found work for CHAT-1. CHAT-1 proves the behaviour by unit test against a fake owner hub.",
+      "owner": "CHAT-1"
+    },
+    {
+      "item": "HTTP DELETE /api/chat/{conversation_id}/messages remote-files forward to the owner hub",
+      "reason": "An isolated recorder daemon cannot run in remote files mode. is_remote_files_mode reads the bootstrap datastore_mode 'remote' (src/gobby/files_home_http.py:47-50); remote mode refuses a loopback database_url (src/gobby/config/bootstrap.py:551-569), and the recorder may use only the loopback isolated hub; the recorder writes a fixed local bootstrap with no override (tests/contracts/recorder_daemon_v3.py:157-170); and the owner forward goes through DaemonClient with trust_env=False (src/gobby/utils/daemon_client.py:175, :412, :455), so no proxy-based fake edge can stand in for the owner hub. Python oracle: tests/servers/routes/test_hub_files_proxy.py::test_remote_conversation_delete_proxies_owner_cleanup. CHAT-1 proves the behaviour by unit test against a fake owner hub.",
+      "owner": "CHAT-1"
+    },
+    {
+      "item": "HTTP DELETE /api/chat/{conversation_id}/messages remote-files owner refusal",
+      "reason": "An isolated recorder daemon cannot run in remote files mode. is_remote_files_mode reads the bootstrap datastore_mode 'remote' (src/gobby/files_home_http.py:47-50); remote mode refuses a loopback database_url (src/gobby/config/bootstrap.py:551-569), and the recorder may use only the loopback isolated hub; the recorder writes a fixed local bootstrap with no override (tests/contracts/recorder_daemon_v3.py:157-170); and the owner forward goes through DaemonClient with trust_env=False (src/gobby/utils/daemon_client.py:175, :412, :455), so no proxy-based fake edge can stand in for the owner hub. Python oracle: none for the history route; no Python test drives the history DELETE to an owner refusal, which is found work for CHAT-1. The nearest client-level tests are tests/servers/routes/test_hub_files_proxy.py::test_daemon_client_timeout_and_auth_are_typed and tests/servers/routes/test_hub_files_proxy.py::test_attachment_forward_conditional_headers. CHAT-1 proves the behaviour by unit test against a fake owner hub.",
+      "owner": "CHAT-1"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "history": [
+      {
+        "method": "GET",
+        "route": "/api/chat/{conversation_id}/messages"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/chat/{conversation_id}/messages"
+      }
+    ]
+  }
+}

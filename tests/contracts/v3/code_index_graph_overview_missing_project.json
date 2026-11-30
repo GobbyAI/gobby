@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_overview_missing_project",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b75893981d02eb5e27cc93b8c656f112ea55a317"
+  ],
+  "ledger_key": "HTTP GET /api/code-index/graph",
+  "request": {
+    "method": "GET",
+    "path": "/api/code-index/graph",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "project_id is required"
+    }
+  },
+  "mask": []
+}

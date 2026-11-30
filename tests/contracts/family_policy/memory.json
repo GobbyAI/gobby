@@ -1,0 +1,126 @@
+{
+  "family": "memory",
+  "cannot_record": [
+    {
+      "item": "HTTP POST /api/memories/invalidate failure",
+      "reason": "invalidate takes only an optional project id and reports vector and crossref errors inside its 200 body; its one unguarded step, the FalkorDB graph clear, fails only on a store fault mid-request, which no seeded state or startup group produces without also turning the graph off; Python oracle for the 500 path: none, no Python test makes clear_indices raise through the route (tests/servers/routes/test_memory_routes.py has no invalidate test, and tests/memory/test_indexing_service.py::test_clear_indices_uses_vector_store_collection_name_method covers only a clear that succeeds), so MEM-1 proves the redacted 500 by unit test",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "MCP gobby-memory:surface_memories failure",
+      "reason": "surface_memories never fails its caller: every exit of src/gobby/mcp_proxy/tools/memory_surface.py:111-164 answers the empty index (a short prompt, no session or project, no fallback text), and the catch at :157-164 turns any raised error into the same empty index; the only refusal a call gets is the proxy's argument check, which is not the tool's own",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "MCP gobby-memory:search_knowledge_graph failure",
+      "reason": "the tool's catch at src/gobby/mcp_proxy/tools/memory.py:515-516 is reached only when the memory manager is absent (:86-90), which the daemon never is (src/gobby/runner_init/services.py:646-694); with the graph off it answers an empty success (memory.py:505-506), and the reader turns every store and query error, an unreachable FalkorDB included, into an empty result (src/gobby/memory/services/knowledge_graph/reader.py:916-968)",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-invalidate.internal-error-redaction",
+      "reason": "the 500 handler at src/gobby/servers/routes/memory.py:607-613 is reached only when clear_indices raises; it reports vector and crossref errors inside its 200 body, and its one unguarded step, the FalkorDB graph clear, fails only on a store fault mid-request, which no seeded state or startup group produces without also turning the graph off; Python oracle for the 500 path: none, no Python test makes clear_indices raise through the route (tests/servers/routes/test_memory_routes.py has no invalidate test, and tests/memory/test_indexing_service.py::test_clear_indices_uses_vector_store_collection_name_method covers only a clear that succeeds), so MEM-1 proves the redacted 500 by unit test",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-graph-counts.internal-error-redaction",
+      "reason": "the 500 at src/gobby/servers/routes/memory.py:437-454 needs the FalkorDB count queries (src/gobby/memory/falkor_client.py:691-718) to fail, which only an unreachable or faulted graph store does; the closed-port trial reaches no faulted graph: a startup group naming databases.falkordb.host and a closed loopback port keeps the family's graph switch, and the engines write the test stack's address after the group's config (tests/contracts/recorder_v3_startup.py:219-226, :190-198, over tests/contracts/recorder_v3_stores.py:194-198), so the trial answered 200 from the run graph; with the switch off no FalkorDB password resolves and the graph is off (src/gobby/config/persistence.py:174-181), and the group cannot supply the password reference, because its config is patched before its secrets are written (tests/contracts/recorder_v3_support.py:72-79, :95-97) and the patch refuses an unresolved reference (src/gobby/storage/config_mutations.py:421-432); the harness is not widened for it",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-graph-entities.internal-error-redaction",
+      "reason": "the 500 at src/gobby/servers/routes/memory.py:374-414 needs get_entity_graph to raise, yet the reader turns every store error, an unreachable FalkorDB included, into None (src/gobby/memory/services/knowledge_graph/reader.py:767-778), which the route answers with a fixed 502, so only a live store failing outside those catches reaches the 500; the closed-port trial reaches no faulted graph: a startup group naming databases.falkordb.host and a closed loopback port keeps the family's graph switch, and the engines write the test stack's address after the group's config (tests/contracts/recorder_v3_startup.py:219-226, :190-198, over tests/contracts/recorder_v3_stores.py:194-198), so the trial answered 200 from the run graph; with the switch off no FalkorDB password resolves and the graph is off (src/gobby/config/persistence.py:174-181), and the group cannot supply the password reference, because its config is patched before its secrets are written (tests/contracts/recorder_v3_support.py:72-79, :95-97) and the patch refuses an unresolved reference (src/gobby/storage/config_mutations.py:421-432); the harness is not widened for it",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-entity-neighbors.internal-error-redaction",
+      "reason": "the 500 at src/gobby/servers/routes/memory.py:416-435 needs get_entity_neighbors to raise, yet the reader turns every store error, an unreachable FalkorDB included, into None (src/gobby/memory/services/knowledge_graph/reader.py:787-794), which the route answers with a fixed 502, so only a live store failing outside those catches reaches the 500; the closed-port trial reaches no faulted graph: a startup group naming databases.falkordb.host and a closed loopback port keeps the family's graph switch, and the engines write the test stack's address after the group's config (tests/contracts/recorder_v3_startup.py:219-226, :190-198, over tests/contracts/recorder_v3_stores.py:194-198), so the trial answered 200 from the run graph; with the switch off no FalkorDB password resolves and the graph is off (src/gobby/config/persistence.py:174-181), and the group cannot supply the password reference, because its config is patched before its secrets are written (tests/contracts/recorder_v3_support.py:72-79, :95-97) and the patch refuses an unresolved reference (src/gobby/storage/config_mutations.py:421-432); the harness is not widened for it",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.mcp-recluster-knowledge-graph-entities.internal-error-redaction",
+      "reason": "the raw error answer at src/gobby/mcp_proxy/tools/memory.py:552-555 needs the recluster (src/gobby/memory/services/knowledge_graph/service.py:649-670) to raise, which only an unreachable or faulted graph store does; the closed-port trial reaches no faulted graph: a startup group naming databases.falkordb.host and a closed loopback port keeps the family's graph switch, and the engines write the test stack's address after the group's config (tests/contracts/recorder_v3_startup.py:219-226, :190-198, over tests/contracts/recorder_v3_stores.py:194-198), so the trial answered 200 from the run graph; with the switch off no FalkorDB password resolves and the graph is off (src/gobby/config/persistence.py:174-181), and the group cannot supply the password reference, because its config is patched before its secrets are written (tests/contracts/recorder_v3_support.py:72-79, :95-97) and the patch refuses an unresolved reference (src/gobby/storage/config_mutations.py:421-432); the harness is not widened for it",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.mcp-densify-knowledge-graph-cooccurrence.internal-error-redaction",
+      "reason": "the raw error answer at src/gobby/mcp_proxy/tools/memory.py:585-586 needs the densify pass (src/gobby/memory/services/knowledge_graph/service.py:680) to raise, which only an unreachable or faulted graph store does; the closed-port trial reaches no faulted graph: a startup group naming databases.falkordb.host and a closed loopback port keeps the family's graph switch, and the engines write the test stack's address after the group's config (tests/contracts/recorder_v3_startup.py:219-226, :190-198, over tests/contracts/recorder_v3_stores.py:194-198), so the trial answered 200 from the run graph; with the switch off no FalkorDB password resolves and the graph is off (src/gobby/config/persistence.py:174-181), and the group cannot supply the password reference, because its config is patched before its secrets are written (tests/contracts/recorder_v3_support.py:72-79, :95-97) and the patch refuses an unresolved reference (src/gobby/storage/config_mutations.py:421-432); the harness is not widened for it",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.mcp-search-knowledge-graph.internal-error-redaction",
+      "reason": "the raw error answer at src/gobby/mcp_proxy/tools/memory.py:515-516 is reached only when the memory manager is absent (:86-90), which the daemon never is, and the reader turns every store and query error, an unreachable FalkorDB included, into an empty result (src/gobby/memory/services/knowledge_graph/reader.py:908-968), so only a live store failing outside those catches reaches it; the closed-port trial reaches no faulted graph: a startup group naming databases.falkordb.host and a closed loopback port keeps the family's graph switch, and the engines write the test stack's address after the group's config (tests/contracts/recorder_v3_startup.py:219-226, :190-198, over tests/contracts/recorder_v3_stores.py:194-198), so the trial answered 200 from the run graph; with the switch off no FalkorDB password resolves and the graph is off (src/gobby/config/persistence.py:174-181), and the group cannot supply the password reference, because its config is patched before its secrets are written (tests/contracts/recorder_v3_support.py:72-79, :95-97) and the patch refuses an unresolved reference (src/gobby/storage/config_mutations.py:421-432); the harness is not widened for it",
+      "owner": "MEM-1"
+    },
+    {
+      "item": "memory.http-reconcile.internal-error-redaction",
+      "reason": "the 500 at src/gobby/servers/routes/memory.py:570-581 needs reconcile_stores to raise, and only its two id-only reads are unguarded (src/gobby/memory/services/indexing.py:260-261, over src/gobby/storage/memories_graph.py:96 and src/gobby/storage/memories_vector_reindex.py:7), and neither can be faulted in the isolated hub: a select of ids parses no timestamp and fires no trigger, and the hub's test role is a superuser with bypassrls, so no revoked grant or row policy refuses it; every later store error is caught into the 200 report (indexing.py:296-298, :347-350, :367-377); Python oracle for the 500 path: none, no Python test makes reconcile_stores raise through the route (tests/servers/routes/test_memory_routes.py has no reconcile test, and the reconcile tests in tests/memory/test_indexing_service.py cover only store errors caught into the report), so MEM-1 proves the redacted 500 by unit test",
+      "owner": "MEM-1"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "http": [
+      {"method": "DELETE", "route": "/api/memories/{memory_id}"},
+      {"method": "GET", "route": "/api/memories"},
+      {"method": "GET", "route": "/api/memories/graph"},
+      {"method": "GET", "route": "/api/memories/graph/entities"},
+      {"method": "GET", "route": "/api/memories/graph/entities/{entity_key}/neighbors"},
+      {"method": "GET", "route": "/api/memories/search"},
+      {"method": "GET", "route": "/api/memories/stats"},
+      {"method": "GET", "route": "/api/memories/{memory_id}"},
+      {"method": "GET", "route": "/memory/dream/{run_id}"},
+      {"method": "POST", "route": "/api/memories"},
+      {"method": "POST", "route": "/api/memories/crossrefs/rebuild"},
+      {"method": "POST", "route": "/api/memories/embeddings/reindex"},
+      {"method": "POST", "route": "/api/memories/graph/clear"},
+      {"method": "POST", "route": "/api/memories/graph/rebuild"},
+      {"method": "POST", "route": "/api/memories/invalidate"},
+      {"method": "POST", "route": "/api/memories/reconcile"},
+      {"method": "POST", "route": "/api/memories/{memory_id}/demote"},
+      {"method": "POST", "route": "/api/memories/{memory_id}/move"},
+      {"method": "POST", "route": "/api/memories/{memory_id}/promote"},
+      {"method": "POST", "route": "/api/memories/{memory_id}/restore"},
+      {"method": "POST", "route": "/memory/dream"},
+      {"method": "POST", "route": "/memory/dream/{run_id}/revert"},
+      {"method": "PUT", "route": "/api/memories/{memory_id}"}
+    ]
+  },
+  "tools": {
+    "gobby-memory": [
+      {"server": "gobby-memory", "tool": "backup_memories"},
+      {"server": "gobby-memory", "tool": "create_memory"},
+      {"server": "gobby-memory", "tool": "delete_memory"},
+      {"server": "gobby-memory", "tool": "demote_memory_from_global"},
+      {"server": "gobby-memory", "tool": "densify_knowledge_graph_cooccurrence"},
+      {"server": "gobby-memory", "tool": "get_memory"},
+      {"server": "gobby-memory", "tool": "get_related_memories"},
+      {"server": "gobby-memory", "tool": "list_memories"},
+      {"server": "gobby-memory", "tool": "memory_dream"},
+      {"server": "gobby-memory", "tool": "memory_dream_decisions"},
+      {"server": "gobby-memory", "tool": "memory_dream_revert"},
+      {"server": "gobby-memory", "tool": "memory_dream_status"},
+      {"server": "gobby-memory", "tool": "memory_stats"},
+      {"server": "gobby-memory", "tool": "move_memory"},
+      {"server": "gobby-memory", "tool": "promote_memory_to_global"},
+      {"server": "gobby-memory", "tool": "rebuild_crossrefs"},
+      {"server": "gobby-memory", "tool": "rebuild_knowledge_graph"},
+      {"server": "gobby-memory", "tool": "recluster_knowledge_graph_entities"},
+      {"server": "gobby-memory", "tool": "reindex_embeddings"},
+      {"server": "gobby-memory", "tool": "restore_memories"},
+      {"server": "gobby-memory", "tool": "restore_memory"},
+      {"server": "gobby-memory", "tool": "review_task_memories"},
+      {"server": "gobby-memory", "tool": "search_knowledge_graph"},
+      {"server": "gobby-memory", "tool": "search_memories"},
+      {"server": "gobby-memory", "tool": "surface_memories"},
+      {"server": "gobby-memory", "tool": "update_memory"}
+    ],
+    "gobby-review-learning": [
+      {"server": "gobby-review-learning", "tool": "list_check_keys"},
+      {"server": "gobby-review-learning", "tool": "recall_review_context"},
+      {"server": "gobby-review-learning", "tool": "recall_review_lessons_by_class"},
+      {"server": "gobby-review-learning", "tool": "recall_review_lessons_for_files"},
+      {"server": "gobby-review-learning", "tool": "record_review_lesson"},
+      {"server": "gobby-review-learning", "tool": "retire_review_lesson"}
+    ]
+  }
+}

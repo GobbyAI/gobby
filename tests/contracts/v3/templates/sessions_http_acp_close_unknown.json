@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_acp_close_unknown",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/acp/close",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/eeec2f94-bedb-5e9a-a1ec-de06b79cecd8/acp/close",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

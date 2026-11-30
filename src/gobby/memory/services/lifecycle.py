@@ -276,6 +276,10 @@ class MemoryLifecycleService:
         """Get memories pending KG graph processing."""
         return self.storage.get_pending_graph_memories(limit=limit)
 
+    def is_graph_pending(self, memory_id: str) -> bool:
+        """Whether a memory still waits for queue extraction."""
+        return self.storage.is_graph_pending(memory_id)
+
     def mark_graph_processed(self, memory_id: str) -> None:
         """Mark a memory as having been processed by the KG pipeline."""
         self.storage.mark_graph_processed(memory_id)

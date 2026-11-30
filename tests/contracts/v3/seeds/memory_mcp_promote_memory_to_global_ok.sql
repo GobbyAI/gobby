@@ -1,0 +1,2 @@
+-- One project memory of the case project, which the case promotes.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('dd835398-1ba5-54e3-81dc-0983b354a4b7', 'd65aec4a-09d8-5958-840d-e134805650e9', false, 'fact', 'Corpus memory for the memory_mcp_promote_memory_to_global_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

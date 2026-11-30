@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_surface_memories",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "surface_memories",
+      "project_id": "92ae9f6c-0f3d-519a-8c23-e4db39d10876"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"surface_memories\",\n    \"description\": \"Search project/global memories related to a block of text and return the ranked hits as a compact index. Built for rule-driven surfacing at a turn, an agent spawn, a task claim, or a handoff; review lessons are excluded because they have their own injection path. The turn trigger skips prompts under six words and searches the session's last assistant message instead when the prompt is missing or a longer prompt states no work. Never writes memories, and returns an empty result rather than failing the caller.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"text\": {\n          \"type\": \"string\"\n        },\n        \"trigger\": {\n          \"type\": \"string\",\n          \"enum\": [\n            \"turn\",\n            \"spawn_agent\",\n            \"task\",\n            \"handoff\"\n          ]\n        },\n        \"session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"text\",\n        \"trigger\",\n        \"session_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "surface_memories",
+          "description": "Search project/global memories related to a block of text and return the ranked hits as a compact index. Built for rule-driven surfacing at a turn, an agent spawn, a task claim, or a handoff; review lessons are excluded because they have their own injection path. The turn trigger skips prompts under six words and searches the session's last assistant message instead when the prompt is missing or a longer prompt states no work. Never writes memories, and returns an empty result rather than failing the caller.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "trigger": {
+                "type": "string",
+                "enum": [
+                  "turn",
+                  "spawn_agent",
+                  "task",
+                  "handoff"
+                ]
+              },
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "trigger",
+              "session_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

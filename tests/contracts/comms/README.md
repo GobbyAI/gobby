@@ -13,7 +13,10 @@ Scripts in `edge/` give the replies for each provider host:
 - `slack.json`: `auth.test`, `chat.postMessage`, `files.getUploadURLExternal`, the upload PUT on
   `upload.corpus.test`, and `files.completeUploadExternal`, each with `ok: true`.
 - `telegram.json`, `teams.json`, `sms.json`: the default reply for each host. Teams also serves a
-  public RSA key set at `/v1/.well-known/keys` on `login.botframework.com`.
+  public RSA key set at `/v1/.well-known/keys` on `login.botframework.com`. A script route
+  matches an exact path, and a Telegram path carries the run's bot token, so Telegram has only
+  its default reply. That one `result` answers `getMe` (`id`, `username`) and carries the
+  `message_id` a send reads, so a send to Telegram succeeds.
 - `email.json`: the mailbox login that the IMAP and SMTP listeners accept.
 
 A host no script names answers HTTP 200 with `{"ok": true}`, and that host is still logged.

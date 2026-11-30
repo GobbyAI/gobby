@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_memory_limit_zero",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/memories/graph",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph",
+    "query": {
+      "memory_limit": "0"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

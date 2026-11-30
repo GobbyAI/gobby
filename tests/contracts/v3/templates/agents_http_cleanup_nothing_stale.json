@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_cleanup_nothing_stale",
+  "kind": "http",
+  "family": "agents_http",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/agents/cleanup",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/cleanup",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

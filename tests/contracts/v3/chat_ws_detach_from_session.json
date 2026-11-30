@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_detach_from_session",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:fb1076401280d0d6256fb5f1fcb3d777eef98b78"
+  ],
+  "ledger_key": "WS message detach_from_session",
+  "invocation": {
+    "frames": [
+      "{\"type\": \"detach_from_session\", \"session_id\": \"chat-ws-observed-session\"}"
+    ],
+    "until": {
+      "type": "detach_from_session_result"
+    }
+  },
+  "response": [
+    "{\"client_id\":\"@uuid:1@\",\"conversation_ids\":[],\"latency\":0.0,\"type\":\"connection_established\",\"user_id\":\"20000000-0000-4000-8000-000000000001\"}",
+    "{\"session_id\":\"chat-ws-observed-session\",\"type\":\"detach_from_session_result\"}"
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal"
+  },
+  "mask": []
+}

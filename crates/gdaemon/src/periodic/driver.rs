@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::front_door::admission::AdmissionHandle;
+use crate::front_door::worker_admission::AdmissionHandle;
 use crate::periodic::AdmissionDeps;
 use crate::periodic::admission::{Admission, AdmittedGroup, PlanSegment, admit_generation};
 use crate::periodic::registry::{GroupSpec, LastResult, NativeStop, Registry, SegmentSpec};

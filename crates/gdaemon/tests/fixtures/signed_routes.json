@@ -1,0 +1,4 @@
+[
+  {"method": "POST", "path": "/api/admin/restart"},
+  {"method": "GET", "path": "/api/admin/cron/protected-runs"}
+]

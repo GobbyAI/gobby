@@ -23,6 +23,7 @@ pub mod degradation;
 #[cfg(unix)]
 pub mod descriptor_seal;
 pub mod durable_file;
+pub mod files_home;
 pub mod grant;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
@@ -41,8 +42,10 @@ pub mod progress;
 pub mod project_metadata;
 pub mod session_credential;
 pub mod startup_step;
+pub mod tailscale;
 pub mod telemetry;
 pub mod token_budget;
+pub mod tool_outcomes;
 
 /// Return Gobby home, respecting `GOBBY_HOME` when set.
 pub fn gobby_home() -> anyhow::Result<std::path::PathBuf> {
@@ -63,6 +66,8 @@ pub mod postgres;
 
 #[cfg(feature = "postgres-pool")]
 pub mod postgres_pool;
+#[cfg(feature = "postgres-pool")]
+pub mod session_variables;
 
 #[cfg(feature = "postgres")]
 pub mod schema;
@@ -83,6 +88,12 @@ pub mod search;
 pub mod graph_analytics;
 
 #[cfg(feature = "route-family")]
+pub mod admission;
+#[cfg(feature = "route-family")]
+pub mod capability_signing_key;
+#[cfg(feature = "route-family")]
+pub mod capability_token;
+#[cfg(feature = "route-family")]
 pub mod family;
 #[cfg(feature = "route-family")]
 pub mod recovery_step;
@@ -91,3 +102,5 @@ pub mod route_family;
 
 #[cfg(test)]
 pub(crate) mod test_http;
+#[cfg(test)]
+pub(crate) mod test_log;

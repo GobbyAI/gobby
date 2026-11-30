@@ -1,0 +1,117 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_feedback",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "feedback",
+      "project_id": "b2e23fba-5fc2-5cb1-ad9f-49b03fbf37b0"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"feedback\",\n    \"description\": \"Store zero or more structured Gobby feedback observations atomically.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"observations\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"source\": {\n                \"type\": \"string\",\n                \"description\": \"Name a Gobby surface as gobby-<server>:<tool>, <surface>:<name> where surface is one of rule, hook, skill, workflow, agent, pipeline, prompt, cli, binary, daemon, ui, docs, config, or a repository path starting with src/gobby/, crates/, web/src/, or docs/.\"\n              },\n              \"kind\": {\n                \"type\": \"string\",\n                \"enum\": [\n                  \"friction\",\n                  \"bug\",\n                  \"noise\",\n                  \"surprise\",\n                  \"missing-affordance\",\n                  \"useful\",\n                  \"other\"\n                ],\n                \"description\": \"Pick the closest listed kind. Use 'other' only when no listed kind fits; it requires kind_other_label.\"\n              },\n              \"kind_other_label\": {\n                \"type\": \"string\",\n                \"description\": \"Short label naming the unlisted kind. Required iff kind is 'other'; rejected when it restates a listed kind. Recurring labels are promoted to the enum by the nightly review loop.\"\n              },\n              \"evidence\": {\n                \"type\": \"string\"\n              },\n              \"impact\": {\n                \"type\": \"string\"\n              },\n              \"frequency\": {\n                \"type\": \"string\",\n                \"enum\": [\n                  \"once\",\n                  \"repeated\",\n                  \"always\"\n                ]\n              },\n              \"suggestion\": {\n                \"type\": \"string\"\n              },\n              \"disposition\": {\n                \"type\": \"string\",\n                \"enum\": [\n                  \"worked-around\",\n                  \"filed-task\",\n                  \"fixed\",\n                  \"escalated\",\n                  \"noted\"\n                ],\n                \"description\": \"How the observation was handled. An actionable Gobby defect is found work. 'fixed': include the #N task claimed or closed by this session or by a spawned descendant session. 'escalated': include the active owner session ref after send_message. 'filed-task' is rung 3 only: include the #N task this session created with needs-decision, needs-planning, or clean-window and a description explaining why rungs 1 and 2 do not apply. Unlabeled or unclaimed filings and every other defect disposition are shirked found work; the stop gate blocks and the nightly digest flags them.\"\n              }\n            },\n            \"required\": [\n              \"source\",\n              \"kind\",\n              \"evidence\",\n              \"impact\",\n              \"frequency\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      },\n      \"required\": [\n        \"observations\"\n      ],\n      \"additionalProperties\": false\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "feedback",
+          "description": "Store zero or more structured Gobby feedback observations atomically.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "observations": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "source": {
+                      "type": "string",
+                      "description": "Name a Gobby surface as gobby-<server>:<tool>, <surface>:<name> where surface is one of rule, hook, skill, workflow, agent, pipeline, prompt, cli, binary, daemon, ui, docs, config, or a repository path starting with src/gobby/, crates/, web/src/, or docs/."
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "friction",
+                        "bug",
+                        "noise",
+                        "surprise",
+                        "missing-affordance",
+                        "useful",
+                        "other"
+                      ],
+                      "description": "Pick the closest listed kind. Use 'other' only when no listed kind fits; it requires kind_other_label."
+                    },
+                    "kind_other_label": {
+                      "type": "string",
+                      "description": "Short label naming the unlisted kind. Required iff kind is 'other'; rejected when it restates a listed kind. Recurring labels are promoted to the enum by the nightly review loop."
+                    },
+                    "evidence": {
+                      "type": "string"
+                    },
+                    "impact": {
+                      "type": "string"
+                    },
+                    "frequency": {
+                      "type": "string",
+                      "enum": [
+                        "once",
+                        "repeated",
+                        "always"
+                      ]
+                    },
+                    "suggestion": {
+                      "type": "string"
+                    },
+                    "disposition": {
+                      "type": "string",
+                      "enum": [
+                        "worked-around",
+                        "filed-task",
+                        "fixed",
+                        "escalated",
+                        "noted"
+                      ],
+                      "description": "How the observation was handled. An actionable Gobby defect is found work. 'fixed': include the #N task claimed or closed by this session or by a spawned descendant session. 'escalated': include the active owner session ref after send_message. 'filed-task' is rung 3 only: include the #N task this session created with needs-decision, needs-planning, or clean-window and a description explaining why rungs 1 and 2 do not apply. Unlabeled or unclaimed filings and every other defect disposition are shirked found work; the stop gate blocks and the nightly digest flags them."
+                    }
+                  },
+                  "required": [
+                    "source",
+                    "kind",
+                    "evidence",
+                    "impact",
+                    "frequency"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "observations"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

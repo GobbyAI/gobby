@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_list_check_keys",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-review-learning",
+      "tool_name": "list_check_keys",
+      "project_id": "70d9e9e3-d8a9-5762-b439-643fd3717361"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"list_check_keys\",\n    \"description\": \"List all check-key identities recorded for a review-lesson class.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"lesson_domain\": {\n          \"type\": \"string\"\n        },\n        \"lesson_type\": {\n          \"type\": \"string\"\n        },\n        \"category\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"lesson_domain\",\n        \"lesson_type\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "list_check_keys",
+          "description": "List all check-key identities recorded for a review-lesson class.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "lesson_domain": {
+                "type": "string"
+              },
+              "lesson_type": {
+                "type": "string"
+              },
+              "category": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lesson_domain",
+              "lesson_type"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

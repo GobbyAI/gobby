@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_record_review_lesson_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-review-learning:record_review_lesson",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "record_review_lesson",
+    "arguments": {
+      "source_kind": "review_comment",
+      "source": "corpus",
+      "source_review": "corpus-lesson-1",
+      "decision": "confirmed",
+      "finding": {
+        "title": "Synthetic corpus finding",
+        "principle": "Synthetic corpus principle",
+        "pattern_id": "synthetic-corpus-pattern"
+      },
+      "evidence": {
+        "note": "synthetic corpus evidence"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "lesson_id": "b2bcc1d1-1383-5431-9e79-b382cca5741c",
+      "pattern_id": "synthetic-corpus-pattern",
+      "finding_fingerprint": "derived:c783773e810a4e9a",
+      "occurrence_key": "15:corpus-lesson-124:derived:c783773e810a4e9a",
+      "decision": "confirmed",
+      "promotable": true
+    }
+  },
+  "mask": []
+}
