@@ -577,6 +577,34 @@ async fn project_selector_that_differs_is_refused_for_a_session_bound_result() {
     }
 }
 
+/// Node requests that each name another project, one for every selector form the checker reads.
+fn other_project_inbounds() -> Vec<Inbound> {
+    vec![
+        Inbound::default().query("project_id=p-2"),
+        Inbound::default().query("projectId=p-2"),
+        Inbound::default().header("x-gobby-project-id", "p-2"),
+        Inbound::default().header("x-gobby-caller-project-id", "p-2"),
+        Inbound::default().body(json!({"projectId": "p-2"})),
+        Inbound::default().body(json!({"items": [{"project_id": "p-2"}]})),
+    ]
+}
+
+#[tokio::test]
+async fn unbound_result_with_a_differing_project_selector_is_refused() {
+    let unbound = [
+        (NodeCredentialKind::ApiKey, "operator"),
+        (NodeCredentialKind::SessionCookie, "browser"),
+    ];
+    for (kind, class) in unbound {
+        for inbound in other_project_inbounds() {
+            let transport = Scripted::one(reply(200, &admitted(class, None)));
+            let home = FilesHome::default();
+            let result = decide(&transport, kind, &inbound, &home).await;
+            assert_refused(result, 403, Some("node_admission_mismatch"), &home);
+        }
+    }
+}
+
 #[tokio::test]
 async fn repeated_equal_session_headers_are_admitted() {
     let transport = Scripted::one(reply(200, &admitted("browser_testing", Some(SESSION))));
