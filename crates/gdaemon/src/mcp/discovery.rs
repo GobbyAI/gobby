@@ -2,10 +2,12 @@
 //! `get_tool_schema` for a server:tool, answered natively only for Native entries and only
 //! behind the caller-session gate `call_tool` uses.
 //!
-//! A server whose every tool is Native is listed from the composed registry. A server with
-//! Native and other entries is listed from Python's own list, fetched through the internal
-//! caller, with each Native entry overlaid by name in Python's order and the Native tools
-//! Python does not list appended in registry order. When Python answers that it does not
+//! A server the backend table declares wholly Native, and whose every registry tool is
+//! Native, is listed from the composed registry. The registry alone never proves a server
+//! complete, since Python can serve tools it does not hold, so any other server with a
+//! Native entry is listed from Python's own list, fetched through the internal caller,
+//! with each Native entry overlaid by name in Python's order and the Native tools Python
+//! does not list appended in registry order. When Python answers that it does not
 //! know the server, the Native entries answer alone; any other answer to the fetch relays
 //! the request whole. A Native schema is answered from the registry, and its lease is
 //! recorded for the resolved caller session after the fence commit; a session that went
@@ -57,13 +59,14 @@ pub(super) async fn list_tools(
     if native.is_empty() {
         return None;
     }
-    let all_native = native.len() == call.tools.registry().tools(&server).count();
+    let registry_only = call.tools.table().wholly_native(&server)
+        && native.len() == call.tools.registry().tools(&server).count();
     let context = caller(call, parameters).await?;
     let ProbeOutcome::Proceed(ticket) = call.table.probe(call.parts, call.session).await else {
         return None;
     };
     let _request = call.table.request(call.session);
-    let tools = if all_native {
+    let tools = if registry_only {
         if let Some(leases) = call.tools.leases()
             && let Ok(_effect) = call.table.commit(&ticket)
         {
