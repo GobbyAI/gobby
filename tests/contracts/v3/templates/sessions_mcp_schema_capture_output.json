@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_capture_output",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "capture_output",
+      "project_id": "c44e2dec-2e35-5f20-b0c5-50305aa4666a"
+    }
+  },
+  "mask": []
+}

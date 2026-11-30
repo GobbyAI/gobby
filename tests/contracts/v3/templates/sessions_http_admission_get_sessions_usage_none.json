@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_usage_none",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/sessions/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/usage",
+    "query": {
+      "days": "1",
+      "project_id": "c3427891-2707-58c0-982b-513c86a30a93"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

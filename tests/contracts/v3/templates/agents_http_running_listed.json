@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_running_listed",
+  "kind": "http",
+  "family": "agents_http",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/agents/running",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/running",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_running_listed.sql"
+    }
+  ],
+  "mask": []
+}

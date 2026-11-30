@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_runs_none",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/agents/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/runs",
+    "query": {
+      "project_id": "7be371a3-24ff-542f-bcf4-966b125ce62a"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_get_agents_runs_none.sql"
+    }
+  ],
+  "mask": []
+}

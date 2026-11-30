@@ -1,0 +1,3105 @@
+{
+  "cases": [
+    {
+      "id": "transition_absent_row_inserts_or_skips",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "transition",
+          "entry": "synthetic-entry-empty",
+          "state": null
+        },
+        {
+          "op": "transition",
+          "entry": "synthetic-entry-lifecycle",
+          "state": null,
+          "session": "session",
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 1,
+              "turn_state": "open"
+            }
+          }
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "session": "session",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question"
+          },
+          "mark_seen": true
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "transition",
+            "result": {
+              "applied": false,
+              "current": null
+            },
+            "calls": [],
+            "attention_row": null,
+            "rows": [],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "synthetic-entry-lifecycle",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": null,
+                "payload": {
+                  "turn_lifecycle": {
+                    "generation": 1,
+                    "turn_state": "open"
+                  }
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "synthetic-entry-lifecycle",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": null,
+                    "payload": {
+                      "turn_lifecycle": {
+                        "generation": 1,
+                        "turn_state": "open"
+                      }
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "synthetic-entry-lifecycle",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": null,
+                    "payload": {
+                      "turn_lifecycle": {
+                        "generation": 1,
+                        "turn_state": "open"
+                      }
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "synthetic-entry-lifecycle",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 1,
+                  "turn_state": "open"
+                }
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "synthetic-entry-lifecycle"
+            ],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:2@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": "2026-11-23T12:00:00+00:00",
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": "2026-11-23T12:00:00+00:00"
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": "2026-11-23T12:00:00+00:00"
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:2@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@",
+              "synthetic-entry-lifecycle"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "transition_insert_ignores_expected_identity",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "session": "session",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "expected_attention_id": "synthetic-attention-stale",
+          "expected_fingerprint": "synthetic-fingerprint-stale"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {},
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {},
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "transition_payload_keeps_turn_lifecycle",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_row",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 3,
+              "turn_state": "open"
+            },
+            "excerpt": "synthetic question"
+          }
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question, redrawn"
+          }
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 4,
+              "turn_state": "open"
+            },
+            "excerpt": "synthetic question, redrawn"
+          }
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": null,
+          "payload": {
+            "excerpt": "synthetic leftover",
+            "screen": "synthetic screen"
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question, redrawn",
+                  "turn_lifecycle": {
+                    "generation": 3,
+                    "turn_state": "open"
+                  }
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question, redrawn",
+                      "turn_lifecycle": {
+                        "generation": 3,
+                        "turn_state": "open"
+                      }
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question, redrawn",
+                "turn_lifecycle": {
+                  "generation": 3,
+                  "turn_state": "open"
+                }
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question, redrawn",
+                  "turn_lifecycle": {
+                    "generation": 4,
+                    "turn_state": "open"
+                  }
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question, redrawn",
+                      "turn_lifecycle": {
+                        "generation": 4,
+                        "turn_state": "open"
+                      }
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question, redrawn",
+                "turn_lifecycle": {
+                  "generation": 4,
+                  "turn_state": "open"
+                }
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "turn_lifecycle": {
+                    "generation": 4,
+                    "turn_state": "open"
+                  }
+                },
+                "since": null,
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 3,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "turn_lifecycle": {
+                        "generation": 4,
+                        "turn_state": "open"
+                      }
+                    },
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 4,
+                  "turn_state": "open"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "transition_unchanged_is_not_applied",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "session": "session",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question"
+          }
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "session": "session",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question"
+          }
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": null
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": null
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": false,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {},
+                "since": null,
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": false,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {},
+                "since": null,
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "transition_identity_change_opens_episode",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "session": "session",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question"
+          }
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 5
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question, redrawn"
+          }
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 5
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-2",
+          "payload": {
+            "excerpt": "synthetic second question"
+          }
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 5
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "approval",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-2",
+          "payload": {
+            "excerpt": "synthetic second question"
+          }
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 5
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "approval",
+          "kind": "non_actionable",
+          "fingerprint": "synthetic-fingerprint-2",
+          "payload": {
+            "excerpt": "synthetic second question"
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question, redrawn"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:05+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question, redrawn"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question, redrawn"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:05+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:2@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-2",
+                "payload": {
+                  "excerpt": "synthetic second question"
+                },
+                "since": "2026-11-23T12:00:10+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:10+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 3,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-2",
+                    "payload": {
+                      "excerpt": "synthetic second question"
+                    },
+                    "since": "2026-11-23T12:00:10+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 3,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-2",
+                    "payload": {
+                      "excerpt": "synthetic second question"
+                    },
+                    "since": "2026-11-23T12:00:10+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:2@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-2",
+              "payload": {
+                "excerpt": "synthetic second question"
+              },
+              "since": "2026-11-23T12:00:10+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:10+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:3@",
+                "state": "blocked",
+                "reason": "approval",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-2",
+                "payload": {
+                  "excerpt": "synthetic second question"
+                },
+                "since": "2026-11-23T12:00:15+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:15+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 4,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:3@",
+                    "state": "blocked",
+                    "reason": "approval",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-2",
+                    "payload": {
+                      "excerpt": "synthetic second question"
+                    },
+                    "since": "2026-11-23T12:00:15+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 4,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:3@",
+                    "state": "blocked",
+                    "reason": "approval",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-2",
+                    "payload": {
+                      "excerpt": "synthetic second question"
+                    },
+                    "since": "2026-11-23T12:00:15+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:3@",
+              "state": "blocked",
+              "reason": "approval",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-2",
+              "payload": {
+                "excerpt": "synthetic second question"
+              },
+              "since": "2026-11-23T12:00:15+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:15+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:4@",
+                "state": "blocked",
+                "reason": "approval",
+                "kind": "non_actionable",
+                "fingerprint": "synthetic-fingerprint-2",
+                "payload": {
+                  "excerpt": "synthetic second question"
+                },
+                "since": "2026-11-23T12:00:20+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:20+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 5,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:4@",
+                    "state": "blocked",
+                    "reason": "approval",
+                    "kind": "non_actionable",
+                    "fingerprint": "synthetic-fingerprint-2",
+                    "payload": {
+                      "excerpt": "synthetic second question"
+                    },
+                    "since": "2026-11-23T12:00:20+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 5,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:4@",
+                    "state": "blocked",
+                    "reason": "approval",
+                    "kind": "non_actionable",
+                    "fingerprint": "synthetic-fingerprint-2",
+                    "payload": {
+                      "excerpt": "synthetic second question"
+                    },
+                    "since": "2026-11-23T12:00:20+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:4@",
+              "state": "blocked",
+              "reason": "approval",
+              "kind": "non_actionable",
+              "fingerprint": "synthetic-fingerprint-2",
+              "payload": {
+                "excerpt": "synthetic second question"
+              },
+              "since": "2026-11-23T12:00:20+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:20+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "transition_mark_seen_sets_seen_at",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "session": "session",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question"
+          }
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 7
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question"
+          },
+          "mark_seen": true
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 7
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question"
+          },
+          "mark_seen": true
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": null
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 7
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": null,
+          "mark_seen": true
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": "2026-11-23T12:00:07+00:00",
+                "updated_at": "2026-11-23T12:00:07+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": "2026-11-23T12:00:07+00:00"
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": "2026-11-23T12:00:07+00:00",
+              "updated_at": "2026-11-23T12:00:07+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": false,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": "2026-11-23T12:00:07+00:00",
+                "updated_at": "2026-11-23T12:00:07+00:00"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": "2026-11-23T12:00:07+00:00",
+              "updated_at": "2026-11-23T12:00:07+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {},
+                "since": null,
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:14+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 3,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:14+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {},
+                "since": null,
+                "seen_at": "2026-11-23T12:00:21+00:00",
+                "updated_at": "2026-11-23T12:00:21+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 4,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": "2026-11-23T12:00:21+00:00"
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {},
+              "since": null,
+              "seen_at": "2026-11-23T12:00:21+00:00",
+              "updated_at": "2026-11-23T12:00:21+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "transition_clear_keeps_fingerprint_and_ids",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_run",
+          "name": "synthetic-run",
+          "child": "session"
+        },
+        {
+          "op": "transition",
+          "entry": "run:synthetic-run",
+          "state": "blocked",
+          "run": "synthetic-run",
+          "session": "session",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question"
+          },
+          "mark_seen": true
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 3
+        },
+        {
+          "op": "transition",
+          "entry": "run:synthetic-run",
+          "state": null
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "run:@id-01@",
+                "run_id": "@id-01@",
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": "2026-11-23T12:00:00+00:00",
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "run:@id-01@",
+                    "run_id": "@id-01@",
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": "2026-11-23T12:00:00+00:00"
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "run:@id-01@",
+                    "run_id": "@id-01@",
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": "2026-11-23T12:00:00+00:00"
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "run:@id-01@",
+              "run_id": "@id-01@",
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": "2026-11-23T12:00:00+00:00",
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "run:@id-01@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "run:@id-01@",
+                "run_id": "@id-01@",
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {},
+                "since": null,
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:03+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "run:@id-01@",
+                    "run_id": "@id-01@",
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "run:@id-01@",
+              "run_id": "@id-01@",
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:03+00:00"
+            },
+            "rows": [
+              "run:@id-01@"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "transition_compare_and_set_mismatch",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "session": "session",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question"
+          }
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": null,
+          "expected_attention_id": "synthetic-attention-stale",
+          "expected_fingerprint": "current"
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": null,
+          "expected_attention_id": "current",
+          "expected_fingerprint": "synthetic-fingerprint-stale"
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": null,
+          "expected_attention_id": "current",
+          "expected_fingerprint": "current"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {
+                      "excerpt": "synthetic question"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": false,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": false,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {
+                  "excerpt": "synthetic question"
+                },
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {
+                "excerpt": "synthetic question"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {},
+                "since": null,
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "transition_refuses_malformed_request",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "transition",
+          "entry": "",
+          "state": null
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1"
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "question",
+          "fingerprint": "synthetic-fingerprint-1"
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "question",
+          "kind": "actionable"
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "session": "session",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "transition",
+            "raised": {
+              "type": "ValueError",
+              "message": "entry_id is required"
+            },
+            "calls": [],
+            "attention_row": null,
+            "rows": [],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "raised": {
+              "type": "ValueError",
+              "message": "blocked transitions require reason, kind, and fingerprint"
+            },
+            "calls": [],
+            "attention_row": null,
+            "rows": [],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "raised": {
+              "type": "ValueError",
+              "message": "blocked transitions require reason, kind, and fingerprint"
+            },
+            "calls": [],
+            "attention_row": null,
+            "rows": [],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "raised": {
+              "type": "ValueError",
+              "message": "blocked transitions require reason, kind, and fingerprint"
+            },
+            "calls": [],
+            "attention_row": null,
+            "rows": [],
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {},
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {},
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "transition_sweeps_old_empty_rows",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_row",
+          "entry": "synthetic-entry-old-empty",
+          "state": null,
+          "age": "old"
+        },
+        {
+          "op": "seed_row",
+          "entry": "synthetic-entry-recent-empty",
+          "state": null,
+          "age": "future"
+        },
+        {
+          "op": "seed_row",
+          "entry": "synthetic-entry-old-lifecycle",
+          "state": null,
+          "age": "old",
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 2,
+              "turn_state": "terminal"
+            }
+          }
+        },
+        {
+          "op": "seed_row",
+          "entry": "synthetic-entry-old-blocked",
+          "state": "blocked",
+          "age": "old",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-9"
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": "blocked",
+          "session": "session",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1"
+        },
+        {
+          "op": "seed_row",
+          "entry": "synthetic-entry-second-old-empty",
+          "state": null,
+          "age": "old"
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 30
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": null
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 31
+        },
+        {
+          "op": "transition",
+          "entry": "synthetic-entry-old-lifecycle",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 3,
+              "turn_state": "terminal"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": "blocked",
+                "reason": "question",
+                "kind": "actionable",
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {},
+                "since": "2026-11-23T12:00:00+00:00",
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 1,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {},
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@",
+              "synthetic-entry-old-blocked",
+              "synthetic-entry-old-lifecycle",
+              "synthetic-entry-recent-empty"
+            ],
+            "logs": []
+          },
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": "synthetic-fingerprint-1",
+                "payload": {},
+                "since": null,
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:30+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "synthetic-fingerprint-1",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "synthetic-fingerprint-1",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:30+00:00"
+            },
+            "rows": [
+              "session:@id-00@",
+              "synthetic-entry-old-blocked",
+              "synthetic-entry-old-lifecycle",
+              "synthetic-entry-recent-empty",
+              "synthetic-entry-second-old-empty"
+            ],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "synthetic-entry-old-lifecycle",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:2@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": null,
+                "payload": {
+                  "turn_lifecycle": {
+                    "generation": 3,
+                    "turn_state": "terminal"
+                  }
+                },
+                "since": null,
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:01:01+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 3,
+                    "entry_id": "synthetic-entry-old-lifecycle",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": null,
+                    "payload": {
+                      "turn_lifecycle": {
+                        "generation": 3,
+                        "turn_state": "terminal"
+                      }
+                    },
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "synthetic-entry-old-lifecycle",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:2@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": null,
+              "payload": {
+                "turn_lifecycle": {
+                  "generation": 3,
+                  "turn_state": "terminal"
+                }
+              },
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:01:01+00:00"
+            },
+            "rows": [
+              "synthetic-entry-old-blocked",
+              "synthetic-entry-old-lifecycle",
+              "synthetic-entry-recent-empty"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "snapshot_excludes_cleared_rows",
+      "kind": "transition",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_row",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "question",
+          "kind": "actionable",
+          "fingerprint": "synthetic-fingerprint-1",
+          "payload": {
+            "excerpt": "synthetic question"
+          }
+        },
+        {
+          "op": "seed_row",
+          "entry": "synthetic-entry-cleared",
+          "state": null,
+          "age": "future"
+        },
+        {
+          "op": "seed_row",
+          "entry": "synthetic-entry-cleared-lifecycle",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 1,
+              "turn_state": "terminal"
+            }
+          }
+        },
+        {
+          "op": "seed_row",
+          "entry": "synthetic-entry-provider-error",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 2,
+              "turn_state": "terminal",
+              "provider_error": {
+                "error_type": "synthetic_error",
+                "message": "synthetic failure",
+                "attempts": 1,
+                "retryable": true,
+                "generation": 2
+              }
+            }
+          }
+        },
+        {
+          "op": "seed_row",
+          "entry": "synthetic-entry-legacy-empty",
+          "state": null,
+          "age": "old"
+        },
+        {
+          "op": "snapshot"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "snapshot",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 0,
+              "states": [
+                {
+                  "entry_id": "session:@id-00@",
+                  "run_id": null,
+                  "session_id": "@id-00@",
+                  "attention_id": "@uuid:1@",
+                  "state": "blocked",
+                  "reason": "question",
+                  "kind": "actionable",
+                  "fingerprint": "synthetic-fingerprint-1",
+                  "payload": {
+                    "excerpt": "synthetic question"
+                  },
+                  "since": "2026-11-23T12:00:00+00:00",
+                  "seen_at": null,
+                  "updated_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "synthetic-entry-provider-error",
+                  "run_id": null,
+                  "session_id": "@id-00@",
+                  "attention_id": "@uuid:2@",
+                  "state": null,
+                  "reason": null,
+                  "kind": null,
+                  "fingerprint": null,
+                  "payload": {
+                    "turn_lifecycle": {
+                      "generation": 2,
+                      "turn_state": "terminal",
+                      "provider_error": {
+                        "message": "synthetic failure",
+                        "attempts": 1,
+                        "retryable": true,
+                        "error_type": "synthetic_error",
+                        "generation": 2
+                      }
+                    }
+                  },
+                  "since": null,
+                  "seen_at": null,
+                  "updated_at": "2026-11-23T12:00:00+00:00"
+                }
+              ],
+              "metadata": {}
+            },
+            "calls": [],
+            "rows": [
+              "session:@id-00@",
+              "synthetic-entry-cleared",
+              "synthetic-entry-cleared-lifecycle",
+              "synthetic-entry-provider-error"
+            ],
+            "logs": []
+          }
+        ]
+      }
+    }
+  ]
+}

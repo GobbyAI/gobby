@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_release_clone",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-clones",
+      "tool_name": "release_clone",
+      "project_id": "dc49abd6-244a-5d21-af8e-acc1dd1541f5"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"release_clone\",\n    \"description\": \"Release ownership of a clone\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"clone_id\": {\n          \"type\": \"string\",\n          \"description\": \"Clone ID to release\"\n        }\n      },\n      \"required\": [\n        \"clone_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "release_clone",
+          "description": "Release ownership of a clone",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "clone_id": {
+                "type": "string",
+                "description": "Clone ID to release"
+              }
+            },
+            "required": [
+              "clone_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

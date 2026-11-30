@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_session_id_acp_delete_cors_preflight",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/sessions/{session_id}/acp/delete",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/sessions/6dd4a6e3-1896-50a6-b9d6-3e680ff40d79/acp/delete",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST",
+      "X-Gobby-Project-Id": "dea4644b-dcc7-5864-b5be-5829f9bb27df"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

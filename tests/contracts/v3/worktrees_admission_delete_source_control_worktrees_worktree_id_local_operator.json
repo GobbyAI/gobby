@@ -1,0 +1,118 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_admission_delete_source_control_worktrees_worktree_id_local_operator",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP DELETE /api/source-control/worktrees/{worktree_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/source-control/worktrees/b9a9be73-0a70-5a34-b6cb-aeff5ff0ab9d",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "follow",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_admission_delete_source_control_worktrees_worktree_id_local_operator/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_admission_delete_source_control_worktrees_worktree_id_local_operator.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "id": "b9a9be73-0a70-5a34-b6cb-aeff5ff0ab9d",
+      "git_deleted": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "5df527b7-4e77-5ee2-80e3-3768b151bd5c",
+            "task_id": null,
+            "branch_name": "synthetic-candidate",
+            "base_branch": "synthetic-follow",
+            "agent_session_id": null,
+            "status": "active"
+          }
+        ],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

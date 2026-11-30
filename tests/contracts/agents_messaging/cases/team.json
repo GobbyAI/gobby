@@ -1,0 +1,537 @@
+{
+  "cases": [
+    {
+      "id": "team_admit_from_running_admit_step_and_readmit",
+      "kind": "team",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-operator",
+        "source": "claude",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "start_team_execution",
+          "name": "synthetic-execution",
+          "task": "synthetic-task"
+        },
+        {
+          "op": "admit_team",
+          "caller": "synthetic-execution",
+          "task": "synthetic-task",
+          "arguments": {
+            "checkout_mode": "none",
+            "tab_title": "synthetic-tab"
+          }
+        },
+        {
+          "op": "admit_team",
+          "caller": "synthetic-execution",
+          "task": "synthetic-task",
+          "arguments": {
+            "checkout_mode": "none",
+            "tab_title": "synthetic-tab"
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "start_team_execution"
+          },
+          {
+            "op": "admit_team",
+            "result": {
+              "success": true,
+              "team": {
+                "team_id": "@synthetic-execution@",
+                "task_id": "@synthetic-task@",
+                "project_id": "@synthetic-project@",
+                "branch": "synthetic-trunk",
+                "base_branch": "synthetic-trunk",
+                "worktree_id": null,
+                "worktree_path": "@home@/synthetic-main",
+                "reviewers": [],
+                "mode": "single",
+                "tab_title": "synthetic-tab",
+                "parent_team_id": null
+              },
+              "task_id": "@synthetic-task@",
+              "branch": "synthetic-trunk",
+              "worktree": null,
+              "project_path": "@home@/synthetic-main",
+              "main_project_path": "@home@/synthetic-main"
+            },
+            "calls": [],
+            "db": {
+              "step_executions": [
+                {
+                  "id": 1,
+                  "execution_id": "@synthetic-execution@",
+                  "step_id": "admit",
+                  "status": "running",
+                  "output_json": {
+                    "team": {
+                      "base_branch": "synthetic-trunk",
+                      "branch": "synthetic-trunk",
+                      "checkout_mode": "none",
+                      "mode": "single",
+                      "parent_team_id": null,
+                      "project_id": "@synthetic-project@",
+                      "reviewers": [],
+                      "tab_title": "synthetic-tab",
+                      "task_id": "@synthetic-task@",
+                      "team_id": "@synthetic-execution@",
+                      "worktree_id": null,
+                      "worktree_path": "@home@/synthetic-main"
+                    }
+                  }
+                }
+              ]
+            },
+            "logs": []
+          },
+          {
+            "op": "admit_team",
+            "result": {
+              "success": true,
+              "team": {
+                "team_id": "@synthetic-execution@",
+                "task_id": "@synthetic-task@",
+                "project_id": "@synthetic-project@",
+                "branch": "synthetic-trunk",
+                "base_branch": "synthetic-trunk",
+                "worktree_id": null,
+                "worktree_path": "@home@/synthetic-main",
+                "reviewers": [],
+                "mode": "single",
+                "tab_title": "synthetic-tab",
+                "parent_team_id": null
+              },
+              "task_id": "@synthetic-task@",
+              "branch": "synthetic-trunk",
+              "worktree": null,
+              "project_path": "@home@/synthetic-main",
+              "main_project_path": "@home@/synthetic-main"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "team_admit_refusals",
+      "kind": "team",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-operator",
+        "source": "claude",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "start_team_execution",
+          "name": "synthetic-execution",
+          "task": "synthetic-task"
+        },
+        {
+          "op": "start_team_execution",
+          "name": "synthetic-unadmitted-execution",
+          "task": "synthetic-task",
+          "admit_step": "absent"
+        },
+        {
+          "op": "admit_team",
+          "caller": null,
+          "task": "synthetic-task"
+        },
+        {
+          "op": "admit_team",
+          "caller": "",
+          "task": "synthetic-task",
+          "arguments": {
+            "checkout_mode": "none"
+          }
+        },
+        {
+          "op": "admit_team",
+          "caller": "synthetic-unadmitted-execution",
+          "task": "synthetic-task",
+          "arguments": {
+            "checkout_mode": "none"
+          }
+        },
+        {
+          "op": "admit_team",
+          "caller": "synthetic-execution",
+          "task": "synthetic-task",
+          "arguments": {
+            "checkout_mode": "none",
+            "tab_title": "  "
+          }
+        },
+        {
+          "op": "close_task",
+          "task": "synthetic-task"
+        },
+        {
+          "op": "admit_team",
+          "caller": "synthetic-execution",
+          "task": "synthetic-task",
+          "arguments": {
+            "checkout_mode": "none"
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "start_team_execution"
+          },
+          {
+            "op": "start_team_execution"
+          },
+          {
+            "op": "admit_team",
+            "result": {
+              "success": false,
+              "error": "admit_team needs a database and a caller session",
+              "error_code": "team_caller_invalid"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "admit_team",
+            "result": {
+              "success": false,
+              "error": "caller session @synthetic-operator@ is not a pipeline child: admit_team admits only a team pipeline's admission step; launch the team with run_pipeline",
+              "error_code": "team_caller_invalid"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "admit_team",
+            "result": {
+              "success": false,
+              "error": "execution @synthetic-unadmitted-execution@ admits a team only from its 'admit' step",
+              "error_code": "team_caller_invalid"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "admit_team",
+            "result": {
+              "success": false,
+              "error": "tab_title must be nonblank when supplied",
+              "error_code": "team_tab_invalid"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "close_task"
+          },
+          {
+            "op": "admit_team",
+            "result": {
+              "success": false,
+              "error": "task @synthetic-task@ is closed",
+              "error_code": "team_task_closed"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "team_get_binding_and_its_errors",
+      "kind": "team",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-operator",
+        "source": "claude",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "start_team_execution",
+          "name": "synthetic-execution",
+          "task": "synthetic-task"
+        },
+        {
+          "op": "admit_team",
+          "caller": "synthetic-execution",
+          "task": "synthetic-task",
+          "arguments": {
+            "checkout_mode": "none"
+          }
+        },
+        {
+          "op": "get_team",
+          "caller": "",
+          "team_id": "synthetic-execution"
+        },
+        {
+          "op": "get_team",
+          "caller": "",
+          "team_id": "synthetic-unknown-team"
+        },
+        {
+          "op": "get_team",
+          "caller": null
+        },
+        {
+          "op": "get_team",
+          "caller": ""
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "start_team_execution"
+          },
+          {
+            "op": "admit_team",
+            "result": {
+              "success": true,
+              "team": {
+                "team_id": "@synthetic-execution@",
+                "task_id": "@synthetic-task@",
+                "project_id": "@synthetic-project@",
+                "branch": "synthetic-trunk",
+                "base_branch": "synthetic-trunk",
+                "worktree_id": null,
+                "worktree_path": "@home@/synthetic-main",
+                "reviewers": [],
+                "mode": "single",
+                "tab_title": null,
+                "parent_team_id": null
+              },
+              "task_id": "@synthetic-task@",
+              "branch": "synthetic-trunk",
+              "worktree": null,
+              "project_path": "@home@/synthetic-main",
+              "main_project_path": "@home@/synthetic-main"
+            },
+            "calls": [],
+            "db": {
+              "step_executions": [
+                {
+                  "id": 1,
+                  "execution_id": "@synthetic-execution@",
+                  "step_id": "admit",
+                  "status": "running",
+                  "output_json": {
+                    "team": {
+                      "base_branch": "synthetic-trunk",
+                      "branch": "synthetic-trunk",
+                      "checkout_mode": "none",
+                      "mode": "single",
+                      "parent_team_id": null,
+                      "project_id": "@synthetic-project@",
+                      "reviewers": [],
+                      "tab_title": null,
+                      "task_id": "@synthetic-task@",
+                      "team_id": "@synthetic-execution@",
+                      "worktree_id": null,
+                      "worktree_path": "@home@/synthetic-main"
+                    }
+                  }
+                }
+              ]
+            },
+            "logs": []
+          },
+          {
+            "op": "get_team",
+            "result": {
+              "team_id": "@synthetic-execution@",
+              "task_id": "@synthetic-task@",
+              "project_id": "@synthetic-project@",
+              "branch": "synthetic-trunk",
+              "base_branch": "synthetic-trunk",
+              "worktree_id": null,
+              "worktree_path": "@home@/synthetic-main",
+              "reviewers": [],
+              "mode": "single",
+              "tab_title": null,
+              "parent_team_id": null
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "get_team",
+            "result": {
+              "error": "Team @synthetic-unknown-team@ not found",
+              "error_code": "team_not_found"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "get_team",
+            "result": {
+              "error": "Session context is required",
+              "error_code": "session_required"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "get_team",
+            "result": {
+              "error": "The caller is not on a team; pass team_id",
+              "error_code": "team_required"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "team_check_runbook_seats_snapshot",
+      "kind": "team",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-operator",
+        "source": "claude",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "start_team_execution",
+          "name": "synthetic-execution",
+          "task": "synthetic-task"
+        },
+        {
+          "op": "check_runbook_seats",
+          "caller": null,
+          "arguments": {
+            "requested": "synthetic-seat",
+            "catalogue": [
+              {
+                "name": "synthetic-seat",
+                "title": "synthetic seat",
+                "agent": "synthetic-seat"
+              }
+            ],
+            "workspace": "synthetic-workspace"
+          }
+        },
+        {
+          "op": "check_runbook_seats",
+          "caller": "synthetic-execution",
+          "report_to": "",
+          "arguments": {
+            "requested": "synthetic-seat",
+            "catalogue": [
+              {
+                "name": "synthetic-seat",
+                "title": "synthetic seat",
+                "agent": "synthetic-seat"
+              }
+            ],
+            "workspace": "synthetic-workspace"
+          }
+        },
+        {
+          "op": "check_runbook_seats",
+          "caller": "synthetic-execution",
+          "arguments": {
+            "requested": "synthetic-missing-seat",
+            "catalogue": [
+              {
+                "name": "synthetic-seat",
+                "title": "synthetic seat",
+                "agent": "synthetic-seat"
+              }
+            ],
+            "workspace": "synthetic-workspace"
+          }
+        },
+        {
+          "op": "check_runbook_seats",
+          "caller": "synthetic-execution",
+          "arguments": {
+            "requested": "synthetic-seat",
+            "catalogue": [
+              {
+                "name": "synthetic-seat",
+                "title": "synthetic seat",
+                "agent": "synthetic-seat"
+              }
+            ],
+            "workspace": "synthetic-workspace"
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "start_team_execution"
+          },
+          {
+            "op": "check_runbook_seats",
+            "result": {
+              "success": false,
+              "error": "check_runbook_seats needs a database and a caller session"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "check_runbook_seats",
+            "result": {
+              "success": false,
+              "error": "report_to must be a nonempty session ref",
+              "error_code": "runbook_seat_refused"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "check_runbook_seats",
+            "result": {
+              "success": false,
+              "error": "seat 'synthetic-missing-seat' is not in the catalogue",
+              "error_code": "runbook_seat_refused"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "check_runbook_seats",
+            "result": {
+              "success": false,
+              "error": "workspace 'synthetic-workspace' does not resolve: Workspace 'synthetic-workspace' not found",
+              "error_code": "runbook_seat_refused"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          }
+        ]
+      }
+    }
+  ]
+}

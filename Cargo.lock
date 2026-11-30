@@ -2531,6 +2531,7 @@ dependencies = [
  "ureq",
  "urlencoding",
  "uuid",
+ "windows-sys 0.61.2",
  "yaml_serde",
 ]
 
@@ -2549,6 +2550,7 @@ dependencies = [
  "fancy-regex",
  "futures-util",
  "gobby-core",
+ "gobby-projects",
  "gobby-runtime",
  "gobby-terminals",
  "gobby-test-support",
@@ -2635,6 +2637,16 @@ dependencies = [
  "toml",
  "ureq",
  "walkdir",
+]
+
+[[package]]
+name = "gobby-projects"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-core",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

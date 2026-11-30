@@ -1,0 +1,34 @@
+[
+  {
+    "tool": "gobby-agents:admit_team",
+    "sha256": "02bbe7e855f12bcfa673c1c2914a602b55c8c94f6219aa88ee1d05cd0746ac13"
+  },
+  {
+    "tool": "gobby-agents:check_runbook_seats",
+    "sha256": "0fce0e89a852d83f77ee187b7930872da83443939bfdc3b50f19fc7f5b5cb953"
+  },
+  {
+    "tool": "gobby-agents:get_attachment",
+    "sha256": "ca7cd414ba590318abba0d84df08830f8fa4ae94eb458d2d25f9a578d44f8bd5"
+  },
+  {
+    "tool": "gobby-agents:get_inter_session_message",
+    "sha256": "6d0656fb6151391e24162157dace116ecf8ef120c1432c6a253f03b906f5159b"
+  },
+  {
+    "tool": "gobby-agents:get_inter_session_messages",
+    "sha256": "7e2e66a5af65fb4500e4b0ea1accd58ed3b26551a678f436c1f30e54d3a88362"
+  },
+  {
+    "tool": "gobby-agents:send_attachment",
+    "sha256": "964d385f3106200d8752dc99e502eee3d054e9063f4c310ce662c3d90511be74"
+  },
+  {
+    "tool": "gobby-agents:send_message",
+    "sha256": "e491cff153cf26aa50fc2365a2834b410a173b88a1f9ec8cd41159a6b2dc5caa"
+  },
+  {
+    "tool": "gobby-agents:wait_for_coordination",
+    "sha256": "8e91e96ee6b0942b6d6eb2bdb1e7b1ba103cc602a3d6edb770ca26cea22c5761"
+  }
+]

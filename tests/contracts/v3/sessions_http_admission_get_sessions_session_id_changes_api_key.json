@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_changes_api_key",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/ba4bb26c-bcdf-5099-b8e1-59e8143b0834/changes",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "README.md": "Synthetic base.\nSynthetic dirty line.\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_changes_api_key.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "files": [
+        {
+          "path": "README.md",
+          "status": "E"
+        }
+      ],
+      "checkout_mode": "none"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,79 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_update_summary_api_key",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP POST /api/sessions/update_summary",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/update_summary",
+    "query": {},
+    "headers": {},
+    "body": {
+      "session_id": "d0c3a2a0-f554-5ba5-9306-2f81a95357c2",
+      "summary_path": "synthetic/summary.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_update_summary_api_key.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status",
+        "summary_path"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ]
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": [
+    "/response/body/session/updated_at"
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_get_current_session_unknown",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-sessions:get_current_session",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_current_session",
+    "arguments": {
+      "external_id": "synthetic-missing",
+      "source": "claude"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "response": {
+    "found": false,
+    "error": "Session not found",
+    "lookup": {
+      "external_id": "synthetic-missing",
+      "source": "claude",
+      "project_id": "46d1afd9-936a-50c6-ab4f-5fc1bc970434"
+    },
+    "success": false
+  },
+  "mask": []
+}

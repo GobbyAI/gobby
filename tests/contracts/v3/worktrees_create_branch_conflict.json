@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_create_branch_conflict",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-worktrees:create_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-worktrees",
+    "tool": "create_worktree",
+    "arguments": {
+      "branch_name": "synthetic-candidate",
+      "base_branch": "trunk",
+      "project_path": "@checkout@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_create_branch_conflict/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_create_branch_conflict.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Worktree already exists for branch 'synthetic-candidate'",
+    "error_code": "branch_conflict",
+    "existing_worktree_id": "1c059831-6b9a-5e5b-b9ec-532c49fdf011",
+    "existing_path": "@mask@"
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/existing_path"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_release_composer_no_terminal",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:release_composer",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "release_composer",
+    "arguments": {
+      "session_id": "fc99d2ff-ea6f-55ec-9417-770b1c5744dc"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_mcp_release_composer_no_terminal.sql"
+    }
+  ],
+  "mask": []
+}

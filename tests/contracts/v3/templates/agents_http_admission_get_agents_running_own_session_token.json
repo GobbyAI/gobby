@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_running_own_session_token",
+  "kind": "http",
+  "family": "agents_http",
+  "group": "machine_wide",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP GET /api/agents/running",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/running",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "agents_http_admission_get_agents_running_own_session_token.sql"
+    }
+  ],
+  "mask": []
+}

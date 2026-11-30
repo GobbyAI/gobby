@@ -1,0 +1,121 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_register_api_key",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/register",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/register",
+    "query": {},
+    "headers": {},
+    "body": {
+      "external_id": "sessions_http_admission_post_sessions_register_api_key/subject",
+      "source": "claude",
+      "project_id": "a5e9cc28-f94c-55fc-8abc-cad64a335a45"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "registered",
+      "external_id": "sessions_http_admission_post_sessions_register_api_key/subject",
+      "id": "@uuid:1@",
+      "machine_id": "21000000-0000-4000-8000-000000000002",
+      "session_status": "active"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "external_id",
+        "project_id",
+        "source",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "external_id": "sessions_http_admission_post_sessions_register_api_key/subject",
+            "project_id": "a5e9cc28-f94c-55fc-8abc-cad64a335a45",
+            "source": "claude",
+            "status": "active"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal"
+  },
+  "mask": []
+}

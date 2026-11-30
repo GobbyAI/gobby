@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_register_session",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "register_session",
+      "project_id": "7e7830f2-0b30-5196-8e31-75dcf648a7ab"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"register_session\",\n    \"description\": \"Register a session with Gobby. For hookless clients (Agent SDK, etc.)\\nthat don't trigger SessionStart hooks.\\n\\nIdempotent: calling with the same external_id + source + project_id\\nreturns the existing session instead of creating a duplicate.\\n\\nmachine_id and project_id are auto-resolved from the local environment if omitted.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"external_id\": {\n          \"type\": \"string\"\n        },\n        \"source\": {\n          \"type\": \"string\"\n        },\n        \"machine_id\": {\n          \"type\": \"string\"\n        },\n        \"project_id\": {\n          \"type\": \"string\"\n        },\n        \"git_branch\": {\n          \"type\": \"string\"\n        },\n        \"parent_session_id\": {\n          \"type\": \"string\"\n        },\n        \"agent_depth\": {\n          \"type\": \"integer\",\n          \"default\": 0\n        },\n        \"sandbox_enabled\": {\n          \"type\": \"boolean\"\n        }\n      },\n      \"required\": [\n        \"external_id\",\n        \"source\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "register_session",
+          "description": "Register a session with Gobby. For hookless clients (Agent SDK, etc.)\nthat don't trigger SessionStart hooks.\n\nIdempotent: calling with the same external_id + source + project_id\nreturns the existing session instead of creating a duplicate.\n\nmachine_id and project_id are auto-resolved from the local environment if omitted.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "external_id": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "machine_id": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "git_branch": {
+                "type": "string"
+              },
+              "parent_session_id": {
+                "type": "string"
+              },
+              "agent_depth": {
+                "type": "integer",
+                "default": 0
+              },
+              "sandbox_enabled": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "external_id",
+              "source"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_get_time_bounds",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "debt:sessions.http-get.unified-time-bounds"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/de987552-2306-5df5-8d58-902b47452b94",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base"
+    },
+    {
+      "sql": "sessions_http_get_time_bounds.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/response_time_ms"
+  ]
+}

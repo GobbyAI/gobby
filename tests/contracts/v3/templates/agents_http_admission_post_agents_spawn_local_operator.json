@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_spawn_local_operator",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/agents/spawn",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn",
+    "query": {},
+    "headers": {},
+    "body": {
+      "task_id": "40d1c96b-2442-5755-bc5c-96727ffe619e",
+      "web_chat": true,
+      "claim": false,
+      "prompt": "Synthetic prompt."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_agents_spawn_local_operator.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/body/conversation_id": "uuid_ordinal"
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "source",
+        "status",
+        "project_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

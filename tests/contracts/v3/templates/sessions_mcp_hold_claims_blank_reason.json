@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_hold_claims_blank_reason",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:hold_session_claims",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "hold_session_claims",
+    "arguments": {
+      "session_id": "5e55ea11-0000-4000-8000-00000000dead",
+      "reason": "  "
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

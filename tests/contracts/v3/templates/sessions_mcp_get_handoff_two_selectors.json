@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_get_handoff_two_selectors",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-sessions:get_handoff",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_handoff",
+    "arguments": {
+      "agent_run_id": "5e55ea11-0000-4000-8000-00000000dead",
+      "failed_attempt_id": "synthetic-attempt"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "mask": []
+}

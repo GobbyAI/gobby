@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_transcript_missing",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/transcript",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/e6b935ad-2925-551f-ab3c-cedde7200ab8/transcript",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_transcript_missing.sql"
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "No transcript found"
+    }
+  },
+  "mask": []
+}

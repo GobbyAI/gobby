@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_handoff_compact_unconfirmed",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-sessions:set_handoff",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "set_handoff",
+    "arguments": {
+      "current_state": "Synthetic state.",
+      "next_steps": [
+        "Synthetic step."
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "variables": {
+          "context_compact_handoff_result": {
+            "delivery_failed": true,
+            "error_code": "compact_unconfirmed",
+            "attempt_id": "synthetic-attempt",
+            "readiness_unconfirmed": true
+          }
+        }
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "compacted": false,
+    "handoff_staged": false,
+    "delivery_unconfirmed": true,
+    "attempt_id": "synthetic-attempt",
+    "error_code": "compact_unconfirmed",
+    "reason": "Call gobby-sessions:get_handoff to settle the unconfirmed compact first"
+  },
+  "db_delta": [
+    {
+      "table": "session_handoffs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "current_state"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}
