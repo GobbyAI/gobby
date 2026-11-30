@@ -5906,12 +5906,17 @@ Contract of the SEAM-FAMILY chunk (#25950), as built on its branch. The frozen t
 ### R5
 
 <!-- gport:kept found:R5 -->
+- #26138 (red 4d703248c8, green 2673f7019f): the transcript_pool_prewarm phase is gone. Startup no longer creates the transcript evidence pool. The pool is created on the first found-work derivation, so a daemon that derives nothing owns no resource tracker and no named semaphore. R5's start list drops that entry, and map-v2's R5 goal no longer names it. The first derivation now waits for one cold worker, measured at 0.86 s against the 24 s hook budget.
 <!-- gport:end found:R5 -->
 
 ### R6
 
 <!-- gport:kept found:R6 -->
 - From R0: docs/port/map-v2.md:610 (the R6 goal) says a break_glass write failure is logged and startup continues, the defect at src/gobby/runner.py:466-469. The goal must change to refuse startup.
+- #26138 (red 14cb510e68, green f6c1dd7e10): after an unexpected leader exit, gdaemon's backend supervisor waits up to `GROUP_EXIT_WAIT` (1.5 s, crates/gdaemon/src/lifecycle/backend/group_exit.rs) for the backend process group to empty before it SIGKILLs the group, and sends no kill if the group is already empty. The wait sits above the workers' 1.0 s parent poll for two reasons. An orphaned pool worker notices its parent is gone within one poll and exits. The resource tracker then gets EOF, unlinks the pool's named semaphores and exits, which takes milliseconds. An immediate group SIGKILL leaks them. Darwin's EPERM from kill(-group, 0) when every member is a zombie counts as empty. R6 (gobby#22950) moves the call into child.rs wait_and_sweep.
+- #26138, group ID ownership (red c8b4c28d53, green a45569bb66): as first committed, the wait above ran after the supervise loop's `child.wait()` had reaped the leader. A reaped last member frees the group ID, so the probe and the SIGKILL could reach an unrelated group, and the kill ran even on an empty group. `group_exit::leader_exit` now observes the exit without reaping it (`waitid(P_PID, pid, WEXITED | WNOWAIT)` on a blocking thread). `group_exit::end_group_then_reap` is the one sequence for every cleanup path: the exited leader holds the ID through the bounded wait, a live remainder is SIGKILLed, the group is cleared so `Drop` signals nothing, and only then is the leader reaped. Zombies are not live members. Darwin reports EPERM for an all-zombie group. Linux counts zombies as members for kill(2), so there the members are read from `/proc/<pid>/stat` (state and pgrp, the third and fifth fields per proc(5)). R5 (#25954, gobby#22949) merges 0.9.0 after this lands and calls `end_group_then_reap` from its child.rs drain in place of its local copy (9c4f3e8109).
+- #26138 Linux gap: the group-exit tests have not run on a Linux host. Present evidence is the `/proc` stat parser unit test (`lifecycle::backend::group_exit::tests::a_stat_line_counts_only_a_live_process_in_the_group`) and a Clippy `-D warnings` pass of the module for `x86_64-unknown-linux-gnu`. A Linux run of `lifecycle::backend::group_exit_tests` is owed before the port's final validation.
+- #26138, Python side: the slow-path pool shutdown waits for its drain within the existing kill-reap budget, and the drain stops the tracker (red caca1ef16f, green 00e7e79633). The harness teardowns hold resource trackers out of the first kill wave (red 742ec7b987, green e073ad6a3d). A crash of the whole group while a pool exists still leaks the pool's 5 names. That case is unavoidable, and the lazy pool makes it rare.
 <!-- gport:end found:R6 -->
 
 ### CP-RUNNER-REVIEW
