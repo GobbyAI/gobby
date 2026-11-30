@@ -382,9 +382,12 @@ async fn replay_in_declared_backend_state(
     }
 }
 
-/// Whether a family serves requests itself through router routes or route claims.
+/// Whether a family serves requests itself. Router routes always count. Route claims count
+/// only when the family's compiled default backend is Native: under a Proxy default the
+/// front door never consults a claim, so the family serves nothing natively yet.
 fn has_native_surface(family: &dyn RouteFamily<FrontDoorState>) -> bool {
-    family.router().has_routes() || !family.route_claims().is_empty()
+    family.router().has_routes()
+        || (family.default_backend() == RouteBackend::Native && !family.route_claims().is_empty())
 }
 
 /// Every parity violation between the manifest and the families gdaemon registers.
