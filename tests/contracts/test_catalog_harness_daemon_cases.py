@@ -886,6 +886,8 @@ def test_down_loopback_stub_changes_the_recorded_and_replayed_answer(
     monkeypatch.setattr(
         recorder_v3, "apply_seed", partial(recorder_v3.apply_seed, seed_dir=tmp_path)
     )
+    # The replay's group key reads each SQL seed through the module's seed directory.
+    monkeypatch.setattr(recorder_v3, "SEED_DIR", tmp_path)
     template = _http(
         name,
         "POST",
