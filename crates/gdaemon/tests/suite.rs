@@ -121,6 +121,9 @@ mod pid_file_golden;
 #[path = "pool_budget.rs"]
 mod pool_budget;
 
+#[path = "projects_browser_admission.rs"]
+mod projects_browser_admission;
+
 #[path = "recovery_crash_points.rs"]
 mod recovery_crash_points;
 
