@@ -36,6 +36,8 @@ impl NativeStep for Reclassify {
     }
 }
 
+/// Lend the generation's exchange to scoped recovery. An unsettled classification
+/// skips reconciliation and completes the segment successfully.
 pub(crate) async fn reclassify<C: WorkerChannel + Send + 'static>(
     client: &ExchangeClient<C>,
     recovery: Arc<RecoveryDriver>,

@@ -6,6 +6,7 @@ use gobby_core::recovery_step::RecoverySlot;
 
 use super::{Registry, agent_monitor};
 use crate::lifecycle::recovery::RECOVERY_ORDER;
+use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
 
 const REQUIRED: [RecoverySlot; 5] = [
     RecoverySlot::AgentLifecycleMonitor,
@@ -32,15 +33,40 @@ fn monitor_admittable(
             .all(|entry| succeeded.contains(&entry.slot))
 }
 
+struct MonitorContext {
+    runner_mode: RunnerMode,
+    registry: Option<Weak<Registry>>,
+}
+
+impl Default for MonitorContext {
+    fn default() -> Self {
+        Self {
+            runner_mode: RUNNER_DEFAULT,
+            registry: None,
+        }
+    }
+}
+
 /// The live lease owns the registry. Recovery reads it while deciding the ready verdict.
 #[derive(Default)]
-pub(crate) struct MonitorReadiness(Mutex<Option<Weak<Registry>>>);
+pub(crate) struct MonitorReadiness(Mutex<MonitorContext>);
 
 impl MonitorReadiness {
-    pub(crate) fn set_registry(&self, registry: &Arc<Registry>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(registry));
+    pub(crate) fn set_runner_mode(&self, runner_mode: RunnerMode) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .runner_mode = runner_mode;
     }
 
+    pub(crate) fn set_registry(&self, registry: &Arc<Registry>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .registry = Some(Arc::downgrade(registry));
+    }
+
+    /// Python runner mode is exempt from the periodic monitor admission check.
     pub(crate) fn failed_steps(
         &self,
         failed: &[RecoverySlot],
@@ -48,10 +74,12 @@ impl MonitorReadiness {
         mode: RunMode,
     ) -> Vec<&'static str> {
         let mut failed: Vec<_> = failed.iter().map(|slot| slot.name()).collect();
-        let registry = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(registry) = registry.as_ref()
-            && !registry
-                .upgrade()
+        let context = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if context.runner_mode == RunnerMode::Rust
+            && !context
+                .registry
+                .as_ref()
+                .and_then(Weak::upgrade)
                 .is_some_and(|registry| monitor_admittable(&registry, &succeeded, mode))
         {
             failed.push("periodic_monitor_not_admittable");

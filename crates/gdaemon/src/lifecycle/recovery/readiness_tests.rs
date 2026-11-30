@@ -66,6 +66,10 @@ async fn attempt_with_registry(
         .collect();
     let order = order_of(&slots);
     let fixture = Fixture::new(order, &[], mode);
+    fixture
+        .driver
+        .monitor_readiness
+        .set_runner_mode(RunnerMode::Rust);
     fixture.driver.monitor_readiness.set_registry(&registry);
     let answers = order
         .iter()
@@ -96,6 +100,32 @@ async fn attempt_with_registry(
         .await
         .unwrap();
     (fixture, peer, row)
+}
+
+#[test]
+fn an_unrecorded_registry_keeps_only_the_rust_runner_pending() {
+    use crate::lifecycle::backend::{BackendConfig, BackendSupervisor};
+    use crate::lifecycle::pid_file::{Role, claim_pid_file};
+
+    for (runner, expected) in [
+        (RunnerMode::Python, &[][..]),
+        (RunnerMode::Rust, &[NOT_ADMITTABLE][..]),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)
+            .unwrap()
+            .unwrap();
+        let config = BackendConfig::from_command_json(home.path(), Some(r#"["probe"]"#)).unwrap();
+        let recovery = Arc::new(Fixture::compiled().driver);
+        let _supervisor = BackendSupervisor::with_runner(None, claim, config, runner)
+            .with_recovery(Arc::clone(&recovery));
+
+        let failed =
+            recovery
+                .monitor_readiness
+                .failed_steps(&[], Default::default(), RunMode::Standalone);
+        assert_eq!(failed, expected, "{runner:?} with no recorded registry");
+    }
 }
 
 #[tokio::test]

@@ -188,6 +188,7 @@ impl BackendSupervisor {
 
     /// Installs the recovery driver. A Python-mode supervisor never reaches it.
     pub fn with_recovery(mut self, driver: Arc<RecoveryDriver>) -> Self {
+        driver.monitor_readiness.set_runner_mode(self.mode);
         self.recovery = Some(driver);
         self
     }
