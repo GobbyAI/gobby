@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 
 use gobby_core::bootstrap::RunMode;
 use gobby_core::family::FamilyContext;
-use gobby_core::family::lifecycle::{ActivationEntry, SpawnKind};
+use gobby_core::family::lifecycle::{ActivationEntry, SpawnKind, StartFailure, run_after_healthy};
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot, Registration, StepTiming};
 use gobby_core::startup_step::StepOutcome;
 use serde_json::json;
@@ -88,7 +88,7 @@ impl HorizonRule {
 }
 
 /// The slots of one order that failed, in order.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderReport {
     pub failed: Vec<RecoverySlot>,
 }
@@ -169,6 +169,13 @@ impl RecoveryDriver {
         if let Some(writer) = &self.admission {
             writer.reset(self.round().n);
         }
+    }
+
+    /// Runs the activation hooks after a generation completes recovery cleanly.
+    pub(crate) async fn run_after_healthy(&self) -> Result<(), StartFailure> {
+        run_after_healthy(&self.entries, &self.ctx)
+            .await
+            .map(|_| ())
     }
 
     /// Marks the row pending, computes and stores the round, and resets this attempt's

@@ -2,6 +2,7 @@
 //! and what a failed handshake does to the supervisor.
 
 use anyhow::Result;
+use serde_json::json;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
@@ -12,8 +13,10 @@ use super::{
 };
 use crate::family_start::{Disposition, disposition};
 use crate::lifecycle::{
+    recovery::driver::OrderReport,
     services::{LIFESPAN_START_ORDER, run_worker_start},
     shutdown_intent::IntentMarker,
+    stop::budget::NOTICE,
     stop::control::{CommittedStop, StopRequests},
     worker_channel::{FencedChannel, WorkerAttachment},
     worker_exchange::StopFlag,
@@ -21,6 +24,7 @@ use crate::lifecycle::{
         CONTENT_STEPS, HandshakeOutcome, WorkerCallError, WorkerChannel, WorkerHandshake,
         handshake_outcome,
     },
+    worker_ops::WorkerOps,
     worker_phases::{RecoveryFailure, WorkerStartError, initialize_phases, public_refusal_reason},
 };
 use crate::startup::progress::shared;
@@ -30,7 +34,10 @@ const READINESS_DEADLINE: Duration = Duration::from_secs(300);
 /// How a child's handshake ended.
 enum HandshakeStep<'a> {
     /// The worker answered, and its session is bound.
-    Ready(WorkerAttachment),
+    Ready {
+        attachment: WorkerAttachment,
+        order: Option<OrderReport>,
+    },
     /// The start failed. Its classification decides what the supervisor does next.
     Failed(WorkerStartError),
     /// The reservation stopped startup after its last admitted frame completed.
@@ -125,7 +132,7 @@ impl BackendSupervisor {
                 }
                 () = &mut readiness => break None,
                 (attachment, outcome) = &mut start => return match outcome {
-                    Ok(()) => HandshakeStep::Ready(attachment),
+                    Ok(order) => HandshakeStep::Ready { attachment, order },
                     Err(WorkerStartError::Recovery {
                         cause: RecoveryFailure::Aborted | RecoveryFailure::Interrupted,
                         ..
@@ -154,7 +161,7 @@ impl BackendSupervisor {
         attachment: &mut WorkerAttachment,
         flag: StopFlag,
         interrupted: StopFlag,
-    ) -> Result<(), WorkerStartError> {
+    ) -> Result<Option<OrderReport>, WorkerStartError> {
         let progress = shared();
         progress.begin_spawn();
         let WorkerAttachment {
@@ -169,7 +176,7 @@ impl BackendSupervisor {
             .map_err(|error| {
                 WorkerStartError::from_exchange("handshake", error, WorkerStartError::Handshake)
             })?;
-        if let WorkerHandshake::Ready(_) = handshake {
+        let order = if let WorkerHandshake::Ready(_) = handshake {
             initialize_phases(&mut channel, session, CONTENT_STEPS, progress).await?;
             run_worker_start(
                 &mut channel,
@@ -179,12 +186,15 @@ impl BackendSupervisor {
                 self.recovery_driver(),
                 &**progress,
             )
-            .await?;
-        }
+            .await?
+            .order
+        } else {
+            None
+        };
         if let Some(fence) = channel.start_fence() {
             return Err(WorkerStartError::from_fence("worker_start", fence));
         }
-        Ok(())
+        Ok(order)
     }
 
     pub(super) async fn supervise_handshake(
@@ -210,8 +220,23 @@ impl BackendSupervisor {
             )
             .await;
         let (stop, in_flight) = match step {
-            HandshakeStep::Ready(attachment) => {
+            HandshakeStep::Ready { attachment, order } => {
                 self.attach_generation(attachment, flag);
+                // A backend without a recovery driver has no order and sends no BACK.
+                if order.is_some_and(|order| order.failed.is_empty())
+                    && let (Some(driver), Some(client)) =
+                        (self.recovery.as_ref(), self.worker_ops().current())
+                {
+                    let driver = driver.clone();
+                    // Pin the notice to this generation even if the hooks outlive it.
+                    let ops = WorkerOps::new(watch::channel(Some(client)).1);
+                    tokio::spawn(async move {
+                        if let Err(failure) = driver.run_after_healthy().await {
+                            tracing::warn!(target: "gobby.lifecycle", ?failure, "after_healthy hook failed");
+                        }
+                        send_back(ops).await;
+                    });
+                }
                 return Ok(StartNext::Serving);
             }
             HandshakeStep::NeverReady { in_flight } => {
@@ -370,6 +395,16 @@ impl BackendSupervisor {
         };
         self.state.send_replace(BackendStatus::Refused { reason });
         Some(SupervisorExit::Refused)
+    }
+}
+
+async fn send_back(ops: WorkerOps) {
+    let params = json!({"notice": "back", "timeout_seconds": NOTICE.as_secs_f64().to_string()});
+    if let Err(error) = ops
+        .invoke("restart_notice", params, Instant::now() + NOTICE)
+        .await
+    {
+        tracing::warn!(target: "gobby.lifecycle", ?error, "BACK notice failed");
     }
 }
 
