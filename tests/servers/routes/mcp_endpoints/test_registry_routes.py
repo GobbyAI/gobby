@@ -255,6 +255,30 @@ class TestMCPRegistryRoutes:
             "failures": 2,
         }
 
+    def test_status_reports_unknown_health_for_a_server_nothing_has_observed(
+        self, client: TestClient, mock_server: MagicMock
+    ) -> None:
+        config = MCPServerConfig(
+            name="never-connected",
+            project_id="test-project",
+            transport="http",
+            url="http://localhost:8001",
+        )
+        manager = MCPClientManager(server_configs=[config])
+        manager.health[config.id] = MCPConnectionHealth(
+            name=config.name, state=ConnectionState.PENDING
+        )
+        mock_server.mcp_manager = manager
+
+        response = client.get("/api/mcp/status")
+
+        assert response.status_code == 200
+        assert response.json()["server_health"]["never-connected"] == {
+            "state": "pending",
+            "health": "unknown",
+            "failures": 0,
+        }
+
     def test_status_external_no_health(self, client: TestClient, mock_server: MagicMock) -> None:
         """External server with no health data."""
         config = MagicMock()
