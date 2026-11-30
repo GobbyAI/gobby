@@ -11,7 +11,7 @@ pub fn require_graph_reads(ctx: &Context) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn with_required_core_graph<T>(
+pub(crate) fn with_required_core_graph<T>(
     ctx: &Context,
     f: impl FnOnce(&mut GraphClient) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {

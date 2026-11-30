@@ -489,6 +489,16 @@ pub fn contract() -> CliContract {
                 )
             },
             CommandContract {
+                daemon_consumed: true,
+                positionals: vec![],
+                flags: vec![format_flag()],
+                json_output_keys: graph_projects_keys(),
+                ..CommandContract::new(
+                    "graph projects",
+                    "List every project namespace the code-index graph holds.",
+                )
+            },
+            CommandContract {
                 positionals: vec![],
                 flags: vec![FlagContract::value("--top-n", "N"), format_flag()],
                 json_output_keys: graph_report_keys(),

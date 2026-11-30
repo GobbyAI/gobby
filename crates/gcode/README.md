@@ -162,6 +162,7 @@ gcode graph clear --project-id <id>       # Clear graph projection by explicit p
 gcode graph sync-file --file src/lib.rs   # Sync one indexed file into the graph projection
 gcode graph rebuild                       # Rebuild current project's graph projection
 gcode graph cleanup-orphans               # Remove project-wide orphaned graph nodes
+gcode graph projects                      # List every project namespace in the code-index graph
 gcode vector reconcile                    # Dry-run code-symbol vector inventory + digest
 gcode vector reconcile --apply --expect-digest <digest> --receipt <file>  # Operator apply
 

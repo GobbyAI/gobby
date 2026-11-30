@@ -478,6 +478,8 @@ pub(crate) enum GraphCommand {
     Rebuild,
     /// Remove project-wide orphaned graph nodes (run periodically; not on every file sync)
     CleanupOrphans,
+    /// List every project namespace the code-index graph holds
+    Projects,
     /// Generate a project graph report
     Report {
         /// Number of top hotspot and target rows to include

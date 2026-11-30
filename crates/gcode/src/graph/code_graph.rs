@@ -7,6 +7,7 @@ mod tests;
 mod write;
 
 pub use connection::require_graph_reads;
+pub(crate) use connection::with_required_core_graph;
 pub use lifecycle::{
     GraphLifecycleAction, GraphLifecycleOutput, GraphLifecycleRequest, GraphReadError,
     GraphReadRequest,

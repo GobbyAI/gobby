@@ -347,6 +347,7 @@ fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
     let mut hold = SnapshotHold::acquire(ctx, None)?;
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
     let files_marked_pending = db::reset_graph_sync_for_project(&mut conn, &ctx.project_id)?;
+    db::reset_pin_graph_projection(&mut conn, &ctx.machine_id, &ctx.project_id)?;
     code_graph::clear_project(ctx, &mut hold)?;
     let report = ProjectionSyncReport::ok(0, 0);
     Ok(lifecycle_output(
@@ -670,7 +671,7 @@ pub fn sync_file(
 mod bulk_tests;
 
 #[cfg(test)]
-#[path = "serial_db.rs"]
+#[path = "serial_db_tests.rs"]
 mod serial_db;
 
 fn print_file_locks_busy(locks: &ProjectFileLockSet, format: Format) -> anyhow::Result<()> {

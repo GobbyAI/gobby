@@ -2047,6 +2047,28 @@
       ]
     },
     {
+      "name": "graph projects",
+      "summary": "List every project namespace the code-index graph holds.",
+      "daemon_consumed": true,
+      "positionals": [],
+      "flags": [
+        {
+          "name": "--format",
+          "takes_value": true,
+          "value_name": "json|text",
+          "allowed_values": [
+            "json",
+            "text"
+          ],
+          "required": false,
+          "repeatable": false
+        }
+      ],
+      "json_output_keys": [
+        "project_ids"
+      ]
+    },
+    {
       "name": "graph report",
       "summary": "Generate a project graph report.",
       "daemon_consumed": false,

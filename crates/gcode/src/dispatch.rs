@@ -503,6 +503,9 @@ fn run() -> anyhow::Result<()> {
             command: GraphCommand::CleanupOrphans,
         } => commands::graph::cleanup_orphans(&ctx, format),
         Command::Graph {
+            command: GraphCommand::Projects,
+        } => commands::graph::projects(&ctx, format),
+        Command::Graph {
             command: GraphCommand::Report { top_n },
         } => {
             ensure_project_read_fresh(&ctx, cli.allow_stale)?;

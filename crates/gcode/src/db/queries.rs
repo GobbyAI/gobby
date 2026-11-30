@@ -277,6 +277,25 @@ pub fn reset_graph_sync_for_project(
     )?)
 }
 
+/// Mark every pin of `overlay_project_id` on `machine_id` as not projected into the graph.
+///
+/// A graph clear empties the overlay's namespace, pinned copies included, so its pins must stop
+/// claiming a projection or the pending-pin worker would never project them again.
+pub fn reset_pin_graph_projection(
+    conn: &mut impl GenericClient,
+    machine_id: &str,
+    overlay_project_id: &str,
+) -> anyhow::Result<u64> {
+    let machine_id = id_param(machine_id)?;
+    let overlay_project_id = id_param(overlay_project_id)?;
+    Ok(conn.execute(
+        "UPDATE code_overlay_pins
+         SET graph_projected = false, graph_attempted_at = NULL
+         WHERE machine_id = $1 AND overlay_project_id = $2",
+        &[&machine_id, &overlay_project_id],
+    )?)
+}
+
 pub fn mark_vector_sync_attempted(
     conn: &mut impl GenericClient,
     project_id: &str,
