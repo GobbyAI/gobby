@@ -46,6 +46,8 @@ use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::progress::shared;
 
+mod back;
+
 const DRAIN: &str = "recovery.hook_inbox_drain";
 const CLASSIFY: &str = "recovery.hook_barrier_classification";
 const READY: &str = "recovery.restart_recovery_ready";
@@ -581,15 +583,20 @@ impl NativeRecoveryStep for Liveness {
     }
 }
 
-/// A synthetic static family whose `before_spawn` records each spawn kind it is given.
+/// A synthetic static family that records spawn kinds and healthy starts.
 #[derive(Default)]
 struct SpawnKinds {
     seen: Mutex<Vec<SpawnKind>>,
+    healthy: AtomicUsize,
 }
 
 impl SpawnKinds {
     fn seen(&self) -> Vec<SpawnKind> {
         lock(&self.seen).clone()
+    }
+
+    fn healthy_calls(&self) -> usize {
+        self.healthy.load(Ordering::SeqCst)
     }
 }
 
@@ -613,6 +620,13 @@ impl RouteFamily<FrontDoorState> for SpawnKinds {
     ) -> BoxFut<'a, Result<(), HookError>> {
         lock(&self.seen).push(spawn);
         Box::pin(async { Ok(()) })
+    }
+
+    fn after_healthy<'a>(&'a self, _ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
+        Box::pin(async {
+            self.healthy.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
     }
 }
 
