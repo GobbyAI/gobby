@@ -103,11 +103,14 @@ def apply_engines(
     return stores
 
 
+def store_cleanup_client(qdrant_url: str) -> httpx.Client:
+    """The HTTP client that removes a run's collections from the test stack's Qdrant."""
+    return httpx.Client(base_url=qdrant_url, timeout=STORE_CLEANUP_TIMEOUT_SECONDS, trust_env=False)
+
+
 def remove_collections(stores: RunStores) -> None:
     """Drop the run's Qdrant collections from the test stack, if present."""
-    with httpx.Client(
-        base_url=stores.qdrant_url, timeout=STORE_CLEANUP_TIMEOUT_SECONDS, trust_env=False
-    ) as client:
+    with store_cleanup_client(stores.qdrant_url) as client:
         listing = client.get("/collections").raise_for_status()
         listed = listing.json().get("result", {}).get("collections", [])
         names = {str(item.get("name")) for item in listed}

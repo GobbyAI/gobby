@@ -76,3 +76,17 @@ def test_an_engines_startup_refuses_an_engine_owned_family_config_key_before_any
     assert not (tmp_path / PATH_BIN_NAME).exists(), "a refused startup installed fake agents"
     config_after = dict(config.repository.read().values)
     assert config_after == config_before, "a refused startup wrote the family config"
+
+
+# The test stack's Qdrant closes an idle connection after about 4.8 s, so a pooled connection
+# kept that long can carry the next request onto a socket the server has already closed.
+QDRANT_IDLE_CLOSE_SECONDS = 4.7
+
+
+def test_the_store_cleanup_client_drops_idle_connections_before_the_store_closes_them() -> None:
+    with recorder_v3_engines.store_cleanup_client("http://127.0.0.1:1") as client:
+        expiry = client._transport._pool._keepalive_expiry
+    assert expiry is not None, "the cleanup client keeps idle connections with no expiry"
+    assert expiry < QDRANT_IDLE_CLOSE_SECONDS, (
+        f"the cleanup client keeps idle connections {expiry} s, past the store's idle close"
+    )
