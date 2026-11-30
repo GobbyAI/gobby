@@ -5,8 +5,16 @@
 //! (60891, 60892) are never handed out.
 
 use std::net::TcpListener;
+use std::ops::Range;
+
+use rand::Rng;
 
 use crate::hub_guard::SHARED_PORTS;
+
+/// Where a launch's ports come from: below Linux's (32768) and macOS's (49152) ephemeral
+/// ranges, backends included. The worker binds its backend port seconds after the probe, and on
+/// a busy host an outbound connection's kernel-chosen local port could take it in that gap.
+const LAUNCH_PORTS: Range<u16> = 20_000..32_000;
 
 /// The live hub's and the test hub's ports, which no launch may use.
 pub const HUB_PORTS: [u16; 2] = [60891, 60892];
@@ -55,15 +63,13 @@ pub fn ephemeral_port() -> std::io::Result<u16> {
     }
 }
 
-/// Four distinct free ports in one layout: the public pair and each pair's backend at `+100`.
-/// Returns `None` when no layout is free after `attempts` tries.
+/// Four distinct free ports in one layout: the public pair and each pair's backend at `+100`,
+/// all from `LAUNCH_PORTS`. Returns `None` when no layout is free after `attempts` tries.
 pub fn daemon_ports(attempts: usize) -> std::io::Result<Option<DaemonPorts>> {
+    let mut rng = rand::thread_rng();
     for _ in 0..attempts {
-        let http = ephemeral_port()?;
-        let websocket = ephemeral_port()?;
-        if http == websocket {
-            continue;
-        }
+        let http = rng.gen_range(LAUNCH_PORTS);
+        let websocket = rng.gen_range(LAUNCH_PORTS);
         let candidates = [
             http,
             websocket,
@@ -74,9 +80,35 @@ pub fn daemon_ports(attempts: usize) -> std::io::Result<Option<DaemonPorts>> {
             .iter()
             .enumerate()
             .all(|(index, port)| !candidates[..index].contains(port));
-        if distinct && is_free(http + BACKEND_OFFSET) && is_free(websocket + BACKEND_OFFSET) {
+        if distinct && candidates.iter().all(|port| is_free(*port)) {
             return Ok(Some(DaemonPorts { http, websocket }));
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Linux's default ephemeral range starts at 32768 and macOS's at 49152.
+    const FIRST_EPHEMERAL: u16 = 32768;
+
+    #[test]
+    fn a_layout_sits_below_every_ephemeral_range() {
+        for _ in 0..50 {
+            let ports = daemon_ports(20).unwrap().expect("a free layout");
+            for port in [
+                ports.http,
+                ports.websocket,
+                ports.http_backend(),
+                ports.websocket_backend(),
+            ] {
+                assert!(
+                    (1024..FIRST_EPHEMERAL).contains(&port) && !is_excluded(port),
+                    "{port} in {ports:?} can be taken by an outbound connection's local port"
+                );
+            }
+        }
+    }
 }
