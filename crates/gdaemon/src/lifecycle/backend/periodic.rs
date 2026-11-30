@@ -191,16 +191,10 @@ impl BackendSupervisor {
     /// The `Ready` arm: moves the generation's link and session into a new exchange driver,
     /// publishes its client, and attaches the generation to the periodic driver with this
     /// spawn's succeeded recovery slots. A child that serves no worker attaches nothing.
-    pub(super) fn attach_generation(&self, worker: Option<WorkerAttachment>) {
-        let Some(WorkerAttachment { link, session, .. }) = worker else {
-            return;
-        };
+    pub(super) fn attach_generation(&self, worker: WorkerAttachment, flag: StopFlag) {
+        let WorkerAttachment { link, session, .. } = worker;
         let generation = session.generation();
-        // Each generation gets its own stop flag, so a stopped predecessor never refuses it. It
-        // is registered before the driver exists, so a stop already reserved fences the
-        // generation's first frame, and the driver and the op client share it.
-        let flag = StopFlag::new();
-        self.stop.attach(flag.clone());
+        // The driver and op client inherit the fence registered before the handshake.
         let (exchange, client) = ExchangeDriver::spawn_fenced(
             link,
             session,

@@ -11,6 +11,7 @@
 mod before_ready;
 mod late_marker;
 mod python_mode;
+mod sighup;
 mod start_op;
 mod stop_restart;
 mod streaming;

@@ -30,6 +30,8 @@ use crate::front_door::compare::CompareLog;
 use crate::front_door::health::BackendState;
 use crate::front_door::routes::{FAMILIES, RouteTable};
 use crate::front_door::{FrontDoor, FrontDoorState};
+#[cfg(any(unix, windows))]
+use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
 use crate::websocket::transport::NativeWs;
@@ -228,24 +230,56 @@ where
 }
 
 #[cfg(unix)]
-pub(super) async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = terminate.recv() => {}
-                }
-            }
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
+pub(super) async fn shutdown_signal(mode: RunnerMode) {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    tokio::select! {
+        () = wait_ctrl_c() => {}
+        () = wait_signal("SIGTERM", signal(SignalKind::terminate()), async |s| s.recv().await) => {}
+        // A disabled select arm still constructs its future. Register only when polled.
+        () = async {
+            wait_signal("SIGHUP", signal(SignalKind::hangup()), async |s| s.recv().await).await;
+        }, if mode == RunnerMode::Rust => {}
+    }
+}
+
+#[cfg(windows)]
+#[allow(dead_code, reason = "Windows serve has no configured supervisor yet")]
+pub(super) async fn shutdown_signal(_mode: RunnerMode) {
+    use tokio::signal::windows::{ctrl_close, ctrl_shutdown};
+
+    tokio::select! {
+        () = wait_ctrl_c() => {}
+        () = wait_signal("CTRL_CLOSE", ctrl_close(), async |s| s.recv().await) => {}
+        () = wait_signal("CTRL_SHUTDOWN", ctrl_shutdown(), async |s| s.recv().await) => {}
+    }
+}
+
+#[cfg(any(unix, windows))]
+async fn wait_ctrl_c() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        disable_signal("Ctrl-C", error).await;
+    }
+}
+
+#[cfg(any(unix, windows))]
+async fn wait_signal<T>(
+    name: &str,
+    signal: std::io::Result<T>,
+    receive: impl AsyncFnOnce(&mut T) -> Option<()>,
+) {
+    match signal {
+        Ok(mut signal) => {
+            if receive(&mut signal).await.is_none() {
+                std::future::pending::<()>().await;
             }
         }
+        Err(error) => disable_signal(name, error).await,
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+}
+
+#[cfg(any(unix, windows))]
+async fn disable_signal(signal: &str, error: std::io::Error) {
+    tracing::warn!(target: TARGET, signal, %error, "shutdown signal registration failed");
+    std::future::pending::<()>().await;
 }

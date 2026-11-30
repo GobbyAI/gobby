@@ -44,6 +44,8 @@ const STDERR_SETTLE: Duration = Duration::from_millis(250);
 pub(crate) struct BackendChild {
     pub(super) child: Child,
     pub(super) group: Option<i32>,
+    /// When the supervisor observed this child spawn successfully.
+    pub(super) spawned_at: Instant,
     _liveness: std::io::PipeWriter,
     _write_token: TokenLease,
     stderr: JoinHandle<io::Result<()>>,
@@ -164,6 +166,7 @@ impl BackendChild {
         read_ends.extend(secret.map(OwnedFd::from));
         read_ends.extend(worker_fds);
         let mut child = spawn_bounded(read_ends, move || command.spawn(), SPAWN_DEADLINE).await?;
+        let spawned_at = Instant::now();
         let group = i32::try_from(child.id().context("spawned backend has no PID")?)?;
         let mut token = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut token);
@@ -204,6 +207,7 @@ impl BackendChild {
         Ok(Self {
             child,
             group: Some(group),
+            spawned_at,
             _liveness: writer,
             _write_token: write_token,
             stderr,

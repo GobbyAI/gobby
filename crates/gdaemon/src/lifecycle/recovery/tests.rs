@@ -27,6 +27,9 @@ use tracing_subscriber::Registry;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::carry::{decode_outcome, hold_params, queued_hold_params, session_params};
+use crate::lifecycle::worker_channel::FencedChannel;
+use crate::lifecycle::worker_exchange::StopFlag;
+
 use super::driver::{
     HorizonRule, OrderReport, RecoveryDriver, RecoveryRow, Round, has_no_work,
     reclassify_fenced_runs,
@@ -3463,4 +3466,84 @@ async fn reclassify_iteration_sends_no_wake_op_and_leaves_the_degraded_set() {
         }
         assert_eq!(fx.ctx.degraded().names(), degraded, "safe={safe}");
     }
+}
+
+struct FenceAfterFirst<'a> {
+    channel: &'a mut Observed,
+    flag: StopFlag,
+}
+
+impl WorkerChannel for FenceAfterFirst<'_> {
+    async fn exchange(
+        &mut self,
+        request: &[u8],
+        reply_limit: usize,
+    ) -> Result<Vec<u8>, ChannelError> {
+        let reply = self.channel.exchange(request, reply_limit).await;
+        self.flag.set();
+        reply
+    }
+}
+
+#[tokio::test]
+async fn order_aborts_between_invokes_on_exit_intent() {
+    let fixture = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut observed = fixture.channel((0..32).map(|_| clean()));
+    let flag = StopFlag::new();
+    let mut underlying = FenceAfterFirst {
+        channel: &mut observed,
+        flag: flag.clone(),
+    };
+    let mut channel = FencedChannel::new(&mut underlying, flag);
+    let mut session = WorkerSession::new(GENERATION).expect("a test generation");
+    let result = fixture
+        .driver
+        .run_order(&mut channel, &mut session, first_round(), PHASES_MS, &row)
+        .await;
+    assert_eq!(
+        ops(&observed),
+        [FEEDBACK],
+        "only the admitted invoke reaches the channel"
+    );
+    assert!(
+        matches!(
+            result,
+            Err(WorkerStartError::Recovery {
+                cause: RecoveryFailure::Aborted,
+                ..
+            })
+        ),
+        "order result was {result:?}"
+    );
+    assert_eq!(row.count("ready"), 0);
+}
+
+#[tokio::test]
+async fn a_fenced_pre_ready_exchange_is_refused_and_is_not_counted_as_a_crash() {
+    let fixture = Fixture::compiled();
+    let row = FakeRow::default();
+    let mut observed = fixture.channel([Answer::Lost]);
+    let flag = StopFlag::new();
+    flag.set();
+    let mut channel = FencedChannel::new(&mut observed, flag);
+    let mut session = WorkerSession::new(GENERATION).expect("a test generation");
+    let result = fixture
+        .driver
+        .run_order(&mut channel, &mut session, first_round(), PHASES_MS, &row)
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(WorkerStartError::Recovery {
+                cause: RecoveryFailure::Aborted,
+                ..
+            })
+        ),
+        "a fenced refusal became {result:?}"
+    );
+    assert!(
+        ops(&observed).is_empty(),
+        "fenced attachment received a frame"
+    );
 }

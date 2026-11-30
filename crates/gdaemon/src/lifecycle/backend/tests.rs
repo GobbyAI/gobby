@@ -2247,6 +2247,28 @@ mod gate {
 
     #[tokio::test]
     async fn shutdown_during_gate_admits_nothing() -> anyhow::Result<()> {
+        assert_gate_admits_nothing(false).await?;
+        assert_gate_admits_nothing(true).await
+    }
+
+    fn commit_gate_stop(control: &StopControl) {
+        use crate::lifecycle::stop::control::{StopIntent, StopRequest};
+        let reservation = control
+            .begin(Instant::now())
+            .expect("a free stop reservation");
+        assert!(
+            reservation
+                .hand_off(StopRequest {
+                    intent: StopIntent::Stop,
+                    drain_terminals: false,
+                    source: "test",
+                    marker: None,
+                })
+                .is_ok()
+        );
+    }
+
+    async fn assert_gate_admits_nothing(committed: bool) -> anyhow::Result<()> {
         hub_case(async |hub| {
             let (lease, _) = held_lease(hub).await?;
             let entered = Arc::new(Notify::new());
@@ -2256,17 +2278,35 @@ mod gate {
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
+            let control = supervisor.stop_control();
             let (stop, stopped) = watch::channel(false);
             let mut scoped = Recording {
                 log: log.clone(),
                 stop: None,
             };
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async move {
-                let _ = timeout(Duration::from_secs(5), entered.notified()).await;
-                stop.send_replace(true);
-            })
-            .await;
+            let observe = async {
+                assert!(
+                    timeout(Duration::from_secs(5), entered.notified())
+                        .await
+                        .is_ok(),
+                    "the gate entered"
+                );
+                if committed {
+                    commit_gate_stop(&control);
+                } else {
+                    stop.send_replace(true);
+                }
+            };
+            let (exit, ()) = tokio::join!(
+                timeout(
+                    Duration::from_secs(5),
+                    supervisor.run_ending(stopped, &mut scoped)
+                ),
+                observe
+            );
+            assert!(exit.is_ok(), "a stop must cancel the blocked startup gate");
+            let exit = exit.expect("gate ended");
 
             assert_eq!(
                 log.entries(),
@@ -2517,6 +2557,15 @@ mod gate {
 
     #[tokio::test]
     async fn stop_during_gate_drops_the_lease_with_the_transaction() -> anyhow::Result<()> {
+        assert_gate_drops_transaction(false).await
+    }
+
+    #[tokio::test]
+    async fn stop_request_during_gate_admits_nothing() -> anyhow::Result<()> {
+        assert_gate_drops_transaction(true).await
+    }
+
+    async fn assert_gate_drops_transaction(committed: bool) -> anyhow::Result<()> {
         hub_case(async |hub| {
             let predecessor = hub.predecessor("predecessor").await?;
             let (lease, _) = held_lease(hub).await?;
@@ -2535,6 +2584,7 @@ mod gate {
                 supervisor_over(hub.home.path(), Some(lease), RunnerMode::Rust, EXIT_AT_ONCE)
                     .without_child()
                     .with_gate(gate.clone());
+            let control = supervisor.stop_control();
             let (stop, stopped) = watch::channel(false);
             let mut scoped = Recording {
                 log: log.clone(),
@@ -2542,16 +2592,29 @@ mod gate {
             };
             let reached = AtomicUsize::new(0);
 
-            let exit = run_beside(&mut supervisor, stopped, &mut scoped, async {
-                if timeout(Duration::from_secs(10), pause.reached())
-                    .await
-                    .is_ok()
-                {
-                    reached.fetch_add(1, Ordering::SeqCst);
+            let observe = async {
+                assert!(
+                    timeout(Duration::from_secs(10), pause.reached())
+                        .await
+                        .is_ok(),
+                    "the gate reached its pause"
+                );
+                reached.fetch_add(1, Ordering::SeqCst);
+                if committed {
+                    commit_gate_stop(&control);
+                } else {
+                    stop.send_replace(true);
                 }
-                stop.send_replace(true);
-            })
-            .await;
+            };
+            let (exit, ()) = tokio::join!(
+                timeout(
+                    Duration::from_secs(12),
+                    supervisor.run_ending(stopped, &mut scoped)
+                ),
+                observe
+            );
+            assert!(exit.is_ok(), "the stop cancelled the held gate transaction");
+            let exit = exit.expect("gate ended");
 
             assert_eq!(
                 reached.load(Ordering::SeqCst),

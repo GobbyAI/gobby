@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use super::recovery::driver::{RecoveryDriver, RecoveryRow};
+use super::recovery::driver::{OrderReport, RecoveryDriver, RecoveryRow};
 use super::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_invoke,
 };
@@ -143,6 +143,8 @@ pub struct StartListOutcome {
     pub bound: bool,
     /// The wall-clock millisecond at which the bound reply arrived.
     pub bound_ms: Option<i64>,
+    /// The recovery order's result, when a driver ran the order.
+    pub order: Option<OrderReport>,
 }
 
 /// Sends each entry of `list` in order and returns what each did. `lifespan` is `http_serve`'s
@@ -169,6 +171,7 @@ async fn run_start_list_with_bind<C: WorkerChannel>(
         entries: Vec::new(),
         bound: false,
         bound_ms: None,
+        order: None,
     };
     let mut bm25_ready = false;
     for &entry in list {
@@ -257,10 +260,10 @@ fn decode_reply(entry: StartEntry, value: Value) -> Result<(bool, Value), Protoc
 
 /// A crash-class call error at the start list.
 fn call_failed(error: WorkerCallError) -> WorkerStartError {
-    WorkerStartError::Recovery {
+    WorkerStartError::from_exchange(STEP, error, |error| WorkerStartError::Recovery {
         step: STEP,
         cause: RecoveryFailure::Call(error),
-    }
+    })
 }
 
 /// The start ended before the listener was bound, at `entry`.
@@ -296,14 +299,16 @@ pub async fn run_worker_start<C: WorkerChannel>(
     driver: Option<&RecoveryDriver>,
     row: &dyn RecoveryRow,
 ) -> Result<StartListOutcome, WorkerStartError> {
-    let outcome = run_start_list_with_bind(channel, session, list, lifespan, driver).await?;
+    let mut outcome = run_start_list_with_bind(channel, session, list, lifespan, driver).await?;
     let Some(bound_ms) = outcome.bound_ms.filter(|_| outcome.bound) else {
         return Err(before_bind(StartEntry::HttpServe));
     };
     if let Some(driver) = driver {
-        driver
-            .run_order(channel, session, driver.round(), bound_ms, row)
-            .await?;
+        outcome.order = Some(
+            driver
+                .run_order(channel, session, driver.round(), bound_ms, row)
+                .await?,
+        );
     }
     Ok(outcome)
 }

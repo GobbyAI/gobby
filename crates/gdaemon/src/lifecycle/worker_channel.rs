@@ -10,7 +10,8 @@
 use std::fmt;
 use std::io;
 
-use super::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
+use super::worker_exchange::StopFlag;
+use super::worker_handshake::{ChannelError, StartFence, WorkerChannel, WorkerSession};
 
 #[cfg(unix)]
 use std::io::Write as _;
@@ -25,6 +26,49 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
 #[cfg(unix)]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+/// Pre-Ready exchanges use the same reservation fence as the attached generation.
+pub(crate) struct FencedChannel<'a, C> {
+    inner: &'a mut C,
+    stop: StopFlag,
+    /// An irreversible retirement that is independent of reservation rollback.
+    interrupted: StopFlag,
+}
+
+impl<'a, C> FencedChannel<'a, C> {
+    pub(crate) fn new(inner: &'a mut C, stop: StopFlag) -> Self {
+        Self {
+            inner,
+            stop,
+            interrupted: StopFlag::new(),
+        }
+    }
+
+    pub(crate) fn with_interruption(mut self, interrupted: StopFlag) -> Self {
+        self.interrupted = interrupted;
+        self
+    }
+}
+
+impl<C: WorkerChannel> WorkerChannel for FencedChannel<'_, C> {
+    fn start_fence(&self) -> Option<StartFence> {
+        if self.interrupted.is_set() {
+            Some(StartFence::Interrupted)
+        } else if self.stop.is_set() {
+            Some(StartFence::ReservedStop)
+        } else {
+            None
+        }
+    }
+
+    fn exchange(
+        &mut self,
+        request: &[u8],
+        limit: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, ChannelError>> + Send {
+        self.inner.exchange(request, limit)
+    }
+}
 
 /// Set only by gdaemon, and only in Rust mode, to mark a start that serves the worker channel.
 pub const WORKER_MARKER_ENV: &str = "GOBBY_WORKER_MARKER";

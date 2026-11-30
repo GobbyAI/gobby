@@ -116,24 +116,33 @@ async fn stopped_generations_retire_is_ignored_after_respawn() {
     assert_eq!(serving, Some(2), "generation 2's client stays current");
 }
 
-/// What a generation that turned ready inside a held reservation showed.
+/// Observations of a start aborted inside a reservation, then replaced after release.
 struct Window {
     attached: bool,
     held_reply: Result<Value, OpError>,
-    held_periodic: usize,
-    /// The sandbox frames that reached the worker before the release.
-    held_frames: usize,
+    frames_after_begin: usize,
+    successor: Option<u64>,
+    backoff: bool,
+    predecessor_drained: bool,
     released_reply: Result<Value, OpError>,
     released_periodic: bool,
 }
 
-/// Spawn 1's create is parked; a stop is reserved; the create finishes and generation 1 turns
-/// ready inside the reservation, which is then dropped unhanded.
+fn startup_frames(home: &Path) -> usize {
+    records(home)
+        .iter()
+        .filter(|entry| entry["spawn"] == 1 && entry["kind"] == "worker_frame")
+        .count()
+}
+
 async fn ready_in_the_window(home: &Path) -> Window {
-    let script = json!({ "periodic_groups": [FREE_A, FREE_B], "park_create": true });
+    let script =
+        json!({ "periodic_groups": [FREE_A, FREE_B], "park_create": true, "record_frames": true });
     let mut supervisor = stop_supervisor(home, &script);
     let control = supervisor.stop_control();
     let ops = supervisor.worker_ops();
+    let mut state = supervisor.subscribe();
+    let lines = logs();
     let life = Lifetime::new();
     let (_exit, window) = life
         .run(&mut supervisor, async {
@@ -142,25 +151,47 @@ async fn ready_in_the_window(home: &Path) -> Window {
                     .await,
                 "spawn 1's create parked"
             );
-            let reservation = control
-                .begin(Instant::now())
-                .expect("an idle supervisor's control reserves the stop");
+            let reservation = control.begin(Instant::now()).expect("reserve the stop");
+            let before = startup_frames(home);
+            assert!(before > 0, "the fixture recorded the admitted create frame");
             release_create(home);
-            let attached = attached(&ops, home).await;
-            // A quiet window that ends early once any periodic frame lands.
-            wait_until(QUIET, || !periodic_calls(home, 1).is_empty()).await;
-            let held_periodic = periodic_calls(home, 1).len();
+            // Wait for the fenced attempt to end, or detect a regression that attaches it.
+            assert!(
+                life.wait(SPAWN_WAIT, || {
+                    lines
+                        .phase_at("worker start aborted by the generation fence")
+                        .is_some()
+                        || ops.current().is_some()
+                })
+                .await,
+                "the parked create reply completed"
+            );
+            let attached = ops.current().is_some();
             let held_reply = call(&ops).await;
-            let held_frames = frames(home, 1, SANDBOX);
+            let frames_after_begin = startup_frames(home) - before;
             drop(reservation);
+            let backoff = tokio::select! {
+                biased;
+                _ = state.wait_for(|state| matches!(state, BackendStatus::Backoff { .. })) => true,
+                _ = life.wait(SPAWN_WAIT, || ops.current().is_some()) => false,
+            };
+            let successor = ops.current().map(|client| client.generation());
+            let predecessor_drained = sigterm_ms(home, 1).is_some()
+                && lines.phase_at("stop phase worker_reaped").is_some();
             let released_reply = call(&ops).await;
-            let released_periodic =
-                wait_until(ADMIT_WAIT, || !periodic_calls(home, 1).is_empty()).await;
+            let released_periodic = match successor {
+                Some(generation) => {
+                    wait_until(ADMIT_WAIT, || !periodic_calls(home, generation).is_empty()).await
+                }
+                None => false,
+            };
             Window {
                 attached,
                 held_reply,
-                held_periodic,
-                held_frames,
+                frames_after_begin,
+                successor,
+                backoff,
+                predecessor_drained,
                 released_reply,
                 released_periodic,
             }
@@ -173,38 +204,36 @@ async fn ready_in_the_window(home: &Path) -> Window {
 async fn ready_after_begin_writes_no_frame() {
     let tempdir = tempfile::tempdir().expect("a temporary home");
     let window = ready_in_the_window(tempdir.path()).await;
-    assert!(
-        window.attached,
-        "generation 1 attached inside the reservation"
-    );
     assert_eq!(
-        window.held_periodic, 0,
-        "no periodic frame reached the worker while the stop was reserved"
+        window.frames_after_begin, 0,
+        "only the admitted create frame reached the worker"
     );
-    assert_eq!(
-        window.held_reply,
-        Err(OpError::Channel),
-        "a call inside the reservation is refused"
-    );
-    assert_eq!(window.held_frames, 0, "the refused call wrote no frame");
+    assert!(!window.attached, "the fenced worker did not reach Ready");
+    assert_eq!(window.held_reply, Err(OpError::NotServing));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn generation_attached_in_the_window_serves_after_release() {
+async fn generation_spawned_in_the_window_is_replaced_and_serves_after_release() {
     let tempdir = tempfile::tempdir().expect("a temporary home");
     let window = ready_in_the_window(tempdir.path()).await;
     assert!(
-        window.attached,
-        "generation 1 attached inside the reservation"
+        !window.backoff,
+        "aborting against a reservation does not count as a crash"
     );
+    assert_eq!(
+        window.successor,
+        Some(2),
+        "release starts a fresh generation"
+    );
+    assert!(window.predecessor_drained, "the predecessor was drained");
     assert_eq!(
         window.released_reply,
         Ok(json!(0)),
-        "the released generation serves a call"
+        "the successor serves invokes"
     );
     assert!(
         window.released_periodic,
-        "periodic frames reach the worker after the release"
+        "the successor serves periodic frames"
     );
 }
 

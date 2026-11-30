@@ -67,9 +67,11 @@ COMPLETION = "recovery.completion_subscriber_recovery"
 MONITOR = "recovery.agent_lifecycle_monitor"
 PIPELINE = "recovery.pipeline_recovery"
 COMMUNICATIONS = "services.communications_start"
+RESTART_NOTICE = "restart_notice"
 START_PREFIX = "services.start."
 SERVED = (
     COMMUNICATIONS,
+    RESTART_NOTICE,
     DRAIN,
     CLASSIFY,
     READY,
@@ -279,6 +281,15 @@ async def communications_start() -> object:
     return await _worker().answer(COMMUNICATIONS, {}, None)
 
 
+async def restart_notice(notice: str, timeout_seconds: str) -> object:
+    worker = _worker()
+    if worker.script.get("record_back"):
+        return await worker.answer(
+            RESTART_NOTICE, {"notice": notice, "timeout_seconds": timeout_seconds}, None
+        )
+    return None
+
+
 def _started(entry: str, result: object = None) -> dict[str, Any]:
     return {"entry": entry, "ran": True, "result": result}
 
@@ -326,6 +337,13 @@ SYNTHETIC_OPS = {
 }
 
 
+async def _exit_on_spawn_marker(spawn: int) -> None:
+    marker = HOME / f"recovery-exit-{spawn}"
+    while not marker.exists():
+        await asyncio.sleep(POLL_SECONDS)
+    os._exit(1)
+
+
 async def serve(worker: _Worker, channel_fd: int, credential: str) -> None:
     facade = WorkerFacade(credential=credential, ops=SYNTHETIC_OPS, create=worker.create)
     if worker.script.get("record_sigterm"):
@@ -333,8 +351,29 @@ async def serve(worker: _Worker, channel_fd: int, credential: str) -> None:
             signal.SIGTERM, worker.record, {"kind": "signal", "name": "SIGTERM"}
         )
     reader, writer = await asyncio.open_connection(sock=socket.socket(fileno=channel_fd))
+    exit_task = (
+        asyncio.create_task(_exit_on_spawn_marker(worker.spawn))
+        if worker.script.get("exit_on_spawn_marker")
+        else None
+    )
     try:
         while (request := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
+            fault = worker.script.get("recovery_frame_fault")
+            record_frames = worker.script.get("record_frames")
+            decoded = json.loads(request) if fault or record_frames else {}
+            if record_frames:
+                worker.record({"kind": "worker_frame", "name": decoded["command"]})
+            if fault and decoded["body"].get("op") == fault["op"]:
+                if fault["partial"]:
+                    frame = encode_frame(await facade.handle(request))
+                    writer.write(frame[: len(frame) // 2])
+                    await writer.drain()
+                worker.record({"kind": "recovery_fault", "name": fault["op"]})
+                # Keep reading this attachment without finishing the pending frame. A second
+                # request is evidence that the supervisor reused the interrupted exchange.
+                while (later := await read_frame(reader, MAX_FRAME_BYTES)) is not None:
+                    worker.record({"kind": "after_recovery_fault", "name": json.loads(later)["command"]})
+                break
             writer.write(encode_frame(await facade.handle(request)))
             await writer.drain()
             if worker.exit_status is not None:
@@ -343,6 +382,10 @@ async def serve(worker: _Worker, channel_fd: int, credential: str) -> None:
     except (FrameError, ConnectionError):
         pass
     finally:
+        if exit_task is not None:
+            exit_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await exit_task
         writer.close()
         with contextlib.suppress(OSError):
             await writer.wait_closed()
