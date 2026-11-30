@@ -478,6 +478,7 @@ pub(crate) fn stub_body(method: &Method, body: &[u8]) -> String {
 pub(crate) struct Relayed {
     method: Method,
     target: String,
+    body: Bytes,
 }
 
 /// A backend standing in for Python: it answers by [`stub_body`], a DELETE with its
@@ -507,6 +508,7 @@ pub(crate) async fn stub_backend(delete: Shared<u16>) -> (SocketAddr, Shared<Vec
                         log.lock().expect("relayed").push(Relayed {
                             method: parts.method.clone(),
                             target: parts.uri.to_string(),
+                            body: body.clone(),
                         });
                         let status = if parts.method == Method::DELETE {
                             *delete.lock().expect("delete status")
@@ -1426,13 +1428,16 @@ const NAME_ALIASES: &str = include_str!(concat!(
 /// A `\N{...}` escape is no JSON escape, so a wrapper `arguments` string that writes one
 /// needs Python's legacy escape decoder, the only reader that consults the Unicode name
 /// aliases. For every alias in the gmcp contract, spelled as the contract keys it and in
-/// lower case, a call to a Native tool is relayed whole by the Native mount, with no probe,
-/// policy pass or dispatch, and the relayed bytes are those the compiled default relays.
+/// lower case, a call to a Native tool is relayed whole by both mounts: Python receives the
+/// request's own bytes, once, with no probe, policy pass, dispatch or hook, and its answer
+/// comes back.
 #[tokio::test]
 async fn every_unicode_name_alias_escape_is_relayed_whole_on_both_mounts() {
     let gateway = Gateway::new().await;
-    let native_door = gateway.door(GatewayMount::Native, "key-1");
-    let default_door = gateway.door(GatewayMount::Proxy, "key-1");
+    let doors = [
+        gateway.door(GatewayMount::Native, "key-1"),
+        gateway.door(GatewayMount::Proxy, "key-1"),
+    ];
     let table: Value = serde_json::from_str(NAME_ALIASES).expect("the gmcp alias contract");
     let names: Vec<String> = table["aliases"]
         .as_object()
@@ -1450,21 +1455,32 @@ async fn every_unicode_name_alias_escape_is_relayed_whole_on_both_mounts() {
             "arguments": format!("{{\"a\": \"\\N{{{name}}}\"}}"),
         });
         let probe = Probe::post(&call_tool(id, arguments));
-        let fallback = serve(&gateway, &default_door, &probe).await;
-        let _ = std::mem::take(&mut *gateway.internal.probes.lock().expect("probes"));
-        let (body, passes, calls, relayed, hooked) = serve(&gateway, &native_door, &probe).await;
-        let probes = std::mem::take(&mut *gateway.internal.probes.lock().expect("probes"));
-        observed.push((
-            name.clone(),
-            fallback.3,
-            body,
-            probes,
-            passes.len(),
-            calls,
-            relayed,
-            hooked,
-        ));
-        wanted.push((name.clone(), 1, fallback.0, 0, 0, vec![], 1, vec![]));
+        for door in &doors {
+            gateway.ensure_entry(api_key_owner("key-1"));
+            let answer = send(door, &probe).await;
+            let received: Vec<(Method, Bytes)> = take(&gateway.relayed)
+                .into_iter()
+                .map(|relayed| (relayed.method, relayed.body))
+                .collect();
+            observed.push((
+                name.clone(),
+                answer.body,
+                received,
+                std::mem::take(&mut *gateway.internal.probes.lock().expect("probes")),
+                take(&gateway.passes).len(),
+                take(&gateway.dispatched),
+                take(&gateway.hooked),
+            ));
+            wanted.push((
+                name.clone(),
+                probe.relayed(),
+                vec![(Method::POST, Bytes::from(probe.body.clone()))],
+                0,
+                0,
+                vec![],
+                vec![],
+            ));
+        }
     }
     assert_eq!((names.len(), observed), (2 * 477, wanted));
 }
