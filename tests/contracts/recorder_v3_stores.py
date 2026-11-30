@@ -81,6 +81,11 @@ class EngineStartupError(ValueError):
     """An engines block is malformed, or a family's config names a key the engines own."""
 
 
+def uses_vector_store(switches: Mapping[str, bool]) -> bool:
+    """Whether the selected engines use the harness embedding edge and Qdrant."""
+    return switches.get("memory", False) or switches.get("code_index", False)
+
+
 def refuse_engine_owned_keys(block: Mapping[str, Any]) -> None:
     """Refuse a startup block with ``engines`` that also declares what the engines own.
 
@@ -94,7 +99,7 @@ def refuse_engine_owned_keys(block: Mapping[str, Any]) -> None:
     switches = _switches(block[ENGINES_KEY])
     exact_keys = {key for switch, key in _SWITCH_CONFIG.items() if switch in switches}
     prefixes: list[str] = []
-    if switches.get("memory") or switches.get("code_index"):
+    if uses_vector_store(switches):
         prefixes.extend(("ai.embeddings.", "databases.qdrant."))
     if switches.get("graph"):
         prefixes.append("databases.falkordb.")
@@ -119,6 +124,8 @@ class RunStores:
     collection_prefix: str
     memory_collection: str
     tool_collection: str
+    has_qdrant: bool = True
+    has_graph: bool = True
 
 
 def new_run_token() -> str:
@@ -191,7 +198,7 @@ def engine_startup_entry(
         if switch in switches:
             config[key] = switches[switch]
     run: dict[str, Any] = {}
-    if switches.get("memory") or switches.get("code_index"):
+    if uses_vector_store(switches):
         config["databases.qdrant.url"] = stores.qdrant_url
         config["databases.qdrant.collection_prefix"] = stores.collection_prefix
         run["embeddings"] = {
