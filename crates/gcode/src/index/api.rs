@@ -28,6 +28,8 @@ mod call_tests;
 pub struct GraphSyncedFile {
     pub file_path: String,
     pub content_hash: String,
+    /// The version writes DEFINES edges; otherwise its only graph copy is its IMPORTS edges.
+    pub writes_defines: bool,
 }
 
 const SYMBOL_UPSERT_BATCH_SIZE: usize = 500;
@@ -492,13 +494,24 @@ pub fn project_indexer_version(
         .flatten())
 }
 
+/// The SQL condition that the `code_indexed_files` row aliased `f` names a version the DEFINES
+/// writer gives an edge: a symbol row of that version with a non-empty name. The writer also drops
+/// a symbol with an empty id, which a stored row never has (its id is a non-null uuid).
+const WRITES_DEFINES_CONDITION: &str = "EXISTS (
+              SELECT 1 FROM code_symbols sy
+              WHERE sy.project_id = f.project_id
+                AND sy.file_path = f.file_path
+                AND sy.file_content_hash = f.content_hash
+                AND sy.name <> ''
+          )";
+
 /// The SQL condition that the `code_indexed_files` row aliased `f` names a version the graph
-/// writer gives a DEFINES or an IMPORTS edge: it has symbols, or an import row whose module name
-/// the IMPORTS writer keeps (not empty and not an unparsed import). The caller binds
-/// [`UNPARSED_IMPORT_PREFIX`] to placeholder `$prefix_param`.
+/// writer gives a DEFINES or an IMPORTS edge: a symbol the DEFINES writer keeps, or an import row
+/// whose module name the IMPORTS writer keeps (not empty and not an unparsed import). The caller
+/// binds [`UNPARSED_IMPORT_PREFIX`] to placeholder `$prefix_param`.
 pub(crate) fn writes_graph_edge_condition(prefix_param: usize) -> String {
     format!(
-        "(f.symbol_count > 0
+        "({WRITES_DEFINES_CONDITION}
           OR EXISTS (
               SELECT 1 FROM code_imports i
               WHERE i.project_id = f.project_id
@@ -512,6 +525,7 @@ pub(crate) fn writes_graph_edge_condition(prefix_param: usize) -> String {
 
 /// The files of `project_id` selected on `machine_id` whose selected version is graph-synced and
 /// writes a DEFINES or an IMPORTS edge, in path order: the versions repair expects in the graph.
+/// Each says whether its version writes DEFINES edges, the copy repair then checks it against.
 pub fn graph_synced_files(
     conn: &mut impl GenericClient,
     machine_id: &str,
@@ -519,7 +533,7 @@ pub fn graph_synced_files(
 ) -> anyhow::Result<Vec<GraphSyncedFile>> {
     let rows = conn.query(
         &format!(
-            "SELECT f.file_path, f.content_hash
+            "SELECT f.file_path, f.content_hash, {WRITES_DEFINES_CONDITION} AS writes_defines
              FROM code_indexed_file_states s
              JOIN code_indexed_files f
                ON f.project_id = s.project_id
@@ -541,6 +555,7 @@ pub fn graph_synced_files(
             Ok(GraphSyncedFile {
                 file_path: row.try_get("file_path")?,
                 content_hash: row.try_get("content_hash")?,
+                writes_defines: row.try_get("writes_defines")?,
             })
         })
         .collect()

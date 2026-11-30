@@ -742,8 +742,9 @@ mod serial_db {
     }
 
     /// A symbol-free version whose only import row is unparsed, or names an empty module, writes
-    /// no IMPORTS edge: the graph writer drops both kinds of row. Its projected pin therefore has
-    /// no copy the graph read can find, and no claimed repair run may requeue it.
+    /// no IMPORTS edge: the graph writer drops both kinds of row. Likewise a version whose only
+    /// symbol has an empty name writes no DEFINES edge. Such a projected pin has no copy the graph
+    /// read can find, and no claimed repair run may requeue it.
     #[test]
     #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
     #[serial_test::serial(serial_db)]
@@ -768,8 +769,12 @@ mod serial_db {
             fixture.pin(&parent, path, hash)?;
             project_pin(&mut fixture.conn, &mut live.0, &overlay, path)?;
         }
+        // One symbol with an empty name and one import naming an empty module.
+        fixture.version(&parent, "nameless.rs", "hash-nameless", "")?;
+        fixture.pin(&parent, "nameless.rs", "hash-nameless")?;
+        project_pin(&mut fixture.conn, &mut live.0, &overlay, "nameless.rs")?;
         mark_projected_and_current(&mut fixture.conn, &machine_id, &overlay)?;
-        for path in ["unparsed.rs", "blank.rs"] {
+        for path in ["unparsed.rs", "blank.rs", "nameless.rs"] {
             assert_eq!(
                 (
                     pin_flags(&mut fixture.conn, &overlay, path)?,
@@ -812,16 +817,18 @@ mod serial_db {
                         .and_then(|backstop| backstop.requeued_pins),
                     pin_flags(&mut fixture.conn, &overlay, "unparsed.rs")?,
                     pin_flags(&mut fixture.conn, &overlay, "blank.rs")?,
+                    pin_flags(&mut fixture.conn, &overlay, "nameless.rs")?,
                 ),
                 (
                     RepairMode::Repair,
                     None,
                     Some(0),
                     (true, false),
+                    (true, false),
                     (true, false)
                 ),
-                "the {run} claimed repair runs the pin requeue and requeues neither pin whose \
-                 only imports write no edge"
+                "the {run} claimed repair runs the pin requeue and requeues no pin whose version \
+                 writes no edge"
             );
         }
         Ok(())
@@ -829,9 +836,11 @@ mod serial_db {
 
     /// Repair's drift check of a registry project sees every synced version that writes a DEFINES
     /// or an IMPORTS edge. An import-only file whose IMPORTS copy is missing is reported and reset,
-    /// like a file with symbols whose DEFINES copy is missing. An import-only file whose copy is
-    /// present, and symbol-free files whose only import row is unparsed or names an empty module
-    /// (they write no edge), are not reported and keep their projection flag.
+    /// like a file with symbols whose DEFINES copy is missing, even when its IMPORTS copy survives:
+    /// a version that writes DEFINES edges is checked against them alone. An import-only file whose
+    /// copy is present, symbol-free files whose only import row is unparsed or names an empty
+    /// module, and a file whose only symbol has an empty name (all three kinds write no edge) are
+    /// not reported and keep their projection flag.
     #[test]
     #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
     #[serial_test::serial(serial_db)]
@@ -882,6 +891,32 @@ mod serial_db {
             )?;
         }
         fixture.version(&registry, "defines_lost.rs", "hash-defines-lost", "fn_lost")?;
+        // A symbol version (one symbol, one kept import) whose DEFINES copy is lost while its
+        // IMPORTS copy survives.
+        fixture.version(&registry, "survivor.rs", "hash-survivor", "fn_survivor")?;
+        project_version(
+            &mut fixture.conn,
+            &mut live.0,
+            &registry,
+            &registry,
+            "survivor.rs",
+            "hash-survivor",
+        )?;
+        live.0.query(
+            "MATCH (:CodeFile {project: $project, path: $path})-[d:DEFINES]->() DELETE d",
+            Some(path_params(&registry, "survivor.rs")),
+        )?;
+        // One symbol with an empty name and one import naming an empty module: the writer drops
+        // both, so the projected version writes no edge.
+        fixture.version(&registry, "nameless.rs", "hash-nameless", "")?;
+        project_version(
+            &mut fixture.conn,
+            &mut live.0,
+            &registry,
+            &registry,
+            "nameless.rs",
+            "hash-nameless",
+        )?;
         mark_projected_and_current(&mut fixture.conn, &machine_id, &registry)?;
         assert_eq!(
             [
@@ -889,7 +924,9 @@ mod serial_db {
                 "imports_kept.rs",
                 "unparsed.rs",
                 "blank.rs",
-                "defines_lost.rs"
+                "defines_lost.rs",
+                "survivor.rs",
+                "nameless.rs",
             ]
             .iter()
             .map(|path| graph_hashes(&mut live.0, &registry, path))
@@ -900,8 +937,11 @@ mod serial_db {
                 BTreeSet::new(),
                 BTreeSet::new(),
                 BTreeSet::new(),
+                set(&["hash-survivor"]),
+                BTreeSet::new(),
             ],
-            "only the kept import-only file has a graph copy before the repair"
+            "only the kept import-only file and the survivor's IMPORTS edge are in the graph \
+             before the repair"
         );
         let owner_database_url = fixture.ctx.database_url.clone();
         let principal =
@@ -945,17 +985,21 @@ mod serial_db {
                     "defines_lost.rs",
                     "hash-defines-lost"
                 )?,
+                sync_flags(&mut fixture.conn, &registry, "survivor.rs", "hash-survivor")?,
+                sync_flags(&mut fixture.conn, &registry, "nameless.rs", "hash-nameless")?,
             ),
             (
-                2,
+                3,
                 (false, true),
                 (true, false),
                 (true, false),
                 (true, false),
                 (false, true),
+                (false, true),
+                (true, false),
             ),
-            "drift reports the import-only and the symbol file whose copies are missing, and \
-             neither the present copy nor the files that write no edge"
+            "drift reports the import-only file and both symbol files whose DEFINES copies are \
+             missing, and neither the present copy nor the files that write no edge"
         );
         Ok(())
     }

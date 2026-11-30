@@ -7,7 +7,7 @@ use crate::commands::index::{self, IndexSyncProjectionsOutput, RunIndexLockedOut
 use crate::config::Context;
 use crate::db;
 use crate::graph::code_graph::{
-    GraphFileHashRead, GraphFileHashes, SnapshotHold, read_project_file_hashes,
+    GraphFileHashRead, ProjectGraphHashes, SnapshotHold, read_project_file_hashes,
 };
 use crate::index::api::{self, GraphSyncedFile};
 use crate::index::indexer::{
@@ -153,19 +153,14 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
     let promotion_owners = promotion_owners(&calls, &inheritance);
     let hub_files = api::graph_synced_files(&mut conn, &machine_id, &ctx.project_id)?;
     let (drift, graph_versions, mut graph_reconcile) = match read_project_file_hashes(ctx)? {
-        GraphFileHashRead::Available(graph_files) => {
-            // Every version the graph holds, whichever edge carries it: hub files include
-            // import-only versions, whose only copy is their IMPORTS edges.
-            let versions = graph_files.versions();
-            (
-                graph_drift(&hub_files, &versions),
-                Some(versions),
-                GraphReconcileSummary {
-                    checked: hub_files.len(),
-                    ..GraphReconcileSummary::default()
-                },
-            )
-        }
+        GraphFileHashRead::Available(graph_files) => (
+            graph_drift(&hub_files, &graph_files),
+            Some(graph_files.versions()),
+            GraphReconcileSummary {
+                checked: hub_files.len(),
+                ..GraphReconcileSummary::default()
+            },
+        ),
         GraphFileHashRead::Skipped { reason } => (
             Vec::new(),
             None,
@@ -228,10 +223,17 @@ fn promotion_owners(
         .collect()
 }
 
-fn graph_drift(hub: &[GraphSyncedFile], graph: &GraphFileHashes) -> Vec<String> {
+/// The hub files whose version the graph lacks. A version that writes DEFINES edges is checked
+/// against the DEFINES copies alone; any other (import-only) version against the IMPORTS copies.
+fn graph_drift(hub: &[GraphSyncedFile], graph: &ProjectGraphHashes) -> Vec<String> {
     hub.iter()
         .filter(|file| {
-            graph
+            let copies = if file.writes_defines {
+                &graph.defines
+            } else {
+                &graph.imports
+            };
+            copies
                 .get(&file.file_path)
                 .is_none_or(|hashes| !hashes.contains(&file.content_hash))
         })
@@ -326,14 +328,36 @@ mod tests {
         plan_pin_requeue,
     };
     use super::*;
+    use crate::graph::code_graph::GraphFileHashes;
     use crate::index::api::IndexOutcome;
     use crate::projection::sync::{ProjectionSyncError, ProjectionSyncReports};
 
+    /// A hub file whose version writes DEFINES edges.
     fn hub_file(path: &str, hash: &str) -> GraphSyncedFile {
         GraphSyncedFile {
             file_path: path.to_string(),
             content_hash: hash.to_string(),
+            writes_defines: true,
         }
+    }
+
+    /// A hub file whose version writes IMPORTS edges only.
+    fn import_only_hub_file(path: &str, hash: &str) -> GraphSyncedFile {
+        GraphSyncedFile {
+            writes_defines: false,
+            ..hub_file(path, hash)
+        }
+    }
+
+    fn hashes(entries: &[(&str, &str)]) -> GraphFileHashes {
+        let mut hashes = GraphFileHashes::new();
+        for (path, hash) in entries {
+            hashes
+                .entry((*path).to_string())
+                .or_default()
+                .insert((*hash).to_string());
+        }
+        hashes
     }
 
     fn sample_output(
@@ -432,10 +456,10 @@ mod tests {
             hub_file("missing.rs", "hash-a"),
             hub_file("stale.rs", "hash-b"),
         ];
-        let graph = GraphFileHashes::from([(
-            "stale.rs".to_string(),
-            BTreeSet::from(["hash-old".to_string()]),
-        )]);
+        let graph = ProjectGraphHashes {
+            defines: hashes(&[("stale.rs", "hash-old")]),
+            imports: GraphFileHashes::new(),
+        };
         assert_eq!(
             graph_drift(&hub, &graph),
             vec!["missing.rs".to_string(), "stale.rs".to_string()]
@@ -445,11 +469,32 @@ mod tests {
     #[test]
     fn graph_drift_accepts_current_hash_among_old_versions() {
         let hub = [hub_file("current.rs", "hash-new")];
-        let graph = GraphFileHashes::from([(
-            "current.rs".to_string(),
-            BTreeSet::from(["hash-old".to_string(), "hash-new".to_string()]),
-        )]);
+        let graph = ProjectGraphHashes {
+            defines: hashes(&[("current.rs", "hash-old"), ("current.rs", "hash-new")]),
+            imports: GraphFileHashes::new(),
+        };
         assert!(graph_drift(&hub, &graph).is_empty());
+    }
+
+    /// A version that writes DEFINES edges is drift when only its IMPORTS copy survives; an
+    /// import-only version is checked against its IMPORTS copy, which a DEFINES copy of the same
+    /// hash does not stand in for.
+    #[test]
+    fn graph_drift_checks_each_version_against_the_edges_it_writes() {
+        let hub = [
+            hub_file("defines_lost.rs", "hash-a"),
+            hub_file("defines_kept.rs", "hash-b"),
+            import_only_hub_file("imports_kept.rs", "hash-c"),
+            import_only_hub_file("imports_lost.rs", "hash-d"),
+        ];
+        let graph = ProjectGraphHashes {
+            defines: hashes(&[("defines_kept.rs", "hash-b"), ("imports_lost.rs", "hash-d")]),
+            imports: hashes(&[("defines_lost.rs", "hash-a"), ("imports_kept.rs", "hash-c")]),
+        };
+        assert_eq!(
+            graph_drift(&hub, &graph),
+            vec!["defines_lost.rs".to_string(), "imports_lost.rs".to_string()]
+        );
     }
 
     fn version(path: &str, hash: &str) -> GraphVersion {
