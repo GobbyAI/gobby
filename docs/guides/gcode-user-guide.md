@@ -428,8 +428,10 @@ gcode projects
 `gcode repair` compares the stored indexer version with the running Cargo
 version. A mismatch triggers full indexing with graph/vector projection reports.
 Otherwise it promotes stranded local imports and marks graph drift for later
-projection resync. Inspect `marked_for_resync`, `graph_reconcile.skipped_reason`,
-and the optional `full_reindex` report; queued work is not completed projection
+projection resync. On a registry project it also retires up to 500 graph
+versions per run that no selector or pin references. Inspect
+`marked_for_resync`, `graph_reconcile.skipped_reason`,
+`graph_reconcile.backstop`, and the optional `full_reindex` report; queued work is not completed projection
 work. Run `gcode index --full` explicitly after extractor changes without a
 version bump. Nightly daemon maintenance uses this repair command.
 

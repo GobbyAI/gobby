@@ -263,7 +263,8 @@ mod serial_db {
                 "CREATE (:CodeFile {{project: '{registry}', path: '{RESIDUE}'}})
                         -[:DEFINES {{content_hash: 'hash-residue'}}]->
                         (:CodeSymbol {{project: '{registry}', id: 'residue-symbol',
-                                       file_path: '{RESIDUE}'}})"
+                                       file_path: '{RESIDUE}',
+                                       file_content_hash: 'hash-residue'}})"
             ),
             None,
         )?;

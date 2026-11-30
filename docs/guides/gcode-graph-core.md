@@ -138,6 +138,15 @@ is logged, so neither fails the pin), the pinned graph sync of a path retires
 the copies its current pin replaced, and the vector step that retires the pin
 of a source missing from the checkout deletes that pin's copy.
 
+`gcode repair` backstops what those events miss. For a registry project it
+retires, under the exclusive project lock and with no snapshot suspension, up
+to 500 graph versions per run (DEFINES or IMPORTS) that no selector on any
+machine and no pin references, and reports the rest as deferred in
+`graph_reconcile.backstop`. A live overlay retires nothing here. When the
+session's binding claims the repaired overlay, repair also marks its projected
+pins whose copy the graph lacks as not projected; under any other grant that
+step is skipped.
+
 `gcode graph cleanup-orphans` is the graph-only reconciliation command. It
 compares project-scoped `CodeFile.path` and `CodeSymbol.file_path` values
 against PostgreSQL `code_indexed_files`, deletes file-scoped graph projection

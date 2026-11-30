@@ -70,16 +70,7 @@ pub(crate) fn retire_unreferenced_path_versions(
         &referenced_hashes(conn, &project_param, path)?,
     );
     for hash in &plan.retired_hashes {
-        // The row stops claiming a graph copy before the copy goes, so a failure between the
-        // two leaves the version pending rather than marked projected with nothing behind it.
-        conn.execute(
-            "UPDATE code_indexed_files
-             SET graph_synced = false, graph_sync_attempted_at = NULL
-             WHERE project_id = $1 AND file_path = $2 AND content_hash = $3",
-            &[&project_param, &path, hash],
-        )
-        .with_context(|| format!("reset graph_synced of retired version {path}@{hash}"))?;
-        graph.delete_content_version(path, hash)?;
+        retire_version(graph, conn, &project_param, path, hash)?;
     }
     if plan.delete_file_node {
         graph.delete_bare_file_node(path)?;
@@ -88,6 +79,28 @@ pub(crate) fn retire_unreferenced_path_versions(
         retired_hashes: plan.retired_hashes,
         file_node_deleted: plan.delete_file_node,
     })
+}
+
+/// Deletes one unreferenced version of `path` from the graph and resets its row's
+/// `graph_synced`. The caller established that nothing references the version and holds the lock
+/// that keeps it so, and deletes the path's bare file node once no version is left.
+pub(crate) fn retire_version(
+    graph: &mut CodeGraph<'_>,
+    conn: &mut impl GenericClient,
+    project: &uuid::Uuid,
+    path: &str,
+    hash: &str,
+) -> anyhow::Result<()> {
+    // The row stops claiming a graph copy before the copy goes, so a failure between the two
+    // leaves the version pending rather than marked projected with nothing behind it.
+    conn.execute(
+        "UPDATE code_indexed_files
+         SET graph_synced = false, graph_sync_attempted_at = NULL
+         WHERE project_id = $1 AND file_path = $2 AND content_hash = $3",
+        &[project, &path, &hash],
+    )
+    .with_context(|| format!("reset graph_synced of retired version {path}@{hash}"))?;
+    graph.delete_content_version(path, hash)
 }
 
 /// True when `ctx` indexes an overlay. Only overlay namespaces retire versions on events; a

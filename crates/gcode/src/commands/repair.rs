@@ -18,7 +18,6 @@ use crate::index_lock::{self, IndexLockPolicy, IndexLockResult};
 use crate::output::{self, Format};
 use crate::projection::sync::{ProjectionStatus, ProjectionSyncReport};
 
-#[allow(dead_code, reason = "repair does not run the backstop yet")]
 mod backstop;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -61,6 +60,9 @@ struct GraphReconcileSummary {
     checked: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped_reason: Option<String>,
+    /// What the backstop for missed version retirements did; absent when the graph was not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backstop: Option<backstop::BackstopSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -150,19 +152,21 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
         resolve_project_local_import_inheritance(&mut conn, &ctx.project_id, &ctx.machine_id)?;
     let promotion_owners = promotion_owners(&calls, &inheritance);
     let hub_files = api::graph_synced_files(&mut conn, &machine_id, &ctx.project_id)?;
-    let (drift, graph_reconcile) = match read_project_file_hashes(ctx)? {
+    let (drift, graph_versions, mut graph_reconcile) = match read_project_file_hashes(ctx)? {
         GraphFileHashRead::Available(graph_files) => (
-            graph_drift(&hub_files, &graph_files),
+            graph_drift(&hub_files, &graph_files.defines),
+            Some(graph_files.versions()),
             GraphReconcileSummary {
                 checked: hub_files.len(),
-                skipped_reason: None,
+                ..GraphReconcileSummary::default()
             },
         ),
         GraphFileHashRead::Skipped { reason } => (
             Vec::new(),
+            None,
             GraphReconcileSummary {
-                checked: 0,
                 skipped_reason: Some(reason),
+                ..GraphReconcileSummary::default()
             },
         ),
     };
@@ -174,6 +178,10 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
         .into_iter()
         .collect::<Vec<_>>();
     api::mark_graph_unsynced(&mut conn, &machine_id, &ctx.project_id, &paths)?;
+    // After the drift marking, so a store failure here cannot cost it.
+    graph_reconcile.backstop = graph_versions
+        .map(|versions| backstop::run_backstop(ctx, &mut conn, &versions))
+        .transpose()?;
 
     Ok(RepairOutput {
         project_id: ctx.project_id.clone(),
@@ -238,6 +246,21 @@ fn repair_text(output: &RepairOutput) -> String {
         .as_deref()
         .map(|reason| format!(", skipped={reason}"))
         .unwrap_or_default();
+    let backstop = output
+        .graph_reconcile
+        .backstop
+        .as_ref()
+        .map(|summary| {
+            let pins = summary
+                .requeued_pins
+                .map(|count| format!(", requeued_pins={count}"))
+                .unwrap_or_default();
+            format!(
+                ", retired_versions={}, deferred_versions={}{pins}",
+                summary.retired_versions, summary.deferred_versions
+            )
+        })
+        .unwrap_or_default();
     let full = output
         .full_reindex
         .as_ref()
@@ -253,7 +276,7 @@ fn repair_text(output: &RepairOutput) -> String {
         })
         .unwrap_or_default();
     format!(
-        "project: {}\nmode: {}{full}\nindexer version: {} -> {}\nlocal import calls: pending={}, resolved={}\nlocal import inheritance: pending={}, resolved={}\nmarked for resync: promotion_owners={}, graph_drift={}, total={}\ngraph reconcile: checked={}{}\nduration: {} ms",
+        "project: {}\nmode: {}{full}\nindexer version: {} -> {}\nlocal import calls: pending={}, resolved={}\nlocal import inheritance: pending={}, resolved={}\nmarked for resync: promotion_owners={}, graph_drift={}, total={}\ngraph reconcile: checked={}{}{backstop}\nduration: {} ms",
         output.project_id,
         output.mode.as_str(),
         previous,
