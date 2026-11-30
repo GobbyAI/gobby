@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_panes_help",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby panes",
+  "invocation": {
+    "argv": [
+      "panes",
+      "--help"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

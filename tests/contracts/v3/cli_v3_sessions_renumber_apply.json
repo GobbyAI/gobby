@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_renumber_apply",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby sessions renumber",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "renumber",
+      "--project",
+      "00000000-0000-0000-0000-000000000e2e",
+      "--apply"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Applied: scanned 1 session(s) for project @uuid:1@.\nMapping count: 1\nChanged refs: 1\nOld ref range: #31\nNew ref range: #1\nFinal max ref: #1\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "seq_num"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "a3110000-0000-4000-8000-000000000001"
+            },
+            "column": "seq_num",
+            "before": 31,
+            "after": 1
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

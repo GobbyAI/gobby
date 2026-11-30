@@ -97,6 +97,8 @@ pub struct Case {
     /// The invocation of an MCP, WS or CLI case.
     pub invocation: Option<Value>,
     pub response: Option<Value>,
+    /// Seed steps retained for the live CLI checkout fixture.
+    pub cli_seed: Vec<Value>,
     /// Each declared `db_delta` entry as written, including its `recorded` value.
     pub db_delta: Vec<Value>,
     /// Each declared `side_effects` entry as written, including its `recorded` value.
@@ -273,6 +275,11 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         request,
         invocation,
         response,
+        cli_seed: if kind == Kind::Cli {
+            entries(value, &name, "seed")?
+        } else {
+            Vec::new()
+        },
         db_delta: entries(value, &name, "db_delta")?,
         side_effects: entries(value, &name, "side_effects")?,
         cors_headers: schema_version == 3 && value.get("cors_headers") == Some(&Value::Bool(true)),

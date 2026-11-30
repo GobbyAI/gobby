@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_observations_list_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby observations list",
+  "invocation": {
+    "argv": [
+      "observations",
+      "list",
+      "--source",
+      "synthetic-orchard",
+      "--json"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_observations.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"count_semantics\": \"retention-window distinct transcript occurrences; hourly last-seen display/sort precision with matching pruning grace\",\n  \"observations\": [\n    {\n      \"count\": 2,\n      \"example_session_id\": null,\n      \"first_seen_at\": \"@ts:1@\",\n      \"kind\": \"event\",\n      \"last_seen_at\": \"@ts:2@\",\n      \"name\": \"tree-observed\",\n      \"sample_hash\": \"synthetic-sample\",\n      \"sample_keys\": [\n        \"tree\"\n      ],\n      \"server_name\": \"\",\n      \"source\": \"synthetic-orchard\",\n      \"tool_type\": \"\"\n    }\n  ]\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

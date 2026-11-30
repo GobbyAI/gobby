@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_list_synthetic",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby agents list",
+  "invocation": {
+    "argv": [
+      "agents",
+      "list",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"agents\": [\n    {\n      \"id\": \"@uuid:1@\",\n      \"name\": \"synthetic-checkout-agent\",\n      \"description\": \"Synthetic agent for CLI definitions.\",\n      \"provider\": \"inherit\",\n      \"model\": null,\n      \"mode\": null,\n      \"checkout_mode\": \"inherit\",\n      \"surfaces\": [\n        \"spawn\"\n      ],\n      \"has_steps\": false,\n      \"step_count\": 0,\n      \"enabled\": true,\n      \"source\": \"installed\",\n      \"project_id\": null\n    }\n  ],\n  \"count\": 1\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

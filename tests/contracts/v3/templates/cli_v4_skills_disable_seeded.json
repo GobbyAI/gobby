@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_disable_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills disable",
+  "invocation": {
+    "argv": [
+      "skills",
+      "disable",
+      "synthetic-orchard"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_skills.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "enabled",
+        "metadata"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

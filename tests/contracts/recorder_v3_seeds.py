@@ -164,9 +164,18 @@ def _apply_case_seeds(
     run_token: str,
     histories: Mapping[str, Any],
 ) -> SeededCase:
+    from tests.contracts.cli_send_policy import CHECKOUT_CWD, CHECKOUT_MARKER_MTIME, CWD_KEY
     from tests.contracts.recorder_v3_git import GitHistoryError, apply_git_seed
 
     name = str(case["name"])
+    invocation = case.get("invocation")
+    marker_mtime = (
+        CHECKOUT_MARKER_MTIME
+        if case.get("kind") == "cli"
+        and isinstance(invocation, Mapping)
+        and invocation.get(CWD_KEY) == CHECKOUT_CWD
+        else None
+    )
     project_id: str | None = None
     checkout: Path | None = None
     principals: dict[str, Principal] = {}
@@ -193,7 +202,7 @@ def _apply_case_seeds(
         if project_id is None or checkout is None:
             seeded_body = body if kind == "project" else {}
             project_id, checkout = _seed_project(
-                name, seeded_body, database=database, run_root=run_root
+                name, seeded_body, database=database, run_root=run_root, marker_mtime=marker_mtime
             )
             if kind == "project":
                 continue
@@ -309,7 +318,12 @@ def _ensure_machine(database: PostgresHubDatabase) -> None:
 
 
 def _seed_project(
-    name: str, body: Any, *, database: PostgresHubDatabase, run_root: Path
+    name: str,
+    body: Any,
+    *,
+    database: PostgresHubDatabase,
+    run_root: Path,
+    marker_mtime: str | None = None,
 ) -> tuple[str, Path]:
     from gobby.storage.project_checkouts import LocalProjectCheckoutManager
     from gobby.storage.projects import LocalProjectManager
@@ -317,12 +331,24 @@ def _seed_project(
     project_id = case_project_id(name)
     checkout = run_root / HOME_NAME / "projects" / name.replace("/", "-")
     _ensure_machine(database)
-    (checkout / ".gobby").mkdir(parents=True, exist_ok=True)
     marker: dict[str, Any] = {"id": project_id, "name": name.replace("/", "-")}
     policy = body.get("policy") if isinstance(body, Mapping) else None
     if policy:
         marker["task_protection_policy"] = dict(policy)
-    (checkout / ".gobby" / "project.json").write_text(json.dumps(marker), encoding="utf-8")
+    if marker_mtime is None:
+        path = checkout / ".gobby" / "project.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(marker), encoding="utf-8")
+    else:
+        apply_file_seed(
+            "file",
+            {
+                "path": ".gobby/project.json",
+                "text": json.dumps(marker, ensure_ascii=False, separators=(",", ":")),
+                "mtime": marker_mtime,
+            },
+            checkout=checkout,
+        )
     LocalProjectManager(database).create(
         str(marker["name"]), str(checkout), machine_id=_machine(), project_id=project_id
     )

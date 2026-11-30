@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_stop_unknown",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby agents stop",
+  "invocation": {
+    "argv": [
+      "agents",
+      "stop",
+      "a3110000-0000-4000-8000-000000000099",
+      "--yes"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: Agent run not found: @uuid:1@\n"
+  },
+  "mask": []
+}

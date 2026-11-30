@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_remove_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby skills remove",
+  "invocation": {
+    "argv": [
+      "skills",
+      "remove",
+      "synthetic-orchard"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_skills.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Removed skill: synthetic-orchard\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "skills",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "deleted_at"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "name": "synthetic-orchard"
+            },
+            "column": "deleted_at",
+            "before": null,
+            "after": "@mask@"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after"
+  ]
+}

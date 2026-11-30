@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_panes_close_unknown",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby panes close",
+  "invocation": {
+    "argv": [
+      "panes",
+      "close",
+      "synthetic-pane",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_list_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby agents list",
+  "invocation": {
+    "argv": [
+      "agents",
+      "list",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby agents list [OPTIONS]\nTry 'gobby agents list --help' for help.\n\nError: No such option '--synthetic-unknown'.\n"
+  },
+  "mask": []
+}

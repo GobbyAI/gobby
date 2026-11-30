@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_clones_create_unsupported_route",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby clones create",
+  "invocation": {
+    "argv": [
+      "clones",
+      "create",
+      "synthetic-branch",
+      "@root:cwd@/synthetic-clone",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "mask": [],
+  "tags": ["known_bad_candidate:cli-clones-legacy-mcp-route"]
+}

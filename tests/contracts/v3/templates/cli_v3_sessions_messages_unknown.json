@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_messages_unknown",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby sessions messages",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "messages",
+      "a3110000-0000-4000-8000-000000000099",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

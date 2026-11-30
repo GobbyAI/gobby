@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_memory_export_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby memory export",
+  "invocation": {
+    "argv": [
+      "memory",
+      "export",
+      "--no-metadata",
+      "--no-stats"
+    ],
+    "stdin": null,
+    "cwd": "project",
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_memories.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,87 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_merge_abort_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby merge abort",
+  "invocation": {
+    "argv": [
+      "merge",
+      "abort"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_merge_worktree.sql"
+    },
+    {
+      "sql": "cli_v3_merge_pending.sql"
+    },
+    {
+      "sql": "cli_v3_merge_conflict.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Aborted merge: @uuid:1@\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "merge_resolutions",
+      "key": [
+        "source_branch"
+      ],
+      "columns": [
+        "source_branch",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "source_branch": "synthetic-merge",
+            "status": "pending"
+          }
+        ],
+        "changed": []
+      }
+    },
+    {
+      "table": "merge_conflicts",
+      "key": [
+        "file_path"
+      ],
+      "columns": [
+        "file_path",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "file_path": "README.md",
+            "status": "pending"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

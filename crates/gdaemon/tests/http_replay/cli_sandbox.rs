@@ -318,6 +318,7 @@ pub(super) struct CliRun {
     pub response: Value,
     pub timed_out: bool,
     pub external_argv: Vec<Value>,
+    pub file_effects: Vec<(usize, Value)>,
     pub db_snapshots: Vec<(Vec<Row>, Vec<Row>)>,
 }
 
@@ -518,6 +519,7 @@ pub(super) fn run_with_timeout(
         response: json!({"exit": exit, "stdout": stdout, "stderr": stderr}),
         timed_out,
         external_argv: Vec::new(),
+        file_effects: Vec::new(),
         db_snapshots: Vec::new(),
     })
 }

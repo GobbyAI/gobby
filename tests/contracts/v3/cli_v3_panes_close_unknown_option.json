@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_panes_close_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby panes close",
+  "invocation": {
+    "argv": [
+      "panes",
+      "close",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby panes close [OPTIONS] PANE\nTry 'gobby panes close --help' for help.\n\nError: No such option '--synthetic-unknown'.\n"
+  },
+  "mask": []
+}

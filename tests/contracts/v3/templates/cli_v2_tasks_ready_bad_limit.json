@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_ready_bad_limit",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby tasks ready",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "ready",
+      "--limit",
+      "synthetic-absent"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "mask": []
+}

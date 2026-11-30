@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_clones_help",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby clones",
+  "invocation": {
+    "argv": [
+      "clones",
+      "--help"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby clones [OPTIONS] COMMAND [ARGS]...\n\n  Manage git clones for parallel development.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  create  Create a new clone for parallel development.\n  delete  Delete a clone.\n  list    List clones.\n  merge   Merge clone branch to target branch.\n  spawn   Spawn an agent to work in a clone.\n  sync    Sync clone with remote.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

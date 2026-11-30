@@ -1,0 +1,96 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_workspaces_rebalance_tab_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby workspaces rebalance-tab",
+  "invocation": {
+    "argv": [
+      "workspaces",
+      "rebalance-tab",
+      "a3110000-0000-4000-8000-000000000012",
+      "--columns",
+      "120",
+      "--rows",
+      "24"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_workspace.sql"
+    },
+    {
+      "sql": "cli_v3_workspace_layout.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Rebalanced tab @uuid:1@\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "workspace_tabs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "layout"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "a3110000-0000-4000-8000-000000000012"
+            },
+            "column": "layout",
+            "before": {
+              "axis": "vertical",
+              "kind": "split",
+              "ratio": 0.2,
+              "children": [
+                {
+                  "kind": "pane",
+                  "pane_id": "a3110000-0000-4000-8000-000000000013"
+                },
+                {
+                  "kind": "pane",
+                  "pane_id": "a3110000-0000-4000-8000-000000000014"
+                }
+              ]
+            },
+            "after": {
+              "axis": "vertical",
+              "kind": "split",
+              "ratio": 0.5217391304347826,
+              "children": [
+                {
+                  "kind": "pane",
+                  "pane_id": "a3110000-0000-4000-8000-000000000013"
+                },
+                {
+                  "kind": "pane",
+                  "pane_id": "a3110000-0000-4000-8000-000000000014"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

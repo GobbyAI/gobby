@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_delete_confirmed",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby sessions delete",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "delete",
+      "a3110000-0000-4000-8000-000000000001",
+      "--yes"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    },
+    {
+      "sql": "cli_v3_session_delete.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Deleted session: @uuid:1@\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "external_id",
+        "seq_num",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "a3110000-0000-4000-8000-000000000001",
+            "external_id": "synthetic-cli-session",
+            "seq_num": 31,
+            "status": "completed"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

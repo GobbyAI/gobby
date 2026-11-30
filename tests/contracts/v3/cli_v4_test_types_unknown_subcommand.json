@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_test_types_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d113d1f9fc3fe16049009ed0b5f98ff183643635"
+  ],
+  "ledger_key": "CLI gobby test-types",
+  "invocation": {
+    "argv": [
+      "test-types",
+      "synthetic-no-such-command"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby test-types [OPTIONS] COMMAND [ARGS]...\nTry 'gobby test-types --help' for help.\n\nError: No such command 'synthetic-no-such-command'.\n"
+  },
+  "mask": []
+}

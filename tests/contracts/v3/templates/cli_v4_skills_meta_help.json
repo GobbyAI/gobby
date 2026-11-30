@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_meta_help",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills meta",
+  "invocation": {
+    "argv": [
+      "skills",
+      "meta",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "mask": []
+}

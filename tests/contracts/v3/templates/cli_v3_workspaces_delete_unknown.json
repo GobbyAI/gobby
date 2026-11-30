@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_workspaces_delete_unknown",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby workspaces delete",
+  "invocation": {
+    "argv": [
+      "workspaces",
+      "delete",
+      "synthetic-unknown",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

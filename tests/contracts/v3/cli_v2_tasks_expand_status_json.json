@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_expand_status_json",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks expand status",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "expand",
+      "status",
+      "c2000000-0000-4000-8000-0000000000e2",
+      "--json-output"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    },
+    {
+      "sql": "cli_v2_expansion.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\"run_id\": \"@uuid:1@\", \"id\": \"@uuid:1@\", \"parent_task_id\": \"@uuid:2@\", \"project_id\": \"@uuid:3@\", \"triggering_session_id\": null, \"status\": \"completed\", \"input_source\": \"task\", \"plan_file\": null, \"provider\": null, \"model\": null, \"options\": null, \"compiled_spec\": {\"tasks\": []}, \"qa_result\": null, \"task_id_map\": {}, \"created_task_ids\": [], \"error\": null, \"logs\": null, \"checkpoints\": null, \"started_at\": null, \"completed_at\": \"@ts:1@\", \"created_at\": \"@ts:1@\", \"updated_at\": \"@ts:1@\"}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

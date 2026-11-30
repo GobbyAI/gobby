@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_skills_update_unknown_skill",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby skills update",
+  "invocation": {
+    "argv": [
+      "skills",
+      "update",
+      "synthetic-missing"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

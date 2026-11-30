@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_panes_rename_unknown",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby panes rename",
+  "invocation": {
+    "argv": [
+      "panes",
+      "rename",
+      "synthetic-pane",
+      "Synthetic title",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: Failed to rename workspace item: Workspace 'synthetic-pane' not found (not_found)\n"
+  },
+  "mask": []
+}

@@ -7,8 +7,10 @@ of the case, whose HEAD is the file's pinned ``head``) or ``archive`` (a fresh d
 the CLI home holding one synthetic pack archive, the variant the invocation's ``archive`` key
 names, whose bytes have the variant's pinned ``sha256``). A ``plan`` cwd is a fresh directory
 under the CLI home holding the fixture's ``files`` (a ``.gobby/project.json`` naming a fixed
-synthetic project) and the plan file of the variant the invocation's ``plan`` key names. The
-Rust replay's sealed CLI observer reads the same file.
+synthetic project) and the plan file of the variant the invocation's ``plan`` key names.
+``checkout`` is the case's seeded project directory inside the recorder's run root. The
+Rust replay's sealed CLI observer reads the same registry and stages the checkout's file seeds
+inside its own run root.
 
 The archive is a gzip file holding one stored (uncompressed) deflate block, with a zero mtime,
 no file name and the unknown-OS byte, around a USTAR tar stream as Python's tarfile writes it:
@@ -23,9 +25,9 @@ string the fixture file lists as a variant, or when the CLI home holds a daemon 
 (``gobby.pid``). ``gobby unpack`` stops the daemon that file names and starts a detached daemon
 process when it finishes, so the archive cwd runs only in a home that has none.
 
-A cli case's ``cli_files_write`` side effect records the files its child created, modified or
-removed under the CLI home or the case's cwd that the effect's glob matches. The snapshots are
-taken after the sandbox and the cwd fixture are open, so only the child's writes are recorded.
+A cli case's ``cli_files_write`` side effect records matching files created, modified or removed
+under the CLI home or the case's cwd. A created or removed directory with no captured file
+appears with a trailing slash. Snapshots exclude symbolic links and start after setup.
 
 A family startup that declares ``synthetic_only: true`` starts its daemon with no bundled
 definition: the harness's copies of bundled definitions in the family project are removed
@@ -59,7 +61,11 @@ from tests.contracts.cli_send_policy import (
     TRANSCRIPT_ARCHIVE_KEY,
 )
 from tests.contracts.recorder_v3_cli import CliSandbox, CliSandboxError
-from tests.contracts.recorder_v3_delta import files_captures, files_delta, snapshot_files
+from tests.contracts.recorder_v3_delta import (
+    CliFileSnapshot,
+    cli_files_captures,
+    snapshot_cli_files,
+)
 from tests.contracts.recorder_v3_support import RecorderError
 
 FIXTURES_FILE = Path(__file__).resolve().parent / "cli_cwd_fixtures.json"
@@ -323,7 +329,12 @@ def build_plan_fixture(directory: Path, variant: str) -> Path:
 
 
 def open_case_cwd(
-    sandbox: CliSandbox, case: Mapping[str, Any], *, project_dir: Path | None
+    sandbox: CliSandbox,
+    case: Mapping[str, Any],
+    *,
+    project_dir: Path | None,
+    seeded_checkout: Path | None = None,
+    run_root: Path | None = None,
 ) -> Path:
     """The cwd ``case`` runs in: its ``invocation.cwd`` fixture, opened fresh for this run.
 
@@ -345,6 +356,16 @@ def open_case_cwd(
                 f"directory {project_dir} does not exist"
             )
         return project_dir.resolve()
+    if fixture == "checkout":
+        if seeded_checkout is None or run_root is None:
+            raise CliSandboxError(
+                f"cli case {name!r} names the checkout cwd fixture, but has no seeded checkout"
+            )
+        root = run_root.resolve()
+        checkout = seeded_checkout.resolve()
+        if checkout == root or not checkout.is_relative_to(root) or not checkout.is_dir():
+            raise CliSandboxError(f"cli case {name!r} has no seeded checkout inside its run root")
+        return checkout
     if fixture == "git":
         if _CASE_DIR_NAME.fullmatch(name) is None:
             raise CliSandboxError(f"cli case {name!r} is not a git fixture directory name")
@@ -383,19 +404,19 @@ class CliFilesCapture:
     root_name: str
     glob: str
     root: Path | None = None
-    before: dict[str, str] = field(default_factory=dict)
+    before: CliFileSnapshot = field(default_factory=CliFileSnapshot)
 
     def arm(self, sandbox: CliSandbox) -> None:
         self.root = sandbox.home if self.root_name == "home" else sandbox.cwd
         self._check_root("at arming")
-        self.before = snapshot_files(self.root, self.glob)
+        self.before = snapshot_cli_files(self.root, self.glob)
 
     def drain(self) -> list[dict[str, str]]:
         """The created, modified and removed paths since the capture was armed."""
         if self.root is None:
             raise RecorderError("a cli_files_write capture was never armed by a cli run")
         self._check_root("at draining")
-        return files_captures(files_delta(self.before, snapshot_files(self.root, self.glob)))
+        return cli_files_captures(self.before, snapshot_cli_files(self.root, self.glob))
 
     def _check_root(self, when: str) -> None:
         root = self.root

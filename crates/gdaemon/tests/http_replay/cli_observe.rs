@@ -36,9 +36,9 @@
 //! the run database before the child starts and after it exits, and its `external_argv` is the
 //! aliased stub capture of the tools the side effect names. A run database that cannot be read, a
 //! `cli_files_write` capture root that is not canonical before or after the child, or a side
-//! effect on a channel with no live capture fails the case loudly. The one side effect still
-//! answered from the recording is `cli_files_write`: the sealed path checks its capture roots
-//! but does not yet snapshot the files under them, so its captures are the recorded ones.
+//! effect on a channel with no live capture fails the case loudly. Each `cli_files_write` entry
+//! is the run's own capture (`files`): the files and empty directories its glob selects under its
+//! checked root, snapshotted before the child starts and after it exits.
 //!
 //! The sealed run mirrors the Python recorder's sandbox layout: a temporary root holding `home`
 //! and `cwd`, with the CLI started in the case's cwd fixture (`cwd`): that empty `cwd`, or a fresh
@@ -76,6 +76,8 @@ mod cwd_tests;
 #[cfg(test)]
 #[path = "cli_observe/env_tests.rs"]
 mod env_tests;
+#[path = "cli_observe/files.rs"]
+mod files;
 #[path = "cli_observe/live.rs"]
 mod live;
 #[cfg(test)]
@@ -126,9 +128,20 @@ pub(super) fn observe_cli(
                 url,
                 transports.cli_database_url.as_deref(),
             )?;
+            let mut side_effects = live::side_effects(case, &run.external_argv, window)?;
+            // Each `cli_files_write` entry is replaced by what the run captured under its root.
+            for (index, observed) in run.file_effects {
+                let slot = side_effects.get_mut(index).ok_or_else(|| {
+                    shape(format!(
+                        "{}: a live file capture names side effect {index}, which the case lacks",
+                        case.name
+                    ))
+                })?;
+                *slot = observed;
+            }
             Ok(Observation {
                 db_delta: live::db_delta(case, &run.db_snapshots, window)?,
-                side_effects: live::side_effects(case, &run.external_argv, window)?,
+                side_effects,
                 response: run.response,
             })
         }
@@ -388,6 +401,7 @@ fn sealed(
     command.envs(edge_env(relay.edge()));
     let capture_roots = live::capture_roots(case, &home, &cwd)?;
     live::check_capture_roots(case, &capture_roots, "before the child started")?;
+    let file_captures = files::arm(case, &home, &cwd)?;
     let tables_before = live::snapshot_tables(case, database_url)?;
     // A not-found spawn of a present entry point is an absent `#!` interpreter.
     let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(|error| {
@@ -421,6 +435,10 @@ fn sealed(
         response: alias_response(&ran.response, &run),
         timed_out: ran.timed_out,
         external_argv: alias_external_argv(&calls, &run, account_uid),
+        file_effects: file_captures
+            .into_iter()
+            .map(files::Capture::drain)
+            .collect::<Result<_, _>>()?,
         db_snapshots: tables_before.into_iter().zip(tables_after).collect(),
     })
 }

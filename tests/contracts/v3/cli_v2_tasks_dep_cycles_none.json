@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_dep_cycles_none",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks dep cycles",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "dep",
+      "cycles"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "✓ No dependency cycles found\n",
+    "stderr": ""
+  },
+  "mask": []
+}

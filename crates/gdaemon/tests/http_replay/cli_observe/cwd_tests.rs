@@ -395,6 +395,165 @@ async fn a_project_cwd_case_is_refused_by_a_replay_with_no_family_project() {
     );
 }
 
+#[test]
+fn a_checkout_cwd_without_a_seeded_checkout_is_refused() {
+    let case = case_with_cwd(json!("checkout"));
+    let dir = tempfile::tempdir().expect("probe dir");
+    let binary = probe(dir.path(), "gobby-checkout-marker", "exit 0\n");
+    let outcome =
+        super::run_sealed_with_database(&case, &binary, TARGET_URL, Some(PROBE_RUN_DATABASE_URL));
+    let message = outcome
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        message.contains(&case.name) && message.contains("no seeded checkout"),
+        "the refusal must name the missing seeded checkout: {message:?}"
+    );
+}
+
+#[test]
+fn a_real_cli_reads_the_replay_seed_from_its_checkout() {
+    let (mut value, _) = v3_case("cli_schema_help.json");
+    value["ledger_key"] = json!("CLI gobby skills validate");
+    value["invocation"] = json!({
+        "argv": ["skills", "validate", "@root:cwd@/fixture/SKILL.md"],
+        "cwd": "checkout"
+    });
+    value["seed"] = json!([{"file": {
+        "path": "fixture/SKILL.md",
+        "text": "---\nname: fixture\ndescription: Inspect the orchard.\n---\nCheck the trees.\n",
+        "mtime": "2026-01-01T00:00:00Z"
+    }}]);
+    let ordered = super::super::corpus_pilot::V3_KEY_ORDER
+        .into_iter()
+        .filter_map(|key| value.get(key).map(|item| (key.to_owned(), item.clone())))
+        .collect();
+    let case = parse_case(&Value::Object(ordered)).expect("the seeded CLI case loads");
+    let binary = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.venv/bin/gobby"
+    ));
+    let outcome =
+        super::run_sealed_with_database(&case, binary, TARGET_URL, Some(PROBE_RUN_DATABASE_URL));
+    assert!(
+        outcome.is_ok(),
+        "the seeded checkout was refused: {:?}",
+        outcome.as_ref().err()
+    );
+    let response = outcome.expect("checked above").response;
+    assert_eq!(response["exit"], 0, "the seeded CLI failed: {response}");
+    assert!(
+        response["stdout"]
+            .as_str()
+            .is_some_and(|text| text.contains("Valid: fixture")),
+        "the CLI did not validate the seeded file: {response}"
+    );
+}
+
+#[test]
+fn replay_pins_the_checkout_marker_bytes_and_mtime() {
+    let fixture = fixtures();
+    let spec = &fixture["checkout"];
+    let probe = &spec["marker_probe"];
+    let mut case = case_with_cwd(json!("checkout"));
+    case.name = probe["case_name"].as_str().expect("case name").to_owned();
+    case.cli_seed = vec![json!({"project": {"policy": probe["policy"]}})];
+    let home = tempfile::tempdir().expect("home");
+    let checkout = tempfile::tempdir().expect("checkout");
+    let cwd = case_cwd(&case, home.path(), checkout.path()).expect("seeded cwd");
+    let marker = cwd.join(".gobby/project.json");
+    assert_eq!(
+        std::fs::read(&marker).expect("marker bytes"),
+        probe["text"].as_str().expect("expected bytes").as_bytes()
+    );
+    let actual = marker
+        .metadata()
+        .expect("marker metadata")
+        .modified()
+        .expect("marker mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("marker mtime follows the epoch");
+    let expected = time::OffsetDateTime::parse(
+        spec["marker_mtime"].as_str().expect("expected mtime"),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("parse expected mtime");
+    assert_eq!(
+        actual,
+        std::time::Duration::try_from(expected - time::OffsetDateTime::UNIX_EPOCH)
+            .expect("expected system duration")
+    );
+}
+
+fn directory_vectors() -> Value {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/contracts/cli_directory_capture_vectors.json"
+    )))
+    .expect("directory capture vectors")
+}
+
+async fn observe_directory_probe(vectors: &Value, effects: Vec<Value>) -> Vec<Value> {
+    let mut case = case_with_cwd(json!("git"));
+    case.side_effects = effects;
+    let script = vectors["script"]
+        .as_array()
+        .expect("probe lines")
+        .iter()
+        .map(|line| line.as_str().expect("probe line"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let transports = transports_for(probe(dir.path(), "gobby-directory-probe", &script));
+    let observed = observe(&case, dir.path(), &open_window(), &transports)
+        .await
+        .expect("observe the sealed CLI");
+    assert_eq!(observed.response["exit"], 0, "{}", observed.response);
+    observed.side_effects
+}
+
+#[tokio::test]
+async fn live_cli_replay_captures_directory_presence_and_skips_symlinks() {
+    let vectors = directory_vectors();
+    let rows = vectors["effects"].as_array().expect("capture vectors");
+    let effects = rows
+        .iter()
+        .map(|row| json!({"channel": "cli_files_write", "match": row["match"], "recorded": []}))
+        .collect();
+    let expected: Vec<_> = rows.iter().map(|row| row["recorded"].clone()).collect();
+    assert_eq!(
+        observe_directory_probe(&vectors, effects).await,
+        expected,
+        "live CLI captures must include directory presence and omit symlinks"
+    );
+}
+
+#[tokio::test]
+async fn live_cli_replay_preserves_existing_cli_file_effects() {
+    let vectors = directory_vectors();
+    let effects: Vec<_> = vectors["existing_cases"]
+        .as_array()
+        .expect("legacy cases")
+        .iter()
+        .flat_map(|name| {
+            let (_, case) = v3_case(name.as_str().expect("case file name"));
+            case.side_effects
+                .into_iter()
+                .filter(|effect| effect["channel"] == "cli_files_write")
+        })
+        .collect();
+    assert!(
+        !effects.is_empty(),
+        "the existing cases record file effects"
+    );
+    let expected: Vec<_> = effects
+        .iter()
+        .map(|effect| effect["recorded"].clone())
+        .collect();
+    assert_eq!(observe_directory_probe(&vectors, effects).await, expected);
+}
+
 /// The archive fixture's spec from the shared fixture file.
 fn archive_spec() -> Value {
     fixtures()["archive"].clone()

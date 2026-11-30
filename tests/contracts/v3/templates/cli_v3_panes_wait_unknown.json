@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_panes_wait_unknown",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby panes wait",
+  "invocation": {
+    "argv": [
+      "panes",
+      "wait",
+      "synthetic-pane",
+      "synthetic marker",
+      "--timeout",
+      "1",
+      "--json"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

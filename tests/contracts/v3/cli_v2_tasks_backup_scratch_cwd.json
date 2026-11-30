@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v2_tasks_backup_scratch_cwd",
+  "kind": "cli",
+  "family": "cli_v2",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:901908da7cf8d16173a69bf6c04886dc061c0195"
+  ],
+  "ledger_key": "CLI gobby tasks backup",
+  "invocation": {
+    "argv": [
+      "tasks",
+      "backup",
+      "--output",
+      "@root:cwd@/cli-v2-backup.jsonl"
+    ],
+    "stdin": null
+  },
+  "seed": [
+    {
+      "sql": "cli_v2_tasks.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Backed up 6 tasks\n",
+    "stderr": ""
+  },
+  "mask": []
+}

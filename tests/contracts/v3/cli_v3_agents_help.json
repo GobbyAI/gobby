@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_help",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby agents",
+  "invocation": {
+    "argv": [
+      "agents",
+      "--help"
+    ],
+    "stdin": ""
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby agents [OPTIONS] COMMAND [ARGS]...\n\n  Manage agent definitions and runs.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  check    Validate an agent definition without executing it.\n  cleanup  Clean up stale agent runs.\n  kill     Kill a running agent process.\n  list     List agent definitions.\n  runs     Manage agent run instances.\n  show     Show details for an agent definition.\n  spawn    Spawn a new agent with the given prompt.\n  stats    Show agent run statistics.\n  status   Check status of an agent run (UUID or prefix).\n  steps    Show the agent-step instance for a session.\n  stop     Stop a running agent and cancel the run.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

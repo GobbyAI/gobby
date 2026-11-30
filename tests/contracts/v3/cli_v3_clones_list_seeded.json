@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_clones_list_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby clones list",
+  "invocation": {
+    "argv": [
+      "clones",
+      "list",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "[\n  {\n    \"id\": \"@uuid:1@\",\n    \"project_id\": \"@uuid:2@\",\n    \"machine_id\": \"@uuid:3@\",\n    \"branch_name\": \"synthetic-clone\",\n    \"clone_path\": \"@root:cwd@/synthetic-clone\",\n    \"base_branch\": \"main\",\n    \"task_id\": null,\n    \"agent_session_id\": null,\n    \"status\": \"active\",\n    \"remote_url\": null,\n    \"last_sync_at\": null,\n    \"cleanup_after\": null,\n    \"created_at\": \"@ts:1@\",\n    \"updated_at\": \"@ts:1@\",\n    \"workspace_role\": \"task\"\n  }\n]\n",
+    "stderr": ""
+  },
+  "mask": []
+}

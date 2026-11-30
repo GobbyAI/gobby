@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_panes_swap_unknown_option",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby panes swap",
+  "invocation": {
+    "argv": [
+      "panes",
+      "swap",
+      "--synthetic-unknown"
+    ],
+    "stdin": ""
+  },
+  "mask": []
+}

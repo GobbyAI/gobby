@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v4_feedback_observations_seeded",
+  "kind": "cli",
+  "family": "cli_v4",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "CLI gobby feedback observations",
+  "invocation": {
+    "argv": [
+      "feedback",
+      "observations",
+      "b4440000-0000-4000-8000-000000000004"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v4_feedback.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_worktrees_create_local",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby worktrees create",
+  "invocation": {
+    "argv": [
+      "worktrees",
+      "create",
+      "synthetic-cli-branch",
+      "--base",
+      "main",
+      "--json"
+    ],
+    "stdin": "",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "synthetic_merge"
+    },
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"worktree_id\": \"@uuid:1@\",\n  \"worktree_path\": \"@root:cwd@/.gobby-home/.gobby/worktrees/group-0/synthetic-cli-branch\",\n  \"hooks_installed\": false,\n  \"event\": {\n    \"event_type\": \"worktree_created\",\n    \"worktree_id\": \"@uuid:1@\",\n    \"project_id\": \"@uuid:2@\",\n    \"branch_name\": \"synthetic-cli-branch\",\n    \"worktree_path\": \"@root:cwd@/.gobby-home/.gobby/worktrees/group-0/synthetic-cli-branch\",\n    \"base_branch\": \"main\",\n    \"task_id\": null\n  }\n}\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "branch_name"
+      ],
+      "columns": [
+        "branch_name",
+        "base_branch",
+        "status",
+        "agent_session_id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "branch_name": "synthetic-cli-branch",
+            "base_branch": "main",
+            "status": "active",
+            "agent_session_id": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

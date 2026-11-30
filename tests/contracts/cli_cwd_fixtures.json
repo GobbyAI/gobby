@@ -1,5 +1,13 @@
 {
-  "fixtures": ["scratch", "project", "git", "archive", "plan"],
+  "fixtures": ["scratch", "project", "git", "archive", "plan", "checkout"],
+  "checkout": {
+    "marker_mtime": "2026-01-01T00:00:00Z",
+    "marker_probe": {
+      "case_name": "cli_checkout_marker",
+      "policy": {"note": "café"},
+      "text": "{\"id\":\"67160401-0f6a-5e01-a67b-ef4f4670d6d1\",\"name\":\"cli_checkout_marker\",\"task_protection_policy\":{\"note\":\"café\"}}"
+    }
+  },
   "git": {
     "dir": "git",
     "branch": "main",

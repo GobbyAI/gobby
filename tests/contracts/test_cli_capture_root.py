@@ -14,6 +14,7 @@ import pytest
 
 from tests.contracts.recorder_v3_cli import CliSandbox
 from tests.contracts.recorder_v3_cli_fixtures import cli_files_capture
+from tests.contracts.recorder_v3_delta import CliFileSnapshot
 from tests.contracts.recorder_v3_support import RecorderError
 
 
@@ -59,7 +60,7 @@ def test_a_capture_root_replaced_by_a_symlink_before_it_drains_is_refused(
     root, home, cwd = _tree(tmp_path)
     capture = cli_files_capture({"root": "cwd", "glob": "**/*"})
     capture.arm(_sandbox(root, home, cwd))
-    assert capture.before == {}, "the empty cwd holds no file before the run"
+    assert capture.before == CliFileSnapshot(), "the empty cwd holds nothing before the run"
 
     cwd.rmdir()
     cwd.symlink_to(root / "elsewhere", target_is_directory=True)

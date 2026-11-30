@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_agents_stats_seeded",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+  ],
+  "ledger_key": "CLI gobby agents stats",
+  "invocation": {
+    "argv": [
+      "agents",
+      "stats",
+      "--session",
+      "a3110000-0000-4000-8000-000000000001"
+    ],
+    "stdin": ""
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Agent Statistics for session a3110000-000:\n  Total Runs: 1\n",
+    "stderr": ""
+  },
+  "mask": []
+}

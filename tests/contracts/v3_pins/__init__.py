@@ -8,6 +8,9 @@ from tests.contracts.v3_pins.agents_http import AGENTS_HTTP as AGENTS_HTTP
 from tests.contracts.v3_pins.agents_mcp import AGENTS_MCP as AGENTS_MCP
 from tests.contracts.v3_pins.auth import AUTH as AUTH
 from tests.contracts.v3_pins.callers import CALLERS as CALLERS
+from tests.contracts.v3_pins.cli_v2 import CLI_V2 as CLI_V2
+from tests.contracts.v3_pins.cli_v3 import CLI_V3 as CLI_V3
+from tests.contracts.v3_pins.cli_v4 import CLI_V4 as CLI_V4
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
 from tests.contracts.v3_pins.files_hub import FILES_HUB as FILES_HUB
 from tests.contracts.v3_pins.gateway import GATEWAY as GATEWAY
@@ -45,4 +48,7 @@ ALL: tuple[str, ...] = (
     *FILES_HUB,
     *TERMINAL_GAP,
     *WORKSPACE_GAP,
+    *CLI_V2,
+    *CLI_V3,
+    *CLI_V4,
 )
