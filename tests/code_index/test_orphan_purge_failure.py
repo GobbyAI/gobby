@@ -20,7 +20,7 @@ from tests.code_index.test_code_index_maintenance import (
     _orphan_sweep_context,
 )
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("isolate_maintenance_logs")]
 
 _PURGED_COUNTS = {
     "files": 1,
@@ -40,7 +40,7 @@ def _maintenance_log_records(home: Path) -> list[dict[str, object]]:
 
 
 async def test_one_orphans_purge_failure_is_logged_and_the_sweep_continues(
-    tmp_path: Path,
+    isolate_maintenance_logs: Path,
 ) -> None:
     """The first orphan's purge raises; the second orphan is still cleared and purged."""
     storage = _orphan_storage(["orphan-1", "orphan-2"])
@@ -63,7 +63,7 @@ async def test_one_orphans_purge_failure_is_logged_and_the_sweep_continues(
     assert purged == 1, "the orphan after the failed one is purged"
     failures = [
         record
-        for record in _maintenance_log_records(tmp_path)
+        for record in _maintenance_log_records(isolate_maintenance_logs)
         if record.get("project_id") == "orphan-1"
     ]
     assert len(failures) == 1, "the failed purge leaves one maintenance-log record"
