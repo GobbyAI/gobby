@@ -215,7 +215,9 @@ fn referenced_versions(
         .collect())
 }
 
-/// The pins of `overlay` on `machine` that record a graph projection, in path order.
+/// The pins of `overlay` on `machine` that record a graph projection of a source version with
+/// symbols, in path order. A version without symbols writes no DEFINES or IMPORTS edge, so the
+/// graph read never finds its copy and requeueing its pin would repeat on every run.
 fn read_projected_pins(
     conn: &mut impl GenericClient,
     machine: &uuid::Uuid,
@@ -223,9 +225,16 @@ fn read_projected_pins(
 ) -> anyhow::Result<Vec<ProjectedPin>> {
     Ok(conn
         .query(
-            "SELECT file_path, content_hash FROM code_overlay_pins
-             WHERE machine_id = $1 AND overlay_project_id = $2 AND graph_projected
-             ORDER BY file_path",
+            "SELECT p.file_path, p.content_hash FROM code_overlay_pins p
+             WHERE p.machine_id = $1 AND p.overlay_project_id = $2 AND p.graph_projected
+               AND EXISTS (
+                   SELECT 1 FROM code_indexed_files f
+                   WHERE f.project_id = p.source_project_id
+                     AND f.file_path = p.file_path
+                     AND f.content_hash = p.content_hash
+                     AND f.symbol_count > 0
+               )
+             ORDER BY p.file_path",
             &[machine, overlay],
         )
         .context("read the overlay's projected pins")?
