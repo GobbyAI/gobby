@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_runs_list",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby pipelines runs list",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "runs",
+      "list",
+      "--name",
+      "cli-v5a-seeded"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "mask": []
+}

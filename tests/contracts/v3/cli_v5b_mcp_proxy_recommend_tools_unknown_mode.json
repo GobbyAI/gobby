@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_recommend_tools_unknown_mode",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy recommend-tools",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "recommend-tools",
+      "cli-v5b echo",
+      "--mode",
+      "no-such-mode"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby mcp-proxy recommend-tools [OPTIONS] TASK_DESCRIPTION\nTry 'gobby mcp-proxy recommend-tools --help' for help.\n\nError: Invalid value for '--mode' / '-m': 'no-such-mode' is not one of 'llm', 'semantic', 'hybrid'.\n"
+  },
+  "mask": []
+}

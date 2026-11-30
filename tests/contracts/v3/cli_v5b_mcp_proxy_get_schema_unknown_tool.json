@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_get_schema_unknown_tool",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400",
+    "known_bad_candidate:cli-get-schema-exits-zero-on-schema-error"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy get-schema",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "get-schema",
+      "cli-v5b-fixture",
+      "cli_v5b_absent_tool"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"success\": false,\n  \"error\": \"Failed to get schema for cli_v5b_absent_tool on cli-v5b-fixture: Tool cli_v5b_absent_tool not found on server cli-v5b-fixture\"\n}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

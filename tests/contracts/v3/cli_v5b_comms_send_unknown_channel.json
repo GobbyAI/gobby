@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_send_unknown_channel",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby comms send",
+  "invocation": {
+    "argv": [
+      "comms",
+      "send",
+      "cli-v5b-absent-channel",
+      "cli-v5b message"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "Error: Failed to send message: {\"detail\":\"Channel 'cli-v5b-absent-channel' not found or not active\"}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

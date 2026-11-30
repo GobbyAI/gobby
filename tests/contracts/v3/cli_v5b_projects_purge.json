@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_purge",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby projects purge",
+  "invocation": {
+    "argv": [
+      "projects",
+      "purge",
+      "cli-v5b-purge",
+      "--confirm",
+      "cli-v5b-purge"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "{\n  \"message\": \"Project purge completed\",\n  \"project_id\": \"@uuid:1@\",\n  \"status\": \"purged\"\n}\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "c5b00000-0000-4000-8000-000000000005",
+            "name": "cli-v5b-purge"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_send",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby comms send",
+  "invocation": {
+    "argv": [
+      "comms",
+      "send",
+      "cli-v5b-slack",
+      "cli-v5b message"
+    ],
+    "stdin": null
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type",
+        "platform_message_id",
+        "status"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

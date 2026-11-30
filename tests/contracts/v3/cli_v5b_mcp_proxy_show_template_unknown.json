@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_show_template_unknown",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy show-template",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "show-template",
+      "cli-v5b-absent-template"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: template 'cli-v5b-absent-template' not found\n"
+  },
+  "mask": []
+}

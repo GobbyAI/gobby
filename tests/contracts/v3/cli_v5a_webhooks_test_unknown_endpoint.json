@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_webhooks_test_unknown_endpoint",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby webhooks test",
+  "invocation": {
+    "argv": [
+      "webhooks",
+      "test",
+      "cli-v5a-absent-endpoint"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Webhook test failed: Webhook not found: cli-v5a-absent-endpoint\n"
+  },
+  "mask": []
+}

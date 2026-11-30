@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_audit_bad_limit",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rules audit",
+  "invocation": {
+    "argv": [
+      "rules",
+      "audit",
+      "-n",
+      "many"
+    ],
+    "stdin": null
+  },
+  "mask": []
+}

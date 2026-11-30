@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_channels_remove",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "daemon": "own",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby comms channels remove",
+  "invocation": {
+    "argv": [
+      "comms",
+      "channels",
+      "remove",
+      "cli-v5b-retired-channel",
+      "--yes"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Channel 'cli-v5b-retired-channel' removed successfully.\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "comms_channels",
+      "key": [
+        "name"
+      ],
+      "columns": [
+        "name",
+        "channel_type",
+        "enabled",
+        "config_json"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "name": "cli-v5b-retired-channel",
+            "channel_type": "gobby_chat",
+            "enabled": true,
+            "config_json": "@denied@"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

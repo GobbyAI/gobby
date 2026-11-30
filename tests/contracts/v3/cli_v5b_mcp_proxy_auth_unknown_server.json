@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_auth_unknown_server",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy auth",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "auth",
+      "cli-v5b-absent-server"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Error: No MCP server 'cli-v5b-absent-server' in project scope\n"
+  },
+  "mask": []
+}

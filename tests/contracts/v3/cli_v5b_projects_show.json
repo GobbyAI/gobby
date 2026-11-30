@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_show",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby projects show",
+  "invocation": {
+    "argv": [
+      "projects",
+      "show",
+      "cli-v5b-project"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Project: cli-v5b-project\n  ID: @uuid:1@\n  Created: @ts:1@\n  Updated: @ts:1@\n",
+    "stderr": ""
+  },
+  "mask": []
+}

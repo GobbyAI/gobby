@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_purge",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby projects purge",
+  "invocation": {
+    "argv": [
+      "projects",
+      "purge",
+      "cli-v5b-purge",
+      "--confirm",
+      "cli-v5b-purge"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "projects",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "name"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_help",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby comms",
+  "invocation": {
+    "argv": [
+      "comms",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby comms [OPTIONS] COMMAND [ARGS]...\n\n  Manage communications channels and messages.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  attach    Send stdin as a redacted text document, or a short omission...\n  channels  Manage communication channels.\n  send      Send a message to a specific channel.\n  status    Show status of enabled channels and message counts.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

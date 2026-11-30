@@ -3066,7 +3066,168 @@
     "cli_v1b_ui_unknown_subcommand.json",
     "cli_v1b_uninstall_git_hooks.json",
     "cli_v1b_uninstall_unconfirmed.json",
-    "cli_v1b_install_git_hooks_installed.json"
+    "cli_v1b_install_git_hooks_installed.json",
+    "cli_v5a_cron_help.json",
+    "cli_v5a_cron_unknown_subcommand.json",
+    "cli_v5a_hooks_help.json",
+    "cli_v5a_hooks_unknown_subcommand.json",
+    "cli_v5a_pipelines_help.json",
+    "cli_v5a_pipelines_unknown_subcommand.json",
+    "cli_v5a_pipelines_runs_help.json",
+    "cli_v5a_pipelines_runs_unknown_subcommand.json",
+    "cli_v5a_rules_help.json",
+    "cli_v5a_rules_unknown_subcommand.json",
+    "cli_v5a_variables_help.json",
+    "cli_v5a_variables_unknown_subcommand.json",
+    "cli_v5a_webhooks_help.json",
+    "cli_v5a_webhooks_unknown_subcommand.json",
+    "cli_v5a_cron_add.json",
+    "cli_v5a_cron_add_invalid_config.json",
+    "cli_v5a_cron_list.json",
+    "cli_v5a_cron_list_unknown_project.json",
+    "cli_v5a_cron_edit.json",
+    "cli_v5a_cron_edit_no_changes.json",
+    "cli_v5a_cron_run.json",
+    "cli_v5a_cron_run_unknown_job.json",
+    "cli_v5a_cron_runs.json",
+    "cli_v5a_cron_runs_unknown_job.json",
+    "cli_v5a_cron_toggle.json",
+    "cli_v5a_cron_toggle_system_row.json",
+    "cli_v5a_cron_park.json",
+    "cli_v5a_cron_park_non_system.json",
+    "cli_v5a_cron_wake.json",
+    "cli_v5a_cron_wake_unknown_job.json",
+    "cli_v5a_cron_remove_unconfirmed.json",
+    "cli_v5a_cron_remove.json",
+    "cli_v5a_hooks_list.json",
+    "cli_v5a_hooks_list_unknown_option.json",
+    "cli_v5a_hooks_status.json",
+    "cli_v5a_hooks_status_unknown_option.json",
+    "cli_v5a_hooks_disable.json",
+    "cli_v5a_hooks_disable_not_a_project.json",
+    "cli_v5a_hooks_enable.json",
+    "cli_v5a_hooks_enable_not_a_project.json",
+    "cli_v5a_hooks_run_dry_run.json",
+    "cli_v5a_hooks_run_unknown_stage.json",
+    "cli_v5a_hooks_test.json",
+    "cli_v5a_hooks_test_unknown_event.json",
+    "cli_v5a_pipelines_list.json",
+    "cli_v5a_pipelines_list_unknown_option.json",
+    "cli_v5a_pipelines_show.json",
+    "cli_v5a_pipelines_show_unknown.json",
+    "cli_v5a_pipelines_check.json",
+    "cli_v5a_pipelines_check_unknown.json",
+    "cli_v5a_pipelines_run.json",
+    "cli_v5a_pipelines_run_unknown.json",
+    "cli_v5a_pipelines_approve_unknown_token.json",
+    "cli_v5a_pipelines_approve.json",
+    "cli_v5a_pipelines_reject_unknown_token.json",
+    "cli_v5a_pipelines_reject.json",
+    "cli_v5a_pipelines_history.json",
+    "cli_v5a_pipelines_history_bad_limit.json",
+    "cli_v5a_pipelines_search.json",
+    "cli_v5a_pipelines_search_bad_limit.json",
+    "cli_v5a_pipelines_runs_list.json",
+    "cli_v5a_pipelines_runs_list_unknown_status.json",
+    "cli_v5a_pipelines_runs_show.json",
+    "cli_v5a_pipelines_runs_show_unknown.json",
+    "cli_v5a_pipelines_import.json",
+    "cli_v5a_pipelines_import_not_a_pipeline.json",
+    "cli_v5a_rules_list.json",
+    "cli_v5a_rules_list_unknown_option.json",
+    "cli_v5a_rules_show.json",
+    "cli_v5a_rules_show_unknown.json",
+    "cli_v5a_rules_export.json",
+    "cli_v5a_rules_export_unknown_option.json",
+    "cli_v5a_rules_disable.json",
+    "cli_v5a_rules_disable_unknown.json",
+    "cli_v5a_rules_enable.json",
+    "cli_v5a_rules_enable_unknown.json",
+    "cli_v5a_rules_import.json",
+    "cli_v5a_rules_import_not_yaml.json",
+    "cli_v5a_rules_audit.json",
+    "cli_v5a_rules_audit_bad_limit.json",
+    "cli_v5a_variables_set.json",
+    "cli_v5a_variables_set_unknown_session.json",
+    "cli_v5a_variables_get.json",
+    "cli_v5a_variables_get_unknown_session.json",
+    "cli_v5a_webhooks_list.json",
+    "cli_v5a_webhooks_list_unknown_option.json",
+    "cli_v5a_webhooks_test.json",
+    "cli_v5a_webhooks_test_unknown_endpoint.json",
+    "cli_v5b_comms_help.json",
+    "cli_v5b_comms_unknown_subcommand.json",
+    "cli_v5b_comms_channels_help.json",
+    "cli_v5b_comms_channels_unknown_subcommand.json",
+    "cli_v5b_files_help.json",
+    "cli_v5b_files_unknown_subcommand.json",
+    "cli_v5b_mcp_proxy_help.json",
+    "cli_v5b_mcp_proxy_unknown_subcommand.json",
+    "cli_v5b_projects_help.json",
+    "cli_v5b_projects_unknown_subcommand.json",
+    "cli_v5b_comms_status.json",
+    "cli_v5b_comms_status_unknown_option.json",
+    "cli_v5b_comms_channels_list.json",
+    "cli_v5b_comms_channels_list_unknown_option.json",
+    "cli_v5b_comms_channels_list_default.json",
+    "cli_v5b_comms_channels_list_default_unknown_option.json",
+    "cli_v5b_comms_send.json",
+    "cli_v5b_comms_send_unknown_channel.json",
+    "cli_v5b_comms_attach.json",
+    "cli_v5b_comms_attach_bad_filename.json",
+    "cli_v5b_comms_channels_add.json",
+    "cli_v5b_comms_channels_add_invalid_config.json",
+    "cli_v5b_comms_channels_remove_unconfirmed.json",
+    "cli_v5b_comms_channels_remove.json",
+    "cli_v5b_comms_channels_remove_unknown_channel.json",
+    "cli_v5b_files_migrate.json",
+    "cli_v5b_files_migrate_unknown_option.json",
+    "cli_v5b_mcp_proxy_status.json",
+    "cli_v5b_mcp_proxy_status_unknown_option.json",
+    "cli_v5b_mcp_proxy_list_servers.json",
+    "cli_v5b_mcp_proxy_list_servers_unknown_option.json",
+    "cli_v5b_mcp_proxy_list_tools.json",
+    "cli_v5b_mcp_proxy_list_tools_unknown_option_case.json",
+    "cli_v5b_mcp_proxy_get_schema.json",
+    "cli_v5b_mcp_proxy_get_schema_unknown_tool.json",
+    "cli_v5b_mcp_proxy_get_schema_missing_tool.json",
+    "cli_v5b_mcp_proxy_call_tool.json",
+    "cli_v5b_mcp_proxy_call_tool_bad_argument.json",
+    "cli_v5b_mcp_proxy_search_tools.json",
+    "cli_v5b_mcp_proxy_search_tools_bad_top_k.json",
+    "cli_v5b_mcp_proxy_recommend_tools_no_embedding_provider.json",
+    "cli_v5b_mcp_proxy_recommend_tools_unknown_mode.json",
+    "cli_v5b_mcp_proxy_list_templates.json",
+    "cli_v5b_mcp_proxy_list_templates_outside_project.json",
+    "cli_v5b_mcp_proxy_show_template.json",
+    "cli_v5b_mcp_proxy_show_template_unknown.json",
+    "cli_v5b_mcp_proxy_oauth_shape.json",
+    "cli_v5b_mcp_proxy_oauth_shape_unknown_server.json",
+    "cli_v5b_mcp_proxy_auth_unknown_server.json",
+    "cli_v5b_mcp_proxy_refresh.json",
+    "cli_v5b_mcp_proxy_refresh_unknown_option.json",
+    "cli_v5b_mcp_proxy_add_server.json",
+    "cli_v5b_mcp_proxy_add_server_no_transport.json",
+    "cli_v5b_mcp_proxy_import_server.json",
+    "cli_v5b_mcp_proxy_import_server_no_source.json",
+    "cli_v5b_mcp_proxy_remove_server.json",
+    "cli_v5b_mcp_proxy_remove_server_unknown_server.json",
+    "cli_v5b_projects_list.json",
+    "cli_v5b_projects_list_unknown_option.json",
+    "cli_v5b_projects_show.json",
+    "cli_v5b_projects_show_unknown.json",
+    "cli_v5b_projects_repair.json",
+    "cli_v5b_projects_repair_outside_project.json",
+    "cli_v5b_projects_refresh_verification.json",
+    "cli_v5b_projects_refresh_verification_outside_project.json",
+    "cli_v5b_projects_rebind.json",
+    "cli_v5b_projects_rebind_unknown_project.json",
+    "cli_v5b_projects_rename.json",
+    "cli_v5b_projects_rename_taken_name.json",
+    "cli_v5b_projects_delete.json",
+    "cli_v5b_projects_delete_confirmation_mismatch.json",
+    "cli_v5b_projects_purge_confirmation_mismatch.json",
+    "cli_v5b_projects_purge.json"
   ],
   "families": {
     "cli": {
@@ -3200,6 +3361,14 @@
     "cli_v1b": {
       "parity": "proxy",
       "origin": "python"
+    },
+    "cli_v5a": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "cli_v5b": {
+      "parity": "proxy",
+      "origin": "python"
     }
   },
   "shared_families": [
@@ -3228,7 +3397,9 @@
     "cli_v3",
     "cli_v4",
     "cli_v1a",
-    "cli_v1b"
+    "cli_v1b",
+    "cli_v5a",
+    "cli_v5b"
   ],
   "startup": {
     "communications": {
@@ -6491,6 +6662,152 @@
     },
     "cli_v1b": {
       "synthetic_only": true
+    },
+    "cli_v5a": {
+      "synthetic_only": true,
+      "definitions": {
+        "rules": [
+          {
+            "name": "cli-v5a-rule",
+            "definition": {
+              "event": "stop",
+              "when": "False",
+              "group": "cli-v5a",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "cli-v5a"
+                }
+              ]
+            }
+          },
+          {
+            "name": "cli-v5a-enable-target",
+            "enabled": false,
+            "definition": {
+              "event": "stop",
+              "when": "False",
+              "group": "cli-v5a-toggles",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "cli-v5a-enable-target"
+                }
+              ]
+            }
+          },
+          {
+            "name": "cli-v5a-disable-target",
+            "enabled": true,
+            "definition": {
+              "event": "stop",
+              "when": "False",
+              "group": "cli-v5a-toggles",
+              "effects": [
+                {
+                  "type": "block",
+                  "reason": "cli-v5a-disable-target"
+                }
+              ]
+            }
+          }
+        ],
+        "pipelines": [
+          {
+            "name": "cli-v5a-pipeline",
+            "definition": {
+              "name": "cli-v5a-pipeline",
+              "description": "Synthetic pipeline.",
+              "tags": [
+                "cli-v5a"
+              ],
+              "steps": [
+                {
+                  "id": "skipped",
+                  "exec": "true",
+                  "condition": "False"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "git_histories": {
+        "cli-v5a-files": {
+          "commits": [
+            {
+              "branch": "trunk",
+              "message": "synthetic-cli-v5a-files",
+              "files": {
+                "cli-v5a-rules.yaml": "group: cli-v5a-imported\nrules:\n  cli-v5a-imported-rule:\n    event: stop\n    when: \"False\"\n    effects:\n      - type: block\n        reason: cli-v5a-imported\n",
+                "cli-v5a.lobster": "name: cli-v5a-imported\ndescription: Synthetic imported pipeline.\nsteps:\n  - id: skipped\n    command: \"true\"\n    condition: \"False\"\n"
+              }
+            }
+          ],
+          "expected_shas": [
+            "c6d00879e518e305dd29875b2c31f0b6d87deb36"
+          ]
+        }
+      },
+      "config": {
+        "hook_extensions.webhooks.enabled": true,
+        "hook_extensions.webhooks.endpoints": [
+          {
+            "name": "cli-v5a-webhook",
+            "url": "https://cli-v5a-webhook.example/hook",
+            "retry_count": 0
+          }
+        ]
+      }
+    },
+    "cli_v5b": {
+      "synthetic_only": true,
+      "config": {
+        "communications.enabled": true,
+        "code_index.enabled": true
+      },
+      "channels": [
+        {
+          "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+          "channel_type": "slack",
+          "name": "cli-v5b-slack",
+          "enabled": true,
+          "config": {
+            "bot_token": "$secret:cli_v5b_slack_bot_token",
+            "signing_secret": "$secret:cli_v5b_slack_signing_secret",
+            "default_destination": "C0CLIV5B0001"
+          }
+        },
+        {
+          "id": "c5b00000-0000-4000-8000-0000000000c2",
+          "channel_type": "gobby_chat",
+          "name": "cli-v5b-retired-channel",
+          "enabled": true,
+          "config": {}
+        }
+      ],
+      "secrets": [
+        "cli_v5b_slack_bot_token",
+        "cli_v5b_slack_signing_secret"
+      ],
+      "mcp_servers": [
+        {
+          "name": "cli-v5b-fixture",
+          "transport": "stdio",
+          "command": "@python@",
+          "args": [
+            "-I",
+            "@fixtures@/gateway/fixture_mcp_server.py"
+          ]
+        },
+        {
+          "name": "cli-v5b-retired-server",
+          "transport": "stdio",
+          "command": "cli-v5b-absent-command",
+          "enabled": false,
+          "description": "Synthetic server for remove."
+        }
+      ]
     }
   },
   "groups": {

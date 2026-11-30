@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_show_unknown",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby rules show",
+  "invocation": {
+    "argv": [
+      "rules",
+      "show",
+      "cli-v5a-absent-rule"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "mask": []
+}

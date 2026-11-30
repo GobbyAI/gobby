@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_comms_unknown_subcommand",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby comms",
+  "invocation": {
+    "argv": [
+      "comms",
+      "no-such-subcommand"
+    ],
+    "stdin": null
+  },
+  "response": {
+    "exit": 2,
+    "stdout": "",
+    "stderr": "Usage: gobby comms [OPTIONS] COMMAND [ARGS]...\nTry 'gobby comms --help' for help.\n\nError: No such command 'no-such-subcommand'.\n"
+  },
+  "mask": []
+}

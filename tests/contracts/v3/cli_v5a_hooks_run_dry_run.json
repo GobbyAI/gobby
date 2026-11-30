@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_hooks_run_dry_run",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby hooks run",
+  "invocation": {
+    "argv": [
+      "hooks",
+      "run",
+      "pre-commit",
+      "--dry-run"
+    ],
+    "stdin": null,
+    "cwd": "project"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "No commands configured for 'pre-commit'\n",
+    "stderr": ""
+  },
+  "mask": []
+}

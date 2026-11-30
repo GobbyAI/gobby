@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_pipelines_import_not_a_pipeline",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby pipelines import",
+  "invocation": {
+    "argv": [
+      "pipelines",
+      "import",
+      "README.md",
+      "-o",
+      "@root:home@/cli-v5a-imported/readme.yaml"
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "home",
+        "glob": "cli-v5a-imported/*.yaml"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_help",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby projects",
+  "invocation": {
+    "argv": [
+      "projects",
+      "--help"
+    ],
+    "stdin": null,
+    "sandbox": "help"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "Usage: gobby projects [OPTIONS] COMMAND [ARGS]...\n\n  Manage Gobby projects.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  delete                Soft-delete a project.\n  list                  List all known projects.\n  purge                 Permanently purge a project through the running...\n  rebind                Rebind this machine's checkout for PROJECT_REF to...\n  refresh-verification  Refresh .gobby/project.json verification commands.\n  rename                Rename a project.\n  repair                Repair checkout/marker drift from the current...\n  show                  Show details for a project.\n",
+    "stderr": ""
+  },
+  "mask": []
+}

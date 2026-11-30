@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_rebind",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby projects rebind",
+  "invocation": {
+    "argv": [
+      "projects",
+      "rebind",
+      "cli-v5b-plan-project"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "plan"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "project_checkouts",
+      "key": [
+        "machine_id",
+        "project_id"
+      ],
+      "columns": [
+        "machine_id",
+        "project_id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

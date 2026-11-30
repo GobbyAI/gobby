@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_cron_wake_unknown_job",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby cron wake",
+  "invocation": {
+    "argv": [
+      "cron",
+      "wake",
+      "cli-v5a-absent-job"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5a_fixtures.sql"
+    }
+  ],
+  "mask": []
+}

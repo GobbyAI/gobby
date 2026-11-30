@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_mcp_proxy_oauth_shape",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby mcp-proxy oauth-shape",
+  "invocation": {
+    "argv": [
+      "mcp-proxy",
+      "oauth-shape",
+      "cli-v5b-fixture",
+      "--global"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "{\"client\": null, \"expires_at\": null, \"issuer\": null, \"metadata\": null, \"resource\": null, \"tokens\": null}\n",
+    "stderr": ""
+  },
+  "mask": []
+}

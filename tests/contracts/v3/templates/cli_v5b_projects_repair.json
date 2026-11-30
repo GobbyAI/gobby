@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_repair",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "CLI gobby projects repair",
+  "invocation": {
+    "argv": [
+      "projects",
+      "repair"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "plan"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "mask": []
+}

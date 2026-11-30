@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5b_projects_delete_confirmation_mismatch",
+  "kind": "cli",
+  "family": "cli_v5b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+  ],
+  "ledger_key": "CLI gobby projects delete",
+  "invocation": {
+    "argv": [
+      "projects",
+      "delete",
+      "cli-v5b-project",
+      "--confirm",
+      "cli-v5b-wrong"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub"
+  },
+  "seed": [
+    {
+      "sql": "cli_v5b_fixtures.sql"
+    }
+  ],
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Confirmation mismatch: expected 'cli-v5b-project', got 'cli-v5b-wrong'\n"
+  },
+  "mask": []
+}

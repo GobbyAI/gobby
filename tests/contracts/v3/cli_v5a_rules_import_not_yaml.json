@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "cli_v5a_rules_import_not_yaml",
+  "kind": "cli",
+  "family": "cli_v5a",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:ca10128baea0fade2913476e3ddc678960442ca9"
+  ],
+  "ledger_key": "CLI gobby rules import",
+  "invocation": {
+    "argv": [
+      "rules",
+      "import",
+      "README.md"
+    ],
+    "stdin": null,
+    "sandbox": "test_hub",
+    "cwd": "git"
+  },
+  "response": {
+    "exit": 1,
+    "stdout": "",
+    "stderr": "Rule file must have .yaml or .yml extension.\n"
+  },
+  "mask": []
+}
