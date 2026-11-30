@@ -56,7 +56,12 @@
             "synthetic_only": true,
             "stubs": [{"name": "vector-tool", "replies": [{"argv": ["ping"], "stdout": "pong", "stderr": "", "exit_code": 0}]}],
             "qdrant": {},
-            "loopback_fakes": {"vector-fake": {"port": 0, "replies": [{"method": "GET", "path": "/ping", "status": 200, "body": {"ok": true}, "headers": {"X-Vector": "yes"}, "hold": false}]}}
+            "loopback_fakes": {"vector-fake": {"port": 0, "replies": [{"method": "GET", "path": "/ping", "status": 200, "body": {"ok": true}, "headers": {"X-Vector": "yes"}, "hold": false}]}},
+            "engines": {"memory": true},
+            "fake_agents": {},
+            "mcp_fixtures": [],
+            "code_index_project": {"files": {"main.py": "print('vector')\n"}},
+            "files_home_files": {"vector.txt": "vector text"}
           }
         }
       },

@@ -254,6 +254,7 @@ fn synthetic_case(name: &str, family: &str, kind: Kind, transport: &str) -> Case
             "arguments": {"text": "hello"},
         })),
         response: Some(session_reply()),
+        cli_seed: Vec::new(),
         db_delta: Vec::new(),
         side_effects: Vec::new(),
         cors_headers: false,
@@ -262,6 +263,7 @@ fn synthetic_case(name: &str, family: &str, kind: Kind, transport: &str) -> Case
         mask: json!([]),
         waiver: None,
         native_response: None,
+        b64json_answers: Vec::new(),
     }
 }
 

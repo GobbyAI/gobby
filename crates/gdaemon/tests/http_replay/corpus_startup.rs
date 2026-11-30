@@ -26,7 +26,7 @@ type ListFields = BTreeMap<String, Map<String, Value>>;
 
 /// The keys a group or startup entry may carry (Python `STARTUP_KEYS`). The shared vectors pin
 /// one admitted entry with every key, and the Python test checks that entry against its own set.
-const STARTUP_KEYS: [&str; 13] = [
+const STARTUP_KEYS: [&str; 18] = [
     "config",
     "channels",
     "secrets",
@@ -40,6 +40,11 @@ const STARTUP_KEYS: [&str; 13] = [
     "stubs",
     "qdrant",
     "loopback_fakes",
+    "engines",
+    "fake_agents",
+    "mcp_fixtures",
+    "code_index_project",
+    "files_home_files",
 ];
 
 /// Checks the groups and startup blocks of `manifest`, returning the refusal detail.
