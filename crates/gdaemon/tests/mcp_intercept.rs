@@ -1417,6 +1417,58 @@ async fn the_wrapper_reads_its_arguments_as_pythons_mcp_tool_does() {
     assert_eq!(observed, wanted);
 }
 
+/// The Unicode name aliases gmcp's wrapper contract reads a `\N{...}` escape with.
+const NAME_ALIASES: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../gmcp/contracts/unicode_name_aliases.v16.json"
+));
+
+/// A `\N{...}` escape is no JSON escape, so a wrapper `arguments` string that writes one
+/// needs Python's legacy escape decoder, the only reader that consults the Unicode name
+/// aliases. For every alias in the gmcp contract, spelled as the contract keys it and in
+/// lower case, a call to a Native tool is relayed whole by the Native mount, with no probe,
+/// policy pass or dispatch, and the relayed bytes are those the compiled default relays.
+#[tokio::test]
+async fn every_unicode_name_alias_escape_is_relayed_whole_on_both_mounts() {
+    let gateway = Gateway::new().await;
+    let native_door = gateway.door(GatewayMount::Native, "key-1");
+    let default_door = gateway.door(GatewayMount::Proxy, "key-1");
+    let table: Value = serde_json::from_str(NAME_ALIASES).expect("the gmcp alias contract");
+    let names: Vec<String> = table["aliases"]
+        .as_object()
+        .expect("an alias table")
+        .keys()
+        .flat_map(|name| [name.clone(), name.to_ascii_lowercase()])
+        .collect();
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (id, name) in (2..).zip(&names) {
+        let arguments = json!({
+            "server_name": SERVER,
+            "tool_name": "native_echo",
+            "session_id": CALLER_REF,
+            "arguments": format!("{{\"a\": \"\\N{{{name}}}\"}}"),
+        });
+        let probe = Probe::post(&call_tool(id, arguments));
+        let fallback = serve(&gateway, &default_door, &probe).await;
+        let _ = std::mem::take(&mut *gateway.internal.probes.lock().expect("probes"));
+        let (body, passes, calls, relayed, hooked) = serve(&gateway, &native_door, &probe).await;
+        let probes = std::mem::take(&mut *gateway.internal.probes.lock().expect("probes"));
+        observed.push((
+            name.clone(),
+            fallback.3,
+            body,
+            probes,
+            passes.len(),
+            calls,
+            relayed,
+            hooked,
+        ));
+        wanted.push((name.clone(), 1, fallback.0, 0, 0, vec![], 1, vec![]));
+    }
+    assert_eq!((names.len(), observed), (2 * 477, wanted));
+}
+
 /// A wait tool's timeout above the wrapper limit is capped before dispatch, and the cap is
 /// reported under `_mcp_metadata`; a timeout within the limit passes unchanged; a timeout
 /// that is not positive is refused after the policy pass, with nothing dispatched.
