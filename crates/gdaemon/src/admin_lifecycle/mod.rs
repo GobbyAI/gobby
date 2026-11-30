@@ -18,6 +18,7 @@ use crate::startup::family::row_backend;
 pub mod admission;
 pub mod bodies;
 pub mod handlers;
+pub mod handoff_guard;
 pub mod ports;
 
 pub const RESTART_PATH: &str = "/api/admin/restart";

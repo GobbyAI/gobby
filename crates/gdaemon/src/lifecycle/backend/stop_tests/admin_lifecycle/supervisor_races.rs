@@ -23,6 +23,11 @@ use crate::front_door::registry::FAMILIES;
 use crate::lifecycle::shutdown_intent::ExitReadHold;
 use crate::lifecycle::stop::control::BeginError;
 
+#[path = "guard_hub.rs"]
+mod guard_hub;
+#[path = "guard_release.rs"]
+mod guard_release;
+
 struct AdminRun {
     home: tempfile::TempDir,
     supervisor: BackendSupervisor,
