@@ -101,6 +101,11 @@ pub struct AuthState {
 }
 
 impl AuthState {
+    /// The API key resolver the hub reads keys through, when one is configured.
+    pub(crate) fn key_resolver(&self) -> Option<Arc<dyn KeyResolver>> {
+        self.resolver.clone()
+    }
+
     pub(crate) fn backend_secret_matches(&self, candidate: &[u8]) -> bool {
         let secret = self.secret.as_bytes();
         candidate.len() == secret.len()

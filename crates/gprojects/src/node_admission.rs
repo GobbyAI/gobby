@@ -107,13 +107,15 @@ const SESSION_KEYS: [&str; 3] = ["session_id", "sessionId", "conversation_id"];
 /// The refusal codes the hub sends that the node passes through. A refusal's code is a
 /// static string, so each code is named here, and a code outside this table makes the
 /// hub's refusal undecodable.
-const HUB_CODES: [&str; 11] = [
+const HUB_CODES: [&str; 13] = [
     "browser_authority_refused",
     "browser_route_forbidden",
+    "invalid_request",
     "invalid_token",
     "missing_auth",
     "missing_grant",
     "node_credential_required",
+    "payload_too_large",
     "project_not_found",
     "session_invalid",
     "session_requires_bound_credential",

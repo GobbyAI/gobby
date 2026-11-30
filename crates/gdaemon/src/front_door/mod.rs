@@ -229,12 +229,14 @@ impl FrontDoor {
                 let path = decoded.as_str();
                 let post = request.method() == axum::http::Method::POST;
                 let internal = crate::nodes::internal_api::is_route(path);
+                // The node-admission route is the hub's alone: a node answers it as not found.
+                let hub_only = path == gobby_core::admission::NODE_ADMISSION_PATH;
                 let hook = post && path == "/api/hooks/execute";
                 let challenge = post && path == "/api/runtime/handshake/challenge";
-                if !decoded.round_trips() && (internal || hook || challenge) {
+                if !decoded.round_trips() && (internal || hub_only || hook || challenge) {
                     return request_path::refused();
                 }
-                if internal {
+                if internal || hub_only {
                     return crate::nodes::internal_api::not_found();
                 }
                 if hook {

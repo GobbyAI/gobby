@@ -6,7 +6,7 @@
 //! verified credential. Both sides of the contract use these types.
 
 use axum::body::Bytes;
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -143,4 +143,75 @@ pub trait NodeAdmissionTransport: Send + Sync {
         &'a self,
         request: &'a NodeAdmissionRequest,
     ) -> BoxFut<'a, Result<(StatusCode, Bytes), NodeTransportError>>;
+}
+
+/// The path a node asks the hub on: `POST /api/nodes/admission`.
+pub const NODE_ADMISSION_PATH: &str = "/api/nodes/admission";
+
+/// The user and machine a hub API key belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiKeyIdentity {
+    /// The user the key belongs to.
+    pub user_id: String,
+    /// The machine the key is bound to.
+    pub machine_id: String,
+}
+
+/// A hub lookup that could not be made, so no admission is decided from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthorityUnavailable;
+
+/// The hub's decision for a class B browser-testing credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClassBLookup {
+    /// Python owns class B, so the hub does not decide it.
+    OwnerPython,
+    /// A live session, bound to one project and one session of its user.
+    Live {
+        /// The user the session was minted for.
+        user_id: String,
+        /// The project the session is confined to.
+        project_id: String,
+        /// The session the capability backs.
+        session_id: String,
+    },
+    /// Unknown, expired, revoked, or backed by a capability that is not live.
+    NotLive,
+}
+
+/// The hub's lookups for the node-admission endpoint. The endpoint's rules live in the
+/// family that claims the route; the authority answers each lookup and nothing else.
+pub trait NodeAdmissionAuthority: Send + Sync {
+    /// The identity of the hub API key whose SHA-256 is `sha256`, or `None` when no live
+    /// key has it.
+    fn resolve_api_key<'a>(
+        &'a self,
+        sha256: &'a str,
+    ) -> BoxFut<'a, Result<Option<ApiKeyIdentity>, AuthorityUnavailable>>;
+    /// The user of the live class A session whose token hash is `sha256`, or `None`.
+    fn class_a_session<'a>(
+        &'a self,
+        sha256: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>>;
+    /// The hub's decision for the class B credential whose token hash is `sha256`.
+    fn class_b<'a>(&'a self, sha256: &'a str) -> BoxFut<'a, ClassBLookup>;
+    /// Whether `project_id` names a live project.
+    fn project_live<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>>;
+    /// The machine the hub runs on.
+    fn hub_machine_id(&self) -> String;
+}
+
+/// Python's `browser_route_allowed`: whether a class B session may reach `method` `path`.
+pub fn browser_route_allowed(method: &Method, path: &str) -> bool {
+    if path.starts_with("/api/auth/") {
+        return (*method == Method::GET && path == "/api/auth/status")
+            || (*method == Method::POST && path == "/api/auth/logout");
+    }
+    if path == "/api/users" || path.starts_with("/api/users/") {
+        return false;
+    }
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }

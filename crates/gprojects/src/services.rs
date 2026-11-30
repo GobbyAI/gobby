@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gobby_core::admission::NodeAdmissionAuthority;
 use gobby_core::family::FamilyContext;
 use gobby_core::postgres_pool::Pool;
 
@@ -10,16 +11,26 @@ use gobby_core::postgres_pool::Pool;
 pub struct ProjectServices {
     serve_pool: Option<Arc<Pool>>,
     home: PathBuf,
+    node_admission: Option<Arc<dyn NodeAdmissionAuthority>>,
 }
 
 impl ProjectServices {
     /// Builds the service state from the context's handles. It opens no connection: the
-    /// pool is carried as the context holds it.
+    /// pool is carried as the context holds it. The node-admission authority is the one
+    /// the context carries, when the hub installed one.
     pub fn from_context(ctx: &FamilyContext) -> Self {
         Self {
             serve_pool: ctx.serve_pool(),
             home: ctx.home().to_path_buf(),
+            node_admission: ctx
+                .extension::<Arc<dyn NodeAdmissionAuthority>>()
+                .map(|authority| (*authority).clone()),
         }
+    }
+
+    /// The hub's node-admission authority, when the context carries one.
+    pub fn node_admission(&self) -> Option<Arc<dyn NodeAdmissionAuthority>> {
+        self.node_admission.clone()
     }
 
     /// True when a serve pool is present.

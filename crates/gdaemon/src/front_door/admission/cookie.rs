@@ -123,6 +123,15 @@ impl SessionCookieVerifier {
         }
     }
 
+    /// The user of the live class A session whose token hash is `hash`, or `None` when no
+    /// live row has it. A lookup that cannot be made is an error, never a `None`.
+    pub(crate) async fn user_for_hash(&self, hash: &str) -> anyhow::Result<Option<String>> {
+        Ok(match self.lookup(hash).await? {
+            Admission::Admitted(Caller::Browser { user_id }) => Some(user_id),
+            _ => None,
+        })
+    }
+
     async fn lookup(&self, hash: &str) -> anyhow::Result<Admission> {
         let client = self.pool.get().await?;
         // Python compares `utc_now() > expires_at`; here the comparison runs on the hub's

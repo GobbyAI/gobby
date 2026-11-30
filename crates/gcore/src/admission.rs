@@ -20,8 +20,9 @@ mod node;
 mod selectors;
 
 pub use node::{
-    NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport, NodeAdmitted, NodeCredential,
-    NodeCredentialKind, NodeTransportError,
+    ApiKeyIdentity, AuthorityUnavailable, ClassBLookup, NODE_ADMISSION_PATH,
+    NodeAdmissionAuthority, NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport,
+    NodeAdmitted, NodeCredential, NodeCredentialKind, NodeTransportError, browser_route_allowed,
 };
 pub use selectors::{query_pairs, selectors_match};
 
