@@ -964,3 +964,7 @@ async fn lock_reporting<'a, T>(
 #[cfg(test)]
 #[path = "backend/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "backend/group_exit_tests.rs"]
+mod group_exit_tests;
