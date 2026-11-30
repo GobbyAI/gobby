@@ -270,6 +270,37 @@ def test_restart_refuses_a_pid_the_launch_did_not_start(tmp_path: Path) -> None:
     start.assert_not_called()
 
 
+def test_crash_refuses_a_resource_tracker_before_killing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = Mock(pid=101)
+    root.cmdline.return_value = ["python", "-m", "gobby.runner"]
+    worker = Mock(pid=102)
+    worker.cmdline.return_value = ["python", "-c", "run_worker()"]
+    tracker = Mock(pid=103)
+    tracker.cmdline.return_value = [
+        "python",
+        "-c",
+        "from multiprocessing.resource_tracker import main",
+    ]
+    root.children.return_value = [worker, tracker]
+    monkeypatch.setattr(daemon_restart.psutil, "Process", Mock(return_value=root))
+    monkeypatch.setattr(daemon_restart.psutil, "wait_procs", Mock(return_value=([], [])))
+    instance = Mock()
+    instance.process.pid = root.pid
+    instance.process.poll.return_value = None
+    owned = CatalogRecorderDaemon(
+        "http://127.0.0.1:10001", 10002, tmp_path, tmp_path, root.pid, launch=(instance, 10002)
+    )
+
+    with pytest.raises(AssertionError, match=r"resource tracker.*103"):
+        daemon_restart._kill_launch(owned)
+
+    root.children.assert_called_once_with(recursive=True)
+    for process in (root, worker, tracker):
+        process.kill.assert_not_called()
+
+
 def test_failed_restart_unwinds_the_run_and_its_fixtures(tmp_path: Path) -> None:
     root = tmp_path / "run"
     root.mkdir()
