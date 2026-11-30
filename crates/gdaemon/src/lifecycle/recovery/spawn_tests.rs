@@ -1639,27 +1639,29 @@ async fn a_job_gated_on_a_failed_slot_does_not_start_case() {
     );
 }
 
-/// A job gated on a reserved slot, which no spawn of this order succeeds, does not start.
+/// A job gated on a slot the driver withholds, publishing it with no call, does not start: the
+/// cron slot, after this spawn's agent run reconciliation failed. Every slot of the merged order
+/// has an op or no work, so no reserved slot stays unpublished.
 #[tokio::test]
-async fn a_job_gated_on_an_unpublished_slot_does_not_start() {
-    let mut rig = Rig::rust(json!({}));
+async fn a_job_gated_on_a_withheld_slot_does_not_start() {
+    let mut rig = Rig::rust(json!({(AGENT_RUN): {"op_failed": "probe agent run failure"}}));
     let home = rig.home.path().to_path_buf();
-    let job = gated_job(&rig.progress, &[RecoverySlot::CommunicationsStart], &home);
+    let job = gated_job(&rig.progress, &[RecoverySlot::CronScheduler], &home);
     let (reached, warnings) = capturing(supervise_past_readiness(&mut rig, NO_START_WATCH)).await;
     assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
     assert!(reached, "spawn 1 called the readiness op");
     assert_eq!(
         lock(&job).clone(),
         Some(JobOutcome::NotStarted(
-            RecoverySlot::CommunicationsStart,
+            RecoverySlot::CronScheduler,
             format!(
-                "recovery prerequisite communications_start did not succeed; {GATED_JOB} not started"
+                "recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started"
             ),
         )),
-        "the released job names the reserved slot and does not start"
+        "the released job names the withheld slot and does not start"
     );
     let logged = format!(
-        "recovery prerequisite communications_start did not succeed; {GATED_JOB} not started"
+        "recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started"
     );
     assert!(
         warnings.contains(&logged),

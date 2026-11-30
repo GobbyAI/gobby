@@ -6,6 +6,13 @@
 //! the barrier's provenance and its one completeness value. A crash-class call error or a
 //! native fatal error ends the order at once; an incomplete barrier ends the attempt only
 //! after every slot was processed.
+//!
+//! The barrier's two slots live in `barrier`, and the cron slot in `cron_slot`.
+
+mod barrier;
+mod cron_slot;
+
+pub use barrier::reclassify_fenced_runs;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -26,11 +33,9 @@ use serde_json::{Value, json};
 
 use super::SlotSpec;
 use super::carry::{
-    CallClass, StepRecords, agent_run_params, barrier_complete_params, classification_params,
-    classify, decode_drain, decode_outcome, decode_ready, decode_records, hold_params,
-    queued_hold_params, session_params,
+    CallClass, StepRecords, agent_run_params, barrier_complete_params, classify, decode_ready,
+    decode_records, hold_params, queued_hold_params, session_params,
 };
-use super::cron::{CRON_RECONCILE_MALFORMED, CRON_RECONCILE_OP, HeldRun, decode_cron_output};
 use crate::front_door::FrontDoorState;
 use crate::front_door::worker_admission::{AdmissionHandle, AdmissionState, AdmissionWriter};
 use crate::lifecycle::backend::SupervisorExit;
@@ -746,179 +751,6 @@ impl RecoveryDriver {
         }
     }
 
-    /// The drain slot: its fields are kept for the classification.
-    async fn drain_slot<C: WorkerChannel>(
-        &self,
-        entry: &SlotSpec,
-        channel: &mut C,
-        session: &mut WorkerSession,
-        order: &mut OrderState,
-    ) -> Result<(), WorkerStartError> {
-        let slot = entry.slot;
-        let params = json!({ "restart_horizon_ms": order.horizon });
-        match self
-            .run_slot(entry, channel, session, order.input(), params)
-            .await?
-        {
-            Ran::Native(StepOutput::Drain(drain)) => {
-                order.drain = Some(drain);
-                self.progress.succeed(order.n, slot);
-            }
-            Ran::Python(value) => {
-                let op = entry.python_op.unwrap_or(slot.name());
-                let drain = decode_drain(&value).map_err(|violation| undecodable(op, violation))?;
-                order.drain = Some(drain);
-                self.progress.succeed(order.n, slot);
-            }
-            Ran::Native(_) => self.fail(order, slot, WRONG_OUTPUT),
-            Ran::Failed(reason) => self.fail(order, slot, &reason),
-            Ran::Skipped => self.progress.publish(order.n, slot),
-        }
-        Ok(())
-    }
-
-    /// The classification slot: it runs only on the drain's fields, and its processing sets
-    /// the carry and the barrier's degraded mark.
-    async fn classification_slot<C: WorkerChannel>(
-        &self,
-        entry: &SlotSpec,
-        channel: &mut C,
-        session: &mut WorkerSession,
-        order: &mut OrderState,
-    ) -> Result<(), WorkerStartError> {
-        let slot = entry.slot;
-        let ran = match order.drain.as_ref() {
-            Some(drain) => {
-                let params = classification_params(drain);
-                self.run_slot(entry, channel, session, order.input(), params)
-                    .await?
-            }
-            None => Ran::Skipped,
-        };
-        let carry = match ran {
-            Ran::Native(StepOutput::Outcome(outcome)) => Some(Carry::returned(outcome)),
-            Ran::Python(value) => {
-                let op = entry.python_op.unwrap_or(slot.name());
-                let outcome =
-                    decode_outcome(&value).map_err(|violation| undecodable(op, violation))?;
-                Some(Carry::returned(outcome))
-            }
-            Ran::Native(_) => {
-                self.fail(order, slot, WRONG_OUTPUT);
-                None
-            }
-            Ran::Failed(reason) => {
-                self.fail(order, slot, &reason);
-                None
-            }
-            Ran::Skipped => {
-                self.progress.publish(order.n, slot);
-                None
-            }
-        };
-        let carry = match carry {
-            Some(carry) if carry.complete => {
-                self.progress.succeed(order.n, slot);
-                carry
-            }
-            Some(carry) => {
-                self.fail(
-                    order,
-                    slot,
-                    "the hook replay barrier is incomplete: an unresolved lookup failed",
-                );
-                carry
-            }
-            None => Carry::failed(),
-        };
-        if carry.complete {
-            self.ctx.degraded().clear(BARRIER_DEGRADED);
-        } else {
-            self.ctx.degraded().mark(BARRIER_DEGRADED);
-        }
-        if let Some(writer) = &self.admission {
-            let cause = (!carry.complete).then_some(if order.drain.is_some() {
-                slot
-            } else {
-                RecoverySlot::HookInboxDrain
-            });
-            writer.carry_set(order.n, carry.complete, cause);
-        }
-        order.carry = Some(carry);
-        Ok(())
-    }
-
-    /// Why the cron slot is withheld in this order: an incomplete barrier, or an agent run
-    /// reconciliation that did not succeed in this spawn. `None` when the op may run.
-    fn cron_withheld(&self, order: &OrderState) -> Option<&'static str> {
-        if !order.barrier_complete() {
-            return Some("the hook replay barrier is incomplete");
-        }
-        let reached = self.progress.current();
-        let reconciled = reached.spawn == order.n
-            && reached
-                .succeeded
-                .contains(&RecoverySlot::AgentRunReconciliation);
-        (!reconciled).then_some("the agent run reconciliation did not succeed")
-    }
-
-    /// The cron slot: withheld with no call unless the barrier is complete and the agent run
-    /// reconciliation succeeded; otherwise its native step, or the cron startup reconcile op
-    /// with no params. A reply that does not decode fails the slot and replaces the worker,
-    /// because the op committed effects the driver cannot read.
-    async fn cron_slot<C: WorkerChannel>(
-        &self,
-        entry: &SlotSpec,
-        channel: &mut C,
-        session: &mut WorkerSession,
-        order: &mut OrderState,
-    ) -> Result<(), WorkerStartError> {
-        let slot = entry.slot;
-        if let Some(reason) = self.cron_withheld(order) {
-            tracing::warn!(
-                target: "gobby.lifecycle",
-                "recovery step {} withheld: {reason}",
-                slot.name()
-            );
-            self.progress.publish(order.n, slot);
-            return Ok(());
-        }
-        let entry = SlotSpec {
-            python_op: Some(CRON_RECONCILE_OP),
-            ..*entry
-        };
-        match self
-            .run_slot(&entry, channel, session, order.input(), json!({}))
-            .await?
-        {
-            Ran::Native(StepOutput::Done) => self.progress.succeed(order.n, slot),
-            Ran::Python(value) => match decode_cron_output(&value) {
-                Ok(output) => {
-                    for held in &output.held {
-                        tracing::warn!(
-                            target: "gobby.lifecycle",
-                            "cron run {} held: {} (candidates {:?})",
-                            held.cron_run_id,
-                            held.reason,
-                            held.candidates
-                        );
-                    }
-                    let lines = output.held.iter().map(HeldRun::status_line).collect();
-                    self.record_held(order.n, slot, lines);
-                    self.progress.succeed(order.n, slot);
-                }
-                Err(violation) => {
-                    self.fail(order, slot, CRON_RECONCILE_MALFORMED);
-                    return Err(undecodable(CRON_RECONCILE_OP, violation));
-                }
-            },
-            Ran::Native(_) => self.fail(order, slot, WRONG_OUTPUT),
-            Ran::Failed(reason) => self.fail(order, slot, &reason),
-            Ran::Skipped => self.progress.publish(order.n, slot),
-        }
-        Ok(())
-    }
-
     /// The readiness slot: the row is marked ready only when the op set the flag and no slot
     /// of this attempt failed.
     async fn ready_slot<C: WorkerChannel>(
@@ -1019,50 +851,4 @@ impl RecoveryDriver {
             },
         }
     }
-}
-
-/// Runs one periodic reconciliation pass over the worker's fenced runs.
-pub async fn reclassify_fenced_runs<C: WorkerChannel>(
-    driver: &RecoveryDriver,
-    channel: &mut C,
-    session: &mut WorkerSession,
-) -> Result<u64, WorkerCallError> {
-    let fenced =
-        perform_recovery_invoke(channel, session, "recovery.fenced_run_ids", json!({})).await?;
-    let run_ids: Vec<String> = serde_json::from_value(fenced)
-        .map_err(|_| WorkerCallError::Protocol(ProtocolViolation::Malformed))?;
-    if run_ids.is_empty() {
-        return Ok(0);
-    }
-
-    let drain = perform_recovery_invoke(
-        channel,
-        session,
-        "recovery.hook_inbox_drain",
-        json!({ "restart_horizon_ms": driver.current_horizon() }),
-    )
-    .await?;
-    let drain = decode_drain(&drain).map_err(WorkerCallError::Protocol)?;
-    let outcome = perform_recovery_invoke(
-        channel,
-        session,
-        "recovery.hook_barrier_classification",
-        classification_params(&drain),
-    )
-    .await?;
-    let outcome = decode_outcome(&outcome).map_err(WorkerCallError::Protocol)?;
-    if !outcome.settled {
-        return Ok(0);
-    }
-
-    let reconciled = perform_recovery_invoke(
-        channel,
-        session,
-        "recovery.agent_run_reconciliation",
-        json!({ "run_ids": run_ids, "excluded_run_ids": [] }),
-    )
-    .await?;
-    reconciled
-        .as_u64()
-        .ok_or(WorkerCallError::Protocol(ProtocolViolation::Malformed))
 }
