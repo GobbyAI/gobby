@@ -60,6 +60,7 @@ EXPECTED: tuple[str, ...] = (
     "vision_claude_upload",
     "vision_codex_responses",
     "vision_hostile_filename",
+    "vision_upload_parent_segment_filename",
     "vision_temp_mode_and_cleanup",
 )
 
