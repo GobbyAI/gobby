@@ -95,9 +95,9 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
                 return Err(bodies::unavailable(state));
             }
             let (parts, body) = request.into_parts();
-            admission::admit(state, &ports, &parts, peer, body).await?;
+            let caller = admission::admit(state, &ports, &parts, peer, body).await?;
             Err(match parts.uri.path() {
-                RESTART_PATH => handlers::restart(),
+                RESTART_PATH => handlers::restart(state, &ports, &parts, &caller).await,
                 _ => bodies::not_implemented(),
             })
         })

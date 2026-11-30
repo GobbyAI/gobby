@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{BackendChild, BackendStatus, BackendSupervisor, Pulse, SupervisorExit};
+use crate::admin_lifecycle::handlers::RestartTicket;
 use crate::lifecycle::shutdown_intent::{
     Intent, IntentMarker, MarkerIntent, MarkerSlot, Published, close_slot, open_slot,
     publish_intent,
@@ -136,6 +137,8 @@ impl BackendSupervisor {
             request,
             budget,
             stop_id,
+            ticket,
+            ..
         } = stop;
         // W0: `begin` fenced the generation; its exchange driver drains through W2 and W3.
         let exchange = self.take_for_stop();
@@ -191,7 +194,7 @@ impl BackendSupervisor {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         let read = pulse.through(None, markers.after_exit(now)).await?;
         phase("marker_read");
-        Ok(stop_end(&request, read, requests))
+        Ok(stop_end(&request, read, requests, ticket))
     }
 
     /// A committed stop with no worker alive (a crash backoff, a childless lifetime): W1's
@@ -208,6 +211,7 @@ impl BackendSupervisor {
             request,
             budget,
             stop_id,
+            ..
         } = stop;
         // The lease's native groups outlive a crashed worker, so a Stop cuts them here too.
         if request.intent == StopIntent::Stop {
@@ -434,7 +438,12 @@ async fn end_worker(
 /// W5's outcome. An HTTP stop follows its committed intent; a signal stop follows the marker
 /// read at exit, where a restart marker stops too (J13a). A restart finishes its generation, so
 /// admission reopens for the next one.
-fn stop_end(request: &StopRequest, read: Option<Intent>, requests: &mut StopRequests) -> StopEnd {
+fn stop_end(
+    request: &StopRequest,
+    read: Option<Intent>,
+    requests: &mut StopRequests,
+    ticket: Option<RestartTicket>,
+) -> StopEnd {
     let terminals = matches!(read, Some(Intent::StopTerminals | Intent::RestartTerminals));
     if request.marker.is_none() {
         return StopEnd::Exit(if terminals {
@@ -453,6 +462,7 @@ fn stop_end(request: &StopRequest, read: Option<Intent>, requests: &mut StopRequ
     }
     match request.intent {
         StopIntent::Restart => {
+            drop(ticket);
             requests.finish_generation();
             StopEnd::Respawn
         }

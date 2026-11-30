@@ -233,10 +233,12 @@ impl<'a> Pulse<'a> {
         let supervisor = self.supervisor;
         loop {
             tokio::select! { biased;
-                Some(stop) = requests.recv(), if supervisor.mode == RunnerMode::Rust => {
+                Some(mut stop) = requests.recv(), if supervisor.mode == RunnerMode::Rust => {
+                    let ticket = stop.ticket.take();
                     let exit = supervisor.stop_without_worker(stop, self).await;
                     if exit.is_none() {
                         // A restart: admission reopens for the generation spawned next.
+                        drop(ticket);
                         requests.finish_generation();
                     }
                     return exit;

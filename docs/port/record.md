@@ -2361,6 +2361,9 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 #### Debt not to port
 
 <!-- gport:kept debt:R6 -->
+- DR6-6 `runner_maintenance/lifecycle.py:50-` and `_lifecycle.py:334-343`. A failed marker write can answer restart with HTTP 200 `status: error`, and a failure after writing can leave the marker behind. Rust commits the stop synchronously and lets W1 write the committed request marker under its 0.4 s bound. W1 logs marker failure and the stop goes ahead without HOLD. Rust never unlinks a marker (E2, G1).
+- DR6-14 `_lifecycle.py:256-262`. A missing runner silently skips the restart cron check. Rust answers the typed 503 when the protected-runs port cannot answer.
+- DR6-16 `_lifecycle.py:334-343` and `handoff_shutdown.py`. A guard SQL failure reaches the restart route's generic HTTP 200 `status: error` handler. Rust answers the typed 503 and stops nothing.
 <!-- gport:end debt:R6 -->
 
 ### CP-RUNNER-REVIEW: Checkpoint review: the Rust runner

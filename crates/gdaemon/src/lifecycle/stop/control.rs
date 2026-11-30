@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::budget::{self, StopBudget};
+use crate::admin_lifecycle::handlers::RestartTicket;
 use crate::lifecycle::shutdown_intent::{MarkerIntent, MarkerSlot};
 use crate::lifecycle::worker_ops::StopFlag;
 
@@ -50,6 +51,7 @@ pub struct CommittedStop {
     pub budget: StopBudget,
     /// The marker slot's id for this stop; W1 opens the slot with it.
     pub stop_id: u64,
+    pub(crate) ticket: Option<RestartTicket>,
 }
 
 /// Why no reservation was taken or committed.
@@ -97,6 +99,7 @@ pub struct StopReservation {
     budget: StopBudget,
     control: StopControl,
     committed: bool,
+    ticket: Option<RestartTicket>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -167,6 +170,7 @@ impl StopControl {
             },
             control: self.clone(),
             committed: false,
+            ticket: None,
         })
     }
 
@@ -182,6 +186,12 @@ impl StopControl {
 }
 
 impl StopReservation {
+    /// Carries a restart's admission ticket to the supervisor's generation end.
+    pub(crate) fn with_ticket(mut self, ticket: RestartTicket) -> Self {
+        self.ticket = Some(ticket);
+        self
+    }
+
     pub fn budget(&self) -> StopBudget {
         self.budget
     }
@@ -198,6 +208,7 @@ impl StopReservation {
             request,
             budget: self.budget,
             stop_id,
+            ticket: self.ticket.take(),
         };
         if inner.requests.try_send(committed).is_err() {
             drop(reserved);
