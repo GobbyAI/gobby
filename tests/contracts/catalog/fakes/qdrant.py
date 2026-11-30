@@ -255,6 +255,7 @@ class QdrantStateCapture:
     wait_for_absent: str | None = None
     deadline_seconds: float = 0.0
     case_name: str = ""
+    read_graph_state: Callable[[], dict[str, Any]] | None = None
 
     @staticmethod
     def _result(response: httpx.Response) -> Any:
@@ -286,29 +287,30 @@ class QdrantStateCapture:
                 self._wait_for_collection_absence(client, self.wait_for_absent)
             aliases = self._result(client.get("/aliases"))["aliases"]
             collections = self._result(client.get("/collections"))["collections"]
-            return [
-                {
-                    "aliases": [
-                        {
-                            "alias_name": alias["alias_name"],
-                            "collection_name": alias["collection_name"],
-                        }
-                        for alias in sorted(aliases, key=lambda item: item["alias_name"])
-                    ],
-                    "collections": [
-                        {
-                            "name": name,
-                            "points_count": self._result(
-                                client.post(
-                                    f"/collections/{quote(name, safe='')}/points/count",
-                                    json={"exact": True},
-                                )
-                            )["count"],
-                        }
-                        for name in sorted(item["name"] for item in collections)
-                    ],
-                }
-            ]
+            state: dict[str, Any] = {
+                "aliases": [
+                    {
+                        "alias_name": alias["alias_name"],
+                        "collection_name": alias["collection_name"],
+                    }
+                    for alias in sorted(aliases, key=lambda item: item["alias_name"])
+                ],
+                "collections": [
+                    {
+                        "name": name,
+                        "points_count": self._result(
+                            client.post(
+                                f"/collections/{quote(name, safe='')}/points/count",
+                                json={"exact": True},
+                            )
+                        )["count"],
+                    }
+                    for name in sorted(item["name"] for item in collections)
+                ],
+            }
+        if self.read_graph_state is not None:
+            state["graph"] = self.read_graph_state()
+        return [state]
 
 
 class Hold:

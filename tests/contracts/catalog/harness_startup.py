@@ -37,6 +37,7 @@ HARNESS_STARTUP_KEYS = frozenset({"stubs", "loopback_fakes", QDRANT_KEY, STARTUP
 LOOPBACK_PLACEHOLDER = re.compile(r"@loopback:([A-Za-z0-9_-]+)@")
 _FAKE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _QDRANT_NAME = re.compile(r"[A-Za-z0-9_-]+(?:@[A-Za-z0-9_-]+)?")
+SWITCH_GRAPH_STATES = ("staged", "promoted")
 _STUB_REPLY_KEYS = frozenset({"argv", "stdout", "stderr", "exit_code"})
 _FAKE_KEYS = frozenset({"port", "replies", "down_until_stub"})
 _FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers", "hold", "before_case"})
@@ -91,9 +92,14 @@ def qdrant_hold_problem(value: Any) -> str | None:
 
 
 def qdrant_state_problem(match: Mapping[str, Any]) -> str | None:
-    """Validate the optional collection-absence wait on a Qdrant state capture."""
-    if unknown := sorted(set(match) - {"wait_for_absent"}):
+    """Validate a Qdrant capture's collection-absence wait and optional switch graph."""
+    if unknown := sorted(set(match) - {"wait_for_absent", "switch_graph"}):
         return f"has unknown match keys {unknown}"
+    if "switch_graph" in match:
+        if match["switch_graph"] not in SWITCH_GRAPH_STATES:
+            return "switch_graph must be staged or promoted"
+        if "wait_for_absent" not in match:
+            return "switch_graph requires wait_for_absent"
     if not match:
         return None
     wait = match["wait_for_absent"]

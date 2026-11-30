@@ -6,9 +6,11 @@ import json
 import subprocess
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -19,9 +21,12 @@ from tests.contracts.catalog import daemon_cases
 from tests.contracts.catalog.daemon_cases import CatalogRecorderDaemon
 from tests.contracts.catalog.fakes.provider_http import LoopbackProvider, ScriptedReply
 from tests.contracts.catalog.fakes.qdrant import DOCKER, Hold, HoldableProxy
+from tests.contracts.catalog.fakes.switch_graph import SwitchGraphCapture, switch_graph_store
 from tests.contracts.catalog.harness_startup import harness_startup_problem
 from tests.contracts.http_corpus import CorpusError
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
+from tests.contracts.recorder_v3_stores import run_stores
+from tests.contracts.recorder_v3_support import RecorderError
 
 pytestmark = pytest.mark.unit
 
@@ -304,6 +309,52 @@ def test_loader_refuses_switch_graph_seed_without_a_qdrant_wait(tmp_path: Path) 
     effect = {**STATE, "match": {"switch_graph": "promoted"}}
     with pytest.raises(CorpusError, match=rf"{CASE}.*qdrant_state.*requires wait_for_absent"):
         _load(tmp_path, side_effects=[effect])
+
+
+def test_switch_graph_requires_the_run_issued_falkor_endpoint() -> None:
+    graph_name = str(uuid4())
+    stores = replace(run_stores("run_graph"), graph_name=graph_name, has_qdrant=False)
+    config = {
+        "databases.falkordb.host": "127.0.0.1",
+        "databases.falkordb.port": 26379,
+        "databases.falkordb.graph_name": graph_name,
+    }
+    assert switch_graph_store(config, [stores]) is stores
+    for overrides in (
+        {"databases.falkordb.host": "fixture.invalid"},
+        {"databases.falkordb.port": 16379},
+        {"databases.falkordb.graph_name": str(uuid4())},
+        {"databases.falkordb.graph_name": "graph-without-uuid"},
+    ):
+        with pytest.raises(RecorderError, match="switch_graph needs"):
+            switch_graph_store({**config, **overrides}, [stores])
+    with pytest.raises(RecorderError, match="graph-only project UUID"):
+        switch_graph_store(config, [replace(stores, has_qdrant=True)])
+
+
+def test_switch_graph_snapshot_records_divergent_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = Mock()
+    graph.ro_query.side_effect = [
+        Mock(result_set=[["staged", 2, [1.0, 0.0], 2, [0.0, 1.0]]]),
+        Mock(result_set=[[2]]),
+    ]
+    client = Mock()
+    client.select_graph.return_value = graph
+    monkeypatch.setattr(SwitchGraphCapture, "_client", Mock(return_value=client))
+    snapshot = SwitchGraphCapture(run_stores("run_snapshot")).snapshot()
+    assert snapshot == {
+        "entities": [
+            {
+                "label": "staged",
+                "embedding_dim": 2,
+                "embedding_matches_expected": False,
+                "staged_dim": 2,
+                "staged_vector_absent": False,
+            }
+        ],
+        "index_dims": [2],
+    }
+    client.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("deadline", [True, 0, -1, float("inf"), "30"])

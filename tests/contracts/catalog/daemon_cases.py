@@ -453,7 +453,11 @@ def arm_qdrant_hold(step: Any, proxy: HoldableProxy | None) -> None:
 
 
 def qdrant_state_capture(
-    daemon: object, match: Mapping[str, Any] | None = None, *, case_name: str = ""
+    daemon: object,
+    match: Mapping[str, Any] | None = None,
+    *,
+    case_name: str = "",
+    run_url: str | None = None,
 ) -> QdrantStateCapture:
     proxy = qdrant_proxy_of(daemon)
     if proxy is None:
@@ -461,11 +465,19 @@ def qdrant_state_capture(
     if not match:
         return QdrantStateCapture(proxy.upstream)
     wait = match["wait_for_absent"]
+    graph_state = None
+    if "switch_graph" in match:
+        from tests.contracts.catalog.fakes.switch_graph import prepare_switch_graph
+
+        if run_url is None:
+            raise RecorderError("switch_graph needs the run database configuration")
+        graph_state = prepare_switch_graph(run_url, match["switch_graph"]).snapshot
     return QdrantStateCapture(
         proxy.upstream,
         wait_for_absent=wait["collection"],
         deadline_seconds=float(wait["deadline_seconds"]),
         case_name=case_name,
+        read_graph_state=graph_state,
     )
 
 

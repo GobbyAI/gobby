@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from falkordb import FalkorDB
@@ -69,10 +70,14 @@ def shared_edge() -> LlmEdge:
 
 def issue_stores(switches: Mapping[str, bool]) -> RunStores:
     """Fresh run-unique stores, removed from the test stack when the process exits."""
+    names = run_stores(new_run_token())
+    has_qdrant = uses_vector_store(switches)
+    has_graph = switches.get("graph", False)
     stores = replace(
-        run_stores(new_run_token()),
-        has_qdrant=uses_vector_store(switches),
-        has_graph=switches.get("graph", False),
+        names,
+        graph_name=str(uuid4()) if has_graph and not has_qdrant else names.graph_name,
+        has_qdrant=has_qdrant,
+        has_graph=has_graph,
     )
     with _lock:
         _stores.append(stores)
