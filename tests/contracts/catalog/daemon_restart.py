@@ -108,7 +108,12 @@ def case_seed_step(
     if RESTART_KEY not in step:
         return False
     from tests.contracts.catalog.daemon_cases import _fakes_of, qdrant_proxy_of
+    from tests.contracts.pilot_send import transport_of
+    from tests.contracts.recorder_v3_case import is_pilot
 
+    case = transport_of(binding.client)._case
+    if is_pilot(case):
+        raise RecorderError(f"{case['name']}: {RESTART_KEY} cannot run in a pilot-prepared case")
     body = step[RESTART_KEY]
     if (problem := restart_problem(body)) is not None:
         raise RecorderError(f"{RESTART_KEY} {problem}")
