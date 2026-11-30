@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "auth_keys_bootstrap_missing_label",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP POST /api/auth/keys/bootstrap",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/keys/bootstrap",
+    "query": {},
+    "headers": {},
+    "body": {
+      "email": "test-user@gobby.local",
+      "password": "wrong-password",
+      "machine_id": "6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b02"
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "199"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "missing",
+          "loc": [
+            "body",
+            "label"
+          ],
+          "msg": "Field required",
+          "input": {
+            "email": "test-user@gobby.local",
+            "password": "@secret@",
+            "machine_id": "6f1d0b2a-7c3e-4a51-9b8d-0a0a0a0a0b02"
+          }
+        }
+      ]
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

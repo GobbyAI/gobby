@@ -9,7 +9,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::corpus::parse_case;
-use super::corpus_pilot::multipart_body;
 use super::corpus_pilot::{
     BARE_CREDENTIALS, CREDENTIAL_KINDS, INVALID_FORMS, check_pilot_keys, is_known_credential,
 };
@@ -18,7 +17,7 @@ use super::differential::parse_response_for_case;
 use super::normalize::{Window, parse_pattern, run_vector};
 
 /// A minimal valid HTTP case; `extra` keys go right after `credential`.
-fn case(name: &str, credential: &str, extra: &[(&str, Value)]) -> Value {
+pub(super) fn case(name: &str, credential: &str, extra: &[(&str, Value)]) -> Value {
     let mut object = Map::new();
     object.insert("schema_version".into(), json!(3));
     object.insert("name".into(), json!(name));
@@ -137,6 +136,54 @@ fn r1_credential_shapes() {
     assert!(refused.is_err(), "an unknown credential kind is accepted");
 }
 
+/// The expired-run recipe's credential, which names a seeded live run, is a known kind.
+#[test]
+fn the_expired_run_credential_is_a_known_kind() {
+    let name = "agent_run_expired:seat";
+    assert!(
+        is_known_credential(name),
+        "{name} is not a known credential"
+    );
+    let parsed = parse_case(&case("pilot_probe_expired_run", name, &[]));
+    assert!(
+        parsed.is_ok(),
+        "a case declaring {name} is refused: {parsed:?}"
+    );
+}
+
+/// The invalid runtime-grant forms, in the order the recipe lists them.
+const GRANT_FORMS: [&str; 7] = [
+    "grant_tampered",
+    "grant_wrong_deployment",
+    "grant_wrong_schema",
+    "grant_wrong_api_contract",
+    "grant_stale_epoch",
+    "grant_expired",
+    "grant_revoked",
+];
+
+/// Each invalid grant form is a known form, a case declaring it loads, and the form list ends
+/// with them in the recipe's order.
+#[test]
+fn the_invalid_grant_forms_are_known_forms_in_order() {
+    for form in GRANT_FORMS {
+        let name = format!("invalid:{form}");
+        assert!(
+            is_known_credential(&name),
+            "{name} is not a known credential"
+        );
+        let parsed = parse_case(&case("pilot_probe_grant_form", &name, &[]));
+        assert!(
+            parsed.is_ok(),
+            "a case declaring {name} is refused: {parsed:?}"
+        );
+    }
+    assert!(
+        INVALID_FORMS.ends_with(&GRANT_FORMS),
+        "the invalid forms do not end with the grant forms in order: {INVALID_FORMS:?}"
+    );
+}
+
 #[test]
 fn r2_target_key() {
     let backend = case(
@@ -178,6 +225,19 @@ fn r3_seed_kinds() {
         parse_case(&Value::Object(unknown)).is_err(),
         "an unknown seed kind is accepted"
     );
+}
+
+#[test]
+fn files_seed_step_is_a_seed_kind() {
+    let seeds = json!([
+        {"project": {}},
+        {"files": {"root": "checkout", "entries": [{"path": "a.txt", "text": "a\n"}]}}
+    ]);
+    let seeded = case("pilot_probe_files_seeded", "operator", &[]);
+    let mut object = seeded.as_object().expect("case").clone();
+    object.insert("seed".into(), seeds);
+    let parsed = parse_case(&reorder_seed(object));
+    assert!(parsed.is_ok(), "a files seed step is refused: {parsed:?}");
 }
 
 /// A case seeded by one `http` step.
@@ -672,7 +732,7 @@ fn a_later_seed_step_cannot_capture_into_a_bound_placeholder() {
 }
 
 /// Put `seed` after `request`, where the key order holds it.
-fn reorder_seed(object: Map<String, Value>) -> Value {
+pub(super) fn reorder_seed(object: Map<String, Value>) -> Value {
     let mut ordered = Map::new();
     for (key, value) in &object {
         if key == "seed" {
@@ -836,228 +896,292 @@ fn a_case_without_the_key_keeps_only_its_allowlisted_headers() {
     assert_eq!(names, ["content-type"]);
 }
 
-/// `case` with `side_effects` placed between `response` and `mask`, as the key order requires.
-fn case_with_side_effects(name: &str, side_effects: Value) -> Value {
-    let mut object = case(name, "none", &[])
+/// The multipart parts of a platform probe request: one file part and one form field.
+fn multipart_parts() -> Value {
+    json!([
+        {"name": "file", "filename": "note.txt", "content_type": "text/plain",
+         "content_base64": "aGVsbG8gcHJvYmU="},
+        {"name": "purpose", "value": "chat"}
+    ])
+}
+
+/// A POST probe request with the given extra request keys (`multipart`, `content`, `body`).
+fn probe_request(extra: &[(&str, Value)]) -> Value {
+    let mut request = json!({
+        "method": "POST", "path": "/api/chat/attachments", "query": {}, "headers": {}, "body": null
+    });
+    for (key, value) in extra {
+        request[*key] = value.clone();
+    }
+    request
+}
+
+/// An http case on the probe route with `request`, and `platform_http` right before `mask`.
+fn platform_case(platform_http: Option<Value>, request: Value) -> Value {
+    let mut object = case("pilot_probe_platform", "none", &[])
         .as_object()
         .expect("case object")
         .clone();
+    object.insert(
+        "ledger_key".into(),
+        json!("HTTP POST /api/chat/attachments"),
+    );
+    object.insert("request".into(), request);
     let mask = object.remove("mask").expect("mask");
-    object.insert("side_effects".into(), side_effects);
+    if let Some(value) = platform_http {
+        object.insert("platform_http".into(), value);
+    }
     object.insert("mask".into(), mask);
     Value::Object(object)
 }
 
+/// A REST-transport MCP case whose invocation is `invocation`.
+fn rest_case(invocation: Value, response: Value) -> Value {
+    json!({
+        "schema_version": 3,
+        "name": "pilot_probe_rest",
+        "kind": "mcp",
+        "family": "pilot_probe",
+        "backend": "up",
+        "credential": "operator",
+        "ledger_key": "MCP gobby-probe:probe",
+        "invocation": invocation,
+        "response": response,
+        "mask": []
+    })
+}
+
 #[test]
-fn a_catalog_case_may_name_the_provider_loopback_channel() {
-    // A loopback provider fake's request log is a case side effect (Python `corpus_v3.CHANNELS`).
-    let listed = case_with_side_effects(
-        "catalog_probe_loopback",
-        json!([{"channel": "provider_loopback", "match": {"fakes": ["synthetic_llm"]}}]),
-    );
-    let refusal = parse_case(&listed).err().map(|error| error.to_string());
-    assert!(
-        refusal.is_none(),
-        "the loader refused a provider_loopback side effect: {refusal:?}"
-    );
-    for (what, matched) in [
-        ("no fakes", json!({})),
-        ("an empty list", json!({"fakes": []})),
-        ("a blank name", json!({"fakes": [""]})),
-        ("a non-list", json!({"fakes": "synthetic_llm"})),
-    ] {
-        let unnamed = case_with_side_effects(
-            "catalog_probe_loopback",
-            json!([{"channel": "provider_loopback", "match": matched}]),
-        );
-        let refusal = parse_case(&unnamed).err().map(|error| error.to_string());
+fn the_loader_accepts_the_platform_case_keys() {
+    // Python corpus_v3: platform_http true on an http case, a multipart or raw request body with
+    // a null body, and expected_status on a REST invocation.
+    let raw = json!({"content_type": "application/octet-stream", "base64": "AAEC"});
+    let accepted = [
+        platform_case(
+            Some(json!(true)),
+            probe_request(&[("multipart", multipart_parts())]),
+        ),
+        platform_case(None, probe_request(&[("content", raw)])),
+        rest_case(
+            json!({"transport": "rest", "server": "gobby-probe", "tool": "probe",
+                   "arguments": {}, "expected_status": 404}),
+            json!({"detail": "probe"}),
+        ),
+    ];
+    for value in &accepted {
+        let parsed = parse_case(value);
         assert!(
-            refusal
-                .as_deref()
-                .is_some_and(|text| text.contains("fakes")),
-            "{what} loads: {refusal:?}"
+            parsed.is_ok(),
+            "the loader refuses a platform case key: {parsed:?}"
+        );
+        let checked = check_pilot_keys(value);
+        assert!(
+            checked.is_ok(),
+            "the pilot check refuses a platform case key: {checked:?}"
         );
     }
 }
 
-/// `case` whose request is a multipart POST built from `request` fields over a null body.
-fn multipart_case(request: Value) -> Value {
-    let mut object = case("catalog_probe_multipart", "none", &[])
-        .as_object()
-        .expect("case object")
-        .clone();
-    let mut sent = json!({"method": "POST", "path": "/api/auth/status", "query": {}, "headers": {}, "body": null});
-    for (key, value) in request.as_object().expect("request fields") {
-        sent[key] = value.clone();
+#[test]
+fn the_loader_refuses_a_malformed_platform_case_key() {
+    let raw = json!({"content_type": "application/octet-stream", "base64": "AAEC"});
+    let malformed = [
+        (
+            "multipart with a body",
+            platform_case(
+                None,
+                probe_request(&[("multipart", multipart_parts()), ("body", json!({}))]),
+            ),
+        ),
+        (
+            "multipart and content",
+            platform_case(
+                None,
+                probe_request(&[("multipart", multipart_parts()), ("content", raw)]),
+            ),
+        ),
+        (
+            "a part without a name",
+            platform_case(
+                None,
+                probe_request(&[("multipart", json!([{"value": "x"}]))]),
+            ),
+        ),
+        (
+            "a part with a value and content_base64",
+            platform_case(
+                None,
+                probe_request(&[(
+                    "multipart",
+                    json!([{"name": "f", "value": "x", "content_base64": ""}]),
+                )]),
+            ),
+        ),
+        (
+            "content without base64",
+            platform_case(
+                None,
+                probe_request(&[("content", json!({"content_type": "text/plain"}))]),
+            ),
+        ),
+        (
+            "expected_status off the REST transport",
+            rest_case(
+                json!({"transport": "http", "server": "gobby-probe", "tool": "probe",
+                       "arguments": {}, "expected_status": 404}),
+                json!({"jsonrpc": "2.0", "id": 2, "result": {}}),
+            ),
+        ),
+        (
+            "an expected_status that is not an integer",
+            rest_case(
+                json!({"transport": "rest", "server": "gobby-probe", "tool": "probe",
+                       "arguments": {}, "expected_status": "404"}),
+                json!({"detail": "probe"}),
+            ),
+        ),
+        (
+            "platform_http false",
+            platform_case(Some(json!(false)), probe_request(&[])),
+        ),
+    ];
+    for (form, value) in &malformed {
+        let parsed = parse_case(value).and_then(|_| check_pilot_keys(value));
+        assert!(parsed.is_err(), "the loader accepts {form}");
     }
-    object.insert("request".into(), sent);
-    object.insert("ledger_key".into(), json!("HTTP POST /api/auth/status"));
-    Value::Object(object)
 }
 
-fn synthetic_parts() -> Value {
+#[test]
+fn the_loader_refuses_request_base64_that_does_not_decode_strictly() {
+    // Python base64.b64decode(text, validate=True) refuses a character outside the alphabet, a
+    // missing pad and an embedded newline, for a multipart file part (http_corpus.check_multipart)
+    // and for content (platform_http) alike.
+    for text in ["not base64!!", "AAE", "AA\nEC"] {
+        let content = json!({"content_type": "application/octet-stream", "base64": text});
+        let part = json!([{"name": "file", "filename": "probe.bin",
+                           "content_type": "application/octet-stream", "content_base64": text}]);
+        for (form, request, refusal) in [
+            (
+                "content",
+                probe_request(&[("content", content)]),
+                "content's base64 is not valid base64",
+            ),
+            (
+                "multipart",
+                probe_request(&[("multipart", part)]),
+                "multipart content_base64 is not base64",
+            ),
+        ] {
+            let value = platform_case(Some(json!(true)), request);
+            let refused = parse_case(&value).and_then(|_| check_pilot_keys(&value));
+            let detail = refused.map_or_else(|error| error.to_string(), |_| String::new());
+            assert!(
+                detail.contains(refusal),
+                "the loader accepts {form} base64 {text:?}: {detail:?}"
+            );
+        }
+    }
+}
+
+/// A field part and a file part in the request part shapes every corpus case shares.
+fn shared_shape_parts() -> Value {
     json!([
-        {"name": "scope", "value": "project"},
-        {"name": "file", "filename": "synthetic.zip", "content_type": "application/zip",
-         "content_base64": "UEsDBHN5bnRoZXRpYw=="}
+        {"name": "purpose", "value": "chat"},
+        {"name": "file", "filename": "note.txt", "content_type": "text/plain",
+         "content_base64": "aGVsbG8gcHJvYmU="}
     ])
 }
 
+/// The loader's refusal of a platform probe case whose request lists `parts`, or None.
+fn parts_refusal(parts: Value) -> Option<String> {
+    let value = platform_case(Some(json!(true)), probe_request(&[("multipart", parts)]));
+    parse_case(&value)
+        .and_then(|_| check_pilot_keys(&value))
+        .err()
+        .map(|error| error.to_string())
+}
+
 #[test]
-fn the_loader_refuses_a_multipart_request_with_a_body_or_a_malformed_part() {
-    let listed = multipart_case(json!({"multipart": synthetic_parts()}));
-    let refusal = parse_case(&listed).err().map(|error| error.to_string());
+fn a_platform_case_takes_the_shared_field_and_file_part_shapes() {
+    // Python corpus_v3: each part is exactly a field {name, value} or a file {name, filename,
+    // content_type, content_base64}, every key but a field's value non-empty, and the bytes base64.
+    let accepted = parts_refusal(shared_shape_parts());
     assert!(
-        refusal.is_none(),
-        "the loader refused a multipart request: {refusal:?}"
+        accepted.is_none(),
+        "the loader refuses the shared part shapes: {accepted:?}"
     );
-    let file_part = synthetic_parts()[1].clone();
-    let mut without_bytes = file_part.clone();
-    without_bytes
+    let file = shared_shape_parts()[1].clone();
+    let mut without_type = file.clone();
+    without_type
         .as_object_mut()
         .expect("file part")
-        .remove("content_base64");
-    let mut not_base64 = file_part.clone();
+        .remove("content_type");
+    let mut blank_filename = file.clone();
+    blank_filename["filename"] = json!("");
+    let mut not_base64 = file;
     not_base64["content_base64"] = json!("not base64!");
-    let mut extra = synthetic_parts()[0].clone();
-    extra["extra"] = json!("x");
-    for (what, request) in [
+    let mut unknown_key = shared_shape_parts()[0].clone();
+    unknown_key["extra"] = json!("x");
+    let loaded: Vec<&str> = [
         (
-            "a body beside the parts",
-            json!({"body": {"name": "x"}, "multipart": synthetic_parts()}),
-        ),
-        ("no parts", json!({"multipart": []})),
-        (
-            "a part without a name",
-            json!({"multipart": [{"value": "project"}]}),
+            "a field with an empty name",
+            json!({"name": "", "value": "chat"}),
         ),
         (
-            "a file part without bytes",
-            json!({"multipart": [without_bytes]}),
+            "a field with a filename",
+            json!({"name": "purpose", "filename": "note.txt", "value": "chat"}),
         ),
-        (
-            "bytes that are not base64",
-            json!({"multipart": [not_base64]}),
-        ),
-        ("a part with an unknown key", json!({"multipart": [extra]})),
-    ] {
-        let refusal = parse_case(&multipart_case(request))
-            .err()
-            .map(|error| error.to_string());
-        assert!(
-            refusal
-                .as_deref()
-                .is_some_and(|text| text.contains("multipart")),
-            "{what} loads: {refusal:?}"
-        );
-    }
-}
-
-#[test]
-fn a_multipart_body_encodes_its_parts_in_order_under_one_boundary() {
-    let parts = synthetic_parts();
-    let (content_type, body) = multipart_body(parts.as_array().expect("parts"));
-    assert_eq!(
-        content_type,
-        "multipart/form-data; boundary=gobby-corpus-multipart"
-    );
-    let expected = [
-        &b"--gobby-corpus-multipart\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\nproject\r\n"[..],
-        b"--gobby-corpus-multipart\r\nContent-Disposition: form-data; name=\"file\"; filename=\"synthetic.zip\"\r\nContent-Type: application/zip\r\n\r\nPK\x03\x04synthetic\r\n",
-        b"--gobby-corpus-multipart--\r\n",
+        ("a file without its content type", without_type),
+        ("a file with an empty filename", blank_filename),
+        ("a file whose bytes are not base64", not_base64),
+        ("a part with an unknown key", unknown_key),
     ]
-    .concat();
-    assert_eq!(
-        String::from_utf8_lossy(&body),
-        String::from_utf8_lossy(&expected),
-        "the multipart body differs"
-    );
-    let holding = json!([{"name": "note", "value": "--gobby-corpus-multipart"}]);
-    let (content_type, _) = multipart_body(holding.as_array().expect("parts"));
-    assert_eq!(
-        content_type, "multipart/form-data; boundary=gobby-corpus-multipart-",
-        "the boundary was not lengthened past a part that holds it"
-    );
-}
-
-/// `case` with `seed` in its key-order place after `request`.
-fn seeded_case(name: &str, seeds: Value) -> Value {
-    let mut object = case(name, "operator", &[])
-        .as_object()
-        .expect("case object")
-        .clone();
-    object.insert("seed".into(), seeds);
-    reorder_seed(object)
-}
-
-#[test]
-fn a_catalog_case_may_seed_files_and_symlinks_with_mtimes() {
-    // File and symlink seeds write into the case checkout (Python `recorder_v3_seeds.SEED_KINDS`).
-    let seeds = json!([
-        {"project": {}},
-        {"file": {"path": "plans/real.md", "text": "synthetic\n", "mtime": "2026-01-02T03:04:05+00:00"}},
-        {"symlink": {"path": "plans/link.md", "target": "real.md", "mtime": "2026-01-02T03:04:05+00:00"}}
-    ]);
-    let refusal = parse_case(&seeded_case("catalog_probe_files", seeds))
-        .err()
-        .map(|error| error.to_string());
+    .into_iter()
+    .filter(|(_, part)| {
+        !parts_refusal(json!([part]))
+            .as_deref()
+            .is_some_and(|text| text.contains("multipart"))
+    })
+    .map(|(what, _)| what)
+    .collect();
     assert!(
-        refusal.is_none(),
-        "the loader refused file and symlink seeds: {refusal:?}"
+        loaded.is_empty(),
+        "the loader takes parts off the shared shapes: {loaded:?}"
     );
 }
 
 #[test]
-fn a_catalog_git_step_may_stage_remove_push_to_an_origin_and_install_hooks() {
-    // The git step's further keys (Python `corpus_v3.GIT_STEP_KEYS`).
-    let seeds = json!([
-        {"project": {}},
-        {
-            "git": "synthetic",
-            "staged": {"c.txt": "c\n"},
-            "removed": ["b.txt"],
-            "origin": {"dir": "origins/synthetic", "push": {"trunk": "trunk"}, "hooks": {}},
-            "hooks": {"pre-commit": "#!/bin/sh\nexit 1\n"}
-        }
-    ]);
-    let refusal = parse_case(&seeded_case("catalog_probe_git_steps", seeds))
-        .err()
-        .map(|error| error.to_string());
+fn a_platform_case_refuses_the_text_and_base64_part_forms() {
+    let loaded: Vec<&str> = [
+        (
+            "a field as text",
+            json!({"name": "purpose", "text": "chat"}),
+        ),
+        (
+            "a file as text",
+            json!({"name": "file", "filename": "note.txt", "content_type": "text/plain",
+                   "text": "hello probe"}),
+        ),
+        (
+            "a file as base64",
+            json!({"name": "file", "filename": "note.txt", "content_type": "text/plain",
+                   "base64": "aGVsbG8gcHJvYmU="}),
+        ),
+        (
+            "a file as text without a content type",
+            json!({"name": "file", "filename": "note.txt", "text": "hello probe"}),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, part)| {
+        !parts_refusal(json!([part]))
+            .as_deref()
+            .is_some_and(|text| text.contains("multipart"))
+    })
+    .map(|(what, _)| what)
+    .collect();
     assert!(
-        refusal.is_none(),
-        "the loader refused the new git step keys: {refusal:?}"
+        loaded.is_empty(),
+        "the loader accepts the text and base64 part forms: {loaded:?}"
     );
-}
-
-#[test]
-fn a_catalog_case_may_name_the_git_delta_channel() {
-    // A git_delta effect names the repositories it snapshots (Python `corpus_v3.CHANNELS`).
-    let listed = case_with_side_effects(
-        "catalog_probe_git_delta",
-        json!([{"channel": "git_delta", "match": {"repos": ["checkout", "wt-side"]}}]),
-    );
-    let refusal = parse_case(&listed).err().map(|error| error.to_string());
-    assert!(
-        refusal.is_none(),
-        "the loader refused a git_delta side effect: {refusal:?}"
-    );
-    for (what, matched) in [
-        ("no repos", json!({})),
-        ("an empty list", json!({"repos": []})),
-        ("an absolute path", json!({"repos": ["/tmp/elsewhere"]})),
-        ("an escaping path", json!({"repos": ["../elsewhere"]})),
-        ("a non-list", json!({"repos": "checkout"})),
-    ] {
-        let unnamed = case_with_side_effects(
-            "catalog_probe_git_delta",
-            json!([{"channel": "git_delta", "match": matched}]),
-        );
-        let refusal = parse_case(&unnamed).err().map(|error| error.to_string());
-        assert!(
-            refusal
-                .as_deref()
-                .is_some_and(|text| text.contains("repos")),
-            "{what} loads: {refusal:?}"
-        );
-    }
 }

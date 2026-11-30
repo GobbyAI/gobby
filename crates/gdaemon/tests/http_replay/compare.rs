@@ -10,11 +10,14 @@
 use gobby_test_support::corpus_v2;
 use serde_json::{Value, json};
 
+use std::collections::BTreeSet;
+
 use super::corpus::{Case, Kind};
 use super::normalize::{
     NormalizeError, Spec, Window, document_rules, escape_token, normalize_document,
     normalize_items, parse_spec, redact, sort_collections,
 };
+use super::secret_places::{redact_except, written_response};
 
 /// The normalizer declarations of an entry, from its `normalizers` object, in declaration order.
 /// A `normalizers` value that is not an object is refused, not skipped.
@@ -29,6 +32,28 @@ fn normalizers_of(entry: &Value) -> Result<Vec<(&String, &Value)>, NormalizeErro
 /// Build the comparison document of one response, its `db_delta` values and its side effects.
 /// Every value is redacted; masks and rules are applied by `normalized_document`.
 pub fn comparison_document(response: &Value, db_delta: &[Value], side_effects: &[Value]) -> Value {
+    comparison_document_keeping(response, db_delta, side_effects, &BTreeSet::new())
+}
+
+/// The comparison document of one case's recording, with the response's declared secret places
+/// written and kept from name redaction as the recorder keeps them (`secret_places`).
+pub fn recorded_document(
+    case: &Case,
+    response: &Value,
+    db_delta: &[Value],
+    side_effects: &[Value],
+) -> Value {
+    let (response, kept) = written_response(case, response);
+    comparison_document_keeping(&response, db_delta, side_effects, &kept)
+}
+
+/// `comparison_document` with the response pointers of `kept` left as they are.
+fn comparison_document_keeping(
+    response: &Value,
+    db_delta: &[Value],
+    side_effects: &[Value],
+    kept: &BTreeSet<String>,
+) -> Value {
     let recorded = |values: &[Value]| -> Vec<Value> {
         values
             .iter()
@@ -36,7 +61,7 @@ pub fn comparison_document(response: &Value, db_delta: &[Value], side_effects: &
             .collect()
     };
     json!({
-        "response": redact(response),
+        "response": redact_except(response, kept),
         "db_delta": recorded(db_delta),
         "side_effects": recorded(side_effects),
     })
@@ -110,7 +135,8 @@ pub fn normalized_document(
     side_effects: &[Value],
     window: &Window,
 ) -> Result<Value, NormalizeError> {
-    let mut unit = json!({"response": redact(response)});
+    let (response, kept) = written_response(case, response);
+    let mut unit = json!({"response": redact_except(&response, &kept)});
     let (collections, response_rules) = document_rules(&case.normalizers)?;
     sort_collections(&mut unit, &collections)?;
     if matches!(case.kind, Kind::Http) {
@@ -134,7 +160,8 @@ pub fn normalized_document(
         )?));
     }
 
-    let mut document = comparison_document(&normalized["response"], db_delta, &recorded);
+    let mut document =
+        comparison_document_keeping(&normalized["response"], db_delta, &recorded, &kept);
     corpus_v2::apply_masks(&mut document, &case.mask);
     Ok(document)
 }
@@ -314,6 +341,7 @@ mod tests {
             db_delta: Vec::new(),
             side_effects,
             cors_headers: false,
+            platform_http: false,
             normalizers: normalizers.as_object().cloned().unwrap_or_else(Map::new),
             mask,
             waiver: None,

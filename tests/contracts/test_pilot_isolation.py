@@ -37,6 +37,7 @@ from tests.contracts import (
     pilot_replay,
     pilot_scan,
     recorder_v3,
+    recorder_v3_credentials,
     recorder_v3_isolation,
 )
 from tests.contracts.normalizers_v3 import Window
@@ -748,6 +749,38 @@ def test_grant_for_case_may_issue_the_agent_run_handshake_class() -> None:
     )
 
 
+# Every invalid form as a case declares it.
+INVALID_CREDENTIALS = tuple(f"invalid:{form}" for form in recorder_v3_credentials.INVALID_FORMS)
+
+
+def test_only_an_invalid_grant_form_may_issue_the_grant_mint_class() -> None:
+    grant_case = {"name": "synthetic_grant_status", "credential": "grant"}
+    assert _issuer_outcome(grant_case, ("ix",)) == "admitted", "a grant case is refused its mint"
+    admitted = {
+        credential
+        for credential in INVALID_CREDENTIALS
+        if _issuer_outcome({"name": "synthetic_invalid_status", "credential": credential}, ("ix",))
+        == "admitted"
+    }
+    assert admitted == pilot_policy.INVALID_GRANT_FORMS, (
+        f"the invalid forms allowed the grant mint's class are {sorted(admitted)}, "
+        "not exactly the invalid grant forms"
+    )
+    for credential in sorted(pilot_policy.INVALID_GRANT_FORMS):
+        case = {"name": "synthetic_invalid_grant_status", "credential": credential}
+        assert _issuer_outcome(case, ("agent",)) == "refused", (
+            f"a {credential} case issued agent-run handshake roles"
+        )
+        seeded = {
+            "name": "synthetic_seeded_invalid_status",
+            "credential": "operator",
+            "seed": [{"http": {"method": "GET", "path": "/", "credential": credential}}],
+        }
+        assert _issuer_outcome(seeded, ("ix",)) == "admitted", (
+            f"a {credential} seed step does not allow the class its grant mint issues"
+        )
+
+
 def _record_role(run: Any, name: str) -> None:
     with run.connect() as connection:
         connection.execute(
@@ -994,3 +1027,187 @@ def test_isolated_daemon_start_waits_for_restart_recovery_so_a_seeded_pending_ro
         f"a pending cron run seeded once the daemon start returned was closed as {status}: "
         "the start returned before restart recovery finished"
     )
+
+
+# The run's gterm host decides its start before the daemon sends its startup notice, and a
+# recording daemon retries a failed start only on a one-day health interval, so a host that
+# missed its ready deadline under load stays down for the whole run.
+GTERM_HOST_KEY = "gterm_host"
+HOST_READY = {"enabled": True, "running": True, "failure_reason": None, "last_error": None}
+HOST_TIMED_OUT = {
+    "enabled": True,
+    "running": False,
+    "failure_reason": "host_start_timeout",
+    "last_error": "gterm control socket never appeared",
+}
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        pytest.param({GTERM_HOST_KEY: HOST_READY}, id="running"),
+        pytest.param({GTERM_HOST_KEY: {**HOST_TIMED_OUT, "enabled": False}}, id="disabled"),
+        pytest.param({}, id="unreported"),
+    ],
+)
+def test_readiness_admits_a_running_disabled_or_unreported_gterm_host(
+    host: dict[str, Any],
+) -> None:
+    body = {"status": "ok", RESTART_RECOVERY_KEY: False, **host}
+    with _scripted_health([(200, body)]) as (port, served):
+        recorder_v3_isolation.await_restart_recovery(port, timeout=30.0)
+    assert served == [RESTART_RECOVERY_ROUTE], "the wait did not settle on one health answer"
+
+
+def _host_not_ready_failure(port: int) -> str:
+    """The not-ready error's message, or a marker naming that the wait returned instead."""
+    try:
+        recorder_v3_isolation.await_restart_recovery(port, timeout=30.0)
+    except recorder_v3_isolation.GtermHostNotReadyError as error:
+        return str(error)
+    return "<the wait returned>"
+
+
+def test_readiness_refuses_a_gterm_host_that_missed_its_start() -> None:
+    replies: list[HealthReply] = [
+        (200, {"status": "ok", RESTART_RECOVERY_KEY: True, GTERM_HOST_KEY: HOST_TIMED_OUT}),
+        (200, {"status": "degraded", RESTART_RECOVERY_KEY: False, GTERM_HOST_KEY: HOST_TIMED_OUT}),
+    ]
+    with _scripted_health(replies) as (port, served):
+        failure = _host_not_ready_failure(port)
+    assert GTERM_HOST_KEY in failure and "host_start_timeout" in failure, (
+        f"a finished start whose gterm host is down did not fail naming its reason: {failure}"
+    )
+    assert served == [RESTART_RECOVERY_ROUTE] * 2, (
+        "the host was judged before restart recovery reported finished"
+    )
+
+
+def test_a_start_whose_gterm_host_is_not_ready_is_made_again() -> None:
+    from tests.contracts.recorder_daemon_v3 import first_start_on_fresh_ports
+
+    calls: list[int] = []
+
+    def start() -> str:
+        calls.append(len(calls))
+        if len(calls) == 1:
+            raise recorder_v3_isolation.GtermHostNotReadyError("gterm_host was host_start_timeout")
+        return "started"
+
+    assert first_start_on_fresh_ports(start) == "started"
+    assert calls == [0, 1], "a start whose gterm host missed its start was not made again"
+
+
+def test_the_last_start_whose_gterm_host_is_not_ready_raises() -> None:
+    from tests.contracts.recorder_daemon_v3 import first_start_on_fresh_ports
+
+    calls: list[int] = []
+
+    def start() -> str:
+        calls.append(len(calls))
+        raise recorder_v3_isolation.GtermHostNotReadyError("gterm_host was host_start_timeout")
+
+    with pytest.raises(recorder_v3_isolation.GtermHostNotReadyError, match="host_start_timeout"):
+        first_start_on_fresh_ports(start, attempts=2)
+    assert calls == [0, 1], "the start was not made exactly as many times as its attempts allow"
+
+
+def _refuse_the_host(*_args: object, **_kwargs: object) -> None:
+    raise recorder_v3_isolation.GtermHostNotReadyError("gterm_host not running: host_start_timeout")
+
+
+def test_a_start_refused_for_its_gterm_host_stops_its_daemon_and_run_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import psutil
+
+    from tests.contracts import pilot_teardown
+    from tests.e2e import conftest as e2e
+
+    stopped: list[int] = []
+    hosts: list[tuple[Path, Path]] = []
+
+    def stop_tree(pid: int, *_args: object, **_kwargs: object) -> None:
+        stopped.append(pid)
+        process = psutil.Process(pid)
+        process.kill()
+        process.wait(timeout=30.0)
+
+    def stop_hosts(socket_dir: Path, run_root: Path, *_args: object, **_kwargs: object) -> None:
+        hosts.append((socket_dir, run_root))
+
+    command = [sys.executable, "-c", "import time; time.sleep(60)"]
+    monkeypatch.setattr(e2e, "native_daemon_command", lambda _env, _backend: command)
+    monkeypatch.setattr(e2e, "wait_for_daemon_health", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e, "probe_daemon_websocket", lambda *_a, **_k: None)
+    monkeypatch.setattr(recorder_v3_isolation, "await_startup_notice", lambda *_a, **_k: None)
+    monkeypatch.setattr(recorder_v3_isolation, "await_restart_recovery", _refuse_the_host)
+    monkeypatch.setattr(pilot_teardown, "stop_daemon_tree", stop_tree)
+    monkeypatch.setattr(pilot_teardown, "stop_run_hosts", stop_hosts)
+    project = tmp_path / "project"
+    project.mkdir()
+    sockets = tmp_path / "sockets"
+    sockets.mkdir()
+    config = tmp_path / recorder_v3_isolation.HOME_NAME / "config.yaml"
+    env = {"PATH": os.pathsep.join(recorder_v3_isolation.SYSTEM_PATH_DIRS)}
+    with pytest.raises(recorder_v3_isolation.GtermHostNotReadyError):
+        with recorder_v3_isolation.start_isolated_daemon(
+            project, (config, 1, 2), env=env, host_socket_dir=sockets
+        ):
+            pass
+    assert len(stopped) == 1, f"the refused start stopped {len(stopped)} daemon tree(s), not one"
+    assert not psutil.pid_exists(stopped[0]), "the refused start's daemon survived"
+    assert hosts == [(sockets, project)], "the refused start did not stop its run's gterm hosts"
+
+
+def test_a_replay_group_start_refused_for_its_gterm_host_closes_its_run_and_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from tests.contracts.recorder_daemon_v3 import first_start_on_fresh_ports
+
+    events: list[str] = []
+    roots: list[Path] = []
+
+    @contextmanager
+    def run_database() -> Iterator[Any]:
+        events.append("open")
+        try:
+            yield SimpleNamespace(name="gobby_harness_1_0123456789ab", url="", base_url="")
+        finally:
+            events.append("close")
+
+    @contextmanager
+    def daemon(run: object, *, run_root: Path, **_options: Any) -> Iterator[Any]:
+        roots.append(run_root)
+        if len(roots) == 1:
+            _refuse_the_host()
+        yield SimpleNamespace(home=run_root / "home")
+
+    monkeypatch.setattr(recorder_v3, "open_run_database", run_database)
+    monkeypatch.setattr(recorder_v3_isolation, "isolated_recorder_daemon", daemon)
+    monkeypatch.setattr(pilot_replay, "_seed_registry", lambda *_a, **_k: None)
+    starts: list[Path] = []
+
+    class _Edge:
+        def hits(self) -> list[dict[str, Any]]:
+            return []
+
+        def clear(self) -> None:
+            return None
+
+    def start() -> pilot_replay.GroupDaemon:
+        root = tmp_path / f"group-{len(starts)}"
+        starts.append(root)
+        return pilot_replay.GroupDaemon("family", "family", {}, root, edge=_Edge())
+
+    group = first_start_on_fresh_ports(start)
+    assert events == ["open", "close", "open"], (
+        f"the refused start's run database was not closed before the next start: {events}"
+    )
+    group.close()
+    assert roots == [tmp_path / "group-0", tmp_path / "group-1"], (
+        f"the refused start's run root was handed to the next start: {roots}"
+    )
+    assert events == ["open", "close", "open", "close"], "the started group's run was not closed"

@@ -12,11 +12,14 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::corpus::parse_case;
 use super::corpus_pilot::V3_KEY_ORDER;
-use super::{DriverError, Replay, Transports, classify, no_waivers, observe, open_window, v3_case};
+use super::{
+    DriverError, PROBE_RUN_DATABASE_URL, Replay, Transports, classify, no_waivers, observe,
+    open_window, v3_case,
+};
 
 /// The operator daemon's default port, which no replay may dial or name.
 const DEFAULT_DAEMON_PORT: &str = "60887";
@@ -67,6 +70,7 @@ async fn a_cli_case_runs_in_a_sealed_home_bound_to_its_daemon_url() {
     let mut transports = Transports::recorded();
     transports.gobby = environment_probe(dir.path());
     transports.cli_daemon_url = Some(target_url());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let shared = tempfile::tempdir().expect("shared home");
     let observed = observe(&case, shared.path(), &open_window(), &transports)
         .await
@@ -180,6 +184,7 @@ async fn a_missing_cli_entry_point_is_a_typed_error_naming_its_path_and_uv_sync(
     let mut transports = Transports::recorded();
     transports.gobby = absent.clone();
     transports.cli_daemon_url = Some(target_url());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await
@@ -201,6 +206,43 @@ async fn a_missing_cli_entry_point_is_a_typed_error_naming_its_path_and_uv_sync(
     );
 }
 
+#[test]
+fn a_service_start_reset_requires_a_boolean() {
+    let (_, mut case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let binary = probe(dir.path(), "gobby-service-probe", "exit 0\n");
+    for reset in [json!("true"), json!(1), json!(null)] {
+        case.invocation.as_mut().expect("CLI invocation")["reset_service_start"] = reset;
+        let result = super::cli_observe::run_sealed_with_database(
+            &case,
+            &binary,
+            &target_url(),
+            Some(PROBE_RUN_DATABASE_URL),
+        );
+        assert!(
+            matches!(&result, Err(DriverError::Shape(detail)) if detail.contains("reset_service_start must be a boolean")),
+            "the non-boolean reset was not refused as such: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_boolean_service_start_reset_is_admitted() {
+    let (_, mut case) = v3_case("cli_schema_help.json");
+    let dir = tempfile::tempdir().expect("probe dir");
+    let binary = probe(dir.path(), "gobby-service-probe", "exit 0\n");
+    for reset in [true, false] {
+        case.invocation.as_mut().expect("CLI invocation")["reset_service_start"] = json!(reset);
+        let result = super::cli_observe::run_sealed_with_database(
+            &case,
+            &binary,
+            &target_url(),
+            Some(PROBE_RUN_DATABASE_URL),
+        );
+        assert!(result.is_ok(), "the boolean reset was refused: {result:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_cli_daemon_url_on_the_default_port_is_refused_before_the_cli_runs() {
     let (_, case) = v3_case("cli_schema_help.json");
@@ -213,6 +255,7 @@ async fn a_cli_daemon_url_on_the_default_port_is_refused_before_the_cli_runs() {
         &format!(": > '{}'\n", marker.display()),
     );
     transports.cli_daemon_url = Some(format!("http://127.0.0.1:{DEFAULT_DAEMON_PORT}"));
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let error = observe(&case, home.path(), &open_window(), &transports)
         .await

@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_mcp_get_config_values",
+  "kind": "mcp",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "MCP gobby-config:get_config_values",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-config",
+    "tool": "get_config_values",
+    "arguments": {}
+  },
+  "seed": [],
+  "response": {
+    "success": true,
+    "result": {
+      "offloaded": true,
+      "server_name": "gobby-config",
+      "tool_name": "get_config_values",
+      "content_kind": "json",
+      "total_chars": 63740,
+      "stored_chars": 63740,
+      "retrieval_available": true,
+      "guidance": "@mask@",
+      "result_id": "@mask@",
+      "revision": 1,
+      "structure": {
+        "type": "object",
+        "keys": {
+          "revision": "number",
+          "desired": "object",
+          "active": "object",
+          "secret_set": "object",
+          "pending_restart_keys": "list[0]",
+          "failed_live_keys": "object"
+        }
+      },
+      "preview": "{\n  \"revision\": 1,\n  \"desired\": {\n    \"clones_dir\": \"~/.gobby/clones\",\n    \"cors_origins\": [\n      \"http://localhost:*\",\n      \"https://localhost:*\"\n    ],\n    \"daemon_health_check_interval\": 10.0,\n    \"max_active_agents\": 20,\n    \"mcp_allowed_hosts\": [],\n    \"test_mode\": true,\n    \"worktrees_dir\": \"~/.gobby/worktrees\",\n    \"agent_build\": {\n      \"build_root\": \"\"\n    },\n    \"agent_sandbox\": {\n      \"allow_git_network\": false,\n      \"allow_network\": false,\n      \"allow_package_registries\": false,\n      \"allow_unix_sockets\": [],\n      \"allowed_domains\": [],\n      \"backend\": \"srt\",\n      \"denied_domains\": [],\n      \"enabled\": true,\n      \"extra_deny_read_paths\": [],\n      \"extra_deny_write_paths\": [],\n      \"extra_read_paths\": [],\n      \"extra_write_paths\": [],\n      \"mode\": \"permissive\"\n    },\n    \"ai\": {\n      \"max_concurrency\": 1,\n      \"model_metadata_aliases\": [\n        {\n          \"provider\": \"droid\",\n          \"provider_model_id\": \"claude-haiku-4-5-20251001\",\n          \"openrouter_model_id\": \"anthropic/claude-haiku-4.5\"\n        },\n        {\n          \"provider\": \"droid\",\n          \"provider_model_id\": \"deepseek-v4-pro\",\n          \"openrouter_model_id\": \"deepseek/deepseek-v4-pro\"\n        },\n        {\n          \"provider\": \"droid\",\n          \"provider_model_id\": \"grok-4.5\",\n          \"openrouter_model_id\": \"x-ai/grok-4.5\"\n        },\n        {\n          \"provider\": \"droid\",\n          \"provider_model_id\": \"nemotron-3-ultra\",\n          \"openrouter_model_id\": \"nvidia/nemotron-3-ultra-550b-a55b\"\n        }\n      ],\n      \"decisions\": {\n        \"api_base\": null,\n        \"api_key\": null,\n        \"backend_max_question_tokens\": null,\n        \"backend_max_state_tokens\": null,\n        \"failure_cooldown_seconds\": 60.0,\n        \"identity_contract\": null,\n        \"long_context\": false,\n        \"max_input_tokens\": 8192,\n        \"max_request_bytes\": null,\n        \"model\": null,\n        \"timeout_seconds\": 2.0,\n        \"wire_api\": \"systemone\",\n        \"community_label\": {\n          "
+    }
+  },
+  "mask": [
+    "/response/result/guidance",
+    "/response/result/result_id"
+  ]
+}

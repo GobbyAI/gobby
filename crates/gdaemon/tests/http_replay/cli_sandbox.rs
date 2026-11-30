@@ -15,13 +15,14 @@
 //!   [`CliRun`] whose `timed_out` is true and whose stderr ends with the notice Python writes,
 //!   naming the case's raw argv.
 //! - The home holds one native binary, the checkout's own gdaemon build, hard-linked to
-//!   `<home>/.gobby/bin/gdaemon` from one read-only copy that every case home shares
-//!   ([`install_gdaemon`]), and the checkout, its venv and the venv
+//!   `<home>/.gobby/bin/gdaemon` and `<home>/bin/gdaemon` from one read-only copy that every case
+//!   home shares ([`install_gdaemon`]), and the checkout, its venv and the venv
 //!   interpreter's base prefix are declared roots of the run's text aliases ([`host_roots`]).
 //!   A checkout with no venv interpreter is a [`HostRootError::MissingInterpreter`] naming the
 //!   path and `uv sync --frozen`, which the replay reports as its typed missing CLI error.
-//! - The home's `machine_id` file holds the fixed synthetic id Python's `SANDBOX_MACHINE_ID`
-//!   names ([`write_machine_id`]), so every case runs as the machine a family seed registers.
+//! - The home's `machine_id` file holds the machine the isolated daemon of the run runs as,
+//!   Python's `SANDBOX_MACHINE_ID` ([`write_machine_id`]), so the CLI and its daemon run as one
+//!   machine, the one a family seed registers.
 
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -34,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::db_delta::Row;
 use super::{DriverError, shape};
 
 #[path = "cli_sandbox/edge.rs"]
@@ -45,7 +47,7 @@ mod edge_tests;
 #[path = "cli_sandbox/tests.rs"]
 mod tests;
 
-pub(super) use edge::{CliEdge, ClosedEdge, edge_env};
+pub(super) use edge::{ChildRelay, CliEdge, ClosedEdge, edge_env};
 
 /// The timeout of a case whose invocation gives none, as Python's `CLI_TIMEOUT_SECONDS`.
 pub(super) const CLI_TIMEOUT_SECONDS: f64 = 120.0;
@@ -68,16 +70,59 @@ const CHECKOUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 /// The directory under the system temp directory that holds one shared gdaemon copy per build.
 const SHARED_GDAEMON_DIR: &str = "gobby-cli-sandbox-gdaemon";
 
+/// The home's bin directories, as Python's `INSTALL_BIN_DIR` and `MANAGED_BIN_DIR`: `bin`
+/// (`GOBBY_HOME/bin`, where the CLI's install check looks for gdaemon) and `.gobby/bin`
+/// (`HOME/.gobby/bin`, where its native binary resolver looks first).
+const BIN_DIRS: [&str; 2] = ["bin", ".gobby/bin"];
+
 /// Hard-link the shared copy of the checkout's gdaemon ([`shared_gdaemon`]) to
 /// `<home>/.gobby/bin/gdaemon`, where the CLI's native binary resolver looks first, so a verb
-/// that opens the hub applies schema with the code under test. Every case home links the same
-/// read-only file, so no case copies the binary again.
+/// that opens the hub applies schema with the code under test, and to `<home>/bin/gdaemon`, where
+/// its install check looks, so both name one file. Every case home links the same read-only
+/// file, so no case copies the binary again. A home whose `bin`, `.gobby` or `.gobby/bin` is a
+/// link or leads out of the run root (the home's parent) is refused before anything is written.
 pub(super) fn install_gdaemon(home: &Path) -> Result<(), String> {
+    check_bin_layout(home)?;
     let shared = shared_gdaemon()?;
-    let bin = home.join(".gobby/bin");
-    std::fs::create_dir_all(&bin).map_err(|error| format!("the managed bin directory: {error}"))?;
-    std::fs::hard_link(shared, bin.join("gdaemon"))
-        .map_err(|error| format!("the shared gdaemon {}: {error}", shared.display()))
+    for relative in BIN_DIRS {
+        let bin = home.join(relative);
+        std::fs::create_dir_all(&bin)
+            .map_err(|error| format!("the bin directory {relative}: {error}"))?;
+        std::fs::hard_link(shared, bin.join("gdaemon"))
+            .map_err(|error| format!("the shared gdaemon {}: {error}", shared.display()))?;
+    }
+    Ok(())
+}
+
+/// Refuse a home whose `bin`, `.gobby` or `.gobby/bin` is a link, or resolves outside the run
+/// root that holds the home, as Python's `_check_bin_layout` refuses it.
+fn check_bin_layout(home: &Path) -> Result<(), String> {
+    let root = home
+        .parent()
+        .ok_or_else(|| format!("the CLI home {} has no run root", home.display()))?
+        .canonicalize()
+        .map_err(|error| format!("the run root of {}: {error}", home.display()))?;
+    for relative in ["bin", ".gobby", ".gobby/bin"] {
+        let path = home.join(relative);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "the CLI home's {relative} is a link that may leave the run root"
+            ));
+        }
+        let resolved = path
+            .canonicalize()
+            .map_err(|error| format!("the CLI home's {relative}: {error}"))?;
+        if !resolved.starts_with(&root) {
+            return Err(format!(
+                "the CLI home's {relative} leaves the run root {}",
+                root.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The one copy of the checkout's gdaemon every case home links, made once per build: a
@@ -119,22 +164,60 @@ fn publish_shared_gdaemon() -> std::io::Result<PathBuf> {
     }
 }
 
-/// The machine every CLI case runs as, Python's `SANDBOX_MACHINE_ID`.
-const SANDBOX_MACHINE_ID: &str = "5a4db0c5-0000-4000-8000-00000000c11a";
+/// The machine every CLI case runs as, Python's `SANDBOX_MACHINE_ID`: the isolated daemon's own
+/// machine, which `tests/contracts/cli_machine_identity.json` pins for both sides.
+const SANDBOX_MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
 
 /// Write [`SANDBOX_MACHINE_ID`] to `<home>/machine_id` at mode 0600, where the CLI's machine id
 /// resolver reads it.
 pub(super) fn write_machine_id(home: &Path) -> Result<(), String> {
     let path = home.join("machine_id");
+    write_private(&path, SANDBOX_MACHINE_ID.as_bytes())
+        .map_err(|error| format!("the machine id {}: {error}", path.display()))
+}
+
+/// Write `data` to `path`, created at mode 0600 and held there, as Python's `_write_private`.
+pub(super) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(&path)
-        .and_then(|mut file| file.write_all(SANDBOX_MACHINE_ID.as_bytes()))
-        .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)))
-        .map_err(|error| format!("the machine id {}: {error}", path.display()))
+        .open(path)
+        .and_then(|mut file| file.write_all(data))
+        .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)))
+}
+
+/// The bytes of the envelope key file `path` a sealed home is to hold as its own `.secret_kek`,
+/// read once it is checked as Python's `_check_envelope_key` checks it: a path that is a link, is
+/// not a regular file, or lies under the account's home (`HOME`) is refused. The refusal names
+/// the path, never the key.
+pub(super) fn sealed_envelope_key(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("the envelope key {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "the envelope key {} is a link, not a file of its own",
+            path.display()
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(format!("the envelope key {} is not a file", path.display()));
+    }
+    let resolved = path
+        .canonicalize()
+        .map_err(|error| format!("the envelope key {}: {error}", path.display()))?;
+    let account = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| home.canonicalize().ok());
+    if account.is_some_and(|account| resolved.starts_with(account)) {
+        return Err(format!(
+            "the envelope key {} lies under the real home",
+            resolved.display()
+        ));
+    }
+    std::fs::read(&resolved)
+        .map_err(|error| format!("the envelope key {}: {error}", resolved.display()))
 }
 
 /// A host root the sealed CLI sandbox cannot derive.
@@ -228,12 +311,14 @@ pub(super) fn host_roots() -> Result<[(&'static str, String); 3], HostRootError>
 
 /// One CLI run: its `{exit, stdout, stderr}` response, whether its timeout expired, and the
 /// `{"tool", "argv"}` calls its stubbed external tools captured, which the sealed run reads from
-/// its sandbox's capture file ([`captured_argv`]).
+/// its sandbox's capture file ([`captured_argv`]), and the before and after rows of each
+/// `db_delta` entry's table that the sealed run read from its run database.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct CliRun {
     pub response: Value,
     pub timed_out: bool,
     pub external_argv: Vec<Value>,
+    pub db_snapshots: Vec<(Vec<Row>, Vec<Row>)>,
 }
 
 /// The case's `timeout_s` (a positive number), or [`CLI_TIMEOUT_SECONDS`] when it gives none.
@@ -433,5 +518,6 @@ pub(super) fn run_with_timeout(
         response: json!({"exit": exit, "stdout": stdout, "stderr": stderr}),
         timed_out,
         external_argv: Vec::new(),
+        db_snapshots: Vec::new(),
     })
 }

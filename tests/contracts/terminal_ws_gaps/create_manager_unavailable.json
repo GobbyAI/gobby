@@ -1,0 +1,19 @@
+{
+  "name": "create_manager_unavailable",
+  "ledger_key": "WS message terminal_create",
+  "frames": [
+    {
+      "type": "terminal_create",
+      "project_id": "33333333-3333-4333-8333-333333333333",
+      "rows": 24,
+      "cols": 80,
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"terminal_manager_unavailable\",\"reason\":\"terminal manager unavailable\",\"request_id\":\"r1\",\"success\":false,\"type\":\"terminal_create_result\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

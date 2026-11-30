@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_prompt_detail_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/config/prompts/{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/prompts/synthetic/corpus",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

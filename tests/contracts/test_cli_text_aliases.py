@@ -113,6 +113,17 @@ def test_the_response_time_vectors_mask_each_printed_duration_and_nothing_else()
     assert aliased == {vector["id"]: vector["aliased"] for vector in vectors}
 
 
+def test_pack_size_vectors_alias_only_the_run_specific_file_and_its_total() -> None:
+    vectors = json.loads(VECTOR_FILE.with_name("cli_pack_size_vectors.json").read_text())
+    assert vectors, "the vector file has no pack size vectors"
+    actual = []
+    for vector in vectors:
+        run = cli_text_aliases.run_text(vector["roots"], vector["ports"])
+        response = cli_text_aliases.alias_cli_response({"stdout": vector["stdout"]}, run)
+        actual.append(response["stdout"])
+    assert actual == [vector["aliased"] for vector in vectors]
+
+
 def test_the_external_argv_vectors_alias_roots_ports_ids_and_the_account_uid_domain() -> None:
     vectors = [
         vector

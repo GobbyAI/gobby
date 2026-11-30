@@ -1,0 +1,6 @@
+{
+  "bind_host": "127.0.0.1",
+  "daemon_port": "@port:daemon@",
+  "database_url": "@run:database_url@",
+  "files_home": "@root:home@/files"
+}

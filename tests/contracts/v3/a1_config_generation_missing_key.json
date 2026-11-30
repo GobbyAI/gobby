@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_generation_missing_key",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP PUT /api/config/generation-endpoints/{endpoint_name}/activate",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/generation-endpoints/corpus/activate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "protocol": "openai-compatible",
+      "wire_api": "responses",
+      "api_base": "https://generation.corpus.test/v1",
+      "model": "corpus-model"
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "code": "validation_error",
+        "path": [
+          "api_key"
+        ],
+        "message": "Generation endpoint API key is required"
+      }
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

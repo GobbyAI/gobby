@@ -1,0 +1,19 @@
+{
+  "name": "paste_unowned",
+  "ledger_key": "WS message terminal_paste",
+  "frames": [
+    {
+      "type": "terminal_paste",
+      "terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "attachment_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "text": "x",
+      "client_write_seq": 1
+    }
+  ],
+  "replies": [
+    [
+      "{\"attachment_id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"client_write_seq\":1,\"outcome\":\"refused\",\"reason\":\"stale_attachment\",\"terminal_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"type\":\"terminal_write_outcome\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

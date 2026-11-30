@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_content_text_attachment",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/chat/attachments/{attachment_id}/content",
+  "request": {
+    "method": "GET",
+    "path": "/api/chat/attachments/91a128e7-2105-57ce-b870-c505b64f5946/content",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "files_hub_content_text_attachment.sql"
+    },
+    {
+      "files": {
+        "root": "files_home",
+        "entries": [
+          {
+            "path": "_personal/attachments/52c0dcf2-0f7f-5cdc-9cf2-72bb228297a6/91/91a128e7-2105-57ce-b870-c505b64f5946/notes.txt",
+            "base64": "YXR0YWNobWVudCB0ZXh0Cg=="
+          }
+        ]
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/plain; charset=utf-8",
+      "content-disposition": "attachment; filename=\"notes.txt\"",
+      "etag": "@mask@",
+      "accept-ranges": "bytes",
+      "content-length": "16"
+    },
+    "body": "attachment text\n"
+  },
+  "platform_http": true,
+  "mask": [
+    "/response/headers/etag"
+  ]
+}

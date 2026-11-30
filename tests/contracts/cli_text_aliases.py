@@ -2,10 +2,12 @@
 
 A CLI response is text, so the field normalizers of ``normalizers_v3`` (which replace whole JSON
 values) cannot reach the ids, timestamps, run paths, ports and SHAs a verb prints. This module
-rewrites those spans inside the text itself. Only a printed response time is masked to a
-constant: every other alias keeps equality, and timestamps also keep their order. The Rust port is
-``crates/gdaemon/tests/http_replay/text_alias.rs``; both replay
-``tests/contracts/cli_text_alias_vectors.json``.
+rewrites those spans inside the text itself. Three masks are constants: a printed response time
+(pass 3), the account uid of a captured stub call's launchctl domain, and the two sizes of the
+pack pass. Every other alias keeps equality, and timestamps also keep their order. The Rust port
+is ``crates/gdaemon/tests/http_replay/text_alias.rs``; both replay
+``tests/contracts/cli_text_alias_vectors.json`` and, for the pack pass,
+``tests/contracts/cli_pack_size_vectors.json``.
 
 A unit is one CLI response: its stdout, then its stderr. Every counter and rank belongs to the
 unit, so an id printed on stdout and again on stderr gets the same alias.
@@ -58,6 +60,14 @@ maximal run of digits is the account uid in decimal and is followed by the argum
 ``/``, has those digits aliased as ``@account:uid@``; the rest of that argument still goes through
 the passes. The uid anywhere else stays literal. Tool names and every other key of a call are
 kept. An account uid that is not a non-negative integer is refused.
+
+The pack pass runs on stdout after the passes, and only when the run declares a ``home`` root
+and stdout starts with ``Pack contents (dry run):``. The first ``  gobby/bootstrap.yaml (<size>)``
+line, the sealed run's bootstrap whose bytes name the run's aliased roots, ports and database,
+gets the constant size ``@bytes:bootstrap@``. The first ``Estimated size: <size> (before
+compression)`` line after it gets ``@bytes:pack_total@``. A size is ``<digits>B`` or
+``<digits>.<digit>`` followed by ``KB``, ``MB``, ``GB`` or ``TB``. Every other size, a total
+before the bootstrap row and a second bootstrap row stay literal.
 
 A run's declarations are refused when a name is not a token name (``[a-z][a-z0-9_]*``), a root
 is not absolute, is ``/`` or ends with ``/``, two names share a root or a port, or a port is not
@@ -496,11 +506,36 @@ def _alias_units(texts: Sequence[str], units: list[list[_Piece]], run: RunText) 
     return [_joined(text, pieces) for text, pieces in zip(texts, units, strict=True)]
 
 
+_PACK_SIZE = r"(?:[0-9]+B|[0-9]+\.[0-9][KMGT]B)"
+_PACK_BOOTSTRAP = re.compile(rf"(?m)^(  gobby/bootstrap\.yaml \(){_PACK_SIZE}(\))$")
+_PACK_TOTAL = re.compile(rf"(?m)^(Estimated size: ){_PACK_SIZE}( \(before compression\))$")
+
+
+def _alias_pack_sizes(stdout: str, run: RunText) -> str:
+    # Pack lists archive-relative paths. This member is the sealed run's bootstrap,
+    # whose generated contents name the run's aliased roots, ports or database.
+    if not stdout.startswith("Pack contents (dry run):\n") or not any(
+        name == "home" for name, _ in run.roots
+    ):
+        return stdout
+    bootstrap = _PACK_BOOTSTRAP.search(stdout)
+    if bootstrap is None:
+        return stdout
+    return (
+        stdout[: bootstrap.start()]
+        + bootstrap.expand(r"\g<1>@bytes:bootstrap@\g<2>")
+        + _PACK_TOTAL.sub(r"\g<1>@bytes:pack_total@\g<2>", stdout[bootstrap.end() :], count=1)
+    )
+
+
 def alias_cli_response(response: Mapping[str, Any], run: RunText) -> dict[str, Any]:
     """Alias a CLI response's stdout then stderr as one unit; its exit code is kept."""
     keys = [key for key in ("stdout", "stderr") if isinstance(response.get(key), str)]
     aliased = alias_texts([response[key] for key in keys], run)
-    return {**response, **dict(zip(keys, aliased, strict=True))}
+    result = {**response, **dict(zip(keys, aliased, strict=True))}
+    if "stdout" in keys:
+        result["stdout"] = _alias_pack_sizes(result["stdout"], run)
+    return result
 
 
 def alias_external_argv(

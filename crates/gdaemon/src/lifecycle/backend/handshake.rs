@@ -1,15 +1,18 @@
 //! Supervision of the worker handshake: how a child's handshake ends while the child is supervised,
 //! and what a failed handshake does to the supervisor.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use tokio::sync::watch;
 
 use super::{BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse, shutdown_signal};
+use crate::family_start::{Disposition, disposition};
 use crate::lifecycle::{
     worker_channel::WorkerAttachment,
     worker_handshake::{
         CONTENT_STEPS, HandshakeOutcome, WorkerCallError, WorkerHandshake, handshake_outcome,
     },
-    worker_phases::{WorkerStartError, initialize_phases, public_refusal_reason},
+    worker_phases::{RecoveryFailure, WorkerStartError, initialize_phases, public_refusal_reason},
 };
 use crate::startup::progress::shared;
 
@@ -27,9 +30,11 @@ pub(super) enum HandshakeStep {
 
 impl BackendSupervisor {
     /// Runs the handshake over the child's attachment, then the initialize phases once it answers
-    /// Ready. While they run, the supervisor keeps heartbeating and watches for shutdown, so a
-    /// stalled worker cannot hold either. The startup-progress state's spawn records are reset
-    /// first, because each worker process starts its phases afresh.
+    /// Ready, then the recovery order when a driver is installed and the runner is Rust. The
+    /// order's horizon for a later spawn is the instant the phases returned. While they run, the
+    /// supervisor keeps heartbeating and watches for shutdown, so a stalled worker cannot hold
+    /// either. The startup-progress state's spawn records are reset first, because each worker
+    /// process starts its phases afresh.
     pub(super) async fn await_handshake(
         &self,
         attachment: &mut WorkerAttachment,
@@ -50,6 +55,18 @@ impl BackendSupervisor {
                 .map_err(WorkerStartError::Handshake)?;
             if let WorkerHandshake::Ready(_) = handshake {
                 initialize_phases(link, session, CONTENT_STEPS, progress).await?;
+                if let Some(driver) = self.recovery_driver() {
+                    let phases_done_ms = i64::try_from(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis(),
+                    )
+                    .unwrap_or(i64::MAX);
+                    driver
+                        .run_order(link, session, driver.round(), phases_done_ms, &**progress)
+                        .await?;
+                }
             }
             Ok::<(), WorkerStartError>(())
         };
@@ -100,6 +117,23 @@ impl BackendSupervisor {
             }
             // The phase sequence logged it and recorded the fixed error.
             WorkerStartError::PhaseFailed { .. } => return None,
+            // A recovery call's crash: the next spawn reruns the order from the top.
+            WorkerStartError::Recovery {
+                cause: RecoveryFailure::Call(_),
+                ..
+            } => return None,
+            // The order logged it.
+            WorkerStartError::Recovery {
+                cause: RecoveryFailure::BarrierIncomplete,
+                ..
+            } => return None,
+            WorkerStartError::Recovery {
+                cause: RecoveryFailure::Fatal(failure),
+                ..
+            } => match disposition(failure) {
+                Disposition::Exit => return None,
+                Disposition::Refuse { reason } => reason,
+            },
         };
         self.state.send_replace(BackendStatus::Refused { reason });
         Some(SupervisorExit::Refused)

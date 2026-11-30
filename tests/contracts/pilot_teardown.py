@@ -35,6 +35,16 @@ def stop_daemon_tree(pid: int, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> N
         root = psutil.Process(pid)
     except psutil.NoSuchProcess:
         return
+    stop_process_tree(root, timeout=timeout)
+
+
+def stop_process_tree(root: psutil.Process, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> None:
+    """Stop the process tree rooted at the identified ``root`` within about ``timeout`` seconds.
+
+    psutil re-checks the identity of ``root`` before each call, so a root whose pid now names
+    another process is treated as gone and that process is never signalled. A process of the
+    tree still running after the kill raises, naming it.
+    """
     try:
         descendants = root.children(recursive=True)
         runners = root.children(recursive=False)
@@ -63,7 +73,7 @@ def stop_daemon_tree(pid: int, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> N
             pass
     _gone_now, alive = psutil.wait_procs(stragglers, timeout=REAP_SECONDS)
     if survivors := _kill_survivors(alive):
-        raise RuntimeError(f"processes {survivors} of daemon tree {pid} survived the kill")
+        raise RuntimeError(f"processes {survivors} of daemon tree {root.pid} survived the kill")
 
 
 def _kill_survivors(processes: list[psutil.Process]) -> list[int]:
@@ -97,7 +107,7 @@ def _exited(process: psutil.Process) -> bool:
 
 
 def _stop_group(root: psutil.Process, *, timeout: float) -> None:
-    """Signal the root, wait for it up to ``timeout``, then kill what is left of its group.
+    """Signal the root, wait for it up to ``timeout``, then kill its group while it still runs.
 
     A denied signal skips the wait: the group kill still runs. A root still running after the
     group kill raises.
@@ -107,10 +117,14 @@ def _stop_group(root: psutil.Process, *, timeout: float) -> None:
         root.wait(timeout=timeout)
     except (psutil.NoSuchProcess, psutil.TimeoutExpired, psutil.AccessDenied, PermissionError):
         pass
-    try:
-        os.killpg(root.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+    # The group id is the root's bare pid, which nothing ties to the checked root, so the group
+    # is killed only while ``is_running()`` (a re-check of pid and create time) still finds the
+    # root: a pid reused after the root exited never has its group signalled.
+    if root.is_running():
+        try:
+            os.killpg(root.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     try:
         root.wait(timeout=REAP_SECONDS)
     except psutil.NoSuchProcess:
@@ -169,17 +183,24 @@ def stop_run_hosts(
 
 
 def _run_processes(root: Path) -> list[int]:
-    """Pids of the live processes whose working directory is ``root`` or below it.
+    """Pids of the live processes whose working directory is ``root`` or below it."""
+    return [process.pid for process in living_run_processes(root)]
 
-    A process whose working directory cannot be read (another user's, or one that exited or
-    turned zombie during the scan) cannot start a host for this run, so it is not counted.
+
+def living_run_processes(root: Path) -> list[psutil.Process]:
+    """The live processes whose working directory is ``root`` or below it, as checked.
+
+    Each is the object whose working directory was read, so a caller that signals it gets
+    psutil's identity check: a pid reused after the scan is never signalled. A process whose
+    working directory cannot be read (another user's, or one that exited or turned zombie during
+    the scan) cannot start a host for this run, so it is not counted.
     """
     own = os.getpid()
-    living: list[int] = []
+    living: list[psutil.Process] = []
     for process in psutil.process_iter(["cwd"]):
         cwd = process.info.get("cwd")
         if not cwd or process.pid == own:
             continue
         if Path(cwd).resolve().is_relative_to(root):
-            living.append(process.pid)
+            living.append(process)
     return living

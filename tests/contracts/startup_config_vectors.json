@@ -53,7 +53,10 @@
             "git_histories": {},
             "sql": [],
             "keep_cors_origins": true,
-            "synthetic_only": true
+            "synthetic_only": true,
+            "stubs": [{"name": "vector-tool", "replies": [{"argv": ["ping"], "stdout": "pong", "stderr": "", "exit_code": 0}]}],
+            "qdrant": {},
+            "loopback_fakes": {"vector-fake": {"port": 0, "replies": [{"method": "GET", "path": "/ping", "status": 200, "body": {"ok": true}, "headers": {"X-Vector": "yes"}, "hold": false}]}}
           }
         }
       },
@@ -115,6 +118,116 @@
       "name": "startup_entry_with_an_unknown_key",
       "manifest": {"startup": {"vector_family": {"zeta": 1, "alpha": 2}}},
       "error": "startup 'vector_family' has unknown key 'alpha'"
+    },
+    {
+      "name": "harness_group",
+      "manifest": {"groups": {"vector_family": {"vector_group": {"stubs": [{"name": "vector-tool", "replies": [{}]}], "qdrant": {}, "loopback_fakes": {"vector-fake": {"replies": []}}}}}},
+      "error": null
+    },
+    {
+      "name": "stubs_not_list",
+      "manifest": {"startup": {"vector_family": {"stubs": {}}}},
+      "error": "startup 'vector_family': stubs must be a list"
+    },
+    {
+      "name": "stub_extra_key",
+      "manifest": {"startup": {"vector_family": {"stubs": [{"name": "vector-tool", "replies": [], "extra": 0}]}}},
+      "error": "startup 'vector_family': a stub names exactly name and replies"
+    },
+    {
+      "name": "stub_empty_name",
+      "manifest": {"startup": {"vector_family": {"stubs": [{"name": "", "replies": [{}]}]}}},
+      "error": "startup 'vector_family': a stub name is a non-empty string"
+    },
+    {
+      "name": "stub_no_replies",
+      "manifest": {"startup": {"vector_family": {"stubs": [{"name": "vector-tool", "replies": []}]}}},
+      "error": "startup 'vector_family': stub vector-tool needs a non-empty replies list"
+    },
+    {
+      "name": "stub_reply_extra_key",
+      "manifest": {"startup": {"vector_family": {"stubs": [{"name": "vector-tool", "replies": [{"extra": null}]}]}}},
+      "error": "startup 'vector_family': stub vector-tool: a stub reply names only ['argv', 'exit_code', 'stderr', 'stdout']"
+    },
+    {
+      "name": "stub_reply_argv_element",
+      "manifest": {"startup": {"vector_family": {"stubs": [{"name": "vector-tool", "replies": [{"argv": [0]}]}]}}},
+      "error": "startup 'vector_family': stub vector-tool: a stub reply argv is a list of strings or null"
+    },
+    {
+      "name": "stub_reply_stdout_type",
+      "manifest": {"startup": {"vector_family": {"stubs": [{"name": "vector-tool", "replies": [{"stdout": null}]}]}}},
+      "error": "startup 'vector_family': stub vector-tool: a stub reply stdout and stderr are strings"
+    },
+    {
+      "name": "stub_reply_boolean_exit_code",
+      "manifest": {"startup": {"vector_family": {"stubs": [{"name": "vector-tool", "replies": [{"exit_code": true}]}]}}},
+      "error": "startup 'vector_family': stub vector-tool: a stub reply exit_code is an integer"
+    },
+    {
+      "name": "qdrant_not_empty",
+      "manifest": {"startup": {"vector_family": {"qdrant": {"extra": 0}}}},
+      "error": "startup 'vector_family': qdrant must be an empty object"
+    },
+    {
+      "name": "qdrant_config_conflict",
+      "manifest": {"startup": {"vector_family": {"qdrant": {}, "config": {"databases.qdrant.url": null}}}},
+      "error": "startup 'vector_family': a qdrant entry's config names no databases.qdrant.url: the harness sets it"
+    },
+    {
+      "name": "loopback_fakes_not_object",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": []}}},
+      "error": "startup 'vector_family': loopback_fakes must be an object keyed by fake name"
+    },
+    {
+      "name": "loopback_fake_bad_name",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"bad/name": {"replies": []}}}}},
+      "error": "startup 'vector_family': loopback fake name 'bad/name' is not a plain name"
+    },
+    {
+      "name": "loopback_fake_missing_replies",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake names replies and an optional port only"
+    },
+    {
+      "name": "loopback_fake_invalid_group_port",
+      "manifest": {"groups": {"vector_family": {"vector_group": {"loopback_fakes": {"vector-fake": {"port": 65536, "replies": []}}}}}},
+      "error": "startup 'vector_family/vector_group': loopback fake vector-fake port is an integer port number"
+    },
+    {
+      "name": "loopback_fake_replies_not_array",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": {}}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake replies must be a list"
+    },
+    {
+      "name": "loopback_reply_extra_key",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"extra": 0}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply names only ['body', 'delay_ms', 'headers', 'hold', 'method', 'path', 'status']"
+    },
+    {
+      "name": "loopback_reply_missing_method",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"path": "/"}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply names its method and path as strings"
+    },
+    {
+      "name": "loopback_reply_relative_path",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "ping"}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply path starts with /"
+    },
+    {
+      "name": "loopback_reply_boolean_status",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "/", "status": false}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply status is an integer"
+    },
+    {
+      "name": "loopback_reply_integer_hold",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "/", "hold": 1}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply hold is a boolean"
+    },
+    {
+      "name": "loopback_reply_non_text_header",
+      "manifest": {"startup": {"vector_family": {"loopback_fakes": {"vector-fake": {"replies": [{"method": "GET", "path": "/", "headers": {"X-Vector": 1}}]}}}}},
+      "error": "startup 'vector_family': loopback fake vector-fake: a fake reply headers map strings to strings"
     }
   ]
 }

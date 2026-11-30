@@ -1022,10 +1022,24 @@ def e2e_project_dir() -> Generator[Path]:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def build_e2e_project(project_dir: Path, *, git: bool = True) -> None:
+# The identity and clock of the E2E project's initial commit, so its SHA never varies.
+E2E_INITIAL_COMMIT_ENV = {
+    "GIT_AUTHOR_NAME": "Test User",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_AUTHOR_DATE": "1700000000 +0000",
+    "GIT_COMMITTER_NAME": "Test User",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+    "GIT_COMMITTER_DATE": "1700000000 +0000",
+}
+
+
+def build_e2e_project(
+    project_dir: Path, *, git: bool = True, initial_branch: str | None = None
+) -> None:
     """Populate an empty directory as the E2E project: marker, pipelines and (by default) git.
 
     ``git=False`` builds a plain directory for proofs that never touch clones or worktrees.
+    ``initial_branch`` names the first branch; without it git follows the host default.
     """
     gobby_dir = project_dir / ".gobby"
     gobby_dir.mkdir(parents=True, exist_ok=True)
@@ -1033,7 +1047,10 @@ def build_e2e_project(project_dir: Path, *, git: bool = True) -> None:
 
     if git:
         # Initialize git repository for clone/worktree tests
-        subprocess.run(["git", "init"], cwd=project_dir, capture_output=True, check=True)
+        init = ["git", "init"]
+        if initial_branch is not None:
+            init += ["--initial-branch", initial_branch]
+        subprocess.run(init, cwd=project_dir, capture_output=True, check=True)
         subprocess.run(
             ["git", "config", "user.email", "test@example.com"],
             cwd=project_dir,
@@ -1046,13 +1063,25 @@ def build_e2e_project(project_dir: Path, *, git: bool = True) -> None:
             capture_output=True,
             check=True,
         )
-        # Create initial commit (needed for worktree/clone operations)
+        # Create initial commit (needed for worktree/clone operations). Its identity and dates
+        # are pinned over any ambient GIT_* variables, and no signing or hook can add to it, so
+        # its SHA is the same on every run.
         subprocess.run(["git", "add", "."], cwd=project_dir, capture_output=True, check=True)
         subprocess.run(
-            ["git", "commit", "-m", "Initial commit"],
+            [
+                "git",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-m",
+                "Initial commit",
+            ],
             cwd=project_dir,
             capture_output=True,
             check=True,
+            env={**os.environ, **E2E_INITIAL_COMMIT_ENV},
         )
 
     (gobby_dir / "project.json").write_text(

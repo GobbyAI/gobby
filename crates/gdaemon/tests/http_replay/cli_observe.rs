@@ -7,22 +7,38 @@
 //! the CLI to the operator daemon's default port. With no daemon named (the self-replay), the case
 //! is answered from its recording, as the HTTP stub target answers an HTTP case, and nothing runs.
 //!
+//! The bootstrap is written owner-only (0600), since it holds the run database URL with its
+//! credentials, and names the keys the shared `tests/contracts/cli_sealed_bootstrap.json` pins for
+//! both sandboxes: `bind_host` (`127.0.0.1`, whatever loopback host the daemon URL names),
+//! `daemon_port`, `files_home` (the home's `files` directory, created
+//! with the home) and `database_url`, the replay target's run database
+//! ([`Transports::cli_database_url`]), whose name and hub user are aliased in the run's output as
+//! the Python recorder aliases them.
+//!
 //! Before the child starts, the case passes the CLI send policy (`cli_send_policy`), the same
 //! policy file and rules the Python recorder applies, and the child runs the policy's expanded
-//! argv: `@root:home@` and `@root:cwd@` become the sealed home and cwd. The replay target names no
-//! run database, so a case naming `@run:database_url@` is refused, as the Python `send_cli`
-//! refuses it, and so is every database URL or DSN argument. A refused case starts no child and
-//! is a shape error that names the case and the reason.
+//! argv: `@root:home@`, `@root:cwd@` and `@run:database_url@` become the sealed home, the sealed
+//! cwd and the run database. With no run database, a case naming `@run:database_url@` or any
+//! database URL or DSN argument is refused by the policy, as the Python `send_cli` refuses it,
+//! and every other case is refused after it, since every sealed bootstrap names a run database. A
+//! refused case starts no child and is a shape error that names the case and the reason.
 //!
 //! The child runs in the CLI sandbox as the Python recorder runs it (`cli_sandbox`): a stub-first
 //! `PATH` whose external tools resolve to argv-capturing stubs, and the case's `timeout_s`, whose
 //! expiry kills the child's process group and comes back as a timed-out run. The home holds the
-//! checkout's own gdaemon at `.gobby/bin/gdaemon` and a fixed synthetic `machine_id`, and the
+//! checkout's own gdaemon at `.gobby/bin/gdaemon` and, as the same file, at `bin/gdaemon` (where
+//! the CLI's install check looks), its isolated daemon's `machine_id`, and, through
+//! [`run_sealed_with_envelope`], that daemon's envelope key as its own `.secret_kek`; and the
 //! checkout, its venv and the interpreter prefix are aliased in the run's output as
 //! `@root:checkout@`, `@root:venv@` and `@root:interpreter@`.
 //!
-//! The database and `pg_notify` are not observed in-process, so the `db_delta` and side effects of
-//! either leg come from the recording, as they do for an HTTP observation.
+//! A run against a named daemon is compared on what it did (`live`): its `db_delta` is read from
+//! the run database before the child starts and after it exits, and its `external_argv` is the
+//! aliased stub capture of the tools the side effect names. A run database that cannot be read, a
+//! `cli_files_write` capture root that is not canonical before or after the child, or a side
+//! effect on a channel with no live capture fails the case loudly. The one side effect still
+//! answered from the recording is `cli_files_write`: the sealed path checks its capture roots
+//! but does not yet snapshot the files under them, so its captures are the recorded ones.
 //!
 //! The sealed run mirrors the Python recorder's sandbox layout: a temporary root holding `home`
 //! and `cwd`, with the CLI started in the case's cwd fixture (`cwd`): that empty `cwd`, or a fresh
@@ -31,8 +47,10 @@
 //! that root, its home and cwd, an archive fixture's archive (`@root:archive@`), the daemon's
 //! port, and the ids, timestamps and SHAs they print aliased (`text_alias`), as the recorder
 //! aliases them, so the recording and the run compare equal. The child runs under
-//! `GOBBY_TEST_PROTECT=1` with no isolated-home marker, as the Python sandbox's child does, so the
-//! CLI's daemon stop never signals a process.
+//! `GOBBY_TEST_PROTECT=1` with the isolated-home marker `GOBBY_E2E_ISOLATED_HOME` naming the
+//! sealed home, the env the shared `tests/contracts/cli_child_env.json` pins for both sandboxes,
+//! so the CLI's daemon stop reads pid files only under that home, never sweeps for daemons or asks
+//! the service manager, and signals a pid only while it holds the sealed home's daemon lock.
 //!
 //! The child's provider calls go through a provider edge (`cli_sandbox`'s `edge`), as the Python
 //! sandbox's go through the run's: its proxy and trust-root variables name the edge, and loopback
@@ -47,23 +65,38 @@ use serde_json::{Value, json};
 
 #[path = "cli_observe/archive.rs"]
 mod archive;
+#[cfg(test)]
+#[path = "cli_observe/bootstrap_tests.rs"]
+mod bootstrap_tests;
 #[path = "cli_observe/cwd.rs"]
 mod cwd;
 #[cfg(test)]
 #[path = "cli_observe/cwd_tests.rs"]
 mod cwd_tests;
+#[cfg(test)]
+#[path = "cli_observe/env_tests.rs"]
+mod env_tests;
+#[path = "cli_observe/live.rs"]
+mod live;
+#[cfg(test)]
+#[path = "cli_observe/live_tests.rs"]
+mod live_tests;
+#[cfg(test)]
+#[path = "cli_observe/sealed_home_tests.rs"]
+mod sealed_home_tests;
 
 use super::cli_sandbox::{
-    CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
-    invocation_timeout, run_with_timeout, stub_path, write_machine_id,
+    ChildRelay, CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
+    invocation_timeout, run_with_timeout, sealed_envelope_key, stub_path, write_machine_id,
+    write_private,
 };
 use super::cli_send_policy::{
-    POLICY_PATH, SendRoots, case_document, check_cli_send, load_cli_policy,
+    POLICY_PATH, RESET_SERVICE_START_KEY, SendRoots, case_document, check_cli_send, load_cli_policy,
 };
 use super::corpus::Case;
 use super::differential::Observation;
 use super::normalize::Window;
-use super::text_alias::{alias_external_argv, alias_response, run_text};
+use super::text_alias::{alias_external_argv, alias_response, run_text, with_run_database};
 use super::{
     DriverError, Transports, expanded, recorded_response, self_db_delta, self_side_effects, shape,
 };
@@ -80,20 +113,31 @@ pub(super) fn observe_cli(
     window: &Window,
     transports: &Transports,
 ) -> Result<Observation, DriverError> {
-    let response = match transports.cli_daemon_url.as_deref() {
-        None => expanded(recorded_response(case)?, window),
-        Some(url) => run_sealed(case, &transports.gobby, url)?.response,
-    };
-    Ok(Observation {
-        response,
-        db_delta: self_db_delta(case, window)?,
-        side_effects: self_side_effects(case, window)?,
-    })
+    match transports.cli_daemon_url.as_deref() {
+        None => Ok(Observation {
+            response: expanded(recorded_response(case)?, window),
+            db_delta: self_db_delta(case, window)?,
+            side_effects: self_side_effects(case, window)?,
+        }),
+        Some(url) => {
+            let run = run_sealed_with_database(
+                case,
+                &transports.gobby,
+                url,
+                transports.cli_database_url.as_deref(),
+            )?;
+            Ok(Observation {
+                db_delta: live::db_delta(case, &run.db_snapshots, window)?,
+                side_effects: live::side_effects(case, &run.external_argv, window)?,
+                response: run.response,
+            })
+        }
+    }
 }
 
 /// The loopback host and port of a daemon URL `http(s)://<host>:<port>[/]`. The host must be a
-/// plain name or address, so it is written into the bootstrap file unquoted, and the port must be
-/// explicit and not the operator daemon's default.
+/// plain name or address, and the port must be explicit and not the operator daemon's default.
+/// The sealed bootstrap names the port; its `bind_host` is always [`SEALED_BIND_HOST`].
 fn daemon_endpoint(url: &str) -> Result<(&str, u16), DriverError> {
     let authority = url
         .strip_prefix("http://")
@@ -156,34 +200,77 @@ fn missing_entry_point(binary: &Path, cwd: &Path) -> Option<PathBuf> {
     (!cwd.join(interpreter).exists()).then(|| interpreter.to_path_buf())
 }
 
-/// Run the case as [`run_sealed`] does, with its child's provider calls routed through `edge`,
-/// which answers them: what the child reached through it is the edge owner's to judge.
+/// Run the case as [`run_sealed_with_database`] does, with its child's provider calls routed
+/// through `edge`. Any provider hit of the child's without a scripted reply fails the case; one the
+/// daemon sends through the same edge while the child runs does not.
 pub(super) fn run_sealed_through(
     case: &Case,
     binary: &Path,
     url: &str,
+    database_url: Option<&str>,
     edge: &CliEdge,
 ) -> Result<CliRun, DriverError> {
-    sealed(case, binary, url, Some(edge))
+    sealed(case, binary, url, database_url, Some(edge), None)
 }
 
-/// Run the case's argv in a sealed home bound to the daemon at `url`: its exit, stdout and
-/// stderr, whether its timeout expired, and the calls its stubbed tools captured, each aliased
-/// for the run and its account uid.
+/// Run the case's argv in a sealed home bound to the daemon at `url` and the replay target's run
+/// database `database_url`: its exit, stdout and stderr, whether its timeout expired, and the
+/// calls its stubbed tools captured, each aliased for the run and its account uid. With no run
+/// database the case is refused before the CLI runs, since every sealed bootstrap names one.
 ///
 /// The child's provider calls go through a [`ClosedEdge`] the run owns, since a replay scripts no
 /// provider reply: a child that reached any provider host, whatever its exit, fails the case
 /// closed with a shape error naming the case and the hosts.
-pub(super) fn run_sealed(case: &Case, binary: &Path, url: &str) -> Result<CliRun, DriverError> {
-    sealed(case, binary, url, None)
+pub(super) fn run_sealed_with_database(
+    case: &Case,
+    binary: &Path,
+    url: &str,
+    database_url: Option<&str>,
+) -> Result<CliRun, DriverError> {
+    sealed(case, binary, url, database_url, None, None)
 }
 
-/// The sealed run, through `edge` when given, else through a closed edge of its own.
+/// Run the case as [`run_sealed_with_database`] does, with the replay target daemon's envelope key
+/// file `envelope_key`, which the sealed home holds as its own owner-only `.secret_kek` copy, so
+/// the CLI unwraps the secret store's data key its daemon wrapped. A key path that is a link, is
+/// no regular file or lies under the account's home is refused before anything is written.
+pub(super) fn run_sealed_with_envelope(
+    case: &Case,
+    binary: &Path,
+    url: &str,
+    database_url: Option<&str>,
+    envelope_key: &Path,
+) -> Result<CliRun, DriverError> {
+    sealed(case, binary, url, database_url, None, Some(envelope_key))
+}
+
+/// The `bind_host` every sealed bootstrap names, the value the shared sealed bootstrap file pins,
+/// whatever loopback host the daemon URL names.
+const SEALED_BIND_HOST: &str = "127.0.0.1";
+
+/// The envelope key file a home's secret store loads.
+const ENVELOPE_KEY_NAME: &str = ".secret_kek";
+
+/// The `bootstrap.yaml` text of a sealed home: each key the shared sealed bootstrap file pins,
+/// its values written as YAML double-quoted scalars so no path or URL can change their shape.
+fn sealed_bootstrap(port: u16, files_home: &Path, database_url: &str) -> String {
+    let quoted = |text: &str| Value::String(text.to_owned()).to_string();
+    format!(
+        "bind_host: {SEALED_BIND_HOST}\ndaemon_port: {port}\nfiles_home: {}\ndatabase_url: {}\n",
+        quoted(&files_home.to_string_lossy()),
+        quoted(database_url),
+    )
+}
+
+/// The sealed run, through `edge` when given, else through a closed edge of its own, with the
+/// home holding `envelope_key` as its own `.secret_kek` when one is given.
 fn sealed(
     case: &Case,
     binary: &Path,
     url: &str,
+    database_url: Option<&str>,
     edge: Option<&CliEdge>,
+    envelope_key: Option<&Path>,
 ) -> Result<CliRun, DriverError> {
     let invocation = case
         .invocation
@@ -194,8 +281,12 @@ fn sealed(
         invocation_timeout(invocation).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let policy = load_cli_policy(Path::new(POLICY_PATH))
         .map_err(|error| shape(format!("{}: {error}", case.name)))?;
-    let (host, port) = daemon_endpoint(url)?;
+    let (_, port) = daemon_endpoint(url)?;
     let binary = resolved_binary(case, binary)?;
+    let envelope = envelope_key
+        .map(sealed_envelope_key)
+        .transpose()
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let sandbox = tempfile::Builder::new()
         .prefix("gobby-cli-sandbox-")
         .tempdir()
@@ -203,25 +294,49 @@ fn sealed(
     let root = sandbox.path().canonicalize().map_err(DriverError::Io)?;
     let home = root.join("home");
     let cwd = root.join("cwd");
-    for directory in [&home, &cwd] {
+    let files_home = home.join("files");
+    for directory in [&home, &files_home, &cwd] {
         std::fs::create_dir(directory).map_err(DriverError::Io)?;
     }
-    std::fs::write(
-        home.join("bootstrap.yaml"),
-        format!("bind_host: {host}\ndaemon_port: {port}\n"),
-    )
-    .map_err(DriverError::Io)?;
-    install_gdaemon(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
-    write_machine_id(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The case's cwd fixture: the empty cwd, or a fresh git repository under the home.
     let cwd = cwd::case_cwd(case, &home, &cwd).map_err(shape)?;
     let roots = SendRoots {
         home: &home,
         cwd: &cwd,
-        database_url: NO_RUN_DATABASE,
+        database_url: database_url.unwrap_or(NO_RUN_DATABASE),
     };
     let sent = check_cli_send(&case_document(case), &roots, &policy)
         .map_err(|refused| shape(refused.to_string()))?;
+    let database_url = database_url.filter(|url| !url.is_empty()).ok_or_else(|| {
+        shape(format!(
+            "{}: the replay target names no run database, which every sealed CLI bootstrap names",
+            case.name
+        ))
+    })?;
+    // The bootstrap holds the run database URL with its credentials, so it is owner-only.
+    write_private(
+        &home.join("bootstrap.yaml"),
+        sealed_bootstrap(port, &files_home, database_url).as_bytes(),
+    )
+    .map_err(DriverError::Io)?;
+    install_gdaemon(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    if let Some(envelope) = &envelope {
+        write_private(&home.join(ENVELOPE_KEY_NAME), envelope).map_err(DriverError::Io)?;
+    }
+    write_machine_id(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    if invocation[RESET_SERVICE_START_KEY].as_bool() == Some(true) {
+        for name in ["gobby.pid.lock", "gobby.pid.service-nonce"] {
+            match std::fs::remove_file(home.join(name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(DriverError::Io(error)),
+            }
+        }
+    }
+    cwd::stage_transcript_archive(&home, invocation)
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    cwd::stage_aged_build_cache(&home, invocation)
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let path = stub_path(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The timeout notice names the case's raw argv, as the Python recorder's does.
     let raw_argv: Vec<String> = invocation["argv"]
@@ -243,6 +358,7 @@ fn sealed(
         roots["archive"] = Value::String(archive.to_string_lossy().into_owned());
     }
     let run = run_text(&roots, &json!({"daemon": port}))
+        .and_then(|run| with_run_database(run, database_url))
         .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     let mut command = Command::new(&binary);
     command
@@ -253,15 +369,26 @@ fn sealed(
         .env("GOBBY_HOME", &home)
         .env("GOBBY_DAEMON_URL", url)
         .env("GOBBY_TEST_PROTECT", "1")
+        .env("GOBBY_E2E_ISOLATED_HOME", &home)
         .env("PATH", path);
-    let closed = match edge {
-        Some(_) => None,
-        None => Some(
-            ClosedEdge::start(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?,
-        ),
+    let closed;
+    let routed = match edge {
+        Some(edge) => edge,
+        None => {
+            closed = ClosedEdge::start(&root)
+                .map_err(|error| shape(format!("{}: {error}", case.name)))?;
+            closed.edge()
+        }
     };
-    let routed = edge.or_else(|| closed.as_ref().map(ClosedEdge::edge));
-    command.envs(routed.into_iter().flat_map(edge_env));
+    let edge_error = |error| shape(format!("{}: {error}", case.name));
+    let (edge_case, earlier) = routed.start_case().map_err(edge_error)?;
+    // The child's own relay tells its edge hosts from the ones its daemon asks for meanwhile.
+    let relay =
+        ChildRelay::start(routed).map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    command.envs(edge_env(relay.edge()));
+    let capture_roots = live::capture_roots(case, &home, &cwd)?;
+    live::check_capture_roots(case, &capture_roots, "before the child started")?;
+    let tables_before = live::snapshot_tables(case, database_url)?;
     // A not-found spawn of a present entry point is an absent `#!` interpreter.
     let ran = run_with_timeout(command, stdin, timeout_s, &raw_argv).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -273,14 +400,20 @@ fn sealed(
             DriverError::Io(error)
         }
     })?;
-    let reached = closed.map(ClosedEdge::finish).unwrap_or_default();
+    let child_hosts = relay.hosts().map_err(edge_error)?;
+    drop(relay);
+    let mut reached = routed.unscripted_since(earlier).map_err(edge_error)?;
+    reached.retain(|host| child_hosts.contains(host));
+    drop(edge_case);
     if !reached.is_empty() {
         return Err(shape(format!(
-            "{}: the CLI child reached the provider host(s) {reached:?}, and a replay scripts no \
-             provider reply",
+            "{}: the CLI child reached the provider host(s) {reached:?} through the run's \
+             provider edge, and no edge script answers them",
             case.name
         )));
     }
+    live::check_capture_roots(case, &capture_roots, "after the child exited")?;
+    let tables_after = live::snapshot_tables(case, database_url)?;
     let calls = captured_argv(&root).map_err(|error| shape(format!("{}: {error}", case.name)))?;
     // The sandbox root was created by this run, so it is owned by the account the child ran as.
     let account_uid = std::fs::metadata(&root).map_err(DriverError::Io)?.uid();
@@ -288,5 +421,6 @@ fn sealed(
         response: alias_response(&ran.response, &run),
         timed_out: ran.timed_out,
         external_argv: alias_external_argv(&calls, &run, account_uid),
+        db_snapshots: tables_before.into_iter().zip(tables_after).collect(),
     })
 }

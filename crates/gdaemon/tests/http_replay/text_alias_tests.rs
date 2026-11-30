@@ -12,8 +12,8 @@ use super::text_alias::{
     TextAliasError, account_uid, alias_external_argv, alias_response, alias_texts, run_text,
     with_run_database,
 };
+use super::{PROBE_RUN_DATABASE_URL, read_value, v3_case};
 use super::{Replay, Transports, classify, contracts_dir, no_waivers, observe, open_window};
-use super::{read_value, v3_case};
 
 /// The number of vectors in `cli_text_alias_vectors.json`.
 const VECTOR_COUNT: usize = 20;
@@ -159,6 +159,28 @@ fn response_time_vectors_mask_each_printed_duration_and_nothing_else() {
 }
 
 #[test]
+fn pack_size_vectors_alias_only_the_run_specific_file_and_its_total() {
+    let file = read_value(&contracts_dir().join("cli_pack_size_vectors.json"));
+    let vectors = file.as_array().expect("pack size vectors");
+    assert!(
+        !vectors.is_empty(),
+        "the vector file has no pack size vectors"
+    );
+    let actual: Vec<Value> = vectors
+        .iter()
+        .map(|vector| {
+            let run = run_text(&vector["roots"], &vector["ports"]).expect("run text");
+            alias_response(&serde_json::json!({"stdout": vector["stdout"]}), &run)["stdout"].clone()
+        })
+        .collect();
+    let expected: Vec<Value> = vectors
+        .iter()
+        .map(|vector| vector["aliased"].clone())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn external_argv_vectors_alias_roots_ports_ids_and_the_account_uid_domain() {
     let file = read_value(&contracts_dir().join("cli_text_alias_vectors.json"));
     let vectors = file["external_argv_vectors"]
@@ -263,6 +285,7 @@ async fn a_replayed_cli_case_matches_a_recording_whose_home_daemon_port_and_ids_
     let mut transports = Transports::recorded();
     transports.gobby = run_text_probe(dir.path());
     transports.cli_daemon_url = Some(TARGET_URL.to_owned());
+    transports.cli_database_url = Some(PROBE_RUN_DATABASE_URL.to_owned());
     let home = tempfile::tempdir().expect("home");
     let window = open_window();
     let observed = observe(&case, home.path(), &window, &transports)

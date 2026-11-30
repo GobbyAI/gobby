@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_config_grant_expired",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "invalid:grant_expired",
+  "tags": [
+    "head:f3c29c99794d7c0e76a5bd0d55076276b465a74c"
+  ],
+  "ledger_key": "HTTP GET /api/runtime/config",
+  "request": {
+    "method": "GET",
+    "path": "/api/runtime/config",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "code": "expired",
+      "error": "expired",
+      "message": "grant has expired"
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

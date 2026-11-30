@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_feedback_results_none",
+  "kind": "http",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "HTTP GET /api/feedback/review/{run_id}/results",
+  "request": {
+    "method": "GET",
+    "path": "/api/feedback/review/0b5f0000-0000-4000-8000-000000000fa1/results",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "missing_auth"
+    }
+  },
+  "mask": []
+}

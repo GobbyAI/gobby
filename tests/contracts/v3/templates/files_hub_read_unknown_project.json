@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_unknown_project",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "0b5f0000-0000-4000-8000-00000000f404",
+      "path": "README.md"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

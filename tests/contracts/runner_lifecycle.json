@@ -254,7 +254,7 @@
       "stage": "recovery",
       "owner": "src/gobby/runner_lifecycle_subsystems.py::_recover_after_restart",
       "hub_only": false,
-      "next_owner": "R5",
+      "next_owner": "R3",
       "seams": [
         "_run_agent_hook_replay_barrier"
       ]
@@ -305,7 +305,7 @@
       "stage": "recovery",
       "owner": "src/gobby/runner_lifecycle_subsystems.py::_recover_after_restart",
       "hub_only": false,
-      "next_owner": "R5",
+      "next_owner": "R3",
       "seams": [
         "recover_agent_completion_subscribers"
       ]
@@ -355,7 +355,7 @@
       "stage": "recovery",
       "owner": "src/gobby/runner_lifecycle_subsystems.py::_recover_after_restart",
       "hub_only": true,
-      "next_owner": "R4",
+      "next_owner": "R3",
       "seams": [
         "_recover_pipelines"
       ]

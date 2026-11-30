@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "name": "projects_hub_list_all_include_system",
+  "kind": "mcp",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "MCP gobby-hub:list_all_projects",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_all_projects",
+    "arguments": {
+      "include_system": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "project_count": 6,
+      "projects": [
+        {
+          "project_id": "00000000-0000-0000-0000-000000000e2e",
+          "name": "E2E Test Project",
+          "task_count": 0,
+          "session_count": 0
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000002",
+          "name": "_global",
+          "task_count": 0,
+          "session_count": 0
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000001",
+          "name": "_migrated",
+          "task_count": 0,
+          "session_count": 0
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000000",
+          "name": "_orphaned",
+          "task_count": 0,
+          "session_count": 0
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000060887",
+          "name": "_personal",
+          "task_count": 0,
+          "session_count": 1
+        },
+        {
+          "project_id": "d971b56b-3faa-54b1-b596-036456d103e0",
+          "name": "projects_hub_list_all_include_system",
+          "task_count": 0,
+          "session_count": 0
+        }
+      ]
+    }
+  },
+  "mask": []
+}

@@ -15,6 +15,8 @@
 mod adapters;
 mod b64_json;
 mod backend;
+#[cfg(test)]
+mod catalog_format_tests;
 mod cited_fixture;
 #[cfg(test)]
 mod cited_fixture_tests;
@@ -42,6 +44,10 @@ mod native_answer_tests;
 mod normalize;
 #[cfg(test)]
 mod pilot_format_tests;
+mod platform_http;
+mod secret_places;
+#[cfg(test)]
+mod secret_places_tests;
 mod side_effects;
 mod soak;
 mod summary;
@@ -54,12 +60,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use backend::{Backends, Leg, WsHop, start_listener_task, start_ws_hop};
-use compare::{comparison_document, first_difference, normalized_document};
+use compare::{first_difference, normalized_document, recorded_document};
 use corpus::{
     Case, CorpusError, Kind, parse_case, recorded_db_delta, recorded_side_effects, under_response,
 };
 use db_delta::{DeltaError, Row, table_delta};
-use differential::{DifferentialError, Observation, Verdict, compare_legs, send_request};
+use differential::{DifferentialError, Observation, Verdict, compare_legs};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::front_door::waivers::{CaseSurface, WaiverManifest, is_native_extension};
@@ -150,6 +156,9 @@ pub struct Transports {
     pub gobby: PathBuf,
     /// The daemon a CLI case runs against. With none, a self-replay answers it from its recording.
     pub cli_daemon_url: Option<String>,
+    /// The replay target's run database, which a CLI case's sealed bootstrap names. With none, a
+    /// CLI case run against a named daemon is refused before its child starts.
+    pub cli_database_url: Option<String>,
     /// The text frames the WS stub sends in place of the recording's reply, when set.
     pub ws_reply: Option<Vec<String>>,
     /// A relay between the front door and the WS stub, when set.
@@ -170,6 +179,7 @@ impl Transports {
         Self {
             gobby: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.venv/bin/gobby"),
             cli_daemon_url: None,
+            cli_database_url: None,
             ws_reply: None,
             ws_hop: None,
             ws_after_reply: Vec::new(),
@@ -329,7 +339,7 @@ fn masked_recording(
     side_effects: &[Value],
     window: &Window,
 ) -> Result<Value, DriverError> {
-    let document = comparison_document(response, db_delta, side_effects);
+    let document = recorded_document(case, response, db_delta, side_effects);
     normalize_document(&document, &case.mask, &[], window).map_err(DriverError::Normalize)
 }
 
@@ -352,7 +362,7 @@ async fn observe_request(
     let (target, recorded) = if let Some(backend) = backend {
         (backend, None)
     } else if case.backend == "up" {
-        let recorded = differential::recorded_target_task(&expanded(recording, window)).await;
+        let recorded = platform_http::case_target(case, &expanded(recording, window)).await;
         (recorded.addr, Some(recorded))
     } else {
         (crate::common::refused_addr().await, None)
@@ -367,14 +377,14 @@ async fn observe_request(
         leg.0.push(task);
         addr
     };
-    let sent = send_request(addr, request, case.cors_headers).await;
+    let sent = platform_http::send_case(addr, request, case).await;
     leg.stop(recorded).await.map_err(DriverError::Io)?; // A target's accept or serve error fails the leg.
-    let (status, headers, body) = sent.map_err(DriverError::Differential)?;
+    let mut answer = sent.map_err(DriverError::Differential)?;
     // An MCP recording is the JSON-RPC body alone, so its observation is that body; an HTTP
     // recording is the status, the allowlisted headers and the body.
     let response = match case.kind {
-        Kind::Mcp => body,
-        _ => json!({"status": status, "headers": headers, "body": body}),
+        Kind::Mcp => answer["body"].take(),
+        _ => answer,
     };
     Ok(Observation {
         response: b64_json::contracted_response(
@@ -722,6 +732,12 @@ fn expand_token(text: &str, window: &Window, sequence: &mut u64) -> String {
     }
 }
 
+/// A per-run harness database on the isolated test hub that a probe's sealed run names. The hub
+/// holds no such database: only a probe whose case declares a `db_delta` dials it, and that
+/// probe's live snapshot fails loudly.
+const PROBE_RUN_DATABASE_URL: &str =
+    "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_harness_4242_0123456789ab";
+
 fn contracts_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts")
 }
@@ -789,23 +805,6 @@ async fn v2_proxy_driver_replay() {
             .await
             .expect("observe");
         let replay = classify(case, &no_waivers(), &observed, &open_window()).expect("classify");
-        if case.name == "runtime_handshake_challenge" {
-            // Known gap (report item): the handshake is gdaemon-authored with no Python counterpart,
-            // and the proxy-mode front door answers it natively instead of the recorded answer. Its
-            // waiver (`runtime.handshake.native-extension`) lives in docs/contracts/parity-waivers.json,
-            // which this driver reads but does not own, so the gap is pinned here until that waiver
-            // is registered and the case is classified as a native extension.
-            assert_eq!(
-                replay,
-                Replay::Diff {
-                    pointer: "/response/status".to_owned()
-                },
-                "{} (proxy mode, known gap)",
-                case.name
-            );
-            assert_ne!(observed.response["status"], json!(200), "{}", case.name);
-            continue;
-        }
         assert_eq!(replay, Replay::Match, "{} (proxy mode)", case.name);
     }
 }

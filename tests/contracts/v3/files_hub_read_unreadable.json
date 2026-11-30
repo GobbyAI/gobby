@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_unreadable",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "4759a2f7-9486-59c4-9f51-ff89286e9c95",
+      "path": "locked.txt"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    },
+    {
+      "files": {
+        "root": "checkout",
+        "entries": [
+          {
+            "path": "locked.txt",
+            "text": "locked\n",
+            "mode": "000"
+          }
+        ]
+      }
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Failed to read file: [Errno 13] Permission denied: '@checkout@/locked.txt'"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_write_unicode_size",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP POST /api/files/write",
+  "request": {
+    "method": "POST",
+    "path": "/api/files/write",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "a9b6ca29-dcee-55c1-845a-90f986063a67",
+      "path": "unicode.txt",
+      "content": "café ✓"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "size": 9,
+      "path": "unicode.txt"
+    }
+  },
+  "mask": []
+}

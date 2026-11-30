@@ -45,7 +45,12 @@ pytestmark = pytest.mark.unit
 
 FAMILY_DAEMON_URL = "http://127.0.0.1:61234"
 HUB = "postgresql://gobby_test:gobby_test@127.0.0.1:60892"
-SANDBOX_GOBBY_KEYS = {"GOBBY_HOME", "GOBBY_DAEMON_URL", "GOBBY_TEST_PROTECT"}
+SANDBOX_GOBBY_KEYS = {
+    "GOBBY_HOME",
+    "GOBBY_DAEMON_URL",
+    "GOBBY_TEST_PROTECT",
+    "GOBBY_E2E_ISOLATED_HOME",
+}
 FOREIGN_ENV = {
     "GOBBY_PORT": "60887",
     "GOBBY_DAEMON_PORT": "60887",
@@ -135,8 +140,8 @@ RESOLVE_GDAEMON = (
 )
 # Asks the CLI's own resolver which machine it runs as, as a CLI that reads a checkout does.
 RESOLVE_MACHINE_ID = "from gobby.utils.machine_id import get_machine_id; print(get_machine_id())"
-# The fixed synthetic machine id every sealed CLI home holds, in Python and in the Rust replay.
-SANDBOX_MACHINE_ID = "5a4db0c5-0000-4000-8000-00000000c11a"
+# The machine every sealed CLI home holds, in Python and in the Rust replay: its isolated daemon's.
+SANDBOX_MACHINE_ID = "21000000-0000-4000-8000-000000000002"
 # Prints paths under the checkout, its venv and the interpreter prefix, as a traceback does.
 HOST_TEXT_PROBE = """#!/bin/sh
 printf 'checkout=%s\\n' '@CHECKOUT@/src/gobby/cli/app.py'
@@ -576,11 +581,11 @@ def test_a_sandbox_installs_its_gdaemon_where_the_cli_resolves_its_native_binari
     assert os.access(installed, os.X_OK)
 
 
-def test_the_sealed_home_holds_a_fixed_synthetic_machine_id_the_cli_resolves(
+def test_a_reopened_sealed_home_is_pinned_back_to_its_isolated_daemon_machine(
     tmp_path: Path,
 ) -> None:
-    # A home reopened over a machine id of its own is pinned back to the fixed one, so a family
-    # seed can register a project checkout for the machine every CLI case runs as.
+    # A home reopened over a machine id of its own is pinned back to the isolated daemon's, so
+    # the CLI and its daemon keep running as the one machine a family seed registers.
     _sandbox(tmp_path)
     stray = tmp_path / "run" / "home" / "machine_id"
     stray.write_text(str(uuid4()))

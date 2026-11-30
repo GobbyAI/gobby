@@ -30,6 +30,8 @@ Normalizers (names are exact):
   among every ``seq_rank`` value of the unit. Any other value fails as "is not a number".
 - ``alias``: a string that is not a UUID becomes ``@alias:<n>@``, ``n`` its first-appearance index
   in unit order (one counter per unit, separate from ``uuid_ordinal``). A UUID fails.
+- ``run_home``: each isolated replay home prefix in a string becomes ``@run@``. The path suffix
+  and surrounding text stay as written. Values other than strings fail.
 - ``pattern``, declared ``{"name": "pattern", "pattern": "<regex>", "sample": "<text>"}``: every
   match of the regex inside a string value becomes ``@pattern@``, and the rest of the string is
   kept as it is. A value that is not a string fails, and so does a string the regex does not
@@ -63,7 +65,17 @@ from typing import Any
 from uuid import UUID
 
 FIELD_NORMALIZERS = frozenset(
-    {"uuid_ordinal", "monotonic", "timestamp", "bytes", "none", "ts_rank", "seq_rank", "alias"}
+    {
+        "uuid_ordinal",
+        "monotonic",
+        "timestamp",
+        "bytes",
+        "none",
+        "ts_rank",
+        "seq_rank",
+        "alias",
+        "run_home",
+    }
 )
 AFTER_NORMALIZERS = frozenset({"timestamp", "ts_rank"})
 RANKED = frozenset({"ts_rank", "seq_rank"})
@@ -73,6 +85,12 @@ PATTERN = "pattern"
 PATTERN_TOKEN = "@pattern@"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _INTEGER_TEXT = re.compile(r"-?[0-9]+")
+# Both replay harnesses give their isolated homes a distinct path component.
+_RUN_HOME_PATH = re.compile(
+    r"""(?<![^\s="'`<>()\[\]{},;:|])/(?:[^/\s="'`<>()\[\]{},;:|]+/)*?"""
+    r"(?:\.gobby-home|gobby-full-daemon-[A-Za-z0-9]+/home)"
+    r"""(?=$|[/\s="'`<>()\[\]{},;:|])"""
+)
 
 
 class NormalizationError(ValueError):
@@ -110,42 +128,45 @@ def _escape(token: str) -> str:
     return token.replace("~", "~0").replace("/", "~1")
 
 
-def _leaf_pointers(node: Any, prefix: str = "") -> Iterator[str]:
+def leaf_pointers(node: Any, prefix: str = "") -> Iterator[str]:
     """Yield the pointer of every scalar leaf, in document order."""
     if isinstance(node, Mapping):
         for key, value in node.items():
             child = f"{prefix}/{_escape(str(key))}"
             if isinstance(value, Mapping | list):
-                yield from _leaf_pointers(value, child)
+                yield from leaf_pointers(value, child)
             else:
                 yield child
     elif isinstance(node, list):
         for index, value in enumerate(node):
             child = f"{prefix}/{index}"
             if isinstance(value, Mapping | list):
-                yield from _leaf_pointers(value, child)
+                yield from leaf_pointers(value, child)
             else:
                 yield child
 
 
-def _parent_and_token(document: Any, pointer: str) -> tuple[Any, str] | None:
+def _parent_and_token(document: Any, pointer: str) -> tuple[Any, str | int] | None:
     """Return the container and the final token of a pointer, or None when it matches nothing."""
     if not pointer.startswith("/"):
         raise NormalizationError(f"pointer {pointer!r} must start with '/'")
     tokens = [raw.replace("~1", "/").replace("~0", "~") for raw in pointer[1:].split("/")]
     node: Any = document
-    for token in tokens[:-1]:
+    for position, token in enumerate(tokens, start=1):
         if isinstance(node, Mapping) and token in node:
-            node = node[token]
-        elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
-            node = node[int(token)]
+            key: str | int = token
+        elif isinstance(node, list) and token.isdecimal():
+            try:
+                key = int(token)
+            except ValueError:
+                return None
+            if key >= len(node):
+                return None
         else:
             return None
-    last = tokens[-1]
-    if isinstance(node, Mapping) and last in node:
-        return node, last
-    if isinstance(node, list) and last.isdigit() and int(last) < len(node):
-        return node, last
+        if position == len(tokens):
+            return node, key
+        node = node[key]
     return None
 
 
@@ -268,7 +289,7 @@ class _Ordinals:
     def __init__(self) -> None:
         self._seen: dict[str, int] = {}
         self._aliases: dict[str, int] = {}
-        self.ranked: dict[str, list[tuple[Any, str, Any]]] = {name: [] for name in RANKED}
+        self.ranked: dict[str, list[tuple[Any, str | int, Any]]] = {name: [] for name in RANKED}
 
     def token(self, value: str) -> str:
         number = self._seen.setdefault(value, len(self._seen) + 1)
@@ -285,8 +306,7 @@ class _Ordinals:
             order = sorted({key for _container, _token, key in entries})
             ranks = {key: index + 1 for index, key in enumerate(order)}
             for container, token, key in entries:
-                index = int(token) if isinstance(container, list) else token
-                container[index] = f"@{prefixes[name]}:{ranks[key]}@"
+                container[token] = f"@{prefixes[name]}:{ranks[key]}@"
             entries.clear()
 
 
@@ -325,6 +345,10 @@ def _replacement(
         if _UUID.fullmatch(value.lower()):
             raise NormalizationError(f"alias refuses a UUID at {where}")
         return value
+    if name == "run_home":
+        if not isinstance(value, str):
+            raise NormalizationError(f"run_home needs a string at {where}")
+        return _RUN_HOME_PATH.sub("@run@", value)
     return value
 
 
@@ -343,9 +367,9 @@ def _apply_rules(
     Replacements are computed in document order (so uuid ordinals number by first appearance)
     and written only after every rule has validated.
     """
-    order = {pointer: index for index, pointer in enumerate(_leaf_pointers(document))}
+    order = {pointer: index for index, pointer in enumerate(leaf_pointers(document))}
     monotonic: list[str] = []
-    writes: list[tuple[Any, str, Any]] = []
+    writes: list[tuple[Any, str | int, Any]] = []
     for pointer, spec in sorted(rules.items(), key=lambda item: order.get(item[0], -1)):
         name, after = _spec(spec)
         found = _parent_and_token(document, pointer)
@@ -381,7 +405,7 @@ def _apply_rules(
             continue
         writes.append((container, token, value))
     for container, token, value in writes:
-        container[int(token) if isinstance(container, list) else token] = value
+        container[token] = value
     return monotonic
 
 
@@ -422,7 +446,7 @@ def _sort_collection(document: Any, pointer: str, key: str) -> None:
     if found is None:
         raise NormalizationError(f"normalizer pointer {pointer} matches nothing")
     container, token = found
-    items = container[int(token) if isinstance(container, list) else token]
+    items = container[token]
     if not isinstance(items, list):
         raise NormalizationError(f"unordered needs a list at {pointer}")
     for index, item in enumerate(items):

@@ -38,5 +38,25 @@
       "valid": {"text": "> **Plan ID:** cli-plan-fixture\n\n# CLI Plan Fixture\n\n## P1: Setup\n`kind: framing`\n\n### 1.1 Fixture behavior [category: code]\n`kind: deliverable`\n\nTarget: `src/fixture.py`\n\nImplement the fixture behavior.\n\n**Acceptance:**\n- 1.1.1 - The fixture behavior exists. file: `src/fixture.py`\n"},
       "no_deliverable": {"text": "> **Plan ID:** cli-plan-fixture\n\n# CLI Plan Fixture\n\n## P1: Setup\n`kind: framing`\n\nNothing is delivered yet.\n"}
     }
+  },
+  "transcript_archive": {
+    "dir": "session_transcripts",
+    "variants": {
+      "cli-fixture-transcript": {
+        "gzip_base64": "H4sIAAAAAAAA/wExAM7/eyJ0eXBlIjoibWVzc2FnZSIsInRleHQiOiJzeW50aGV0aWMgdHJhbnNjcmlwdCJ9CpIaxnExAAAA",
+        "jsonl": "{\"type\":\"message\",\"text\":\"synthetic transcript\"}\n",
+        "sha256": "8e361efd835af805a13e1383fc5ad6381bc9423762b5d6a2c8aca41118b68db6"
+      }
+    }
+  },
+  "aged_build_cache": {
+    "dir": "cache/sandbox/cargo-target",
+    "mtime": 946684800,
+    "variants": {
+      "cli-fixture-stale": {
+        "file": "build.txt",
+        "text": "synthetic build output\n"
+      }
+    }
   }
 }

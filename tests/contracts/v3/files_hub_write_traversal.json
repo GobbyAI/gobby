@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_write_traversal",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP POST /api/files/write",
+  "request": {
+    "method": "POST",
+    "path": "/api/files/write",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "336caa8b-0c8b-5b10-9b8b-b014479a916a",
+      "path": "../escape.txt",
+      "content": "x"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Path traversal not allowed"
+    }
+  },
+  "mask": []
+}

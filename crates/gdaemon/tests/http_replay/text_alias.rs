@@ -8,8 +8,8 @@
 //! user, once `with_run_database` has read them from the run's database URL, become
 //! `@run:database@` and `@run:hub_user@` where each stands as a whole word (no `[A-Za-z0-9_]`
 //! directly before or after), the digits of `Response time: <digits>ms` with no ASCII letter or
-//! digit after the `ms` become the constant `@elapsed@` (the only constant mask: a duration
-//! differs on every run and carries no identity), lowercase canonical UUIDs become
+//! digit after the `ms` become the constant `@elapsed@` (a constant mask: a duration differs
+//! on every run and carries no identity), lowercase canonical UUIDs become
 //! `@uuid:<n>@` by first appearance, runs of exactly 40 or 64 lowercase hex digits become
 //! `@sha:<n>@` by first appearance, valid `YYYY-MM-DD[T ]HH:MM:SS[.f{1,6}][Z|±HH:MM]` timestamps
 //! become `@ts:<r>@` by dense rank of their instant (no offset reads as UTC), maximal runs of
@@ -37,6 +37,15 @@
 //! whose maximal run of digits is the account uid in decimal and is followed by the argument's end
 //! or a `/`, has those digits aliased as `@account:uid@`; the rest of that argument still goes
 //! through the passes. The uid anywhere else stays literal, and tool names are kept.
+//!
+//! Three masks are constants: `@elapsed@`, `@account:uid@` and the two sizes of the pack pass.
+//! The pack pass runs on stdout after the passes, and only when the run declares a `home` root
+//! and stdout starts with `Pack contents (dry run):`. The first `  gobby/bootstrap.yaml (<size>)`
+//! line, the sealed run's bootstrap whose bytes name the run's aliased roots, ports and database,
+//! gets `@bytes:bootstrap@`, and the first `Estimated size: <size> (before compression)` line
+//! after it gets `@bytes:pack_total@`. A size is `<digits>B` or `<digits>.<digit>` followed by
+//! `KB`, `MB`, `GB` or `TB`; every other size, a total before the bootstrap row and a second
+//! bootstrap row stay literal. Both ports replay `tests/contracts/cli_pack_size_vectors.json`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -613,6 +622,53 @@ fn alias_units(texts: &[String], mut units: Vec<Unit>, run: &RunText) -> Vec<Str
         .collect()
 }
 
+fn pack_size_field<'a>(line: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    let size = line.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    let amount = size.strip_suffix('B')?;
+    let is_digits = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    let valid = match amount.strip_suffix(['K', 'M', 'G', 'T']) {
+        None => is_digits(amount),
+        Some(decimal) => decimal.split_once('.').is_some_and(|(whole, fraction)| {
+            is_digits(whole) && fraction.len() == 1 && is_digits(fraction)
+        }),
+    };
+    valid.then_some(size)
+}
+
+fn alias_pack_sizes(stdout: String, run: &RunText) -> String {
+    if !stdout.starts_with("Pack contents (dry run):\n")
+        || !run.roots.iter().any(|(name, _)| name == "home")
+    {
+        return stdout;
+    }
+    // The archive-relative bootstrap member holds the sealed run's aliased configuration.
+    let bootstrap_prefix = "  gobby/bootstrap.yaml (";
+    let total_prefix = "Estimated size: ";
+    let total_suffix = " (before compression)";
+    let mut aliased = String::with_capacity(stdout.len());
+    let mut saw_bootstrap = false;
+    let mut saw_total = false;
+    for line in stdout.split_inclusive('\n') {
+        let (body, end) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |body| (body, "\n"));
+        if !saw_bootstrap && pack_size_field(body, bootstrap_prefix, ")").is_some() {
+            aliased.push_str("  gobby/bootstrap.yaml (@bytes:bootstrap@)");
+            saw_bootstrap = true;
+        } else if saw_bootstrap
+            && !saw_total
+            && pack_size_field(body, total_prefix, total_suffix).is_some()
+        {
+            aliased.push_str("Estimated size: @bytes:pack_total@ (before compression)");
+            saw_total = true;
+        } else {
+            aliased.push_str(body);
+        }
+        aliased.push_str(end);
+    }
+    aliased
+}
+
 /// Alias a CLI response's stdout then stderr as one unit; its exit code is kept.
 pub fn alias_response(response: &Value, run: &RunText) -> Value {
     let Some(object) = response.as_object() else {
@@ -628,6 +684,11 @@ pub fn alias_response(response: &Value, run: &RunText) -> Value {
         .collect();
     let mut aliased: Map<String, Value> = object.clone();
     for (key, text) in keys.into_iter().zip(alias_texts(&texts, run)) {
+        let text = if key == "stdout" {
+            alias_pack_sizes(text, run)
+        } else {
+            text
+        };
         aliased.insert(key.to_owned(), Value::String(text));
     }
     Value::Object(aliased)

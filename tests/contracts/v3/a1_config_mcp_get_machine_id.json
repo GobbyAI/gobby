@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_mcp_get_machine_id",
+  "kind": "mcp",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "MCP gobby-hub:get_machine_id",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "get_machine_id",
+    "arguments": {}
+  },
+  "seed": [],
+  "response": {
+    "success": true,
+    "result": {
+      "machine_id": "21000000-0000-4000-8000-000000000002"
+    }
+  },
+  "mask": []
+}

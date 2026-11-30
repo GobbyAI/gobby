@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_capture_no_terminal",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:capture_output",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "capture_output",
+    "arguments": {
+      "session_id": "8e866f6d-faaf-50cd-a65a-748fd102eea9",
+      "lines": 5
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "terminal_gap_capture_no_terminal.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_nonce_issue_ok",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:9f3a34471dd9ee4d4b2d3ff2bbe26fd7c571479d"
+  ],
+  "ledger_key": "HTTP POST /api/runtime/signed-request/nonce",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/signed-request/nonce",
+    "query": {},
+    "headers": {},
+    "body": {
+      "payload": "@run_payload:seat@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-activator"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "nonce": "@redacted:signed_nonce@"
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

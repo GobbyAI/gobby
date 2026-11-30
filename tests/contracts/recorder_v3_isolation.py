@@ -127,11 +127,11 @@ def launcher_backend_command(config_path: Path) -> list[str]:
     return [sys.executable, str(bootstrap), "gobby.runner", "--config", str(config_path)]
 
 
-def _path_bin(run_root: Path) -> Path:
+def _path_bin(run_root: Path, own_entries: Sequence[str] = ()) -> Path:
     """The run's own PATH directory: links to git, printf and this interpreter as python3.
 
-    An existing directory is reused only when every entry in it is one of these links; anything
-    else was left by another start, and the directory is refused rather than silently shared.
+    An existing directory may also hold regular files declared by this start. Any other entry
+    is refused rather than silently shared, and declared files cannot shadow the tool links.
     """
     directory = run_root / PATH_BIN_NAME
     directory.mkdir(parents=True, exist_ok=True)
@@ -143,9 +143,17 @@ def _path_bin(run_root: Path) -> Path:
         entry.name
         for entry in directory.iterdir()
         if not (
-            targets.get(entry.name)
-            and entry.is_symlink()
-            and os.readlink(entry) == targets[entry.name]
+            (
+                targets.get(entry.name)
+                and entry.is_symlink()
+                and os.readlink(entry) == targets[entry.name]
+            )
+            or (
+                entry.name in own_entries
+                and entry.name not in targets
+                and not entry.is_symlink()
+                and entry.is_file()
+            )
         )
     )
     if foreign:
@@ -200,6 +208,7 @@ def isolated_daemon_env(
     base_url: str | None = None,
     edge_variables: Mapping[str, str] | None = None,
     audit_root: Path | None = None,
+    path_bin_entries: Sequence[str] = (),
 ) -> dict[str, str]:
     """The daemon's whole child environment for the run whose home is ``run_home``."""
     from tests.fixtures.e2e_run_cleanup import RUN_ID_ENV
@@ -209,7 +218,7 @@ def isolated_daemon_env(
     run_root = run_home.parent
     owner_pid, owner_created = _owner_pair()
     env = {
-        "PATH": os.pathsep.join([str(_path_bin(run_root)), *SYSTEM_PATH_DIRS]),
+        "PATH": os.pathsep.join([str(_path_bin(run_root, path_bin_entries)), *SYSTEM_PATH_DIRS]),
         "LANG": os.environ.get("LANG") or "en_US.UTF-8",
         "TMPDIR": _tmpdir(),
         "GOBBY_TEST_PROTECT": "1",
@@ -379,6 +388,19 @@ class RestartRecoveryPendingError(RuntimeError):
     """The daemon still reported restart recovery pending when the readiness deadline passed."""
 
 
+# The gterm host's health snapshot rides the same body (_health.py _gterm_host_status). The
+# daemon awaits the host's start inside subsystem init, before its startup notice, so the probe
+# that reads restart recovery finished also reads a decided host start. A start that missed the
+# host's ready deadline is retried only on terminal_host.health_interval_seconds, which a
+# recording daemon sets to a day, so its host stays down for the whole run and every terminal
+# case would answer host_unavailable.
+GTERM_HOST_KEY = "gterm_host"
+
+
+class GtermHostNotReadyError(RuntimeError):
+    """The run's gterm host is enabled and was not running once the daemon's start settled."""
+
+
 def await_restart_recovery(
     http_port: int,
     *,
@@ -389,15 +411,20 @@ def await_restart_recovery(
 
     Only ``restart_recovery_pending: false`` in a 200 answer counts as finished; an absent key,
     a non-200 answer or an unreachable daemon keeps the wait going until ``timeout``, which
-    raises ``RestartRecoveryPendingError`` naming the last pending state observed.
+    raises ``RestartRecoveryPendingError`` naming the last pending state observed. The finished
+    answer's gterm host must be running, disabled or unreported; an enabled host that is not
+    running raises ``GtermHostNotReadyError``.
     """
     url = f"http://127.0.0.1:{http_port}{RESTART_RECOVERY_ROUTE}"
     deadline = time.monotonic() + timeout
     state = "unreachable"
     with httpx.Client(verify=False, trust_env=False) as client:
         while True:
-            state = _restart_recovery_state(client, url, deadline)
+            state, body = _restart_recovery_state(client, url, deadline)
             if state == "false":
+                refusal = gterm_host_refusal(body)
+                if refusal is not None:
+                    raise GtermHostNotReadyError(f"{refusal} on {url}")
                 return
             if process is not None and process.poll() is not None:
                 raise RuntimeError(
@@ -410,27 +437,45 @@ def await_restart_recovery(
             time.sleep(RESTART_RECOVERY_POLL_SECONDS)
 
 
-def _restart_recovery_state(client: httpx.Client, url: str, deadline: float) -> str:
-    """One health probe's recovery state: ``false``, ``true``, ``absent`` or why it had none."""
+def gterm_host_refusal(body: Mapping[str, Any]) -> str | None:
+    """Why a health body's gterm host is not ready, or None when it is running or not enabled.
+
+    A body that reports no host, or a host the run disabled, passes: no retry of the start can
+    bring up a host the daemon does not run.
+    """
+    host = body.get(GTERM_HOST_KEY)
+    if not isinstance(host, Mapping) or host.get("enabled") is False or host.get("running") is True:
+        return None
+    return (
+        f"{GTERM_HOST_KEY} not running: failure_reason {host.get('failure_reason')!r}, "
+        f"last_error {host.get('last_error')!r}"
+    )
+
+
+def _restart_recovery_state(
+    client: httpx.Client, url: str, deadline: float
+) -> tuple[str, Mapping[str, Any]]:
+    """One health probe's recovery state (``false``, ``true``, ``absent`` or why it had none)
+    and its JSON object body, empty when it had none."""
     probe_timeout = max(0.05, min(5.0, deadline - time.monotonic()))
     try:
         response = client.get(url, timeout=probe_timeout)
     except httpx.HTTPError as error:
-        return f"unreachable ({type(error).__name__})"
+        return f"unreachable ({type(error).__name__})", {}
     if response.status_code != 200:
-        return f"unknown (HTTP {response.status_code})"
+        return f"unknown (HTTP {response.status_code})", {}
     try:
         body = response.json()
     except ValueError:
-        return "unknown (a non-JSON answer)"
+        return "unknown (a non-JSON answer)", {}
     if not isinstance(body, dict) or RESTART_RECOVERY_KEY not in body:
-        return "absent"
+        return "absent", {}
     value = body[RESTART_RECOVERY_KEY]
     if value is False:
-        return "false"
+        return "false", body
     if value is True:
-        return "true"
-    return f"unknown ({value!r})"
+        return "true", body
+    return f"unknown ({value!r})", body
 
 
 @contextmanager
@@ -536,6 +581,7 @@ def isolated_recorder_daemon(
             edge,
             run_root=run_root,
             audit_root=audit_root,
+            path_bin_entries=fakes.stub_names,
         ) as daemon,
     ):
         yield with_fakes(daemon, fakes)
@@ -761,13 +807,22 @@ def check_role_issuers(
 
 
 def grant_kinds(case: Mapping[str, Any]) -> set[str]:
-    """The grant credential kinds ``case`` and its http seed steps send."""
+    """The grant credential kinds ``case`` and its http seed steps send.
+
+    An invalid grant form counts as ``grant``: its recipe first mints the operator's grant.
+    """
+    from tests.contracts.pilot_policy import INVALID_GRANT_FORMS
+
     credentials = [case.get("credential")]
     for step in case.get("seed", []) or []:
         http = step.get("http") if isinstance(step, Mapping) else None
         if isinstance(http, Mapping):
             credentials.append(http.get("credential"))
-    kinds = {str(c).partition(":")[0] for c in credentials if isinstance(c, str)}
+    kinds = {
+        "grant" if c in INVALID_GRANT_FORMS else c.partition(":")[0]
+        for c in credentials
+        if isinstance(c, str)
+    }
     return kinds & GRANT_CREDENTIAL_KINDS
 
 

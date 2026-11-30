@@ -9,7 +9,10 @@ use super::{
     },
     worker_handshake::{GenerationSource, RUNNER_DEFAULT, RunnerMode, WorkerSession},
 };
+use crate::family_start::{Disposition, disposition};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
+use crate::lifecycle::recovery::driver::RecoveryDriver;
+use crate::startup::progress::shared;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gobby_terminals::write_api::{TokenLease, TokenSlot};
@@ -137,6 +140,9 @@ pub struct BackendSupervisor {
     exit_read_hold: Option<ExitReadHold>,
     /// False when the lifetime holds the lease and runs its services with no backend child.
     spawns: bool,
+    /// The recovery order's driver, installed by `with_recovery`. Only a Rust-mode supervisor
+    /// reaches it, through `recovery_driver`.
+    recovery: Option<Arc<RecoveryDriver>>,
 }
 
 impl BackendSupervisor {
@@ -172,7 +178,14 @@ impl BackendSupervisor {
             generations: GenerationSource::default(),
             exit_read_hold: None,
             spawns: true,
+            recovery: None,
         }
+    }
+
+    /// Installs the recovery driver. A Python-mode supervisor never reaches it.
+    pub fn with_recovery(mut self, driver: Arc<RecoveryDriver>) -> Self {
+        self.recovery = Some(driver);
+        self
     }
 
     /// The runner mode the worker handshake runs for.
@@ -187,6 +200,14 @@ impl BackendSupervisor {
             RunnerMode::Python => None,
             RunnerMode::Rust => Some(&self.generations),
         }
+    }
+
+    /// The installed recovery driver, in Rust mode only. Every supervisor use of the driver goes
+    /// through here, so a Python-mode supervisor never reaches it.
+    fn recovery_driver(&self) -> Option<&RecoveryDriver> {
+        self.recovery
+            .as_deref()
+            .filter(|_| self.mode == RunnerMode::Rust)
     }
 
     /// The number of generations this supervisor has drawn for its workers.
@@ -260,7 +281,11 @@ impl BackendSupervisor {
                     target: "gobby.lifecycle",
                     "backend lease not held at lifetime start: {error:#}"
                 );
-                return Ok(SupervisorExit::Standby);
+                let standby = Ok(SupervisorExit::Standby);
+                if let Some(driver) = self.recovery_driver() {
+                    driver.after_lifetime(&standby, &**shared());
+                }
+                return standby;
             }
             let loss = guard.loss();
             scoped.admit()?;
@@ -272,6 +297,10 @@ impl BackendSupervisor {
         let result = {
             let mut pulse = Pulse::new(self);
             let result = self.supervise(&mut shutdown, &mut pulse).await;
+            // Clear the worker's readiness before awaiting lease-scoped teardown.
+            if let Some(driver) = self.recovery_driver() {
+                driver.note_child_exited(&**shared());
+            }
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
             let exit = result.as_ref().ok().copied();
             pulse.through(exit, scoped.end(exit)).await;
@@ -281,6 +310,9 @@ impl BackendSupervisor {
             }
             result
         };
+        if let Some(driver) = self.recovery_driver() {
+            driver.after_lifetime(&result, &**shared());
+        }
         // Nothing verifies the lease from here to its release, so the watch must not read Active
         // through the release's lock wait. A terminal restart keeps the lease, and its watch.
         if !matches!(result, Ok(SupervisorExit::RestartTerminals))
@@ -355,7 +387,53 @@ impl BackendSupervisor {
             if shutdown_requested(shutdown) {
                 return Ok(SupervisorExit::Stopped);
             }
+            // The round is captured before the spawn, and the row goes pending with it. The
+            // pre-spawn steps and each family's `before_spawn` then run with no worker alive.
+            if let Some(driver) = self.recovery_driver() {
+                driver.begin_round(&**shared());
+                let ran = pulse.through(None, driver.run_pre_spawn()).await;
+                // `through` can return with a heartbeat in flight or keep a heartbeat error to
+                // itself, so the lease is proven again before anything is spawned on it.
+                if let Err(error) = pulse.now().await {
+                    tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                    return Ok(SupervisorExit::LeaseLost);
+                }
+                if let Err(failure) = ran {
+                    match disposition(&failure) {
+                        Disposition::Exit => {
+                            // A relaunch could clear it: the crash backoff, no child this round.
+                            tracing::warn!(
+                                target: "gobby.lifecycle",
+                                "pre-spawn recovery step failed: {}: {}",
+                                failure.family,
+                                failure.message
+                            );
+                            let delay = crash_delay(crashes);
+                            crashes = crashes.saturating_add(1);
+                            self.state.send_replace(BackendStatus::Backoff { delay });
+                            if let Some(exit) = pulse.back_off(delay, shutdown).await {
+                                return Ok(exit);
+                            }
+                            continue;
+                        }
+                        Disposition::Refuse { reason } => {
+                            tracing::warn!(
+                                target: "gobby.lifecycle",
+                                "pre-spawn recovery step refused the start: {reason}"
+                            );
+                            self.refuse(reason);
+                            return Ok(SupervisorExit::Refused);
+                        }
+                    }
+                }
+                if shutdown_requested(shutdown) {
+                    return Ok(SupervisorExit::Stopped);
+                }
+            }
             let mut backend = BackendChild::spawn(&self.config, self.spawn_generations()).await?;
+            if let Some(driver) = self.recovery_driver() {
+                driver.note_spawned();
+            }
             let started_at = Instant::now();
             let pid = backend.child.id().context("spawned backend has no PID")?;
             self.state.send_replace(BackendStatus::Starting { pid });
@@ -443,6 +521,10 @@ impl BackendSupervisor {
             };
             // The child is reaped, so it no longer holds the supervisor's wait.
             self.wait.send_replace(None);
+            // The row never reports a dead worker's readiness, through any backoff.
+            if let Some(driver) = self.recovery_driver() {
+                driver.note_child_exited(&**shared());
+            }
             if !reaped {
                 // The leader may exit while descendants retain sockets or stderr.
                 // Retain process-group ownership through reaping, including exit 78.

@@ -93,3 +93,52 @@ fn load_manifest_gives_each_manifest_vector_its_shared_outcome() {
         "load_manifest's manifest outcomes differ from the vectors"
     );
 }
+
+#[test]
+fn every_key_vector_matches_the_rust_loader_startup_keys() {
+    let file = read_value(&contracts_dir().join("startup_config_vectors.json"));
+    let family = file["family"].as_str().expect("vector family");
+    let vector = file["manifest_vectors"]
+        .as_array()
+        .expect("manifest vectors")
+        .iter()
+        .find(|vector| vector["name"] == "every_startup_key")
+        .expect("every-key vector");
+    let entry = vector["manifest"]["startup"][family]
+        .as_object()
+        .expect("every-key startup entry");
+    let vector_keys: std::collections::BTreeSet<_> = entry.keys().map(String::as_str).collect();
+    assert_eq!(
+        std::collections::BTreeSet::from(super::STARTUP_KEYS),
+        vector_keys,
+        "the shared every-key vector and the Rust loader's startup keys differ"
+    );
+}
+
+#[test]
+fn load_manifest_gives_each_fake_reply_pacing_vector_its_shared_outcome() {
+    let file = read_value(&contracts_dir().join("fake_reply_pacing_vectors.json"));
+    let family = file["family"].as_str().expect("vector family");
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for vector in file["manifest_vectors"]
+        .as_array()
+        .expect("pacing vector list")
+    {
+        let name = vector["name"].as_str().expect("vector name").to_owned();
+        observed.push((name.clone(), load_detail(family, &vector["manifest"])));
+        expected.push((name, vector["error"].as_str().map(str::to_owned)));
+    }
+    assert!(
+        expected.iter().any(|(_, error)| error.is_none()),
+        "no pacing vector is admitted"
+    );
+    assert!(
+        expected.iter().any(|(_, error)| error.is_some()),
+        "no pacing vector is refused"
+    );
+    assert_eq!(
+        observed, expected,
+        "load_manifest's fake reply pacing outcomes differ from the vectors"
+    );
+}

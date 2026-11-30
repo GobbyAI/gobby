@@ -1,0 +1,30 @@
+{
+  "name": "workspace_op_not_found",
+  "ledger_key": "WS message workspace_op",
+  "frames": [
+    {
+      "type": "workspace_op",
+      "op": "pane.close",
+      "request_id": "r1",
+      "pane": "0b5f0000-0000-4000-8000-00000000e404"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"not_found\",\"reason\":\"No workspace, tab, or pane has id 0b5f0000-0000-4000-8000-00000000e404\",\"request_id\":\"r1\",\"type\":\"workspace_error\"}\n"
+    ]
+  ],
+  "op_calls": [
+    [
+      "pane_close",
+      {
+        "args": [
+          "operator"
+        ],
+        "kwargs": {
+          "pane": "0b5f0000-0000-4000-8000-00000000e404"
+        }
+      }
+    ]
+  ]
+}

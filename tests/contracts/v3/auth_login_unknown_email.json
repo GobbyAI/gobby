@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "auth_login_unknown_email",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP POST /api/auth/login",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/login",
+    "query": {},
+    "headers": {},
+    "body": {
+      "email": "nobody@corpus.invalid",
+      "password": "wrong-password",
+      "remember_me": false
+    }
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json",
+      "content-length": "48"
+    },
+    "body": {
+      "ok": false,
+      "error": "Invalid email or password"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

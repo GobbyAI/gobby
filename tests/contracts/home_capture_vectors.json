@@ -1,0 +1,194 @@
+{
+  "schema_version": 1,
+  "description": "files_home_write capture vectors: the root a case names, the file tree under the run home before and after the request, and the captures. Replayed by the Python recorder captures and by side_effects.rs.",
+  "vectors": [
+    {
+      "id": "H01",
+      "match": {"root": "files", "glob": "*.json"},
+      "before": {"files/a.json": "a", "files/b.json": "b", "files/c.txt": "c"},
+      "after": {
+        "files/a.json": "a2",
+        "files/c.txt": "c",
+        "files/d.json": "d",
+        "runtime/managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/grant.json": "g"
+      },
+      "expect": "captures",
+      "captures": [
+        {"change": "created", "path": "d.json"},
+        {"change": "modified", "path": "a.json"},
+        {"change": "removed", "path": "b.json"}
+      ]
+    },
+    {
+      "id": "H02",
+      "match": {"glob": "**/*.json"},
+      "before": {},
+      "after": {
+        "files/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/x.json": "x",
+        "backups/c33ac7e8-3a2a-56cd-90c7-8b0ee97e9448/tasks.json": "t"
+      },
+      "expect": "captures",
+      "captures": [
+        {"change": "created", "path": "0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/x.json"}
+      ]
+    },
+    {
+      "id": "H03",
+      "match": {"root": "backups", "glob": "*/tasks.jsonl"},
+      "before": {},
+      "after": {
+        "backups/c33ac7e8-3a2a-56cd-90c7-8b0ee97e9448/tasks.jsonl": "{\"id\": \"synthetic\"}\n",
+        "files/n.txt": "n"
+      },
+      "expect": "captures",
+      "captures": [
+        {"change": "created", "path": "c33ac7e8-3a2a-56cd-90c7-8b0ee97e9448/tasks.jsonl"}
+      ]
+    },
+    {
+      "id": "H04",
+      "match": {"root": "runtime", "glob": "**/bootstrap.json"},
+      "before": {},
+      "after": {
+        "runtime/managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/bootstrap.json": "first",
+        "files/managed-executions/bootstrap.json": "other root"
+      },
+      "expect": "captures",
+      "captures": [
+        {"path": "managed-executions/@uuid:1@/bootstrap.json", "present": true}
+      ]
+    },
+    {
+      "id": "H05",
+      "match": {"root": "runtime", "glob": "**/grant.json"},
+      "before": {
+        "runtime/managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/grant.json": "first"
+      },
+      "after": {
+        "runtime/managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/grant.json": "second"
+      },
+      "expect": "captures",
+      "captures": [
+        {"path": "managed-executions/@uuid:1@/grant.json", "present": true}
+      ]
+    },
+    {
+      "id": "H06",
+      "match": {"root": "runtime", "glob": "**/grant.json"},
+      "before": {
+        "runtime/managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/grant.json": "first"
+      },
+      "after": {},
+      "expect": "captures",
+      "captures": [
+        {"path": "managed-executions/@uuid:1@/grant.json", "present": false}
+      ]
+    },
+    {
+      "id": "H07",
+      "match": {"root": "runtime", "glob": "**/*.json"},
+      "before": {},
+      "after": {
+        "runtime/managed-executions/f3a91c2e-5b7d-4e60-8c14-9d2f7a6b0e35/bootstrap.json": "b",
+        "runtime/managed-executions/0a7d2e91-3c4b-4f58-b6e1-2d9c8f4a7b10/grant.json": "g"
+      },
+      "expect": "captures",
+      "captures": [
+        {"path": "managed-executions/@uuid:1@/bootstrap.json", "present": true},
+        {"path": "managed-executions/@uuid:2@/grant.json", "present": true}
+      ]
+    },
+    {
+      "id": "H08",
+      "match": {"root": "runtime", "glob": "**/*.json"},
+      "before": {},
+      "after": {
+        "runtime/managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/grant.json": "g",
+        "runtime/managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74/bootstrap.json": "b"
+      },
+      "expect": "captures",
+      "captures": [
+        {"path": "managed-executions/@uuid:1@/bootstrap.json", "present": true},
+        {"path": "managed-executions/@uuid:1@/grant.json", "present": true}
+      ]
+    },
+    {
+      "id": "H09",
+      "match": {"root": "runtime", "glob": "**/grant.json"},
+      "before": {
+        "runtime/managed-executions/f3a91c2e-5b7d-4e60-8c14-9d2f7a6b0e35/grant.json": "old"
+      },
+      "after": {
+        "runtime/managed-executions/0a7d2e91-3c4b-4f58-b6e1-2d9c8f4a7b10/grant.json": "new"
+      },
+      "expect": "captures",
+      "captures": [
+        {"path": "managed-executions/@uuid:1@/grant.json", "present": false},
+        {"path": "managed-executions/@uuid:2@/grant.json", "present": true}
+      ]
+    },
+    {
+      "id": "H10",
+      "match": {"root": "runtime", "glob": "**/grant.json"},
+      "before": {},
+      "after": {
+        "runtime/managed-executions/f3a91c2e-5b7d-4e60-8c14-9d2f7a6b0e35/grant.json": "one",
+        "runtime/managed-executions/0a7d2e91-3c4b-4f58-b6e1-2d9c8f4a7b10/grant.json": "two"
+      },
+      "expect": "captures",
+      "captures": [
+        {"path": "managed-executions/@uuid:1@/grant.json", "present": true},
+        {"path": "managed-executions/@uuid:2@/grant.json", "present": true}
+      ]
+    },
+    {
+      "id": "H11",
+      "match": {"root": "runtime", "glob": "**/*"},
+      "before": {},
+      "after": {
+        "runtime/managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74.json": "not a whole segment",
+        "runtime/managed-executions/7C3E9A1B-2D4F-4A6B-8C0D-1E2F3A4B5C6D/grant.json": "upper case",
+        "runtime/managed-executions/x5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80/grant.json": "prefixed"
+      },
+      "expect": "captures",
+      "captures": [
+        {"path": "managed-executions/0b6e4f3a-7c21-4d89-a5e0-3f9d1c2b8a74.json", "present": true},
+        {"path": "managed-executions/7C3E9A1B-2D4F-4A6B-8C0D-1E2F3A4B5C6D/grant.json", "present": true},
+        {"path": "managed-executions/x5d1e0c6a-2b47-4f0e-9a3c-7e1f2d4b6a80/grant.json", "present": true}
+      ]
+    },
+    {
+      "id": "H12",
+      "match": {"root": "..", "glob": "*"},
+      "before": {},
+      "after": {},
+      "expect": "refused"
+    },
+    {
+      "id": "runtime_raw_path_tie_break",
+      "match": {"root": "runtime", "glob": "**/*"},
+      "before": {},
+      "after": {
+        "runtime/groups/40000000-0000-4000-8000-000000000004/entry": "four",
+        "runtime/groups/30000000-0000-4000-8000-000000000003/entry": "three",
+        "runtime/groups/20000000-0000-4000-8000-000000000002/entry": "two",
+        "runtime/groups/10000000-0000-4000-8000-000000000001/entry": "one",
+        "runtime/refs/10000000-0000-4000-8000-000000000001/one": "one",
+        "runtime/refs/20000000-0000-4000-8000-000000000002/two": "two",
+        "runtime/refs/30000000-0000-4000-8000-000000000003/three": "three",
+        "runtime/refs/40000000-0000-4000-8000-000000000004/four": "four"
+      },
+      "expect": "captures",
+      "captures": [
+        {"path": "groups/@uuid:1@/entry", "present": true},
+        {"path": "groups/@uuid:2@/entry", "present": true},
+        {"path": "groups/@uuid:3@/entry", "present": true},
+        {"path": "groups/@uuid:4@/entry", "present": true},
+        {"path": "refs/@uuid:4@/four", "present": true},
+        {"path": "refs/@uuid:1@/one", "present": true},
+        {"path": "refs/@uuid:3@/three", "present": true},
+        {"path": "refs/@uuid:2@/two", "present": true}
+      ]
+    }
+  ]
+}
