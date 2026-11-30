@@ -1319,6 +1319,50 @@ fn node_admission_extension_is_scoped() {
     });
 }
 
+#[test]
+fn node_question_outages_answer_their_own_code() {
+    let rt = runtime();
+    rt.block_on(async {
+        let node_key = api_key_format::generate();
+        let keys = Keys::arc(&[(&node_key, NODE)], false);
+        let (counting, authority) = Counting::arc(true);
+        let door = native_door(
+            "127.0.0.1:1".parse().expect("an address"),
+            keys,
+            Some(authority),
+        )
+        .await;
+
+        // The key resolver is down: the question is unavailable under its own code, after one
+        // key lookup and no other.
+        let key_question = ask("api_key", &"ab".repeat(32), "files.read", PROJECT);
+        let answer = send(&door, post(Some(&node_key), &[], key_question)).await;
+        assert_refusal(&answer, 503, "key_resolver_unavailable");
+        assert_eq!(
+            counting.keys.load(Ordering::SeqCst),
+            1,
+            "one API key lookup"
+        );
+        assert_eq!(counting.lookups(), 1, "no further lookup");
+
+        // The session store is down: the question is unavailable, after one session lookup.
+        let cookie_question = ask("session_cookie", &"ab".repeat(32), "files.read", PROJECT);
+        let answer = send(&door, post(Some(&node_key), &[], cookie_question)).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            answer.body
+        );
+        assert_eq!(
+            counting.sessions.load(Ordering::SeqCst),
+            1,
+            "one session lookup"
+        );
+        assert_eq!(counting.lookups(), 2, "no further lookup");
+    });
+}
+
 /// Calls the Projects family's claim on `request`, as the front door does for a claimed route.
 async fn answer_of(family: &'static ProjectsFamily, request: Request<Body>) -> Answer {
     match <ProjectsFamily as RouteFamily<()>>::serve_claim(family, &(), peer(), request).await {

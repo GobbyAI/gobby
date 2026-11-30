@@ -117,7 +117,7 @@ async fn decide(
             let identity = authority
                 .resolve_api_key(sha256)
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(|_| key_resolver_unavailable())?;
             let Some(identity) = identity else {
                 return Ok(Decision::Refused);
             };
@@ -233,4 +233,12 @@ fn invalid_request() -> Refusal {
 
 fn unavailable() -> Refusal {
     Refusal::new(StatusCode::SERVICE_UNAVAILABLE, Some(ADMISSION_UNAVAILABLE))
+}
+
+/// The refusal when the key resolver cannot answer, which the outer resolver names the same way.
+fn key_resolver_unavailable() -> Refusal {
+    Refusal::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("key_resolver_unavailable"),
+    )
 }
