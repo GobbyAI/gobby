@@ -17,6 +17,9 @@ use crate::projection::sync::{ProjectionSyncReport, SilentProjectionProgress, sy
 use crate::visibility::pin_fixture::PinFixture;
 use gobby_core::falkor::GraphClient;
 
+#[path = "serial_db_events.rs"]
+mod events;
+
 const PATH: &str = "retired.rs";
 
 /// Drops the uniquely named graph when the test ends, assertion failures included.

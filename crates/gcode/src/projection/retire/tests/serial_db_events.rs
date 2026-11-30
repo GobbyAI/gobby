@@ -1,0 +1,352 @@
+//! The events that leave a graph version unreferenced, driven through the real index and sync
+//! paths against the PostgreSQL test hub and the isolated graph store. Each overlay event
+//! (a deleted file, a file that matches its parent again, an edit, a deselected path handed to a
+//! sync) deletes the versions it unreferences from the overlay's graph namespace. A registry
+//! project's edits and deletions delete nothing: content GC owns those versions.
+
+use std::path::{Path, PathBuf};
+
+use super::{
+    KEPT, PATH, ProjectCleanup, git, graph_hashes, live_graph, mark_projected, path_node_count,
+    project_version, set, sync_flags, whole_tree_sync_request,
+};
+use crate::commands::index::{RunIndexLockedOutput, run_index_locked};
+use crate::config::{Context, FalkorConfig, ProjectIndexScope};
+use crate::db;
+use crate::index::hasher;
+use crate::projection::sync::{SilentProjectionProgress, sync_after_index};
+use crate::visibility::pin_fixture::PinFixture;
+use gobby_core::falkor::GraphClient;
+
+/// The registry project's own file, kept apart from `PATH` so the overlay never inherits it.
+const REGISTRY_PATH: &str = "registry_retired.rs";
+
+const FIRST: &[u8] = b"pub fn first_version() -> u8 { 1 }\n";
+const SECOND: &[u8] = b"pub fn second_version() -> u8 { 2 }\n";
+
+/// A git repository registered as a registry project and a worktree of it indexed as its
+/// overlay, each with a context on the test graph.
+struct Worktree {
+    _base: tempfile::TempDir,
+    parent_root: PathBuf,
+    overlay_root: PathBuf,
+    parent: Context,
+    overlay: Context,
+    _cleanup: [ProjectCleanup; 2],
+}
+
+impl Worktree {
+    fn new(config: FalkorConfig) -> anyhow::Result<Self> {
+        let database_url = crate::test_env::postgres_test_database_url("path retirement tests");
+        let mut conn = db::connect_readwrite(&database_url)?;
+        let base = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        let hooks = base.path().join("hooks");
+        let parent_root = base.path().join("parent");
+        let overlay_root = base.path().join("overlay");
+        std::fs::create_dir_all(&hooks)?;
+        std::fs::create_dir_all(&parent_root)?;
+        std::fs::write(parent_root.join(KEPT), b"pub fn kept() -> u8 { 0 }\n")?;
+        git(&parent_root, &hooks, &["init", "-q"])?;
+        git(&parent_root, &hooks, &["add", "."])?;
+        git(&parent_root, &hooks, &["commit", "-q", "-m", "seed"])?;
+        let overlay_arg = overlay_root.to_string_lossy().into_owned();
+        git(
+            &parent_root,
+            &hooks,
+            &["worktree", "add", "-q", "-b", "wt", &overlay_arg],
+        )?;
+
+        let parent_id = uuid::Uuid::new_v4().to_string();
+        let overlay_id = uuid::Uuid::new_v4().to_string();
+        let cleanup = [
+            ProjectCleanup {
+                database_url: database_url.clone(),
+                project_id: parent_id.clone(),
+            },
+            ProjectCleanup {
+                database_url: database_url.clone(),
+                project_id: overlay_id.clone(),
+            },
+        ];
+        crate::test_env::seed_test_checkout(&mut conn, &parent_id, &parent_root)
+            .map_err(anyhow::Error::msg)?;
+        let parent = Context {
+            database_url,
+            project_root: parent_root.clone(),
+            project_id: parent_id.clone(),
+            quiet: true,
+            falkordb: Some(config),
+            qdrant: None,
+            embedding: None,
+            code_vectors: crate::config::CodeVectorSettings::default(),
+            machine_id: gobby_core::machine::read_local_machine_id()?,
+            runtime_config_capture_degraded: false,
+            indexing: gobby_core::config::IndexingConfig::default(),
+            daemon_url: None,
+            grant_ai: None,
+            index_scope: ProjectIndexScope::Single,
+        };
+        let overlay = Context {
+            project_root: overlay_root.clone(),
+            project_id: overlay_id.clone(),
+            index_scope: ProjectIndexScope::Overlay {
+                overlay_project_id: overlay_id,
+                overlay_root: overlay_root.clone(),
+                parent_project_id: parent_id,
+                parent_root: parent_root.clone(),
+            },
+            ..parent.clone()
+        };
+        Ok(Self {
+            _base: base,
+            parent_root,
+            overlay_root,
+            parent,
+            overlay,
+            _cleanup: cleanup,
+        })
+    }
+
+    fn conn(&self) -> anyhow::Result<postgres::Client> {
+        db::connect_readwrite(&self.parent.database_url)
+    }
+}
+
+/// One whole-tree index run of `ctx` that syncs its projections, as maintenance runs it. A graph
+/// sync that reports an error fails the test, so an assertion never reads a half-synced graph.
+fn index_and_sync(ctx: &Context) -> anyhow::Result<()> {
+    match run_index_locked(ctx, whole_tree_sync_request(&ctx.project_root))? {
+        RunIndexLockedOutput::Projections(output) => {
+            let graph = output.projections.graph;
+            anyhow::ensure!(
+                graph.error.is_none(),
+                "the graph sync reported an error: {graph:?}"
+            );
+            Ok(())
+        }
+        RunIndexLockedOutput::IndexOnly(_) => {
+            anyhow::bail!("a run that syncs projections returned no projection report")
+        }
+    }
+}
+
+/// Writes `contents` to `rel` under `root`, then runs `index_and_sync`.
+fn write_and_sync(ctx: &Context, root: &Path, rel: &str, contents: &[u8]) -> anyhow::Result<()> {
+    std::fs::write(root.join(rel), contents)?;
+    index_and_sync(ctx)
+}
+
+/// A registry project's edit and deletion leave every version in its namespace. An overlay file
+/// deleted from the worktree has its versions deleted from the overlay's namespace by the index
+/// run that deselects it, and their rows no longer claim a graph copy.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn index_run_retires_deleted_file_version() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_delete")? else {
+        return Ok(());
+    };
+    let tree = Worktree::new(config)?;
+    let mut conn = tree.conn()?;
+    let first_hash = hasher::content_hash(FIRST);
+    let second_hash = hasher::content_hash(SECOND);
+
+    let registry = &tree.parent.project_id;
+    write_and_sync(&tree.parent, &tree.parent_root, REGISTRY_PATH, FIRST)?;
+    write_and_sync(&tree.parent, &tree.parent_root, REGISTRY_PATH, SECOND)?;
+    assert_eq!(
+        graph_hashes(&mut live.0, registry, REGISTRY_PATH)?,
+        set(&[&first_hash, &second_hash]),
+        "a registry edit leaves the previous version in the registry namespace"
+    );
+    std::fs::remove_file(tree.parent_root.join(REGISTRY_PATH))?;
+    index_and_sync(&tree.parent)?;
+    assert_eq!(
+        graph_hashes(&mut live.0, registry, REGISTRY_PATH)?,
+        set(&[&first_hash, &second_hash]),
+        "a registry deletion leaves every version in the registry namespace"
+    );
+
+    let overlay = &tree.overlay.project_id;
+    write_and_sync(&tree.overlay, &tree.overlay_root, PATH, FIRST)?;
+    write_and_sync(&tree.overlay, &tree.overlay_root, PATH, SECOND)?;
+    assert!(
+        graph_hashes(&mut live.0, overlay, PATH)?.contains(&second_hash),
+        "the overlay's current version is projected before the file is deleted"
+    );
+    std::fs::remove_file(tree.overlay_root.join(PATH))?;
+    index_and_sync(&tree.overlay)?;
+
+    assert_eq!(
+        path_node_count(&mut live.0, overlay, PATH)?,
+        0,
+        "the index run that deselects the deleted overlay file leaves no node of it in the graph"
+    );
+    for hash in [&first_hash, &second_hash] {
+        assert_eq!(
+            sync_flags(&mut conn, overlay, PATH, hash)?,
+            (false, true),
+            "retired overlay version {hash} no longer claims a graph copy"
+        );
+    }
+    Ok(())
+}
+
+/// An overlay file restored to its parent's content is inherited again: the index run that drops
+/// the overlay's selector deletes the overlay's own version of it from the overlay's namespace.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn overlay_inherit_retires_overlay_version() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_inherit")? else {
+        return Ok(());
+    };
+    let tree = Worktree::new(config)?;
+    let mut conn = tree.conn()?;
+    index_and_sync(&tree.parent)?;
+    let parent_bytes = std::fs::read(tree.parent_root.join(KEPT))?;
+    let diverged = b"pub fn kept() -> u8 { 41 }\n";
+    let diverged_hash = hasher::content_hash(diverged);
+
+    let overlay = &tree.overlay.project_id;
+    write_and_sync(&tree.overlay, &tree.overlay_root, KEPT, diverged)?;
+    assert!(
+        graph_hashes(&mut live.0, overlay, KEPT)?.contains(&diverged_hash),
+        "the overlay's diverged version is projected before the file matches its parent again"
+    );
+    write_and_sync(&tree.overlay, &tree.overlay_root, KEPT, &parent_bytes)?;
+
+    assert!(
+        !graph_hashes(&mut live.0, overlay, KEPT)?.contains(&diverged_hash),
+        "the index run that inherits the parent's file deletes the overlay's own version"
+    );
+    assert_eq!(
+        sync_flags(&mut conn, overlay, KEPT, &diverged_hash)?,
+        (false, true),
+        "the inherited-over overlay version no longer claims a graph copy"
+    );
+    Ok(())
+}
+
+/// An edit inside the worktree replaces the overlay's version: once the new version is synced,
+/// the previous one is deleted from the overlay's namespace and its row is reset.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn overlay_edit_retires_previous_version() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_edit")? else {
+        return Ok(());
+    };
+    let tree = Worktree::new(config)?;
+    let mut conn = tree.conn()?;
+    let first_hash = hasher::content_hash(FIRST);
+    let second_hash = hasher::content_hash(SECOND);
+
+    let overlay = &tree.overlay.project_id;
+    write_and_sync(&tree.overlay, &tree.overlay_root, PATH, FIRST)?;
+    assert!(
+        graph_hashes(&mut live.0, overlay, PATH)?.contains(&first_hash),
+        "the first overlay version is projected before the edit"
+    );
+    write_and_sync(&tree.overlay, &tree.overlay_root, PATH, SECOND)?;
+
+    assert_eq!(
+        graph_hashes(&mut live.0, overlay, PATH)?,
+        set(&[&second_hash]),
+        "the sync of the edited overlay file deletes the version it replaced"
+    );
+    assert_eq!(
+        sync_flags(&mut conn, overlay, PATH, &first_hash)?,
+        (false, true),
+        "the replaced overlay version no longer claims a graph copy"
+    );
+    assert!(
+        sync_flags(&mut conn, overlay, PATH, &second_hash)?.0,
+        "the current overlay version stays projected"
+    );
+    Ok(())
+}
+
+/// Seeds `hashes` as versions of `PATH` in `project`, projects each into `project`'s namespace,
+/// and then deletes the path's selector, as a race between a sync and a deselecting run leaves it.
+fn seed_deselected_versions(
+    fixture: &mut PinFixture,
+    client: &mut GraphClient,
+    project: &str,
+    hashes: &[&str],
+) -> anyhow::Result<()> {
+    for hash in hashes {
+        fixture.version(
+            project,
+            PATH,
+            hash,
+            &format!("fn_{}", hash.replace('-', "_")),
+        )?;
+        project_version(&mut fixture.conn, client, project, project, hash)?;
+    }
+    mark_projected(&mut fixture.conn, project)?;
+    fixture.conn.execute(
+        "DELETE FROM code_indexed_file_states WHERE project_id = $1 AND file_path = $2",
+        &[&db::id_param(project)?, &PATH],
+    )?;
+    Ok(())
+}
+
+/// A sync handed a path that lost its selector reconciles it. For a registry project that keeps
+/// every version; for an overlay it deletes every unreferenced version of the path and the file
+/// node with them.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn sync_of_deselected_overlay_path_retires_its_versions() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_reconcile")? else {
+        return Ok(());
+    };
+    let mut fixture = PinFixture::new()?;
+    let registry = fixture.source.clone();
+    let overlay = fixture.ctx.project_id.clone();
+    let hashes = ["hash-old", "hash-new"];
+    seed_deselected_versions(&mut fixture, &mut live.0, &registry, &hashes)?;
+    seed_deselected_versions(&mut fixture, &mut live.0, &overlay, &hashes)?;
+    let overlay_ctx = Context {
+        falkordb: Some(config),
+        ..fixture.ctx.clone()
+    };
+    let registry_ctx = Context {
+        project_id: registry.clone(),
+        index_scope: ProjectIndexScope::Single,
+        ..overlay_ctx.clone()
+    };
+
+    sync_after_index(
+        &registry_ctx,
+        &[PATH.to_string()],
+        &[],
+        &mut SilentProjectionProgress,
+    )?;
+    assert_eq!(
+        graph_hashes(&mut live.0, &registry, PATH)?,
+        set(&hashes),
+        "a registry path that lost its selector keeps every version"
+    );
+
+    sync_after_index(
+        &overlay_ctx,
+        &[PATH.to_string()],
+        &[],
+        &mut SilentProjectionProgress,
+    )?;
+    assert_eq!(
+        path_node_count(&mut live.0, &overlay, PATH)?,
+        0,
+        "an overlay path that lost its selector loses every version and its file node"
+    );
+    for hash in hashes {
+        assert_eq!(
+            sync_flags(&mut fixture.conn, &overlay, PATH, hash)?,
+            (false, true),
+            "retired overlay version {hash} no longer claims a graph copy"
+        );
+    }
+    Ok(())
+}
