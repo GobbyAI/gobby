@@ -66,7 +66,7 @@
     {"path": "crates/gcode/src/commands/grep.rs", "calls": {"query": 2}, "classification": "project-read"},
     {"path": "crates/gcode/src/commands/grep/content_prefilter.rs", "calls": {"query": 1}, "classification": "project-read"},
     {"path": "crates/gcode/src/commands/indexed_paths.rs", "calls": {"query": 1}, "classification": "project-read"},
-    {"path": "crates/gcode/src/commands/pin.rs", "calls": {"execute": 1, "query_opt": 1}, "classification": "project-write"},
+    {"path": "crates/gcode/src/commands/pin.rs", "calls": {"execute": 1, "query": 1, "query_opt": 1}, "classification": "project-write"},
     {"path": "crates/gcode/src/commands/scope.rs", "calls": {"query": 1, "query_opt": 1}, "classification": "operator-only"},
     {"path": "crates/gcode/src/commands/status/content_gc.rs", "calls": {"execute": 2, "query": 1, "query_one": 1}, "classification": "operator-only"},
     {"path": "crates/gcode/src/commands/status/current.rs", "calls": {"query_opt": 1}, "classification": "project-read"},

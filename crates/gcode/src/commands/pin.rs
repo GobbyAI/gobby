@@ -3,16 +3,18 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use postgres::types::ToSql;
-use postgres::{Client, ToStatement, Transaction};
+use postgres::{Client, Row, ToStatement, Transaction};
 use serde::Serialize;
 
 use crate::config::{Context, ProjectIndexScope};
 use crate::db;
 use crate::git::{git_output, parse_ls_tree};
+use crate::index_lock::{self, IndexLockPolicy};
 use crate::output::{self, Format};
+use crate::projection::retire;
 use crate::visibility::catalog::{self, EffectiveSelector};
 
 /// Outcome of one pin. `reason` is set only for a semantic cold pin.
@@ -22,6 +24,10 @@ pub(crate) struct PinReport {
     pub(crate) reason: Option<&'static str>,
     pub(crate) pinned: Vec<String>,
     pub(crate) gaps: Vec<String>,
+    /// Paths whose prior pin this pin removed or moved to another version, so the copies of
+    /// those versions in the overlay's graph namespace may no longer be referenced.
+    #[serde(skip)]
+    pub(crate) unpinned: Vec<String>,
 }
 
 /// Ancestor identity and selected commit from the isolation marker.
@@ -78,12 +84,13 @@ pub(crate) fn apply_pin(
             .collect();
     let pinned: Vec<String> = pins.iter().map(|pin| pin.file_path.clone()).collect();
     let gaps = derive_gaps(&tracked, &pinned.iter().cloned().collect());
-    replace_pins(conn, machine_id, overlay_project_id, &pins, &gaps)?;
+    let unpinned = replace_pins(conn, machine_id, overlay_project_id, &pins, &gaps)?;
     Ok(PinReport {
         warm: true,
         reason: None,
         pinned,
         gaps,
+        unpinned,
     })
 }
 
@@ -112,10 +119,50 @@ pub fn run(ctx: &Context, format: Format) -> anyhow::Result<()> {
     let machine_id = gobby_core::machine::read_local_machine_id()?;
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
     let report = apply_pin(&mut conn, &machine_id, overlay_project_id, source)?;
+    drop(conn);
+    retire_unpinned_copies(ctx, &report.unpinned);
     match format {
         Format::Json => output::print_json(&report),
         Format::Text => output::print_text(&pin_text(&report)),
     }
+}
+
+/// Deletes from the overlay's graph namespace the copies of the versions the pin stopped naming,
+/// once nothing else references them. Each path is retired under its own exclusive lock; a path
+/// whose lock is busy keeps its copy, which a later pinned sync of the path or the namespace's
+/// clear when the overlay dies removes. A failed retirement is logged and leaves its copies the
+/// same way: the pin rows are already committed, and a pin failure stops the agent spawn that
+/// asked for it, so the graph cleanup never fails the pin.
+fn retire_unpinned_copies(ctx: &Context, unpinned: &[String]) {
+    if let Err(error) = try_retire_unpinned_copies(ctx, unpinned) {
+        log::warn!(
+            "the pin of {} was recorded, but retiring the graph copies it unpinned failed: {error:#}",
+            ctx.project_id
+        );
+    }
+}
+
+fn try_retire_unpinned_copies(ctx: &Context, unpinned: &[String]) -> anyhow::Result<()> {
+    if unpinned.is_empty() || !retire::retires_on_events(ctx) || ctx.falkordb.is_none() {
+        return Ok(());
+    }
+    let paths: Vec<PathBuf> = unpinned.iter().map(PathBuf::from).collect();
+    let locks =
+        index_lock::lock_project_files(ctx, &paths, IndexLockPolicy::brief_index_flush_try())?;
+    if !locks.busy_files.is_empty() {
+        log::debug!(
+            "left the graph copies of {} busy unpinned path(s) in {} for a later pass",
+            locks.busy_files.len(),
+            ctx.project_id
+        );
+    }
+    let acquired: Vec<String> = locks
+        .acquired_files
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    retire::retire_overlay_paths(ctx, &acquired, db::connect_readwrite)
+        .map_err(|failure| anyhow::anyhow!("{}: {}", failure.file_path, failure.message))
 }
 
 fn pin_text(report: &PinReport) -> String {
@@ -161,12 +208,13 @@ fn write_cold(
     reason: &'static str,
     gaps: Vec<String>,
 ) -> anyhow::Result<PinReport> {
-    replace_pins(conn, machine_id, overlay_project_id, &[], &gaps)?;
+    let unpinned = replace_pins(conn, machine_id, overlay_project_id, &[], &gaps)?;
     Ok(PinReport {
         warm: false,
         reason: Some(reason),
         pinned: Vec::new(),
         gaps,
+        unpinned,
     })
 }
 
@@ -187,13 +235,26 @@ fn execute_counted<T: ?Sized + ToStatement>(
     tx.execute(query, params)
 }
 
+/// Runs one row-returning statement on the pin transaction, counted like `execute_counted`.
+fn query_counted<T: ?Sized + ToStatement>(
+    tx: &mut Transaction<'_>,
+    query: &T,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<Vec<Row>, postgres::Error> {
+    #[cfg(test)]
+    HUB_STATEMENTS.with(|count| count.set(count.get() + 1));
+    tx.query(query, params)
+}
+
+/// Replaces the overlay's pin and gap rows. Returns the paths whose prior pin the new pins no
+/// longer name at the same version, sorted.
 fn replace_pins(
     conn: &mut Client,
     machine_id: &str,
     overlay_project_id: &str,
     pins: &[EffectiveSelector],
     gaps: &[String],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     let machine_id = db::id_param(machine_id)?;
     let overlay_project_id = db::id_param(overlay_project_id)?;
     let file_paths = pins
@@ -214,11 +275,22 @@ fn replace_pins(
         .collect::<Vec<_>>();
     // One DELETE and one unnest INSERT per table, whatever the row count.
     let mut tx = conn.transaction()?;
-    execute_counted(
+    let new_pins: BTreeSet<(&str, &str)> = file_paths
+        .iter()
+        .copied()
+        .zip(content_hashes.iter().copied())
+        .collect();
+    let unpinned: BTreeSet<String> = query_counted(
         &mut tx,
-        "DELETE FROM code_overlay_pins WHERE machine_id = $1 AND overlay_project_id = $2",
+        "DELETE FROM code_overlay_pins WHERE machine_id = $1 AND overlay_project_id = $2
+         RETURNING file_path, content_hash",
         &[&machine_id, &overlay_project_id],
-    )?;
+    )?
+    .iter()
+    .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+    .filter(|(path, hash)| !new_pins.contains(&(path.as_str(), hash.as_str())))
+    .map(|(path, _)| path)
+    .collect();
     execute_counted(
         &mut tx,
         "DELETE FROM code_overlay_pin_gaps WHERE machine_id = $1 AND overlay_project_id = $2",
@@ -252,7 +324,7 @@ fn replace_pins(
         &[&machine_id, &overlay_project_id, &gaps],
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(unpinned.into_iter().collect())
 }
 
 #[cfg(test)]

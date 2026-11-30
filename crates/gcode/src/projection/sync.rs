@@ -701,8 +701,8 @@ impl VectorProjectionState<'_> {
                 return Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile);
             };
             let sync = pinned::sync_vector_attempt(
+                self.ctx,
                 &mut self.conn,
-                &self.ctx.project_id,
                 &mut self.lifecycle,
                 file_path,
                 &pin,

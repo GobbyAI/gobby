@@ -131,7 +131,12 @@ and no pin references, and resets their `graph_synced`. That holds for a
 `gcode index` run and for a read's freshness refresh alike; a retire failure
 degrades the index run or the read. A graph sync of an
 edited overlay file does the same for the version the edit replaced, and so
-does a sync handed an overlay path that lost its selector.
+does a sync handed an overlay path that lost its selector. Pins work the same
+way: `gcode pin` retires the copies of the versions its new pins no longer
+name, under each path's lock (a busy path keeps its copy and a retire failure
+is logged, so neither fails the pin), the pinned graph sync of a path retires
+the copies its current pin replaced, and the vector step that retires the pin
+of a source missing from the checkout deletes that pin's copy.
 
 `gcode graph cleanup-orphans` is the graph-only reconciliation command. It
 compares project-scoped `CodeFile.path` and `CodeSymbol.file_path` values
