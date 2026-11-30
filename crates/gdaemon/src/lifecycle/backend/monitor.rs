@@ -226,9 +226,6 @@ impl<'a> Pulse<'a> {
         }
     }
 
-    /// Sleeps out a crash backoff while heartbeating. Returns the exit when a committed stop, a
-    /// shutdown or a lost lease ends the wait first, and None when the delay has passed or a
-    /// committed restart cut it short.
     pub(super) async fn prove_before_spawn(
         &mut self,
         shutdown: &mut watch::Receiver<bool>,
@@ -299,6 +296,9 @@ impl<'a> Pulse<'a> {
         }
     }
 
+    /// Sleeps out a crash backoff while heartbeating. Returns the exit when a committed stop, a
+    /// shutdown or a lost lease ends the wait first, and None when the delay has passed or a
+    /// committed restart cut it short.
     pub(super) async fn back_off(
         &mut self,
         delay: Duration,
