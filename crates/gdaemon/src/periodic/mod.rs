@@ -11,6 +11,9 @@ pub mod registry;
 pub mod steps;
 pub mod sweep;
 
+#[cfg(test)]
+mod agent_monitor;
+
 use std::sync::Arc;
 
 use crate::lifecycle::worker_handshake::RunnerMode;

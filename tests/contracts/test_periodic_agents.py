@@ -1,0 +1,142 @@
+"""The periodic monitor preserves the legacy loop's order and pass counter."""
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from gobby import runner_lifecycle_callbacks, runner_lifecycle_reconcile
+from gobby.worker.periodic import agents
+from gobby.worker.periodic.runtime import AttemptRunner
+
+ROOT = Path(__file__).resolve().parent / "periodic"
+CASE = json.loads((ROOT / "cases" / "agents.json").read_text())
+GROUP = CASE["group"]
+NATIVE = CASE["native_step"]
+CALLS = CASE["monitor_calls"]
+SWEEP = "run_acknowledged_stale_sweeps"
+
+
+@pytest.fixture
+def monitor(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, list[str]]:
+    calls: list[str] = []
+
+    def recorder(name: str) -> AsyncMock:
+        async def record(*args: object, **kwargs: object) -> list[str]:
+            calls.append(name)
+            return []
+
+        return AsyncMock(side_effect=record)
+
+    monkeypatch.setattr(
+        runner_lifecycle_reconcile, "_rotate_due_managed_credentials", recorder("rotate")
+    )
+    monkeypatch.setattr(runner_lifecycle_callbacks, "_tear_down_closed_teams", recorder("teardown"))
+    instance = SimpleNamespace(
+        **{name: recorder(name) for name in [*CALLS, SWEEP]},
+        _non_task_resume_callback=recorder("resume"),
+    )
+    return SimpleNamespace(agent_lifecycle_monitor=instance), calls
+
+
+def _runner(owner: SimpleNamespace) -> AttemptRunner:
+    runner = AttemptRunner(7, agents.groups(owner))
+    assert runner.schedule((NATIVE,)) == {
+        "groups": [
+            {
+                "group": GROUP,
+                "first_run_ms": CASE["first_run_ms"],
+                "segments": [
+                    {"segment": 0, "kind": "python"},
+                    {"segment": 1, "kind": "native", "step": NATIVE},
+                    {"segment": 2, "kind": "python"},
+                ],
+            }
+        ]
+    }
+    return runner
+
+
+async def _segment(runner: AttemptRunner, seq: int, segment: int) -> dict[str, object]:
+    attempt = f"7:{GROUP}:{seq}"
+    reply = await runner.start(GROUP, attempt, segment, None)
+    assert reply["status"] == "started"
+    async with asyncio.timeout(2):
+        while (reply := runner.poll(GROUP, attempt, segment))["status"] == "running":
+            await asyncio.sleep(0)
+    assert reply["status"] == "finished"
+    return reply
+
+
+@pytest.mark.asyncio
+async def test_two_iterations_preserve_order_and_cadence(
+    monitor: tuple[SimpleNamespace, list[str]],
+) -> None:
+    assert agents.groups(SimpleNamespace(agent_lifecycle_monitor=None)) == ()
+    owner, calls = monitor
+    runner = _runner(owner)
+    expected = ["rotate", NATIVE, "teardown", "resume", *CALLS]
+    try:
+        for seq in (1, 2):
+            assert (await _segment(runner, seq, 0))["ok"] is True
+            calls.append(NATIVE)
+            reply = await _segment(runner, seq, 2)
+            assert reply["ok"] is True
+            assert reply["next_delay_ms"] == CASE["next_delay_ms"]
+        assert calls == expected * 2
+        owner.agent_lifecycle_monitor.check_attention_agents.assert_awaited_with(
+            reuse_for_idle=True
+        )
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_rotation_failure_skips_the_remaining_segments(
+    monitor: tuple[SimpleNamespace, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, calls = monitor
+    monkeypatch.setattr(
+        runner_lifecycle_reconcile,
+        "_rotate_due_managed_credentials",
+        AsyncMock(side_effect=RuntimeError("rotation failed")),
+    )
+    runner = _runner(owner)
+    try:
+        reply = await _segment(runner, 1, 0)
+        assert reply["error"] == "rotation failed"
+        assert reply["skip_rest"] is True
+        assert calls == []
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_sweep_counter_advances_only_after_a_completed_monitor_pass(
+    monitor: tuple[SimpleNamespace, list[str]],
+) -> None:
+    owner, calls = monitor
+    instance = owner.agent_lifecycle_monitor
+    runner = _runner(owner)
+    try:
+        for seq in range(1, 13):
+            if seq == 1:
+                instance.check_trust_prompts.side_effect = RuntimeError("check failed")
+            assert (await _segment(runner, seq, 0))["ok"] is True
+            reply = await _segment(runner, seq, 2)
+            if seq == 1:
+                assert reply["error"] == "check failed"
+                assert reply["skip_rest"] is True
+                assert "check_loop_prompts" not in calls
+                instance.check_trust_prompts.side_effect = None
+            elif seq <= 11:
+                instance.run_acknowledged_stale_sweeps.assert_not_awaited()
+        instance.run_acknowledged_stale_sweeps.assert_awaited_once_with(
+            running_timeout_minutes=30, pending_timeout_minutes=60
+        )
+    finally:
+        await runner.close()

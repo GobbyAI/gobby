@@ -41,6 +41,9 @@ use crate::lifecycle::worker_handshake::{
 use crate::lifecycle::worker_phases::{RecoveryFailure, WorkerStartError};
 use crate::startup::progress::UNNAMED_STEP;
 
+#[path = "readiness_tests.rs"]
+mod readiness_tests;
+
 const GENERATION: u64 = 7;
 /// The bind instant a driver is built with.
 const BIND_MS: i64 = 1_000;
