@@ -130,7 +130,8 @@ pub enum NodeBody<'a> {
     Absent,
     /// The request body is JSON.
     Json(&'a Value),
-    /// The request body is not empty and not JSON, so its selectors cannot be read.
+    /// The request body is not empty and not JSON, so its selectors cannot be read. The
+    /// project check reads the body for every admitted result, so this state is refused.
     Unparsed,
 }
 
@@ -198,7 +199,7 @@ pub async fn check(
 /// names, in a project header, the query or the body, must equal `project_id`, for every
 /// admitted result. A session-bound result adds its session: every session header and
 /// session selector must equal `session_id`. A repeated header passes only when every
-/// value is equal.
+/// value is equal. A body that is not JSON cannot be checked, so it never passes.
 fn selectors_hold(inbound: &NodeInbound<'_>, project_id: &str, session_id: Option<&str>) -> bool {
     let header_is = |name: &str, want: &str| {
         inbound
@@ -224,8 +225,9 @@ fn selectors_hold(inbound: &NodeInbound<'_>, project_id: &str, session_id: Optio
         })
     });
     let body = match inbound.body {
+        NodeBody::Absent => true,
         NodeBody::Json(body) => selectors_match(body, project_id, session_id),
-        NodeBody::Absent | NodeBody::Unparsed => true,
+        NodeBody::Unparsed => false,
     };
     headers && query && body
 }
