@@ -28,7 +28,10 @@
   database session cookie for the machine's owner; prints ``{"user_id", "machine_id", "run_id",
   "inactive_run_id", "external_id", "session_id", "project_id", "bearer", "inactive_bearer",
   "session_cookie", "break_glass"}``;
-- ``run-state <home> <run_id>``: prints ``{"status"}``, the agent run's status or null.
+- ``run-state <home> <run_id>``: prints ``{"status"}``, the agent run's status or null;
+- ``cron-job <home> <name>``: writes an enabled hourly handler job of the E2E project whose
+  next run is a day away, so no tick runs it, and prints ``{"job_id"}``;
+- ``cron-runs <home>``: prints ``{"runs"}``, the number of cron run rows.
 
 It refuses unless the test guard is set and ``GOBBY_E2E_ISOLATED_HOME`` names the same home.
 """
@@ -239,6 +242,29 @@ def run_state(home: Path, run_id: str) -> dict[str, Any]:
     return {"status": None if row is None else row["status"]}
 
 
+def cron_job(home: Path, name: str) -> dict[str, Any]:
+    from datetime import UTC, datetime, timedelta
+
+    from gobby.storage.cron import CronJobStorage
+
+    storage = CronJobStorage(_database(home))
+    job = storage.create_job(
+        project_id=PROJECT_ID,
+        name=name,
+        schedule_type="interval",
+        action_type="handler",
+        action_config={"handler": "synthetic.manual"},
+        interval_seconds=3600,
+    )
+    storage.update_job(job.id, next_run_at=datetime.now(UTC) + timedelta(days=1))
+    return {"job_id": job.id}
+
+
+def cron_runs(home: Path) -> dict[str, Any]:
+    row = _database(home).fetchone("SELECT count(*) AS n FROM cron_runs")
+    return {"runs": 0 if row is None else row["n"]}
+
+
 COMMANDS: dict[str, Callable[..., dict[str, Any]]] = {
     "session": session,
     "pane-session": pane_session,
@@ -251,6 +277,8 @@ COMMANDS: dict[str, Callable[..., dict[str, Any]]] = {
     "config": config,
     "credentials": credentials,
     "run-state": run_state,
+    "cron-job": cron_job,
+    "cron-runs": cron_runs,
 }
 
 

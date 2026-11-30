@@ -166,6 +166,8 @@ TARGETS: dict[str, tuple[tuple[str, str, bool], ...]] = {
             False,
         ),
     ),
+    # The worker's cron startup reconcile op, which opens the manual-run gate once it commits.
+    "cron_startup_reconcile": (("gobby.worker.periodic.cron", "startup_reconcile", False),),
     "pipeline_recovery": ((SUBSYSTEMS, "_recover_pipelines", False),),
     "recovery_ready": (
         (SUBSYSTEMS, "_start_system_automation_loop", True),
