@@ -12,20 +12,11 @@ use crate::graph::code_graph;
 use crate::graph::typed_query::TypedQuery;
 use crate::output::{self, Format};
 
-/// Every node label a code-index projection writes. Each carries the `project` property, and a
-/// namespace that survives only as one kind of node is still listed.
-const CODE_INDEX_LABELS: [&str; 5] = [
-    "CodeSymbol",
-    "CodeFile",
-    "CodeModule",
-    "UnresolvedCallee",
-    "ExternalSymbol",
-];
-
-/// One read per code-index node label, each returning the distinct `project` values on it.
-/// Label-anchored, so nodes other graphs keep in the same store are never listed.
+/// One read per code-index node label (the namespace clear's own list), each returning the
+/// distinct `project` values on it, so a namespace that survives only as one kind of node is
+/// still listed. Label-anchored, so nodes other graphs keep in the same store are never listed.
 pub(crate) fn graph_project_ids_queries() -> Vec<TypedQuery> {
-    CODE_INDEX_LABELS
+    code_graph::NODE_LABELS
         .iter()
         .map(|label| {
             TypedQuery::new(format!(

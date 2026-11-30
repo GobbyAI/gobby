@@ -23,15 +23,15 @@ mod sync_plan;
 #[cfg(test)]
 pub(crate) use bulk::hold_observer;
 pub(crate) use bulk::{BatchGate, BatchOutcome, LazySnapshotHold, SnapshotHold, Unsuspended};
+pub(crate) use deletion::{
+    NODE_LABELS, count_file_projection_nodes_query, delete_content_version_queries,
+    delete_empty_file_node_query, delete_file_graph_queries, delete_file_node_query,
+    delete_stale_file_graph_queries, project_file_path_queries,
+};
 #[cfg(test)]
 pub(crate) use deletion::{
     cleanup_orphans_queries, clear_all_code_index_query, clear_project_queries,
     project_scopes_query,
-};
-pub(crate) use deletion::{
-    count_file_projection_nodes_query, delete_content_version_queries,
-    delete_empty_file_node_query, delete_file_graph_queries, delete_file_node_query,
-    delete_stale_file_graph_queries, project_file_path_queries,
 };
 pub(in crate::graph::code_graph) use mutation::{import_graph_items, partition_call_graph_items};
 

@@ -473,8 +473,9 @@ const RELATIONSHIP_LABELS: [&str; 4] = [
     "UnresolvedCallee",
 ];
 
-/// Every code-index node label, symbols (the largest) first.
-pub(super) const NODE_LABELS: [&str; 5] = [
+/// Every code-index node label, symbols (the largest) first. The one list: the namespace clear
+/// and `gcode graph projects` both read it, so a new label reaches both.
+pub(crate) const NODE_LABELS: [&str; 5] = [
     "CodeSymbol",
     "CodeFile",
     "CodeModule",

@@ -277,6 +277,28 @@ pub fn reset_graph_sync_for_project(
     )?)
 }
 
+/// The code overlay this session's own managed binding claims, read once from the database.
+///
+/// `None` when the binding claims no overlay, and for a session that is no managed principal at
+/// all (its role is not a direct member of the gcode capability role, so it has no binding to
+/// read; a superuser counts as a member of every role, hence the direct membership test).
+pub fn session_overlay_claim(conn: &mut impl GenericClient) -> anyhow::Result<Option<uuid::Uuid>> {
+    Ok(conn
+        .query_one(
+            "SELECT CASE WHEN EXISTS (
+                         SELECT 1
+                         FROM pg_catalog.pg_auth_members AS membership
+                         JOIN pg_catalog.pg_roles AS member ON member.oid = membership.member
+                         WHERE member.rolname = session_user
+                           AND membership.roleid = 'gobby_gcode_capability'::regrole
+                     )
+                     THEN gobby_agent_auth.current_code_overlay_project_id()
+                END",
+            &[],
+        )?
+        .get(0))
+}
+
 /// Mark every pin of `overlay_project_id` on `machine_id` as not projected into the graph.
 ///
 /// A graph clear empties the overlay's namespace, pinned copies included, so its pins must stop

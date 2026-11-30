@@ -25,7 +25,11 @@ impl Drop for LiveGraph {
 /// An overlay with one pinned parent file (at the fixture checkout's root) whose pin records a
 /// graph projection.
 fn projected_pin_fixture() -> anyhow::Result<PinFixture> {
-    let mut fixture = PinFixture::new()?;
+    project_pin(PinFixture::new()?)
+}
+
+/// `fixture` with one pinned parent file whose pin records a graph projection.
+fn project_pin(mut fixture: PinFixture) -> anyhow::Result<PinFixture> {
     let parent = fixture.parent();
     fixture.version(&parent, "pinned.rs", "pinned-hash", "pinned_fn")?;
     fixture.pin(&parent, "pinned.rs", "pinned-hash")?;
@@ -55,9 +59,9 @@ fn pin_projection_state(
         .collect())
 }
 
-/// A maintenance principal issued through the production issuance function for one project
-/// with no overlay claim: the grant the daemon's orphan sweep launches `gcode graph clear
-/// --project-id` under. Revoked on drop.
+/// A maintenance principal issued through the production issuance function for one project,
+/// with or without an overlay claim. Without one it is the grant the daemon's orphan sweep
+/// launches `gcode graph clear --project-id` under. Revoked on drop.
 struct MaintenancePrincipal {
     database_url: String,
     owner_database_url: String,
@@ -69,16 +73,24 @@ impl MaintenancePrincipal {
         owner: &mut postgres::Client,
         owner_database_url: &str,
         project_id: &str,
+        overlay_claim: Option<&str>,
     ) -> anyhow::Result<Self> {
         let machine_id = db::id_param(&gobby_core::machine::read_local_machine_id()?)?;
         let project_id = db::id_param(project_id)?;
+        let overlay_claim = overlay_claim.map(db::id_param).transpose()?;
         let execution_id = uuid::Uuid::new_v4();
         let password = format!("gobby-clear-mnt-{}", uuid::Uuid::new_v4().simple());
         let role_name: String = owner
             .query_one(
                 "SELECT role_name::TEXT FROM gobby_agent_auth.issue_maintenance_principal(
-                     $1, $2, $3, clock_timestamp() + INTERVAL '10 minutes', $4, NULL)",
-                &[&execution_id, &project_id, &machine_id, &password],
+                     $1, $2, $3, clock_timestamp() + INTERVAL '10 minutes', $4, $5)",
+                &[
+                    &execution_id,
+                    &project_id,
+                    &machine_id,
+                    &password,
+                    &overlay_claim,
+                ],
             )?
             .get(0);
         Ok(Self {
@@ -106,6 +118,80 @@ impl Drop for MaintenancePrincipal {
             }
             Err(error) => {
                 eprintln!("could not connect to revoke the graph clear test principal: {error:#}");
+            }
+        }
+    }
+}
+
+/// The overlay identity of a worktree path that does not exist on disk: the same derivation as
+/// `gobby_agent_auth.code_index_project_id`, so a binding issued for it can claim it.
+fn path_overlay_id(worktree_path: &str) -> String {
+    uuid::Uuid::new_v5(
+        &crate::models::CODE_INDEX_UUID_NAMESPACE,
+        worktree_path.as_bytes(),
+    )
+    .to_string()
+}
+
+/// A `projects` row for `parent_id` and a worktree of it at `worktree_path` on this machine, so
+/// the issuance function admits the worktree's overlay as a claim. Deleted on drop.
+struct RegisteredWorktree {
+    owner_database_url: String,
+    worktree_id: uuid::Uuid,
+    parent_id: uuid::Uuid,
+}
+
+impl RegisteredWorktree {
+    fn register(
+        owner: &mut postgres::Client,
+        owner_database_url: &str,
+        parent_id: &str,
+        worktree_path: &str,
+    ) -> anyhow::Result<Self> {
+        let machine_id = db::id_param(&gobby_core::machine::read_local_machine_id()?)?;
+        let parent_id = db::id_param(parent_id)?;
+        let worktree_id = uuid::Uuid::new_v4();
+        let registered = Self {
+            owner_database_url: owner_database_url.to_string(),
+            worktree_id,
+            parent_id,
+        };
+        owner.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, $2)",
+            &[&parent_id, &format!("gcode-clear-claim-{parent_id}")],
+        )?;
+        owner.execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path)
+             VALUES ($1, $2, $3, $4, $5)",
+            &[
+                &worktree_id,
+                &parent_id,
+                &machine_id,
+                &format!("gcode-clear-claim-{worktree_id}"),
+                &worktree_path,
+            ],
+        )?;
+        Ok(registered)
+    }
+}
+
+impl Drop for RegisteredWorktree {
+    fn drop(&mut self) {
+        match db::connect_readwrite(&self.owner_database_url) {
+            Ok(mut owner) => {
+                for (statement, id) in [
+                    ("DELETE FROM worktrees WHERE id = $1", self.worktree_id),
+                    ("DELETE FROM projects WHERE id = $1", self.parent_id),
+                ] {
+                    if let Err(error) = owner.execute(statement, &[&id]) {
+                        eprintln!("could not remove the graph clear test registration: {error}");
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "could not connect to remove the graph clear test registration: {error:#}"
+                );
             }
         }
     }
@@ -142,10 +228,10 @@ fn namespace_node_count(client: &mut GraphClient, project_id: &str) -> anyhow::R
         .unwrap_or(-1))
 }
 
-/// The daemon's orphan sweep clears a dead overlay with `gcode graph clear --project-id`, whose
-/// context has no checkout and a single-project scope. The clear empties the overlay's graph
-/// namespace, so every pin of that overlay on this machine must stop claiming a graph
-/// projection; another overlay's pins keep theirs.
+/// A clear run under a binding that claims the overlay, with the `--project-id` context shape (no
+/// checkout, a single-project scope), empties the overlay's graph namespace, so every pin of that
+/// overlay on this machine must stop claiming a graph projection; another overlay's pins keep
+/// theirs.
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
@@ -163,9 +249,13 @@ fn graph_clear_resets_overlay_pins() -> anyhow::Result<()> {
         &graph.connection_config(),
         &graph.graph_name,
     )?);
-    let mut target = projected_pin_fixture()?;
+    let worktree_path = format!("/tmp/gcode-clear-claim-{}", uuid::Uuid::new_v4().simple());
+    let mut target = project_pin(PinFixture::with_overlay_id(path_overlay_id(
+        &worktree_path,
+    ))?)?;
     let mut other = projected_pin_fixture()?;
     let overlay = target.ctx.project_id.clone();
+    let parent = target.parent();
     live.0.query(
         &format!(
             "CREATE (:CodeFile {{project: '{overlay}', path: 'pinned.rs'}})
@@ -174,8 +264,23 @@ fn graph_clear_resets_overlay_pins() -> anyhow::Result<()> {
         ),
         None,
     )?;
-    // The shape `Context::resolve_for_project_id_with_services` gives `--project-id`.
+    let owner_database_url = target.ctx.database_url.clone();
+    let _worktree = RegisteredWorktree::register(
+        &mut target.conn,
+        &owner_database_url,
+        &parent,
+        &worktree_path,
+    )?;
+    let principal = MaintenancePrincipal::issue(
+        &mut target.conn,
+        &owner_database_url,
+        &parent,
+        Some(&overlay),
+    )?;
+    // The shape `Context::resolve_for_project_id_with_services` gives `--project-id`, connected
+    // as the managed role of a binding that claims the overlay.
     let ctx = Context {
+        database_url: principal.database_url.clone(),
         project_root: PathBuf::new(),
         falkordb: Some(graph.clone()),
         index_scope: ProjectIndexScope::Single,
@@ -243,7 +348,8 @@ fn graph_clear_of_overlay_with_pins_succeeds_under_maintenance_grant_without_ove
         None,
     )?;
     let owner_database_url = target.ctx.database_url.clone();
-    let principal = MaintenancePrincipal::issue(&mut target.conn, &owner_database_url, &overlay)?;
+    let principal =
+        MaintenancePrincipal::issue(&mut target.conn, &owner_database_url, &overlay, None)?;
     // The shape `Context::resolve_for_project_id_with_services` gives `--project-id`, connected
     // as the managed role the maintenance grant carries.
     let ctx = Context {

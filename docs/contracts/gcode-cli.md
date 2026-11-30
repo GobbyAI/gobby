@@ -5,7 +5,11 @@ The machine-readable contract lives at `tests/contracts/gcode.contract.json`.
 
 ## Version
 
-`contract_version`: 13
+`contract_version`: 14
+
+Version 14 adds `graph projects`, which lists every project id that has a
+namespace in the code graph. Its JSON is `{"project_ids": [...]}`, sorted. It
+reads the graph only.
 
 Version 13 replaces `vector cleanup-orphans` with `vector reconcile`. Without
 `--apply` it is a dry run: it scrolls Qdrant, reads PostgreSQL read-only, takes

@@ -138,7 +138,11 @@ class CodeIndexProjectStorageMixin:
         return [str(row["id"]) for row in rows]
 
     def purge_index_project(self, project_id: str) -> dict[str, int]:
-        """Delete a shared indexed project row; the FK chain cascades its content."""
+        """Delete a shared indexed project row; the FK chain cascades its content.
+
+        Its overlay pins go in the same transaction, on every machine: they have no foreign
+        key to the row, and left behind they keep the parent's pinned versions referenced.
+        """
         counted = {
             "files": "SELECT COUNT(*) AS cnt FROM code_indexed_files WHERE project_id = %s",
             "symbols": "SELECT COUNT(*) AS cnt FROM code_symbols WHERE project_id = %s",
@@ -149,12 +153,18 @@ class CodeIndexProjectStorageMixin:
             "imports": "SELECT COUNT(*) AS cnt FROM code_imports WHERE project_id = %s",
         }
         counts = dict.fromkeys(counted, 0)
+        counts["pins"] = 0
         counts["projects"] = 0
 
         def _write(conn: Transaction) -> None:
             for key, sql in counted.items():
                 row = conn.execute(sql, (project_id,)).fetchone()
                 counts[key] = int(row["cnt"]) if row else 0
+            pins = conn.execute(
+                "DELETE FROM code_overlay_pins WHERE overlay_project_id = %s",
+                (project_id,),
+            )
+            counts["pins"] = pins.rowcount
             cursor = conn.execute(
                 "DELETE FROM code_indexed_projects WHERE id = %s",
                 (project_id,),

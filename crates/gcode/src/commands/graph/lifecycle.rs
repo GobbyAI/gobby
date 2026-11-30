@@ -347,7 +347,13 @@ fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
     let mut hold = SnapshotHold::acquire(ctx, None)?;
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
     let files_marked_pending = db::reset_graph_sync_for_project(&mut conn, &ctx.project_id)?;
-    db::reset_pin_graph_projection(&mut conn, &ctx.machine_id, &ctx.project_id)?;
+    // Only a session whose own binding claims this overlay may rewrite its pins: row-level
+    // security checks each pin's source against the session's projects. Any other session (the
+    // orphan sweep's grant for a dead overlay among them) leaves the pins alone, and the daemon
+    // deletes a purged overlay's pins with its hub row.
+    if db::session_overlay_claim(&mut conn)? == Some(db::id_param(&ctx.project_id)?) {
+        db::reset_pin_graph_projection(&mut conn, &ctx.machine_id, &ctx.project_id)?;
+    }
     code_graph::clear_project(ctx, &mut hold)?;
     let report = ProjectionSyncReport::ok(0, 0);
     Ok(lifecycle_output(

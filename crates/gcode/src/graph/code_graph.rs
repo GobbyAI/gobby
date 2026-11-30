@@ -23,8 +23,8 @@ pub use read::{
 #[cfg(test)]
 pub(crate) use read::{MAX_GRAPH_LIMIT, collect_paged_graph_results};
 pub(crate) use write::{
-    BatchOutcome, LazySnapshotHold, SnapshotHold, cleanup_deleted_files, cleanup_orphans_gated,
-    clear_project, delete_content_version,
+    BatchOutcome, LazySnapshotHold, NODE_LABELS, SnapshotHold, cleanup_deleted_files,
+    cleanup_orphans_gated, clear_project, delete_content_version,
 };
 pub use write::{
     CodeGraph, GraphOrphanCleanup, cleanup_orphans, sync_file_graph, sync_no_fact_file,

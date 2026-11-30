@@ -82,7 +82,7 @@
     {"path": "crates/gcode/src/db/local_callee.rs", "calls": {"query": 4}, "classification": "project-write"},
     {"path": "crates/gcode/src/db/mod.rs", "calls": {"batch_execute": 3}, "classification": "project-write"},
     {"path": "crates/gcode/src/db/pin_gaps.rs", "calls": {"query": 1}, "classification": "project-read"},
-    {"path": "crates/gcode/src/db/queries.rs", "calls": {"execute": 5, "query": 13, "query_one": 3, "query_opt": 3}, "classification": "project-write"},
+    {"path": "crates/gcode/src/db/queries.rs", "calls": {"execute": 5, "query": 13, "query_one": 4, "query_opt": 3}, "classification": "project-write"},
     {"path": "crates/gcode/src/freshness.rs", "calls": {"query_opt": 2}, "classification": "project-read"},
     {"path": "crates/gcode/src/graph/code_graph/read/graph_payloads.rs", "calls": {"query": 12}, "classification": "external-non-postgresql"},
     {"path": "crates/gcode/src/graph/code_graph/read/reconcile.rs", "calls": {"query": 1}, "classification": "external-non-postgresql"},

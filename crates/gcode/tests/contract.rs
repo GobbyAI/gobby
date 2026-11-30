@@ -82,9 +82,9 @@ fn output_keys(contract: &Value, name: &str) -> Vec<String> {
 }
 
 #[test]
-fn contract_is_version_thirteen_without_ask() {
+fn contract_is_version_fourteen_without_ask() {
     let contract = serde_json::to_value(gobby_code::contract::contract()).expect("contract json");
-    assert_eq!(contract["contract_version"], serde_json::json!(13));
+    assert_eq!(contract["contract_version"], serde_json::json!(14));
     assert!(
         contract["commands"]
             .as_array()
