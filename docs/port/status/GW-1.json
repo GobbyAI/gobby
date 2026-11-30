@@ -19,7 +19,7 @@
     {
       "row": "MCP HTTP gobby:list_tools",
       "status": "partial",
-      "evidence": "native mount built and pinned; no Native entry in production until GW-2 binds PreDispatch (R28.3); answers past admission and 413 are Python's (R28.1). red 4fe2be5fdd green bff32290af; red c9b5f44f09 green ef8be02535, ab034b08e8. test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_discovery::/)'"
+      "evidence": "native mount built and pinned; no Native entry in production until GW-2 binds PreDispatch (R28.3); answers past admission and 413 are Python's (R28.1). red 4fe2be5fdd green bff32290af; red c9b5f44f09 green ef8be02535, ab034b08e8; red 92fc291279 green eceb7d992f. test cargo nextest run -p gobby-daemon --test suite -E 'test(/^mcp_discovery::/)'"
     },
     {
       "row": "MCP stdio gobby:call_tool",
