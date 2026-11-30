@@ -1,0 +1,16 @@
+{
+  "name": "list_no_manager",
+  "ledger_key": "WS message terminal_list",
+  "frames": [
+    {
+      "type": "terminal_list",
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"items\":[],\"next_cursor\":null,\"request_id\":\"r1\",\"snapshot\":{\"daemon_epoch\":\"00000000-0000-4000-8000-000000000000\",\"seq\":0},\"type\":\"terminal_list\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

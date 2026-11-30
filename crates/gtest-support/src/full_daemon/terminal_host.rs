@@ -391,6 +391,8 @@ mod tests {
             operator_key: String::new(),
             ready_ceiling: Duration::from_secs(1),
             readiness_path: String::new(),
+            ready_file: None,
+            launch: None,
             watch: None,
             relays: None,
             root_canonical,
@@ -403,6 +405,76 @@ mod tests {
         assert!(
             pid_alive(sleeper.pid()),
             "the non-gterm process named by gterm.pid must survive teardown"
+        );
+    }
+
+    /// A run with no home, no database and no gdaemon child, standing in for one whose gdaemon is
+    /// `daemon_pid` and whose recorded worker is `worker`.
+    fn bare_run(daemon_pid: u32, worker: Option<Identity>) -> FullDaemon {
+        FullDaemon {
+            root: None,
+            host_dir: None,
+            keep: false,
+            database: None,
+            database_name: None,
+            child: None,
+            daemon_pid,
+            worker,
+            front_door: String::new(),
+            operator_key: String::new(),
+            ready_ceiling: Duration::from_secs(1),
+            readiness_path: String::new(),
+            ready_file: None,
+            launch: None,
+            watch: None,
+            relays: None,
+            root_canonical: PathBuf::new(),
+        }
+    }
+
+    /// A worker that died after it was recorded, and the process group leader that replaced it
+    /// as a child of the stand-in gdaemon (this test process).
+    fn replaced_worker(dir: &Path) -> (Identity, Owned) {
+        let first = Owned::spawn(Path::new("/bin/sleep"), dir);
+        let recorded = Identity::observe(first.pid()).expect("observe the first worker");
+        drop(first);
+        assert!(
+            !recorded.is_same_process(),
+            "the recorded worker is dead before the replacement starts"
+        );
+        (recorded, Owned::spawn(Path::new("/bin/sleep"), dir))
+    }
+
+    #[test]
+    fn a_stop_reaches_the_worker_that_replaced_a_dead_recorded_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (recorded, replacement) = replaced_worker(dir.path());
+        let mut run = bare_run(std::process::id(), Some(recorded));
+        let taken = run.take_current_worker(true);
+        assert_eq!(
+            taken.map(|worker| worker.pid),
+            Some(replacement.pid()),
+            "while gdaemon runs, the stop names its current worker, not the dead recorded one"
+        );
+    }
+
+    #[test]
+    fn without_a_running_gdaemon_a_stop_names_only_a_live_recorded_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (dead, _replacement) = replaced_worker(dir.path());
+        let mut gone = bare_run(std::process::id(), Some(dead));
+        assert_eq!(
+            gone.take_current_worker(false).map(|worker| worker.pid),
+            None,
+            "a dead recorded worker names nothing to stop"
+        );
+        let live = Owned::spawn(Path::new("/bin/sleep"), dir.path());
+        let identity = Identity::observe(live.pid()).expect("observe the live worker");
+        let mut kept = bare_run(std::process::id(), Some(identity));
+        assert_eq!(
+            kept.take_current_worker(false).map(|worker| worker.pid),
+            Some(live.pid()),
+            "a live recorded worker is the one to stop"
         );
     }
 

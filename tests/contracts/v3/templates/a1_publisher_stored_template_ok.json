@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "a1_publisher_stored_template_ok",
+  "kind": "http",
+  "family": "a1_publisher",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/config/template",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/template",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "db_delta": [
+    {
+      "table": "config_store",
+      "key": [
+        "key"
+      ],
+      "columns": [
+        "key",
+        "source",
+        "revision"
+      ],
+      "normalizers": {},
+      "order": "set"
+    }
+  ],
+  "mask": [],
+  "daemon": "own",
+  "normalizers": {
+    "/response/body/content": {
+      "name": "pattern",
+      "pattern": "(?m)/(?:[A-Za-z0-9_.-]+/)*g[0-9a-f]{3}$",
+      "sample": "/tmp/g012"
+    }
+  }
+}

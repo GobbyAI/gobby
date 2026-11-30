@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "invalid:agent_expired",
   "tags": [
-    "head:165bfd992f6952c95236701fc3051e2a37249ce1"
+    "head:10f0a67f78170ef063fa978edfb948038d6fe6a2"
   ],
   "ledger_key": "HTTP POST /api/mcp/tools/search",
   "request": {
@@ -18,6 +18,11 @@
       "query": "synthetic"
     }
   },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
   "response": {
     "status": 401,
     "headers": {
@@ -25,7 +30,7 @@
     },
     "body": {
       "error": "Request rejected",
-      "code": "capability_invalid"
+      "code": "capability_expired"
     }
   },
   "mask": []

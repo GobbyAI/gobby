@@ -11,6 +11,7 @@ use super::worker_handshake::{
     ContentSteps, INIT_PHASES, WorkerCallError, WorkerChannel, WorkerSession, perform_initialize,
 };
 use crate::startup::progress::StartupProgress;
+use gobby_core::family::lifecycle::StartFailure;
 
 /// Why a Rust-mode worker's start did not finish.
 #[derive(Debug)]
@@ -30,6 +31,22 @@ pub enum WorkerStartError {
         message: String,
         error_type: String,
     },
+    /// The recovery order ended the start at `step`.
+    Recovery {
+        step: &'static str,
+        cause: RecoveryFailure,
+    },
+}
+
+/// Why the recovery order ended a start.
+#[derive(Debug)]
+pub enum RecoveryFailure {
+    /// A recovery call failed with a crash-class error.
+    Call(WorkerCallError),
+    /// A native step failed fatally.
+    Fatal(StartFailure),
+    /// The order ran every slot, and its hook replay barrier was incomplete.
+    BarrierIncomplete,
 }
 
 /// Sends `initialize` for each phase in declaration order and records the outcome in `progress`.

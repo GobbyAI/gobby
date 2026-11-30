@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "terminal_gap_keys_invalid_key",
+  "kind": "mcp",
+  "family": "terminal_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-sessions:send_keys",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "send_keys",
+    "arguments": {
+      "session_id": "0b5f0000-0000-4000-8000-00000000e404",
+      "keys": "x",
+      "idempotency_key": "bad key!"
+    }
+  },
+  "response": {
+    "success": false,
+    "error": "idempotency_key must be 1 to 128 characters from [A-Za-z0-9._:-]",
+    "error_code": "invalid_idempotency_key"
+  },
+  "mask": []
+}

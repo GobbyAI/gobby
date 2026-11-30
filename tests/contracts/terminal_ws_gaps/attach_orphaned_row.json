@@ -1,0 +1,17 @@
+{
+  "name": "attach_orphaned_row",
+  "ledger_key": "WS message terminal_attach",
+  "frames": [
+    {
+      "type": "terminal_attach",
+      "request_id": "r1",
+      "terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"terminal_orphaned\",\"reason\":\"terminal row is exited or orphaned; nothing to attach\",\"request_id\":\"r1\",\"success\":false,\"terminal_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"type\":\"terminal_attach_result\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

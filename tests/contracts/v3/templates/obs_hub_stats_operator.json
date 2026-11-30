@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "obs_hub_stats_operator",
+  "kind": "mcp",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "MCP gobby-hub:hub_stats",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "hub_stats",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_hub_stats_operator.sql"
+    }
+  ],
+  "mask": []
+}

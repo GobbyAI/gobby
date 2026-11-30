@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_prompt_detail_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:1894c7d12dc6dcb38d56da21c31b0995cfd7a9b8"
+  ],
+  "ledger_key": "HTTP GET /api/config/prompts/{path:path}",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/prompts/synthetic/corpus",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "path": "synthetic/corpus",
+      "description": "Synthetic prompt for detail and delete.",
+      "content": "Synthetic prompt content.",
+      "source": "overridden",
+      "has_override": true,
+      "bundled_content": null,
+      "variables": {}
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

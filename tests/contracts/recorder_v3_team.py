@@ -30,7 +30,7 @@ def seed_team(
     run_token: str,
 ) -> list[Principal]:
     """Seed one admitted claim-flow team in the case project; return its seats as principals."""
-    from gobby.agents.team_admission_records import TeamBinding
+    from gobby.agents.team_admission_records import TREELESS, TeamBinding
     from gobby.agents.team_scope import SINGLE_MODE
     from gobby.storage.agents import LocalAgentRunManager
     from gobby.storage.definitions.pipelines import PipelineDefinitionManager
@@ -77,7 +77,9 @@ def seed_team(
     )
     admit = executions.create_step_execution(execution.id, ADMISSION_STEP)
     executions.update_step_execution(
-        admit.id, status=StepStatus.COMPLETED, output_json=json.dumps({"team": asdict(binding)})
+        admit.id,
+        status=StepStatus.COMPLETED,
+        output_json=json.dumps({"team": {**asdict(binding), "checkout_mode": TREELESS}}),
     )
     runs = LocalAgentRunManager(database)
     variables = SessionVariableManager(database)

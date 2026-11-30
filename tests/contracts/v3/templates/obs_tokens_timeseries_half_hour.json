@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "obs_tokens_timeseries_half_hour",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/admin/tokens/timeseries",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/tokens/timeseries",
+    "query": {
+      "hours": "0",
+      "granularity": "30m",
+      "project_id": "58d8211f-260c-5005-a3ec-a19b12acbc57"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_tokens_timeseries_half_hour.sql"
+    }
+  ],
+  "mask": []
+}

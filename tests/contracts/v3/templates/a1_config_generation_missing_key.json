@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_generation_missing_key",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/config/generation-endpoints/{endpoint_name}/activate",
+  "request": {
+    "method": "PUT",
+    "path": "/api/config/generation-endpoints/corpus/activate",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "protocol": "openai-compatible",
+      "wire_api": "responses",
+      "api_base": "https://generation.corpus.test/v1",
+      "model": "corpus-model"
+    }
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

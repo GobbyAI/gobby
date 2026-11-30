@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "auth_sign_in_link_foreign_origin",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/auth/sign-in-link",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/sign-in-link",
+    "query": {},
+    "headers": {"Origin": "http://foreign.corpus.test"},
+    "body": null
+  },
+  "platform_http": true,
+  "mask": []
+}

@@ -22,7 +22,7 @@ import httpx
 
 from tests.contracts import recorder_v3_credentials, recorder_v3_seeds
 from tests.contracts.recorder_v3_redact import SecretRegistry
-from tests.contracts.recorder_v3_seeds import SeededCase
+from tests.contracts.recorder_v3_seeds import Principal, SeededCase
 
 LANDED_CREDENTIALS = frozenset({"none", "operator", "grant"})
 PILOT_SEED_KINDS = frozenset(recorder_v3_seeds.SEED_KINDS - {"http", "sql"})
@@ -30,8 +30,12 @@ PLACEHOLDER_MARKERS = (
     "@session_id:",
     "@run_id:",
     "@fail_once_key@",
-    "@checkout@",
+    recorder_v3_seeds.CHECKOUT_PLACEHOLDER,
+    recorder_v3_seeds.RUN_PASSWORD_PLACEHOLDER,
+    recorder_v3_credentials.SIGN_IN_TOKEN_PLACEHOLDER,
+    recorder_v3_credentials.CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER,
     recorder_v3_seeds.SECRET_VALUE_PLACEHOLDER,
+    recorder_v3_seeds.RUN_PAYLOAD_MARKER,
 )
 RUN_TOKEN_LENGTH = 8
 SECRET_VALUE_KIND = "secret_value"
@@ -41,11 +45,13 @@ SECRET_VALUE_BYTES = 24
 
 @dataclass
 class Prepared:
-    """What a case sends: its resolved form, its recipe context and what its seeds produced."""
+    """What a case sends: its resolved form, its recipe context, what its seeds produced and the
+    run user's password its placeholders resolve to."""
 
     sent: dict[str, Any]
     context: recorder_v3_credentials.RecipeContext | None = None
     seeded: SeededCase = field(default_factory=SeededCase)
+    password: str | None = field(default=None, repr=False)
 
 
 def _seed_kind(step: Mapping[str, Any]) -> str:
@@ -78,7 +84,7 @@ def resolve_step(step: Mapping[str, Any], prepared: Prepared, case_name: str) ->
     if prepared.context is None:
         return dict(step)
     resolved: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
-        dict(step), seeded=prepared.seeded, case_name=case_name
+        dict(step), seeded=prepared.seeded, case_name=case_name, password=prepared.password
     )
     return resolved
 
@@ -111,14 +117,18 @@ def prepare_case(
             )
         finally:
             database.close()
+    # Only a case that names the run user's password reads it, and it is registered as a run
+    # secret before anything can send it.
+    password: str | None = None
+    if recorder_v3_seeds.RUN_PASSWORD_PLACEHOLDER in json.dumps(case):
+        password = str(getattr(daemon, "test_user_password", "") or "") or None
+        if password is not None:
+            registry.register(password, "test_user_password")
     if recorder_v3_seeds.SECRET_VALUE_PLACEHOLDER in json.dumps(case):
         # Registered before anything is sent; only the sent copy holds it, never the case.
         secret_value = secrets.token_hex(SECRET_VALUE_BYTES)
         registry.register(secret_value, SECRET_VALUE_KIND)
         seeded = dataclasses.replace(seeded, secret_value=secret_value)
-    sent: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
-        copy.deepcopy(dict(case)), seeded=seeded, case_name=name
-    )
     context = recorder_v3_credentials.RecipeContext(
         run_home=daemon.home,
         client=client,
@@ -127,7 +137,32 @@ def prepare_case(
         principals=seeded.principals,
         project_id=seeded.project_id or "",
     )
-    return Prepared(sent=sent, context=context, seeded=seeded)
+    labels = recorder_v3_seeds.run_payload_labels(case)
+    if labels:
+        # Each payload is minted from the run home's key and registered before anything is sent.
+        payloads = {
+            label: recorder_v3_credentials.run_token_payload(
+                context, _payload_principal(seeded, label, name)
+            )
+            for label in labels
+        }
+        seeded = dataclasses.replace(seeded, run_payloads=payloads)
+    sent: dict[str, Any] = recorder_v3_seeds.resolve_placeholders(
+        copy.deepcopy(dict(case)), seeded=seeded, case_name=name, password=password
+    )
+    request = sent.get("request")
+    if isinstance(request, dict) and isinstance(request.get("query"), Mapping):
+        request["query"] = recorder_v3_credentials.query_recipe_values(
+            request["query"], context=context
+        )
+    return Prepared(sent=sent, context=context, seeded=seeded, password=password)
+
+
+def _payload_principal(seeded: SeededCase, label: str, case_name: str) -> Principal:
+    principal = seeded.principals.get(label)
+    if principal is None:
+        raise recorder_v3_seeds.SeedError(f"{case_name}: no seeded principal {label!r}")
+    return principal
 
 
 def case_headers(

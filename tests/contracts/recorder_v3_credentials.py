@@ -22,16 +22,19 @@ from typing import Any
 
 import httpx
 
+from gobby.runtime_grants.handshake import decode_grant_header, encode_grant_header
+from gobby.runtime_grants.schema import GrantBundle
 from gobby.runtime_grants.signed_request import NONCE_PATH as SIGNED_NONCE_PATH
 from gobby.runtime_grants.signed_request import (
     derive_signed_request_key,
     signed_request_mac,
     signed_route_operation,
 )
-from gobby.utils import local_token
+from gobby.runtime_grants.signing import sign_grant, signature_matches
+from gobby.utils import api_key_format, local_token
 from gobby.utils.break_glass import break_glass_path
 from tests.contracts.recorder_v3_redact import SecretRegistry
-from tests.contracts.recorder_v3_seeds import Principal
+from tests.contracts.recorder_v3_seeds import EXECUTIONS_DIR, Principal
 
 BARE_CREDENTIALS = frozenset({"none", "operator", "grant", "break_glass"})
 CREDENTIAL_KINDS = frozenset(
@@ -45,6 +48,7 @@ CREDENTIAL_KINDS = frozenset(
         "session_unbound",
         "agent_run",
         "agent_run_unbound",
+        "agent_run_expired",
         "maintenance",
         "tool",
         "managed",
@@ -52,21 +56,33 @@ CREDENTIAL_KINDS = frozenset(
         "grant_for",
     }
 )
-INVALID_FORMS = frozenset(
-    {
-        "bearer_garbage",
-        "bearer_empty",
-        "basic",
-        "agent_bad_mac",
-        "agent_expired",
-        "cookie_unknown",
-        "api_key_unknown",
-        "front_door_forged",
-        "break_glass_wrong",
-        "grant_foreign",
-        "signed_bad_mac",
-        "signed_reused_nonce",
-    }
+# The invalid forms that present the operator bearer with a grant the daemon mints and then
+# refuses: its signature tampered, one field re-signed wrong under the run's grant signing
+# secret, or the grant revoked after it was minted.
+INVALID_GRANT_FORMS = (
+    "grant_tampered",
+    "grant_wrong_deployment",
+    "grant_wrong_schema",
+    "grant_wrong_api_contract",
+    "grant_stale_epoch",
+    "grant_expired",
+    "grant_revoked",
+)
+# In the corpus loader's order.
+INVALID_FORMS = (
+    "bearer_garbage",
+    "bearer_empty",
+    "basic",
+    "agent_bad_mac",
+    "agent_expired",
+    "cookie_unknown",
+    "api_key_unknown",
+    "front_door_forged",
+    "break_glass_wrong",
+    "grant_foreign",
+    "signed_bad_mac",
+    "signed_reused_nonce",
+    *INVALID_GRANT_FORMS,
 )
 VALUELESS = frozenset({"none", "invalid:bearer_empty"})
 LABEL = re.compile(r"[a-z][a-z0-9_]*")
@@ -83,6 +99,9 @@ FRONT_DOOR_HEADER = "X-Gobby-Front-Door"
 SIGNED_HEADERS = ("X-Gobby-Signed-Payload", "X-Gobby-Signed-Nonce", "X-Gobby-Signed-Mac")
 AGENT_PREFIX = "gobby-agent-v1."
 TOOL_TIMEOUT_SECONDS = 300.0
+# A run timeout this far below zero puts an agent token's expiry before its issue time, past the
+# issuer's fixed grace, so the token verifies and reads as expired from the moment it is minted.
+EXPIRED_RUN_TIMEOUT_SECONDS = -3600.0
 COOKIE_NAME = "gobby_session"
 ORIGIN_HEADER = "Origin"
 # The web UI's development origin, inside the daemon's default ``http://localhost:*`` CORS list.
@@ -91,10 +110,18 @@ SIGN_IN_LINK_PATH = "/api/auth/sign-in-link"
 SIGN_IN_PATH = "/api/auth/sign-in"
 LOGOUT_PATH = "/api/auth/logout"
 COOKIE_KINDS = frozenset({"cookie", "cookie_revoked", "browser"})
+# Request query values a recipe mints at send time: a fresh sign-in link token, and one the
+# recipe has already exchanged once.
+SIGN_IN_TOKEN_PLACEHOLDER = "@sign_in_token@"
+CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER = "@consumed_sign_in_token@"
 # ``machine:bootstrap`` sends the bootstrap key's bearer, the one the operator recipe sends.
 BOOTSTRAP_LABEL = "bootstrap"
 # Kinds whose label names a key minted in the run database rather than a seeded principal.
 MINTED_KEY_KINDS = frozenset({"api_key", "machine"})
+# How far before its original issue time an expired grant form's re-signed expiry falls.
+EXPIRED_GRANT_MARGIN_SECONDS = 60
+# The reason the revoked grant form records for its revocation.
+GRANT_REVOKE_REASON = "credential-revoked"
 
 
 class CredentialError(ValueError):
@@ -191,22 +218,49 @@ def _session_token(context: RecipeContext, principal: Principal, *, ttl: int | N
     return token
 
 
-def _run_token(context: RecipeContext, principal: Principal) -> str:
+def _run_token(
+    context: RecipeContext, principal: Principal, *, timeout_seconds: float | None = None
+) -> str:
     token = local_token.issue_agent_api_token(
         _signing_key(context),
         agent_run_id=principal.run_id or "",
         session_id=principal.session_id,
         project_id=principal.project_id or context.project_id,
         machine_id=_machine_id(context),
+        timeout_seconds=timeout_seconds,
     )
     context.registry.register(token, "agent_token")
     return token
 
 
+def _expired_run_token(context: RecipeContext, principal: Principal) -> str:
+    """A verified agent-run token for the principal's live run whose expiry has passed."""
+    if not principal.run_id:
+        raise CredentialError(f"principal {principal.label!r} has no agent run to expire for")
+    return _run_token(context, principal, timeout_seconds=EXPIRED_RUN_TIMEOUT_SECONDS)
+
+
+def run_token_payload(context: RecipeContext, principal: Principal) -> str:
+    """The payload segment of the principal's run token, registered when it is made."""
+    if not principal.run_id:
+        raise CredentialError(f"principal {principal.label!r} has no agent run for a payload")
+    version, _, rest = _run_token(context, principal).partition(".")
+    payload = rest.partition(".")[0]
+    if f"{version}." != AGENT_PREFIX or not payload:
+        raise CredentialError("the run token is not a managed token")
+    context.registry.register(payload, "agent_token")
+    return payload
+
+
+def _execution_id(principal: Principal) -> str:
+    """The execution a tool or maintenance token names: the one the principal's seed issued."""
+    return principal.execution_id or principal.run_id or principal.session_id
+
+
 def _tool_token(context: RecipeContext, principal: Principal) -> str:
     token = local_token.issue_tool_api_token(
         _signing_key(context),
-        managed_execution_id=principal.run_id or principal.session_id,
+        managed_execution_id=_execution_id(principal),
         session_id=principal.session_id,
         project_id=context.project_id,
         timeout_seconds=TOOL_TIMEOUT_SECONDS,
@@ -219,7 +273,7 @@ def _tool_token(context: RecipeContext, principal: Principal) -> str:
 def _maintenance_token(context: RecipeContext, principal: Principal) -> str:
     token = local_token.issue_maintenance_api_token(
         _signing_key(context),
-        execution_id=principal.run_id or principal.session_id,
+        execution_id=_execution_id(principal),
         project_id=context.project_id,
         timeout_seconds=TOOL_TIMEOUT_SECONDS,
         machine_id=_machine_id(context),
@@ -234,6 +288,123 @@ def _grant(context: RecipeContext) -> str:
     header = mint_runtime_grant(context.client, operator=_bearer(context.operator))
     context.registry.register(header, "runtime_grant")
     return header
+
+
+def _grant_signing_secret(context: RecipeContext, deployment_token: str) -> str:
+    """The run's grant signing secret, read from the run database and registered when read.
+
+    It is the ``deployment_runtime.grant_signing_secret`` of the deployment the minted grant
+    names, in the run database the run home's bootstrap names, as the daemon reads it. No
+    message names the value.
+    """
+    import psycopg
+
+    url = _run_database_url(context, "read the grant signing secret from")
+    try:
+        with psycopg.connect(url, autocommit=True) as connection:
+            row = connection.execute(
+                "SELECT grant_signing_secret FROM deployment_runtime WHERE deployment_token = %s",
+                (deployment_token,),
+            ).fetchone()
+    except psycopg.Error as error:
+        raise CredentialError("the run database's deployment row could not be read") from error
+    secret = row[0] if row is not None else None
+    if not isinstance(secret, str) or not secret:
+        raise CredentialError("the run database holds no grant signing secret for the grant")
+    context.registry.register(secret, "grant_signing_secret")
+    return secret
+
+
+def _flip_hex(text: str) -> str:
+    """``text`` with its last hex digit's low bit flipped, so it differs in one digit."""
+    if not text:
+        raise CredentialError("the minted grant carries an empty value to change")
+    return text[:-1] + format(int(text[-1], 16) ^ 1, "x")
+
+
+def _changed_grant(grant: GrantBundle, form: str) -> GrantBundle:
+    """The minted grant with the one field ``form`` names changed, not yet re-signed."""
+    if form == "grant_wrong_deployment":
+        deployment = grant.deployment.model_copy(
+            update={"token": _flip_hex(grant.deployment.token)}
+        )
+        return grant.model_copy(update={"deployment": deployment})
+    if form == "grant_wrong_schema":
+        identity = grant.schema_identity
+        schema = identity.model_copy(update={"latest_version": identity.latest_version + 1})
+        return grant.model_copy(update={"schema_identity": schema})
+    if form == "grant_wrong_api_contract":
+        return grant.model_copy(update={"api_contract": grant.api_contract + 1})
+    if form == "grant_stale_epoch":
+        epoch = grant.deployment.fencing_epoch - 1
+        deployment = grant.deployment.model_copy(update={"fencing_epoch": epoch})
+        return grant.model_copy(update={"deployment": deployment})
+    if form == "grant_expired":
+        # Both times move back together, so the expiry falls before the original issue time.
+        shift = grant.expires_at - grant.issued_at + EXPIRED_GRANT_MARGIN_SECONDS
+        return grant.model_copy(
+            update={"issued_at": grant.issued_at - shift, "expires_at": grant.expires_at - shift}
+        )
+    raise CredentialError(f"the invalid form {form!r} changes no grant field")
+
+
+def _revoke_grant(context: RecipeContext, grant: GrantBundle) -> None:
+    """Revoke the minted interactive grant's credential generation in the run database.
+
+    The product's credential manager revokes the interactive principal the grant names, as the
+    daemon does, so the daemon reads the revocation from the database. A grant with a credential
+    generation was issued to the daemon's own machine, so the grant's machine is the one the
+    binding is looked up under. A revoke that revoked nothing is refused rather than sent.
+    """
+    from gobby.storage.hub.postgres import PostgresHubDatabase
+    from gobby.storage.managed_credentials import ManagedCredentialManager
+
+    generation = getattr(grant.capabilities.postgres, "credential_generation", None)
+    if grant.principal.kind != "interactive" or not isinstance(generation, int):
+        raise CredentialError("the minted grant names no interactive credential generation")
+    database = PostgresHubDatabase(_run_database_url(context, "revoke the grant in"))
+    try:
+        manager = ManagedCredentialManager(
+            database=database,
+            machine_id=uuid.UUID(grant.principal.machine_id),
+            runtime_root=context.run_home.joinpath(*EXECUTIONS_DIR),
+        )
+        outcome = manager.revoke_interactive(
+            deployment_token=grant.deployment.token,
+            project_id=uuid.UUID(grant.principal.project_id),
+            reason=GRANT_REVOKE_REASON,
+            generation=generation,
+        )
+    finally:
+        database.close()
+    if not outcome.completed or outcome.revoked_count < 1:
+        raise CredentialError(
+            f"the revoke of the minted grant revoked nothing (failure {outcome.failure_code})"
+        )
+
+
+def _invalid_grant(context: RecipeContext, form: str) -> dict[str, str]:
+    """The operator bearer with a minted grant changed as ``form`` names.
+
+    A tampered grant keeps its payload and loses its signature; a re-signed grant changes one
+    field and is signed again under the run's grant signing secret; a revoked grant is the
+    minted grant after its revocation. Each presented header is registered.
+    """
+    grant = decode_grant_header(_grant(context))
+    if form == "grant_revoked":
+        _revoke_grant(context, grant)
+        presented = grant
+    else:
+        secret = _grant_signing_secret(context, grant.deployment.token)
+        if form == "grant_tampered":
+            presented = grant.model_copy(update={"signature": _flip_hex(grant.signature)})
+            if signature_matches(presented, secret):
+                raise CredentialError("the tampered grant still verifies")
+        else:
+            presented = sign_grant(_changed_grant(grant, form), secret)
+    header = encode_grant_header(presented)
+    context.registry.register(header, "runtime_grant")
+    return {**_bearer(context.operator), GRANT_HEADER: header}
 
 
 def _principal_grant(
@@ -280,22 +451,32 @@ def _set_cookie(response: httpx.Response) -> str:
     return ""
 
 
-def _sign_in(context: RecipeContext, minting: Mapping[str, str], credential: str) -> str:
-    """Mint a sign-in link with ``minting``, exchange it and return the cookie it sets.
+def _mint_link(
+    context: RecipeContext, minting: Mapping[str, str], credential: str, *, kind: str
+) -> str:
+    """Mint a sign-in link with ``minting`` and return its token, registered as ``kind``.
 
-    Both requests carry no Origin, as the daemon's loopback check requires, and the link's
-    path is requested on the recipe's own client, so its port is the one the policy pins. The
-    client's cookie jar is emptied afterwards: the recipe sends the cookie explicitly.
+    The request carries no Origin, as the daemon's loopback check requires.
     """
     client = context.client
     with _declared(client, "POST", SIGN_IN_LINK_PATH, credential):
         minted = client.post(SIGN_IN_LINK_PATH, headers=dict(minting))
     if minted.status_code != 200:
         raise CredentialError(f"the sign-in link mint answered HTTP {minted.status_code}")
-    token = httpx.URL(str(minted.json().get("url", ""))).params.get("token", "")
+    token = str(httpx.URL(str(minted.json().get("url", ""))).params.get("token", ""))
     if not token:
         raise CredentialError("the sign-in link names no token")
-    context.registry.register(token, "sign_in_link")
+    context.registry.register(token, kind)
+    return token
+
+
+def _exchange(context: RecipeContext, token: str) -> str:
+    """Exchange a sign-in link token and return the session cookie it sets, registered.
+
+    The link's path is requested on the recipe's own client, so its port is the one the policy
+    pins. The client's cookie jar is emptied afterwards: the recipe sends the cookie explicitly.
+    """
+    client = context.client
     with _declared(client, "GET", SIGN_IN_PATH, "none"):
         exchanged = client.get(SIGN_IN_PATH, params={"token": token})
     client.cookies.clear()
@@ -304,6 +485,12 @@ def _sign_in(context: RecipeContext, minting: Mapping[str, str], credential: str
         raise CredentialError(f"the sign-in exchange answered HTTP {exchanged.status_code}")
     context.registry.register(cookie, "session_cookie")
     return cookie
+
+
+def _sign_in(context: RecipeContext, minting: Mapping[str, str], credential: str) -> str:
+    """Mint a sign-in link with ``minting``, exchange it and return the cookie it sets."""
+    token = _mint_link(context, minting, credential, kind="sign_in_link")
+    return _exchange(context, token)
 
 
 def _revoke(context: RecipeContext, cookie: str, credential: str) -> None:
@@ -341,6 +528,16 @@ def _cookie_headers(context: RecipeContext, credential: Credential) -> dict[str,
     return {"Cookie": f"{COOKIE_NAME}={cookie}", ORIGIN_HEADER: ALLOWED_ORIGIN}
 
 
+def _run_database_url(context: RecipeContext, purpose: str) -> str:
+    """The run database the run home's bootstrap names, refused when it names none."""
+    from gobby.config.bootstrap_io import read_bootstrap_yaml
+
+    url = read_bootstrap_yaml(context.run_home / "bootstrap.yaml").get("database_url")
+    if not isinstance(url, str) or not url.startswith("postgresql://"):
+        raise CredentialError(f"the run home's bootstrap names no run database to {purpose}")
+    return url
+
+
 def _minted_key(context: RecipeContext, label: str) -> str:
     """The key minted for ``label`` in the run database, minted once and registered.
 
@@ -352,15 +549,11 @@ def _minted_key(context: RecipeContext, label: str) -> str:
     value = context.owned.get(name)
     if value is not None:
         return value
-    from gobby.config.bootstrap_io import read_bootstrap_yaml
     from gobby.storage.api_keys import ApiKeyManager
     from gobby.storage.hub.postgres import PostgresHubDatabase
     from gobby.storage.users import LocalUserManager
 
-    url = read_bootstrap_yaml(context.run_home / "bootstrap.yaml").get("database_url")
-    if not isinstance(url, str) or not url.startswith("postgresql://"):
-        raise CredentialError("the run home's bootstrap names no run database to mint a key in")
-    database = PostgresHubDatabase(url)
+    database = PostgresHubDatabase(_run_database_url(context, "mint a key in"))
     try:
         user = LocalUserManager(database).require_sole_user()
         value, _key = ApiKeyManager(database).mint(user.id, _machine_id(context), label)
@@ -423,7 +616,9 @@ def _invalid(
     if form == "cookie_unknown":
         return {"Cookie": f"gobby_session={_owned(context, name, lambda: secrets.token_hex(32))}"}
     if form == "api_key_unknown":
-        return _bearer(_owned(context, name, lambda: "gobby_" + secrets.token_hex(24)))
+        # A key of the real length, alphabet and checksum that matches no stored row: a
+        # malformed one would be answered as an unparsable bearer, which is another case.
+        return _bearer(_owned(context, name, api_key_format.generate))
     if form == "front_door_forged":
         return {FRONT_DOOR_HEADER: _owned(context, name)}
     if form == "break_glass_wrong":
@@ -437,6 +632,8 @@ def _invalid(
         return headers
     if form == "signed_reused_nonce":
         return _reused_nonce(context, request)
+    if form in INVALID_GRANT_FORMS:
+        return _invalid_grant(context, form)
     raise CredentialError(f"the invalid form {form!r} has no recipe")
 
 
@@ -555,6 +752,13 @@ def credential_headers(
             RUN_HEADER: principal.run_id or "",
             SESSION_HEADER: principal.session_id,
         }
+    if kind == "agent_run_expired":
+        return {
+            **_bearer(_expired_run_token(context, principal)),
+            RUN_HEADER: principal.run_id or "",
+            SESSION_HEADER: principal.session_id,
+            **bound,
+        }
     if kind in ("agent_run", "managed"):
         return {
             **_bearer(_run_token(context, principal)),
@@ -573,7 +777,7 @@ def credential_headers(
     if kind == "tool":
         return {
             **_bearer(_tool_token(context, principal)),
-            EXECUTION_HEADER: principal.run_id or principal.session_id,
+            EXECUTION_HEADER: _execution_id(principal),
             SESSION_HEADER: principal.session_id,
             **bound,
         }
@@ -595,6 +799,25 @@ def case_send_headers(case: Mapping[str, Any], *, context: RecipeContext) -> dic
     if isinstance(request, Mapping):
         headers.update(request.get("headers") or {})
     return headers
+
+
+def query_recipe_values(query: Mapping[str, Any], *, context: RecipeContext) -> dict[str, Any]:
+    """The request query with each sign-in token placeholder replaced by a token minted now.
+
+    ``SIGN_IN_TOKEN_PLACEHOLDER`` takes a link minted with the operator key and left unexchanged;
+    ``CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER`` takes one the recipe has exchanged once. Each token,
+    and the cookie an exchange sets, is registered as it is made. A mint or exchange that the
+    daemon refuses raises CredentialError, so the case is never sent.
+    """
+    resolved = dict(query)
+    for key, value in query.items():
+        if value not in (SIGN_IN_TOKEN_PLACEHOLDER, CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER):
+            continue
+        token = _mint_link(context, _bearer(context.operator), "operator", kind="sign_in_token")
+        if value == CONSUMED_SIGN_IN_TOKEN_PLACEHOLDER:
+            _exchange(context, token)
+        resolved[key] = token
+    return resolved
 
 
 def fixture_owned_secrets(context: RecipeContext) -> dict[str, str]:

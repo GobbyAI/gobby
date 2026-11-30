@@ -1,0 +1,124 @@
+{
+  "schema_version": 3,
+  "name": "obs_usage_ledger_task",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/admin/usage/ledger",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/usage/ledger",
+    "query": {
+      "task_id": "0b5e0000-0000-4000-8000-000000000711"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "obs_usage_ledger_task.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "scope": {
+        "task_id": "0b5e0000-0000-4000-8000-000000000711"
+      },
+      "rows": [
+        {
+          "event_at": "2026-11-20T10:05:00+00:00",
+          "session_id": "0b5e0000-0000-4000-8000-000000000701",
+          "message_id": "obs_usage_ledger_task-m1",
+          "source": "claude",
+          "model": "synthetic-model-alpha",
+          "api_calls": 1,
+          "input_tokens": 60,
+          "output_tokens": 6,
+          "cache_creation_tokens": 0,
+          "cache_read_tokens": 0,
+          "agent_id": null
+        },
+        {
+          "event_at": "2026-11-20T10:20:00+00:00",
+          "session_id": "0b5e0000-0000-4000-8000-000000000701",
+          "message_id": "obs_usage_ledger_task-m2",
+          "source": "claude",
+          "model": "synthetic-model-alpha",
+          "api_calls": 1,
+          "input_tokens": 20,
+          "output_tokens": 2,
+          "cache_creation_tokens": 0,
+          "cache_read_tokens": 0,
+          "agent_id": null
+        }
+      ],
+      "next_cursor": null,
+      "totals": {
+        "rows": 2,
+        "api_calls": 2,
+        "input_tokens": 80,
+        "output_tokens": 8,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "api_calls_complete": true,
+        "by_source": {
+          "claude": {
+            "rows": 2,
+            "api_calls": 2,
+            "api_calls_complete": true,
+            "input_tokens": 80,
+            "output_tokens": 8,
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 0
+          }
+        }
+      },
+      "spend": {
+        "reported": {
+          "runs": 0,
+          "incomplete_runs": 0,
+          "by_unit": {},
+          "api_duration_ms": null,
+          "wall_duration_ms": null
+        },
+        "unattributed": []
+      },
+      "durations": {
+        "active_span_ms": null,
+        "claimed_ms": 1800000
+      },
+      "attribution_since": "2026-11-20T10:00:00+00:00",
+      "coverage": [
+        {
+          "source": "claude",
+          "tokens": {
+            "mode": "exact"
+          },
+          "api_calls": {
+            "mode": "exact"
+          },
+          "spend": {
+            "mode": "reported"
+          },
+          "spend_observed": {
+            "mode": "unknown",
+            "reason": "no reported run"
+          },
+          "unkeyed_rows": 0
+        }
+      ]
+    }
+  },
+  "mask": []
+}
