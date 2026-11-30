@@ -2,7 +2,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use super::reconcile_deleted_file;
+use anyhow::Context as _;
+
+use super::{reconcile_deleted_file, retire};
 use crate::config::Context;
 use crate::db;
 use crate::graph::code_graph::{self, GraphReadError};
@@ -481,11 +483,13 @@ fn sync_graph_files(
                 }
                 Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile) => {
                     skipped_files += 1;
-                    for failure in reconcile_deleted_file(ctx, file_path) {
+                    // The path lost its selector: reconcile it on this graph session.
+                    if let Err(error) = retire::retire_after_event(ctx, graph, &mut conn, file_path)
+                    {
                         error_kind.get_or_insert_with(|| "projection_reconcile_failed".to_string());
                         errors.push(format!(
-                            "{file_path}: failed to reconcile {:?} projection: {}",
-                            failure.target, failure.message
+                            "{file_path}: failed to reconcile {:?} projection: {error:#}",
+                            ProjectionTarget::Graph
                         ));
                     }
                 }
@@ -672,6 +676,9 @@ fn sync_graph_file(
     )? {
         return Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile);
     }
+    // An overlay edit replaces the path's version; the new selector keeps the synced one.
+    retire::retire_after_event(ctx, graph, conn, file_path)
+        .with_context(|| format!("retire the graph versions {file_path} no longer selects"))?;
     Ok(ProjectionFileSyncOutcome::Synced {
         symbols: facts.definitions.len(),
     })

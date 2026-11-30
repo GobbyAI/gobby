@@ -396,10 +396,15 @@ pub(super) fn index_overlay_files(
                     api::IndexWriteMode::Overlay,
                 )?;
                 outcome.skipped_files += 1;
+                outcome.deselected_paths.push(rel.clone());
             }
             OverlayReconcileAction::Tombstone => {
                 write_tombstone(conn, machine_id, overlay_project_id, root_path, &rel)?;
                 outcome.tombstones_indexed += 1;
+                // The tombstone replaces the overlay's own version, which no sync visits again.
+                if overlay.is_some() {
+                    outcome.deselected_paths.push(rel.clone());
+                }
             }
             OverlayReconcileAction::DeleteOverlay => {
                 api::file_state::delete_file_state(
@@ -410,6 +415,7 @@ pub(super) fn index_overlay_files(
                     root_path,
                     api::IndexWriteMode::Overlay,
                 )?;
+                outcome.deselected_paths.push(rel.clone());
             }
             OverlayReconcileAction::Index => {
                 anyhow::bail!("overlay index action selected for non-indexable path `{rel}`")

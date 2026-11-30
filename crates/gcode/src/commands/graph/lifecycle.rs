@@ -4,7 +4,7 @@ use crate::graph::code_graph::{self, GraphLifecycleAction, GraphLifecycleOutput,
 use crate::index_lock::{self, IndexLockPolicy, ProjectFileLockSet};
 use crate::output::{self, Format};
 use crate::projection::{
-    self, ProjectionReconcileFailure,
+    self, ProjectionReconcileFailure, retire,
     sync::{ProjectionSyncReport, pinned},
 };
 use serde_json::{Value, json};
@@ -305,13 +305,14 @@ fn sync_file_graph(
         &facts.inheritance,
     ) {
         code_graph::sync_no_fact_file(ctx, &facts.file_path, &facts.content_hash)?;
-        return complete_graph_sync(
+        let outcome = complete_graph_sync(
             &mut conn,
             &ctx.project_id,
             file_path,
             &attempt,
             GraphFileSyncOutcome::SkippedNoGraphFacts,
-        );
+        )?;
+        return retire_replaced_versions(ctx, file_path, outcome);
     }
     // Per-file sync intentionally does NOT run project-wide orphan cleanup:
     // `cleanup_orphans` performs O(project graph size) anti-join sweeps that are
@@ -329,7 +330,7 @@ fn sync_file_graph(
         &facts.inheritance,
         false,
     )?;
-    complete_graph_sync(
+    let outcome = complete_graph_sync(
         &mut conn,
         &ctx.project_id,
         file_path,
@@ -338,7 +339,30 @@ fn sync_file_graph(
             relationships_written,
             symbols_synced: facts.definitions.len(),
         },
-    )
+    )?;
+    retire_replaced_versions(ctx, file_path, outcome)
+}
+
+/// An overlay edit replaces the path's version. Once the new version is recorded as synced, the
+/// versions no selector or pin references any more leave the overlay's namespace; the caller
+/// holds the path's lock. A superseded sync retires nothing, and neither does a registry project.
+fn retire_replaced_versions(
+    ctx: &Context,
+    file_path: &str,
+    outcome: GraphFileSyncOutcome,
+) -> anyhow::Result<GraphFileSyncOutcome> {
+    if matches!(
+        outcome,
+        GraphFileSyncOutcome::Synced { .. } | GraphFileSyncOutcome::SkippedNoGraphFacts
+    ) && let Err(failure) = retire::retire_overlay_paths(ctx, &[file_path.to_string()])
+    {
+        anyhow::bail!(
+            "retire the graph versions {} no longer selects: {}",
+            failure.file_path,
+            failure.message
+        );
+    }
+    Ok(outcome)
 }
 
 fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {

@@ -14,6 +14,8 @@ use crate::commands::index::{RunIndexLockedOutput, run_index_locked};
 use crate::config::{Context, FalkorConfig, ProjectIndexScope};
 use crate::db;
 use crate::index::hasher;
+use crate::index::indexer::IndexRequest;
+use crate::output::Format;
 use crate::projection::sync::{SilentProjectionProgress, sync_after_index};
 use crate::visibility::pin_fixture::PinFixture;
 use gobby_core::falkor::GraphClient;
@@ -228,6 +230,55 @@ fn overlay_inherit_retires_overlay_version() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A pinned parent file the overlay diverged and then deleted gets a tombstone: the index run
+/// that writes it deletes the overlay's own version from the overlay's namespace.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn overlay_tombstone_retires_overlay_version() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_tombstone")? else {
+        return Ok(());
+    };
+    let tree = Worktree::new(config)?;
+    let mut conn = tree.conn()?;
+    index_and_sync(&tree.parent)?;
+    // The overlay pins the parent's version of the file, so its deletion is a tombstone.
+    conn.execute(
+        "INSERT INTO code_overlay_pins
+            (machine_id, overlay_project_id, file_path, source_project_id, content_hash)
+         VALUES ($1, $2, $3, $4, $5)",
+        &[
+            &db::id_param(&tree.overlay.machine_id)?,
+            &db::id_param(&tree.overlay.project_id)?,
+            &KEPT,
+            &db::id_param(&tree.parent.project_id)?,
+            &hasher::content_hash(&std::fs::read(tree.parent_root.join(KEPT))?),
+        ],
+    )?;
+    let diverged = b"pub fn kept() -> u8 { 43 }\n";
+    let diverged_hash = hasher::content_hash(diverged);
+
+    let overlay = &tree.overlay.project_id;
+    write_and_sync(&tree.overlay, &tree.overlay_root, KEPT, diverged)?;
+    assert!(
+        graph_hashes(&mut live.0, overlay, KEPT)?.contains(&diverged_hash),
+        "the overlay's diverged version is projected before the file is deleted"
+    );
+    std::fs::remove_file(tree.overlay_root.join(KEPT))?;
+    index_and_sync(&tree.overlay)?;
+
+    assert!(
+        !graph_hashes(&mut live.0, overlay, KEPT)?.contains(&diverged_hash),
+        "the index run that tombstones the parent's file deletes the overlay's own version"
+    );
+    assert_eq!(
+        sync_flags(&mut conn, overlay, KEPT, &diverged_hash)?,
+        (false, true),
+        "the tombstoned overlay version no longer claims a graph copy"
+    );
+    Ok(())
+}
+
 /// An edit inside the worktree replaces the overlay's version: once the new version is synced,
 /// the previous one is deleted from the overlay's namespace and its row is reset.
 #[test]
@@ -263,6 +314,50 @@ fn overlay_edit_retires_previous_version() -> anyhow::Result<()> {
     assert!(
         sync_flags(&mut conn, overlay, PATH, &second_hash)?.0,
         "the current overlay version stays projected"
+    );
+    Ok(())
+}
+
+/// An overlay edit that an index-only run records is projected later by `gcode graph sync-file`,
+/// the per-file sync the daemon runs: once the edited version is synced, the version it replaced
+/// is deleted from the overlay's namespace and its row is reset.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn overlay_edit_synced_by_sync_file_retires_previous_version() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_sync_file")? else {
+        return Ok(());
+    };
+    let tree = Worktree::new(config)?;
+    let mut conn = tree.conn()?;
+    let first_hash = hasher::content_hash(FIRST);
+    let second_hash = hasher::content_hash(SECOND);
+
+    let overlay = &tree.overlay.project_id;
+    write_and_sync(&tree.overlay, &tree.overlay_root, PATH, FIRST)?;
+    std::fs::write(tree.overlay_root.join(PATH), SECOND)?;
+    let index_only = IndexRequest {
+        sync_projections: false,
+        ..whole_tree_sync_request(&tree.overlay_root)
+    };
+    run_index_locked(&tree.overlay, index_only)?;
+    assert_eq!(
+        graph_hashes(&mut live.0, overlay, PATH)?,
+        set(&[&first_hash]),
+        "the index-only run leaves the edited version for the per-file sync"
+    );
+
+    crate::commands::graph::sync_file(&tree.overlay, PATH, false, Format::Json)?;
+
+    assert_eq!(
+        graph_hashes(&mut live.0, overlay, PATH)?,
+        set(&[&second_hash]),
+        "the per-file sync of the edited overlay file deletes the version it replaced"
+    );
+    assert_eq!(
+        sync_flags(&mut conn, overlay, PATH, &first_hash)?,
+        (false, true),
+        "the replaced overlay version no longer claims a graph copy"
     );
     Ok(())
 }

@@ -7,6 +7,7 @@ use crate::index::api::{
 use crate::index_lock::{self, IndexLockPolicy, IndexLockResult, LockWaitTimeout};
 use crate::index_pending;
 use crate::output::{self, Format};
+use crate::projection::retire;
 use crate::projection::sync::{
     self, ProjectionProgressSink, ProjectionSyncReports, ProjectionTarget,
 };
@@ -440,6 +441,17 @@ pub(crate) fn run_index_locked(
         ctx,
         api::IndexOptions::with_progress(&mut index_progress),
     )?;
+    // The index pass committed its selector deletes on its own connection, and this run still
+    // holds the lock that keeps every selector of those paths where the pass left it.
+    if let Err(failure) = retire::retire_overlay_paths(ctx, &outcome.deselected_paths) {
+        outcome
+            .degraded
+            .push(IndexDegradation::ProjectionCleanupFailed {
+                file_path: failure.file_path,
+                target: ProjectionTarget::Graph,
+                message: failure.message,
+            });
+    }
     if !sync_projections {
         // The default request repairs missing vectors too; only projection sync is opt-in.
         outcome

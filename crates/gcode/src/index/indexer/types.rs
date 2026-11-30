@@ -117,6 +117,11 @@ pub struct IndexOutcome {
     pub overlay: Option<OverlayIndexMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub communities: Option<Box<CommunityRefreshReport>>,
+    /// Overlay paths whose selector this run deleted or replaced with a tombstone. The index
+    /// command retires their unreferenced graph versions while it still holds the lock; the
+    /// list is in-process routing, not part of the printed outcome.
+    #[serde(skip)]
+    pub deselected_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

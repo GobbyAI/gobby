@@ -123,7 +123,13 @@ match memory graph labels or memory-owned `RELATES_TO_CODE` bridge queries.
 for missing explicit files and for whole-project orphan paths alike. Content
 versions, their facts, and their code graph and Qdrant projections stay for
 other machines that reference them and for `gcode prune` content GC, which
-deletes a version's projections before its hub rows.
+deletes a version's projections before its hub rows. An overlay (worktree)
+namespace is the exception for the code graph: while it still holds the lock,
+the index run that deletes an overlay selector, or replaces it with a
+tombstone, deletes the path's graph versions that no selector on any machine
+and no pin references, and resets their `graph_synced`. A graph sync of an
+edited overlay file does the same for the version the edit replaced, and so
+does a sync handed an overlay path that lost its selector.
 
 `gcode graph cleanup-orphans` is the graph-only reconciliation command. It
 compares project-scoped `CodeFile.path` and `CodeSymbol.file_path` values

@@ -7,8 +7,9 @@ use std::collections::BTreeSet;
 use anyhow::Context as _;
 use postgres::GenericClient;
 
+use crate::config::{Context, ProjectIndexScope};
 use crate::db;
-use crate::graph::code_graph::CodeGraph;
+use crate::graph::code_graph::{self, CodeGraph};
 
 #[cfg(test)]
 #[path = "retire/tests.rs"]
@@ -87,6 +88,68 @@ pub(crate) fn retire_unreferenced_path_versions(
         retired_hashes: plan.retired_hashes,
         file_node_deleted: plan.delete_file_node,
     })
+}
+
+/// True when `ctx` indexes an overlay. Only overlay namespaces retire versions on events; a
+/// registry project's versions stay until content GC deletes them after its retention window.
+pub(crate) fn retires_on_events(ctx: &Context) -> bool {
+    matches!(ctx.index_scope, ProjectIndexScope::Overlay { .. })
+}
+
+/// Retires the unreferenced graph versions of `path` in `ctx`'s overlay namespace after an event
+/// unreferenced them, on the caller's graph session and connection. A registry project retires
+/// nothing. The caller holds the path's exclusive lock or the exclusive project lock.
+pub(crate) fn retire_after_event(
+    ctx: &Context,
+    graph: &mut CodeGraph<'_>,
+    conn: &mut impl GenericClient,
+    path: &str,
+) -> anyhow::Result<()> {
+    if !retires_on_events(ctx) {
+        return Ok(());
+    }
+    let report = retire_unreferenced_path_versions(graph, conn, &ctx.project_id, path)?;
+    if !report.retired_hashes.is_empty() {
+        log::debug!(
+            "retired {} unreferenced graph version(s) of {path} in {} (file node deleted: {})",
+            report.retired_hashes.len(),
+            ctx.project_id,
+            report.file_node_deleted
+        );
+    }
+    Ok(())
+}
+
+/// Retires the unreferenced graph versions of each of `paths` in `ctx`'s overlay namespace on
+/// one graph session. A registry project or an unconfigured graph retires nothing. The first
+/// failure stops the pass, so a wedged store costs one failure rather than one per path; the
+/// failed path and every path after it keep their versions until the overlay's namespace is
+/// cleared. The caller holds the exclusive lock of every path or the exclusive project lock.
+pub(crate) fn retire_overlay_paths(ctx: &Context, paths: &[String]) -> Result<(), RetireFailure> {
+    if paths.is_empty() || !retires_on_events(ctx) || ctx.falkordb.is_none() {
+        return Ok(());
+    }
+    let mut current = paths[0].as_str();
+    let result = db::connect_readwrite(&ctx.database_url).and_then(|mut conn| {
+        code_graph::with_code_graph(ctx, |graph| {
+            for path in paths {
+                current = path.as_str();
+                retire_after_event(ctx, graph, &mut conn, path)?;
+            }
+            Ok(())
+        })
+    });
+    result.map_err(|error| RetireFailure {
+        file_path: current.to_string(),
+        message: format!("{error:#}"),
+    })
+}
+
+/// The path whose retirement failed and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetireFailure {
+    pub(crate) file_path: String,
+    pub(crate) message: String,
 }
 
 /// The content hashes of `path` that a selector on any machine or a pin naming `project` as
