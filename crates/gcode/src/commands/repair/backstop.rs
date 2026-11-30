@@ -216,8 +216,9 @@ fn referenced_versions(
 }
 
 /// The pins of `overlay` on `machine` that record a graph projection of a source version with
-/// symbols, in path order. A version without symbols writes no DEFINES or IMPORTS edge, so the
-/// graph read never finds its copy and requeueing its pin would repeat on every run.
+/// symbols or imports, in path order. Only those write the DEFINES or IMPORTS edges the graph read
+/// finds; a version with neither leaves no such edge, so requeueing its pin would repeat on every
+/// run.
 fn read_projected_pins(
     conn: &mut impl GenericClient,
     machine: &uuid::Uuid,
@@ -232,7 +233,13 @@ fn read_projected_pins(
                    WHERE f.project_id = p.source_project_id
                      AND f.file_path = p.file_path
                      AND f.content_hash = p.content_hash
-                     AND f.symbol_count > 0
+                     AND (f.symbol_count > 0
+                          OR EXISTS (
+                              SELECT 1 FROM code_imports i
+                              WHERE i.project_id = f.project_id
+                                AND i.source_file = f.file_path
+                                AND i.content_hash = f.content_hash
+                          ))
                )
              ORDER BY p.file_path",
             &[machine, overlay],

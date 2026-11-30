@@ -590,4 +590,141 @@ mod serial_db {
         );
         Ok(())
     }
+
+    /// Records a version of `path` in `project` with no symbols and one import, selected on this
+    /// machine.
+    fn import_only_version(
+        fixture: &mut PinFixture,
+        project: &str,
+        path: &str,
+        hash: &str,
+    ) -> anyhow::Result<()> {
+        let file = IndexedFile {
+            id: IndexedFile::make_id(project, path, hash),
+            project_id: project.to_string(),
+            file_path: path.to_string(),
+            language: "rust".to_string(),
+            content_hash: hash.to_string(),
+            symbol_count: 0,
+            byte_size: 1,
+            indexed_at: String::new(),
+        };
+        api::upsert_file(&mut fixture.conn, &file)?;
+        api::file_state::upsert_file_state(
+            &mut fixture.conn,
+            &fixture.ctx.machine_id,
+            &file,
+            &fixture.ctx.project_root,
+            api::IndexWriteMode::Overlay,
+        )?;
+        api::upsert_imports(
+            &mut fixture.conn,
+            project,
+            path,
+            hash,
+            &[ImportRelation {
+                file_path: path.to_string(),
+                module_name: "imported_module".to_string(),
+            }],
+        )?;
+        Ok(())
+    }
+
+    /// A pinned version with imports but no symbols writes IMPORTS edges, so the graph read finds
+    /// its copy. Repair under the overlay's claim requeues such a pin when its copy is missing and
+    /// leaves it projected once the copy is back; a projected import-only pin whose copy the graph
+    /// holds is never requeued.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_requeues_an_import_only_pin_whose_copy_is_missing() -> anyhow::Result<()> {
+        let Some((config, mut live)) = live_graph("gcode_repair_import_only_pin")? else {
+            return Ok(());
+        };
+        let worktree_path = format!(
+            "/tmp/gcode-repair-import-only-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut fixture = PinFixture::with_overlay_id(path_overlay_id(&worktree_path))?;
+        let overlay = fixture.ctx.project_id.clone();
+        let parent = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        import_only_version(&mut fixture, &parent, "importer.rs", "hash-importer")?;
+        fixture.pin(&parent, "importer.rs", "hash-importer")?;
+        project_pin(&mut fixture.conn, &mut live.0, &overlay, "importer.rs")?;
+        import_only_version(&mut fixture, &parent, "lost.rs", "hash-lost")?;
+        fixture.pin(&parent, "lost.rs", "hash-lost")?;
+        fixture.conn.execute(
+            "UPDATE code_overlay_pins SET graph_projected = true, graph_attempted_at = now()
+             WHERE overlay_project_id = $1 AND file_path = 'lost.rs'",
+            &[&db::id_param(&overlay)?],
+        )?;
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &overlay)?;
+        assert_eq!(
+            (
+                pin_flags(&mut fixture.conn, &overlay, "importer.rs")?,
+                graph_hashes(&mut live.0, &overlay, "importer.rs")?,
+                pin_flags(&mut fixture.conn, &overlay, "lost.rs")?,
+                graph_hashes(&mut live.0, &overlay, "lost.rs")?,
+            ),
+            (
+                (true, false),
+                set(&["hash-importer"]),
+                (true, false),
+                BTreeSet::new(),
+            ),
+            "both import-only pins are projected; only the first has its IMPORTS copy"
+        );
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let _worktree = RegisteredWorktree::register(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            &worktree_path,
+        )?;
+        let claimed = MaintenancePrincipal::issue(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            Some(&overlay),
+        )?;
+        let ctx = Context {
+            database_url: claimed.database_url.clone(),
+            falkordb: Some(config),
+            ..fixture.ctx.clone()
+        };
+        let requeued = |output: &super::super::RepairOutput| {
+            output
+                .graph_reconcile
+                .backstop
+                .as_ref()
+                .and_then(|backstop| backstop.requeued_pins)
+        };
+
+        let first = run_locked(&ctx, Instant::now())
+            .map_err(|error| anyhow::anyhow!("first claimed repair failed: {error:#}"))?;
+        assert_eq!(
+            (
+                pin_flags(&mut fixture.conn, &overlay, "lost.rs")?,
+                pin_flags(&mut fixture.conn, &overlay, "importer.rs")?,
+                requeued(&first),
+            ),
+            ((false, true), (true, false), Some(1)),
+            "the first claimed repair requeues only the import-only pin whose copy is missing"
+        );
+        project_pin(&mut fixture.conn, &mut live.0, &overlay, "lost.rs")?;
+        let second = run_locked(&ctx, Instant::now())
+            .map_err(|error| anyhow::anyhow!("second claimed repair failed: {error:#}"))?;
+        assert_eq!(
+            (
+                graph_hashes(&mut live.0, &overlay, "lost.rs")?,
+                pin_flags(&mut fixture.conn, &overlay, "lost.rs")?,
+                pin_flags(&mut fixture.conn, &overlay, "importer.rs")?,
+                requeued(&second),
+            ),
+            (set(&["hash-lost"]), (true, false), (true, false), Some(0)),
+            "once the copy is back the second claimed repair requeues nothing"
+        );
+        Ok(())
+    }
 }
