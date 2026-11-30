@@ -316,6 +316,7 @@ impl Registry {
     /// How many bytes `scope` retains for the call ids it remembers: one digest for each
     /// of its Running ids, its tombstones and Completed markers, and their expiry order,
     /// expired or not.
+    #[cfg(test)]
     pub fn retained_id_bytes(&self, scope: &Scope) -> usize {
         self.namespaces().get(scope).map_or(0, |bucket| {
             let held = bucket.running.len() + bucket.marks.len() + bucket.order.len();
@@ -592,7 +593,7 @@ mod tests {
         assert_eq!(
             (few_short.0, full_short.0),
             (5, PER_SCOPE),
-            "every distinct id is held up to the bound"
+            "every live tombstone and Completed marker is held up to the bound"
         );
     }
 

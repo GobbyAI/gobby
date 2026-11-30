@@ -3,9 +3,10 @@
 //! The discovery meta-tools are served natively under the same interception conditions as
 //! `call_tool`, with the inner server (for `list_tools`) or server:tool (for
 //! `get_tool_schema`) taking the place of the call's inner tool, and with no policy pass,
-//! as in Python. A server the backend table declares wholly Native is listed from the
-//! composed registry; any other server with a Native entry is listed from Python's own
-//! list, fetched through the internal caller, with the Native entries overlaid. A Native schema is answered from the
+//! as in Python. A server the backend table declares wholly Native, and whose registry
+//! tools are all Native, is listed from the composed registry; any other server with a
+//! Native entry is listed from Python's own list, fetched through the internal caller,
+//! with the Native entries overlaid. A Native schema is answered from the
 //! registry and records its lease for the resolved caller session. A request failing any
 //! condition is relayed whole, fetches nothing and records no lease, so Python answers it
 //! and Python writes whatever lease it grants.

@@ -1334,6 +1334,25 @@ async fn a_settlement_for_an_old_incarnation_leaves_a_newer_entry_unchanged() {
     );
 }
 
+/// A relayed 404 for a request sent while the session id had no entry leaves an entry
+/// opened while that request was in flight as it is.
+#[tokio::test]
+async fn a_relayed_404_for_a_request_sent_with_no_entry_leaves_a_later_entry_unchanged() {
+    let fx = fixture(Reply::Result).await;
+    let no_entry_when_sent = fx.table.entry(SESSION).is_none();
+    let opened = open(&fx.table, SESSION, api_key_owner("key-1"));
+    let before = state_of(&fx.table, SESSION);
+    fx.table.relayed_not_found(SESSION, None);
+    assert_eq!(
+        (
+            no_entry_when_sent,
+            opened.is_some(),
+            state_of(&fx.table, SESSION)
+        ),
+        (true, true, before)
+    );
+}
+
 /// A DELETE from another credential of the same user is not tracked and leaves the entry
 /// Open at its state version; the owner's own DELETE is tracked.
 #[tokio::test]

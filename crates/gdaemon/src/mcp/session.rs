@@ -4,8 +4,9 @@
 //! An entry is created only when a relayed `initialize` from an API key or a class A cookie
 //! is answered with the JSON-RPC result that correlates with it. It carries the owner key
 //! of the credential that opened it and a snapshot of the backend status watch taken
-//! before the `initialize` was forwarded. It is dropped on a confirmed DELETE, any relayed
-//! 404 for its session, any backend status publish since its snapshot, and idle expiry.
+//! before the `initialize` was forwarded. It is dropped on a confirmed DELETE, a relayed
+//! 404 for a request sent under that same entry, any backend status publish since its
+//! snapshot, and idle expiry.
 //!
 //! Before any native effect the gateway probes the session with a JSON-RPC `ping` to
 //! Python on the current request's credentials. Only the correlated `ping` result yields a
