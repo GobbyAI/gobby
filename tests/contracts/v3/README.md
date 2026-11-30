@@ -30,6 +30,8 @@ daemon per group, described under Daemon groups.
 - `files_hub`: the files routes (tree, read, image, write, git status and diff, projects and user markdown) and the chat attachment routes (upload, content, delete and limits). Shared. Startup keys: `git_histories`.
 - `terminal_gap`: the terminal routes (list and get) and the session tools that capture output, send keys, send a wake, and terminate a terminal. Shared. Startup keys: `definitions`.
 - `workspace_gap`: the `gobby-workspaces` tools over workspaces, tabs, panes and nodes. Shared. No startup keys.
+- `cli_v1a`: the `gobby start`, `stop`, `restart`, `status`, `health`, `cutover`, `schema`, `service`, `datastores`, `postgres`, `qdrant`, `hub-backup`, `pack`, `unpack` and `rollback` commands, each run in a sealed CLI home. Shared. Startup keys: `synthetic_only`.
+- `cli_v1b`: the `gobby install`, `uninstall`, `init`, `sync`, `auth`, `secrets`, `tokens` and `ui` commands, each run in a sealed CLI home. Shared. Startup keys: `synthetic_only`.
 
 `--pins` writes each family's pin module under `tests/contracts/v3_pins/`. `a1_config`,
 `a1_publisher` and `a1_runtime` share the `a1` module, and `closure_nodefault` shares the
@@ -88,6 +90,8 @@ uv run python -m tests.contracts.recorder_v3 --family projects
 uv run python -m tests.contracts.recorder_v3 --family files_hub
 uv run python -m tests.contracts.recorder_v3 --family terminal_gap
 uv run python -m tests.contracts.recorder_v3 --family workspace_gap
+uv run python -m tests.contracts.recorder_v3 --family cli_v1a
+uv run python -m tests.contracts.recorder_v3 --family cli_v1b
 ```
 
 Before the corpus is written, a family is recorded twice into scratch directories outside the

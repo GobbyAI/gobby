@@ -69,4 +69,5 @@ CLI_V1B: tuple[str, ...] = (
     "cli_v1b_ui_unknown_subcommand.json",
     "cli_v1b_uninstall_git_hooks.json",
     "cli_v1b_uninstall_unconfirmed.json",
+    "cli_v1b_install_git_hooks_installed.json",
 )

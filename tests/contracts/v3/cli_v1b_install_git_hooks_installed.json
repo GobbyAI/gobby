@@ -1,0 +1,69 @@
+{
+  "schema_version": 3,
+  "name": "cli_v1b_install_git_hooks_installed",
+  "kind": "cli",
+  "family": "cli_v1b",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+  ],
+  "ledger_key": "CLI gobby install",
+  "invocation": {
+    "argv": [
+      "install",
+      "git-hooks"
+    ],
+    "stdin": null,
+    "cwd": "git"
+  },
+  "response": {
+    "exit": 0,
+    "stdout": "----------------------------------------\nGit Hooks (Verification + JSONL Export)\n----------------------------------------\nInstalled git hooks:\n  - pre-commit\n  - pre-push\n  - pre-merge-commit\n  - post-commit\n  - post-checkout\n  - post-merge\n  - post-rewrite\n  - reference-transaction\n\nGit hooks component complete.\n",
+    "stderr": ""
+  },
+  "side_effects": [
+    {
+      "channel": "cli_files_write",
+      "match": {
+        "root": "cwd",
+        "glob": ".git/hooks/*"
+      },
+      "recorded": [
+        {
+          "change": "created",
+          "path": ".git/hooks/post-checkout"
+        },
+        {
+          "change": "created",
+          "path": ".git/hooks/post-commit"
+        },
+        {
+          "change": "created",
+          "path": ".git/hooks/post-merge"
+        },
+        {
+          "change": "created",
+          "path": ".git/hooks/post-rewrite"
+        },
+        {
+          "change": "created",
+          "path": ".git/hooks/pre-commit"
+        },
+        {
+          "change": "created",
+          "path": ".git/hooks/pre-merge-commit"
+        },
+        {
+          "change": "created",
+          "path": ".git/hooks/pre-push"
+        },
+        {
+          "change": "created",
+          "path": ".git/hooks/reference-transaction"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}
