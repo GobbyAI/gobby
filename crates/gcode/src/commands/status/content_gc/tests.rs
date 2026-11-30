@@ -1473,9 +1473,9 @@ mod serial_db {
         }
     }
 
-    struct ProjectCleanup {
-        database_url: String,
-        project_id: String,
+    pub(super) struct ProjectCleanup {
+        pub(super) database_url: String,
+        pub(super) project_id: String,
     }
 
     impl Drop for ProjectCleanup {
@@ -1486,14 +1486,14 @@ mod serial_db {
         }
     }
 
-    fn connect_test_db() -> (postgres::Client, String) {
+    pub(super) fn connect_test_db() -> (postgres::Client, String) {
         let database_url = crate::test_env::postgres_test_database_url("content GC tests");
         let conn =
             db::connect_readwrite(&database_url).expect("connect content GC PostgreSQL test DB");
         (conn, database_url)
     }
 
-    fn unique_test_project_id(prefix: &str) -> String {
+    pub(super) fn unique_test_project_id(prefix: &str) -> String {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time after epoch")
@@ -1505,7 +1505,7 @@ mod serial_db {
         .to_string()
     }
 
-    fn git_init_root() -> tempfile::TempDir {
+    pub(super) fn git_init_root() -> tempfile::TempDir {
         let root = tempfile::tempdir().expect("create scratch git root");
         let status = Command::new("git")
             .arg("-C")
@@ -1517,7 +1517,7 @@ mod serial_db {
         root
     }
 
-    fn seed_project(conn: &mut postgres::Client, project_id: &str, root: &Path) {
+    pub(super) fn seed_project(conn: &mut postgres::Client, project_id: &str, root: &Path) {
         let project_uuid = db::id_param(project_id).expect("test project id is a uuid");
         let machine_id = db::id_param(
             &gobby_core::machine::read_local_machine_id().expect("read local machine id"),
@@ -1565,7 +1565,7 @@ mod serial_db {
         .expect("insert primary checkout");
     }
 
-    fn seed_content_version(
+    pub(super) fn seed_content_version(
         conn: &mut postgres::Client,
         project_id: &str,
         file_path: &str,
@@ -1624,7 +1624,7 @@ mod serial_db {
         .expect("insert file state");
     }
 
-    fn seed_symbol(
+    pub(super) fn seed_symbol(
         conn: &mut postgres::Client,
         project_id: &str,
         file_path: &str,
@@ -1706,7 +1706,7 @@ mod serial_db {
             .collect()
     }
 
-    fn content_row_count(conn: &mut postgres::Client, file_id: &str) -> i64 {
+    pub(super) fn content_row_count(conn: &mut postgres::Client, file_id: &str) -> i64 {
         conn.query_one(
             "SELECT COUNT(*)::BIGINT FROM code_indexed_files WHERE id = $1",
             &[&db::id_param(file_id).expect("file id is a uuid")],
@@ -1715,7 +1715,7 @@ mod serial_db {
         .get(0)
     }
 
-    fn test_context(database_url: &str, project_id: &str) -> Context {
+    pub(super) fn test_context(database_url: &str, project_id: &str) -> Context {
         Context {
             database_url: database_url.to_string(),
             project_root: PathBuf::new(),
@@ -2171,6 +2171,39 @@ mod serial_db {
         );
     }
 
+    pub(super) fn cleanup_project(
+        conn: &mut postgres::Client,
+        project_id: &str,
+    ) -> anyhow::Result<()> {
+        let project_id = db::id_param(project_id)?;
+        for statement in [
+            "DELETE FROM code_overlay_pins WHERE source_project_id = $1",
+            "DELETE FROM code_indexed_file_states WHERE project_id = $1",
+            "DELETE FROM code_indexed_project_states WHERE project_id = $1",
+            "DELETE FROM code_symbols WHERE project_id = $1",
+            "DELETE FROM code_content_chunks WHERE project_id = $1",
+            "DELETE FROM code_indexed_files WHERE project_id = $1",
+            "DELETE FROM code_indexed_projects WHERE id = $1",
+            "DELETE FROM project_checkouts WHERE project_id = $1",
+            "DELETE FROM projects WHERE id = $1",
+        ] {
+            conn.execute(statement, &[&project_id])?;
+        }
+        Ok(())
+    }
+}
+
+/// Live checks against the isolated graph store only (`gobby_test_support::falkor_store`); they
+/// take a real snapshot hold, which changes the store's save schedule, so they run in the
+/// `falkor-store` nextest group rather than `serial-db`. Skipped when
+/// `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+mod falkor_store {
+    use super::serial_db::{
+        ProjectCleanup, cleanup_project, connect_test_db, content_row_count, git_init_root,
+        seed_content_version, seed_project, seed_symbol, test_context, unique_test_project_id,
+    };
+    use super::*;
+
     /// Drops the uniquely named live graph when the test ends, assertion failures included.
     struct LiveGraph(gobby_core::falkor::GraphClient);
 
@@ -2325,23 +2358,5 @@ mod serial_db {
             1,
             "the current version keeps its symbol and its call"
         );
-    }
-
-    fn cleanup_project(conn: &mut postgres::Client, project_id: &str) -> anyhow::Result<()> {
-        let project_id = db::id_param(project_id)?;
-        for statement in [
-            "DELETE FROM code_overlay_pins WHERE source_project_id = $1",
-            "DELETE FROM code_indexed_file_states WHERE project_id = $1",
-            "DELETE FROM code_indexed_project_states WHERE project_id = $1",
-            "DELETE FROM code_symbols WHERE project_id = $1",
-            "DELETE FROM code_content_chunks WHERE project_id = $1",
-            "DELETE FROM code_indexed_files WHERE project_id = $1",
-            "DELETE FROM code_indexed_projects WHERE id = $1",
-            "DELETE FROM project_checkouts WHERE project_id = $1",
-            "DELETE FROM projects WHERE id = $1",
-        ] {
-            conn.execute(statement, &[&project_id])?;
-        }
-        Ok(())
     }
 }
