@@ -19,6 +19,7 @@ import socket
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -429,6 +430,35 @@ def _logged_failures(caplog: pytest.LogCaptureFixture) -> list[str]:
         for record in caplog.records
         if record.name == recorder_v3_engines.__name__ and record.exc_info is not None
     ]
+
+
+def test_graph_only_engine_cleanup_removes_only_the_owned_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(recorder_v3_engines, "_stores", [])
+    monkeypatch.setattr(recorder_v3_engines, "_register_cleanup", Mock())
+    monkeypatch.setattr(
+        recorder_v3_engines, "shared_edge", Mock(return_value=Mock(base_url="http://127.0.0.1:1"))
+    )
+    monkeypatch.setattr(recorder_v3_engines, "apply_engine_startup", Mock())
+    qdrant_cleanup = Mock()
+    monkeypatch.setattr(recorder_v3_engines, "remove_collections", qdrant_cleanup)
+    stores = recorder_v3_engines.apply_engines(
+        {"graph": True},
+        database=Mock(spec=PostgresHubDatabase),
+        home=tmp_path,
+        project_root=tmp_path,
+        machine_id="test-machine",
+    )
+    graphs = _FakeGraphs([stores.graph_name, "sibling_graph"])
+    connect = Mock(side_effect=graphs.connect)
+    monkeypatch.setattr(recorder_v3_engines, "FalkorDB", connect)
+
+    assert recorder_v3_engines.remove_issued_stores(recorder_v3_engines.issued_stores()) == []
+    qdrant_cleanup.assert_not_called()
+    assert graphs.deleted == [stores.graph_name]
+    assert connect.call_args.kwargs["host"] == "127.0.0.1"
+    assert connect.call_args.kwargs["port"] == 26379
 
 
 def test_store_cleanup_failures_are_logged_per_run_and_the_rest_still_run(
