@@ -75,15 +75,6 @@ _SWITCH_CONFIG = {
     "code_index": "code_index.enabled",
     "web_chat_sandbox": "web_chat_sandbox.enabled",
 }
-# Keys the engines own; a family's own config naming one is refused, so one source sets each.
-_ENGINE_CONFIG_PREFIXES = (
-    "ai.embeddings.",
-    "databases.falkordb.",
-    "databases.qdrant.",
-    f"ai.generation.endpoints.{EDGE_ENDPOINT}.",
-    *_SWITCH_CONFIG.values(),
-    *COMPLETION_FEATURE_KEYS,
-)
 
 
 class EngineStartupError(ValueError):
@@ -100,8 +91,18 @@ def refuse_engine_owned_keys(block: Mapping[str, Any]) -> None:
         return
     if ENGINE_RUN_KEY in block:
         raise EngineStartupError(f"{ENGINE_RUN_KEY} is added at run time, never declared")
+    switches = _switches(block[ENGINES_KEY])
+    exact_keys = {key for switch, key in _SWITCH_CONFIG.items() if switch in switches}
+    prefixes: list[str] = []
+    if switches.get("memory") or switches.get("code_index"):
+        prefixes.extend(("ai.embeddings.", "databases.qdrant."))
+    if switches.get("graph"):
+        prefixes.append("databases.falkordb.")
+    if switches.get("completions"):
+        prefixes.append(f"ai.generation.endpoints.{EDGE_ENDPOINT}.")
+        exact_keys.update(COMPLETION_FEATURE_KEYS)
     config = block.get("config", {}) or {}
-    owned = sorted(key for key in config if key.startswith(_ENGINE_CONFIG_PREFIXES))
+    owned = sorted(key for key in config if key in exact_keys or key.startswith(tuple(prefixes)))
     if owned:
         raise EngineStartupError(f"the family config names {owned[0]!r}, which the engines own")
 
