@@ -142,6 +142,42 @@ async fn a_dropped_backend_lets_its_group_finish_before_it_is_killed() -> anyhow
     Ok(())
 }
 
+/// The leader idles until it is killed; a group member never exits on its own.
+const LEADER_LIVES_WITH_A_LINGERING_MEMBER: &str = r#"h="$GOBBY_HOME"
+sleep 60 &
+printf %s "$!" > "$h/member.tmp" && mv "$h/member.tmp" "$h/member"
+exec sleep 60
+"#;
+
+/// Dropping a backend whose group never empties returns within the bounded wait, counted from
+/// the start of the cleanup, and kills the member that outlived it.
+#[tokio::test]
+async fn a_dropped_backend_s_lingering_group_is_killed_within_the_wait() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let command = serde_json::to_string(&["/bin/sh", "-c", LEADER_LIVES_WITH_A_LINGERING_MEMBER])?;
+    let config = BackendConfig::from_command_json(home.path(), Some(&command))?;
+    let backend = BackendChild::spawn(&config, None).await?;
+    let member: i32 = wait_for_file(&home.path().join("member"))
+        .await?
+        .trim()
+        .parse()?;
+    let started = std::time::Instant::now();
+    drop(backend);
+    let took = started.elapsed();
+    assert!(
+        took < group_exit::GROUP_EXIT_WAIT + Duration::from_millis(500),
+        "dropping the backend took {took:?}"
+    );
+    let gone = timeout(Duration::from_secs(5), async {
+        while pid_allocated(member) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(gone.is_ok(), "the lingering member {member} was not killed");
+    Ok(())
+}
+
 /// A leader that exits unexpectedly leaves its group a bounded wait to empty, so a member that
 /// exits on its own within it finishes its work instead of being killed.
 #[tokio::test]

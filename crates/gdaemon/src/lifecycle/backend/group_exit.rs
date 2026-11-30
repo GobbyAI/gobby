@@ -47,20 +47,23 @@ pub(super) async fn end_group_then_reap(
 }
 
 /// The same end for a leader that may still be running, on the calling thread, for `Drop`. A
-/// leader still this process's child, running or exited, is killed if it runs; its group gets up
-/// to `within` to empty and a live remainder is killed. The leader is left unreaped for its
+/// leader still this process's child, running or exited, is killed if it runs; its group, the
+/// leader included, gets up to `within` from the start to empty, and a live remainder is killed.
+/// Nothing here blocks past that deadline. The caller holds the leader's `Child` unpolled, so the
+/// leader stays unreaped and its PID keeps naming the group throughout; it is left for that
 /// `Child` to collect. A leader already reaped no longer owns the ID, so nothing is signalled.
 pub(super) fn end_group_blocking(leader: i32, within: Duration) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + within;
     if !leader_unreaped(leader)? {
         return Ok(());
     }
     // SAFETY: the leader is this process's unreaped child, so its PID names it; SIGKILL to an
     // exited, unreaped leader has no effect.
-    unsafe { libc::kill(leader, libc::SIGKILL) };
-    if !wait_exited_unreaped(leader)? {
-        return Ok(());
+    if unsafe { libc::kill(leader, libc::SIGKILL) } != 0 {
+        let error = io::Error::last_os_error();
+        kill_remaining(leader)?;
+        return Err(error);
     }
-    let deadline = std::time::Instant::now() + within;
     while !group_is_empty(leader)? {
         if std::time::Instant::now() >= deadline {
             return kill_remaining(leader);
