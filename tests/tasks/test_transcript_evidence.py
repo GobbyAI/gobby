@@ -573,6 +573,65 @@ def _zombie(pid: int) -> bool:
         return True
 
 
+_SLOW_EXIT_OWNER = """
+import ctypes, ctypes.util, errno, json, os, time
+from multiprocessing import resource_tracker
+from gobby.tasks import transcript_evidence_pool
+
+pool = transcript_evidence_pool._get_pool()
+blocked = pool.submit(time.sleep, 60)
+while not blocked.running():
+    time.sleep(0.01)
+queues = (pool._call_queue, pool._result_queue)
+locks = [queues[0]._rlock, queues[0]._wlock, queues[0]._sem, queues[1]._rlock, queues[1]._wlock]
+names = [lock._semlock.name for lock in locks]
+tracker = resource_tracker._resource_tracker._pid
+
+transcript_evidence_pool.shutdown_transcript_evidence_pool(timeout=0.05)
+
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+libc.sem_open.restype = ctypes.c_void_p
+libc.sem_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+libc.sem_close.argtypes = [ctypes.c_void_p]
+present = []
+for name in names:
+    handle = libc.sem_open(name.encode(), 0)
+    if handle not in (None, ctypes.c_void_p(-1).value):
+        libc.sem_close(handle)
+        present.append(name)
+    elif ctypes.get_errno() != errno.ENOENT:
+        present.append(name)
+try:
+    tracker_running = os.waitpid(tracker, os.WNOHANG) == (0, 0)
+except ChildProcessError:
+    tracker_running = False
+print(json.dumps({"names": len(names), "present": present, "tracker_running": tracker_running}))
+"""
+
+
+def test_shutdown_past_its_exit_budget_unlinks_the_pool_semaphores() -> None:
+    # A daemon killed right after shutdown must own no named semaphore: once the killed
+    # workers are reaped, the tracker sees EOF, unlinks the names and exits.
+    try:
+        os.sysconf("SC_SEM_NSEMS_MAX")
+    except OSError as exc:
+        pytest.skip(f"nested-SRT sandbox denies process-pool semaphore probe: {exc}")
+    owner = subprocess.run(
+        [sys.executable, "-c", _SLOW_EXIT_OWNER],
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+
+    report = json.loads(owner.stdout.strip().splitlines()[-1])
+
+    assert report["names"] == 5
+    assert report["present"] == []
+    assert report["tracker_running"] is False
+
+
 def test_shutdown_stops_resource_tracker_for_real_pool() -> None:
     try:
         pool = transcript_evidence_pool._get_pool()
