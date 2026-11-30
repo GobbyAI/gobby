@@ -351,6 +351,8 @@ pub(crate) mod serial_db {
     use std::net::{TcpListener, TcpStream};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    mod pin_events;
+
     pub(crate) const FILE: &str = "src/lib.rs";
 
     /// Indexed bytes of version `label`. A seeded version's hash is the hash of these bytes.

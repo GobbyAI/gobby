@@ -4,6 +4,7 @@
 //! sync) deletes the versions it unreferences from the overlay's graph namespace. A registry
 //! project's edits and deletions delete nothing: content GC owns those versions.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -11,11 +12,13 @@ use super::{
     project_version, set, sync_flags, whole_tree_sync_request,
 };
 use crate::commands::index::{RunIndexLockedOutput, run_index_locked};
+use crate::commands::pin;
 use crate::config::{Context, FalkorConfig, ProjectIndexScope};
 use crate::db;
 use crate::freshness::{self, FreshnessScope, FreshnessStatus};
 use crate::index::hasher;
 use crate::index::indexer::IndexRequest;
+use crate::index_lock::{self, IndexLockPolicy};
 use crate::output::Format;
 use crate::projection::sync::{SilentProjectionProgress, sync_after_index};
 use crate::visibility::pin_fixture::PinFixture;
@@ -33,7 +36,7 @@ const SECOND: &[u8] = b"pub fn second_version() -> u8 { 2 }\n";
 /// A git repository registered as a registry project and a worktree of it indexed as its
 /// overlay, each with a context on the test graph.
 struct Worktree {
-    _base: tempfile::TempDir,
+    base: tempfile::TempDir,
     parent_root: PathBuf,
     overlay_root: PathBuf,
     parent: Context,
@@ -104,7 +107,7 @@ impl Worktree {
             ..parent.clone()
         };
         Ok(Self {
-            _base: base,
+            base,
             parent_root,
             overlay_root,
             parent,
@@ -115,6 +118,77 @@ impl Worktree {
 
     fn conn(&self) -> anyhow::Result<postgres::Client> {
         db::connect_readwrite(&self.parent.database_url)
+    }
+
+    /// Commits the parent checkout's staged and unstaged changes to tracked and new files, and
+    /// returns the new commit.
+    fn commit_parent(&self, message: &str) -> anyhow::Result<String> {
+        let hooks = self.hooks();
+        git(&self.parent_root, &hooks, &["add", "--all", "."])?;
+        git(&self.parent_root, &hooks, &["commit", "-q", "-m", message])?;
+        self.parent_head()
+    }
+
+    /// The parent checkout's current commit.
+    fn parent_head(&self) -> anyhow::Result<String> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.parent_root)
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        anyhow::ensure!(output.status.success(), "git rev-parse HEAD failed");
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    }
+
+    /// Fast-forwards the overlay worktree to `commit`, as a rebase onto the parent leaves it.
+    fn fast_forward_overlay(&self, commit: &str) -> anyhow::Result<()> {
+        git(
+            &self.overlay_root,
+            &self.hooks(),
+            &["merge", "-q", "--ff-only", commit],
+        )
+    }
+
+    fn hooks(&self) -> PathBuf {
+        self.base.path().join("hooks")
+    }
+
+    /// Writes the overlay's isolation marker naming the parent checkout as its pin source at
+    /// `base_commit`, as worktree creation records it.
+    fn write_pin_marker(&self, base_commit: &str) -> anyhow::Result<()> {
+        let dir = self.overlay_root.join(".gobby");
+        std::fs::create_dir_all(&dir)?;
+        let marker = serde_json::json!({
+            "parent_project_path": self.parent_root.to_string_lossy(),
+            "parent_project_id": self.parent.project_id,
+            "base_commit": base_commit,
+            "ancestor_checkout_path": self.parent_root.to_string_lossy(),
+            "ancestor_checkout_identity": self.parent.project_id,
+        });
+        std::fs::write(dir.join("isolation.json"), marker.to_string())?;
+        Ok(())
+    }
+
+    /// The overlay's pin rows on this machine, as path to pinned content hash.
+    fn pins(&self, conn: &mut postgres::Client) -> anyhow::Result<BTreeMap<String, String>> {
+        Ok(conn
+            .query(
+                "SELECT file_path, content_hash FROM code_overlay_pins
+                 WHERE machine_id = $1 AND overlay_project_id = $2",
+                &[
+                    &db::id_param(&self.overlay.machine_id)?,
+                    &db::id_param(&self.overlay.project_id)?,
+                ],
+            )?
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect())
+    }
+
+    /// Projects the overlay's pinned copy of `path` with `gcode graph sync-file`, the per-file
+    /// sync the daemon runs for a pending pin.
+    fn sync_pinned_copy(&self, path: &str) -> anyhow::Result<()> {
+        crate::commands::graph::sync_file(&self.overlay, path, false, Format::Json)
     }
 }
 
@@ -508,5 +582,181 @@ fn sync_of_deselected_overlay_path_retires_its_versions() -> anyhow::Result<()> 
             "retired overlay version {hash} no longer claims a graph copy"
         );
     }
+    Ok(())
+}
+
+/// A parent file whose pin a re-pin removes, because the parent's next commit deletes it.
+const GONE: &str = "gone_pinned.rs";
+
+/// A parent file the parent's next commit leaves unchanged, so its pin stays.
+const STAY: &str = "stay_pinned.rs";
+
+/// The content hash of `rel` as it is on disk under `root`.
+fn file_hash(root: &Path, rel: &str) -> anyhow::Result<String> {
+    Ok(hasher::content_hash(&std::fs::read(root.join(rel))?))
+}
+
+/// Indexes the parent at `commit`, fast-forwards the overlay to it, pins the overlay to it with
+/// `gcode pin`, indexes the overlay (which inherits every pinned path, so nothing but the pin
+/// references it) and projects each of `paths`' pinned copies into the overlay's namespace with
+/// the per-file sync.
+fn pin_and_project(tree: &Worktree, commit: &str, paths: &[&str]) -> anyhow::Result<()> {
+    index_and_sync(&tree.parent)?;
+    tree.fast_forward_overlay(commit)?;
+    tree.write_pin_marker(commit)?;
+    pin::run(&tree.overlay, Format::Json)?;
+    index_and_sync(&tree.overlay)?;
+    let mut conn = tree.conn()?;
+    let owned: Vec<String> = conn
+        .query(
+            "SELECT file_path FROM code_indexed_file_states WHERE project_id = $1",
+            &[&db::id_param(&tree.overlay.project_id)?],
+        )?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(
+        paths
+            .iter()
+            .all(|path| !owned.iter().any(|own| own == path)),
+        "the overlay inherits every pinned path, so only its pin references it: {owned:?}"
+    );
+    for path in paths {
+        tree.sync_pinned_copy(path)?;
+    }
+    Ok(())
+}
+
+/// Moves the parent on: `KEPT` gets new content and `GONE` is deleted, in a new commit that the
+/// parent indexes, the overlay fast-forwards to and the overlay's marker names. Returns the new
+/// content hash of `KEPT`.
+fn move_parent(tree: &Worktree) -> anyhow::Result<String> {
+    std::fs::write(tree.parent_root.join(KEPT), b"pub fn kept() -> u8 { 2 }\n")?;
+    if tree.parent_root.join(GONE).exists() {
+        std::fs::remove_file(tree.parent_root.join(GONE))?;
+    }
+    let commit = tree.commit_parent("move the pinned files")?;
+    index_and_sync(&tree.parent)?;
+    tree.fast_forward_overlay(&commit)?;
+    tree.write_pin_marker(&commit)?;
+    file_hash(&tree.parent_root, KEPT)
+}
+
+/// `gcode pin` against a parent that moved on deletes from the overlay's namespace the copies
+/// its new pins no longer name: the moved pin's old version, and every node of the path whose
+/// pin it removed. The copy of a pin it left unchanged stays.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn repin_retires_unpinned_overlay_copy() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_repin")? else {
+        return Ok(());
+    };
+    let tree = Worktree::new(config)?;
+    let mut conn = tree.conn()?;
+    std::fs::write(tree.parent_root.join(GONE), b"pub fn gone() -> u8 { 0 }\n")?;
+    std::fs::write(tree.parent_root.join(STAY), b"pub fn stay() -> u8 { 0 }\n")?;
+    let first = tree.commit_parent("add the pinned files")?;
+    let old_kept = file_hash(&tree.parent_root, KEPT)?;
+    let gone = file_hash(&tree.parent_root, GONE)?;
+    let stay = file_hash(&tree.parent_root, STAY)?;
+    let overlay = &tree.overlay.project_id;
+
+    pin_and_project(&tree, &first, &[KEPT, GONE, STAY])?;
+    assert_eq!(
+        tree.pins(&mut conn)?,
+        BTreeMap::from([
+            (KEPT.to_string(), old_kept.clone()),
+            (GONE.to_string(), gone.clone()),
+            (STAY.to_string(), stay.clone()),
+        ]),
+        "the first pin names each tracked parent file's version"
+    );
+    for (path, hash) in [(KEPT, &old_kept), (GONE, &gone), (STAY, &stay)] {
+        assert!(
+            graph_hashes(&mut live.0, overlay, path)?.contains(hash),
+            "the pinned copy of {path} is projected into the overlay's namespace before the re-pin"
+        );
+    }
+
+    let new_kept = move_parent(&tree)?;
+    pin::run(&tree.overlay, Format::Json)?;
+    assert_eq!(
+        tree.pins(&mut conn)?,
+        BTreeMap::from([
+            (KEPT.to_string(), new_kept.clone()),
+            (STAY.to_string(), stay.clone()),
+        ]),
+        "the re-pin moves the edited file's pin and removes the deleted file's"
+    );
+
+    assert!(
+        !graph_hashes(&mut live.0, overlay, KEPT)?.contains(&old_kept),
+        "the re-pin deletes the copy of the version the moved pin no longer names"
+    );
+    assert_eq!(
+        path_node_count(&mut live.0, overlay, GONE)?,
+        0,
+        "the re-pin deletes every node of the path whose pin it removed"
+    );
+    assert_eq!(
+        graph_hashes(&mut live.0, overlay, STAY)?,
+        set(&[&stay]),
+        "the copy of a pin the re-pin left unchanged stays"
+    );
+    Ok(())
+}
+
+/// A re-pin that finds a path's lock held leaves that path's old copy in place. The pinned graph
+/// sync of the moved pin, which runs under that lock, then deletes the copy of the version the
+/// pin replaced, so the overlay's namespace holds only the version the pin names.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn pinned_sync_retires_the_copy_a_busy_repin_left() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_busy_repin")? else {
+        return Ok(());
+    };
+    let tree = Worktree::new(config)?;
+    let mut conn = tree.conn()?;
+    let first = tree.parent_head()?;
+    let old_kept = file_hash(&tree.parent_root, KEPT)?;
+    let overlay = &tree.overlay.project_id;
+
+    pin_and_project(&tree, &first, &[KEPT])?;
+    assert!(
+        graph_hashes(&mut live.0, overlay, KEPT)?.contains(&old_kept),
+        "the pinned copy is projected into the overlay's namespace before the re-pin"
+    );
+
+    let new_kept = move_parent(&tree)?;
+    let held = index_lock::lock_project_files(
+        &tree.overlay,
+        &[PathBuf::from(KEPT)],
+        IndexLockPolicy::brief_index_flush_try(),
+    )?;
+    assert_eq!(
+        held.acquired_files.len(),
+        1,
+        "the test holds the path's lock through the re-pin"
+    );
+    pin::run(&tree.overlay, Format::Json)?;
+    drop(held);
+    assert_eq!(
+        tree.pins(&mut conn)?,
+        BTreeMap::from([(KEPT.to_string(), new_kept.clone())]),
+        "the re-pin moves the pin while the path is busy"
+    );
+    assert!(
+        graph_hashes(&mut live.0, overlay, KEPT)?.contains(&old_kept),
+        "a re-pin that finds the path busy leaves its copy for a later pass"
+    );
+
+    tree.sync_pinned_copy(KEPT)?;
+    assert_eq!(
+        graph_hashes(&mut live.0, overlay, KEPT)?,
+        set(&[&new_kept]),
+        "the pinned sync of the moved pin deletes the copy of the version it replaced"
+    );
     Ok(())
 }
