@@ -900,10 +900,10 @@ def terminate_process_tree(pid: int, timeout: float = 5.0) -> None:
         if parent in alive:
             try:
                 parent.kill()
-                parent.wait(timeout=1.0)
             except psutil.NoSuchProcess:
                 pass
-            _gone, alive = psutil.wait_procs(trackers, timeout=1.0)
+            # One reap window covers the killed parent and the trackers its exit releases.
+            _gone, alive = psutil.wait_procs(alive, timeout=1.0)
         for p in alive:
             try:
                 p.kill()
