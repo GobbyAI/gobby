@@ -7,7 +7,7 @@ import pytest
 from tests.contracts.catalog.catalog_ai.replay import CurrentReplayGroup, replay_case, replay_names
 from tests.contracts.catalog.catalog_ai.replay import replay_group as replay_group
 
-REPLAY_NAMES = replay_names("own:catalog_ai_switch_start_crash_complete_before_active")
+REPLAY_NAMES = replay_names("own:catalog_ai_switch_start_crash_promote_staged_vectors")
 
 
 @pytest.mark.parametrize("name", REPLAY_NAMES)

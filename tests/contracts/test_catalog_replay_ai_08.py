@@ -9,7 +9,7 @@ from tests.contracts.catalog.catalog_ai.replay import replay_group as replay_gro
 
 REPLAY_NAMES = replay_names(
     "catalog_ai/llm_switch_abort_flipping",
-    "own:catalog_ai_switch_start_crash_complete_before_active",
+    "own:catalog_ai_switch_start_crash_promote_staged_vectors",
 )
 
 

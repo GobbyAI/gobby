@@ -1777,6 +1777,7 @@
     "catalog_ai_switch_start_crash_flip_before_alias.json",
     "catalog_ai_switch_start_crash_flip_after_memory_alias.json",
     "catalog_ai_switch_start_crash_flip_after_tool_alias.json",
+    "catalog_ai_switch_start_crash_promote_staged_vectors.json",
     "catalog_ai_switch_start_crash_complete_before_active.json",
     "catalog_ai_switch_start_crash_gc_delete.json",
     "catalog_ai_switch_start_crash_staging_journal.json",
@@ -9306,6 +9307,33 @@
         }
       },
       "catalog_ai_switch_start_crash_flip_after_tool_alias": {
+        "qdrant": {
+          "collections": {
+            "memories@1024-cafe4080": 1024,
+            "tool_embeddings@1024-cafe4080": 1024,
+            "gobby_github_issues@retired": 384
+          },
+          "aliases": {
+            "memories": "memories@1024-cafe4080",
+            "tool_embeddings": "tool_embeddings@1024-cafe4080"
+          }
+        },
+        "config": {
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.embeddings.api_base": "@loopback:switch@/v1",
+          "ai.embeddings.model": "synthetic-active-model",
+          "ai.embeddings.dim": 384
+        },
+        "loopback_fakes": {
+          "switch": {
+            "replies": []
+          }
+        }
+      },
+      "catalog_ai_switch_start_crash_promote_staged_vectors": {
+        "engines": {
+          "graph": true
+        },
         "qdrant": {
           "collections": {
             "memories@1024-cafe4080": 1024,
