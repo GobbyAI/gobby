@@ -413,8 +413,11 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
                 problem = qdrant_hold_problem(step[HOLD_QDRANT_SEED])
                 if problem is not None:
                     raise CorpusError(f"{file_name}: {HOLD_QDRANT_SEED} {problem}")
-            if RESTART_KEY in step and (problem := restart_problem(step[RESTART_KEY])) is not None:
-                raise CorpusError(f"{file_name}: {RESTART_KEY} {problem}")
+            if RESTART_KEY in step:
+                if case.get("daemon") != "own":
+                    raise CorpusError(f'{file_name}: {RESTART_KEY} requires "daemon": "own"')
+                if (problem := restart_problem(step[RESTART_KEY])) is not None:
+                    raise CorpusError(f"{file_name}: {RESTART_KEY} {problem}")
     elif not isinstance(value, list):
         raise CorpusError(f"{file_name}: {name} must be a list")
 

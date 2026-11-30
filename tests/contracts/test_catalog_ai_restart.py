@@ -48,7 +48,7 @@ def _case(seed: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _load(root: Path, step: dict[str, Any]) -> list[dict[str, Any]]:
+def _load(root: Path, step: dict[str, Any], *, own: bool = True) -> list[dict[str, Any]]:
     file_name = f"{CASE}.json"
     manifest = {
         "schema_version": 3,
@@ -57,6 +57,8 @@ def _load(root: Path, step: dict[str, Any]) -> list[dict[str, Any]]:
         "shared_families": [FAMILY],
     }
     case = _case([step])
+    if own:
+        case["daemon"] = "own"
     ordered = {key: case[key] for key in corpus_v3.V3_KEY_ORDER if key in case}
     (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (root / file_name).write_text(json.dumps(ordered), encoding="utf-8")
@@ -70,7 +72,7 @@ def test_loader_accepts_restart_at_a_held_request(tmp_path: Path, body: dict[str
 
 def test_loader_requires_a_restart_case_to_declare_its_own_daemon(tmp_path: Path) -> None:
     with pytest.raises(CorpusError, match=rf"{CASE}.*{RESTART}.*daemon.*own"):
-        _load(tmp_path, {RESTART: PROVIDER})
+        _load(tmp_path, {RESTART: PROVIDER}, own=False)
 
 
 @pytest.mark.parametrize(
