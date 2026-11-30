@@ -24,7 +24,7 @@ search = []
 graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
 # The `RouteFamily` seam gdaemon and its family crates share.
-route-family = ["dep:axum", "postgres-pool"]
+route-family = ["dep:axum", "postgres-pool", "dep:hmac"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai"]
 
 [dependencies]
@@ -70,6 +70,8 @@ rand = { version = "0.8", optional = true }
 ureq = { version = "2", features = ["json"] }
 ignore = { version = "0.4", optional = true }
 sha2 = "0.11"
+# Capability token MACs; 0.13 pairs with sha2 0.11 above.
+hmac = { version = "0.13", optional = true }
 urlencoding = { version = "2", optional = true }
 axum = { version = "0.8", default-features = false, optional = true }
 

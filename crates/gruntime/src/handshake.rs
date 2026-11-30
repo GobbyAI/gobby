@@ -1,4 +1,4 @@
-//! Native `POST /api/runtime/handshake`: an identified operator's handshake issues the
+//! Native `POST /api/runtime/handshake`: an API-key caller's handshake issues the
 //! interactive principal and the signed grant that `GET /api/runtime/config` presents.
 //! Mirrors `src/gobby/runtime_grants/handshake.py::HandshakeService.issue_for_operator`
 //! and the route in `src/gobby/servers/routes/runtime_handshake.py`.

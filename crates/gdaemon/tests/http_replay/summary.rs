@@ -159,7 +159,7 @@ fn corpus() -> Vec<Case> {
         .collect()
 }
 
-/// Two probe GETs, each recorded as the stub answer. The native route of `/api/probe/native`
+/// Two probe GETs, each recorded as the stub answer. The native route of `/probe/native`
 /// answers `native-answer`, so that case differs; the other falls through to the proxy and
 /// matches.
 fn probe_cases() -> Vec<Case> {
@@ -190,8 +190,8 @@ fn probe_cases() -> Vec<Case> {
         native_response: None,
     };
     vec![
-        probe("probe_native", "/api/probe/native"),
-        probe("probe_shared", "/api/probe/shared"),
+        probe("probe_native", "/probe/native"),
+        probe("probe_shared", "/probe/shared"),
     ]
 }
 

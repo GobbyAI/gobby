@@ -49,7 +49,9 @@ static NATIVE_POSTS: AtomicUsize = AtomicUsize::new(0);
 /// Every `check_proxied` call: path, request bytes and proxied status.
 static CHECKED: Mutex<Vec<(String, Vec<u8>, u16)>> = Mutex::new(Vec::new());
 
-/// A family under `/api/cmp` whose native legs agree, reorder, differ or fail.
+/// A family under `/cmp` whose native legs agree, reorder, differ or fail. Its prefix is
+/// outside the protected prefixes, so a request with no credential is admitted as
+/// unauthenticated and both legs run.
 struct CompareFamily;
 
 impl RouteFamily<FrontDoorState> for CompareFamily {
@@ -57,28 +59,28 @@ impl RouteFamily<FrontDoorState> for CompareFamily {
         "cmp"
     }
     fn prefixes(&self) -> &'static [&'static str] {
-        &["/api/cmp"]
+        &["/cmp"]
     }
     fn router(&self) -> Router<FrontDoorState> {
         Router::new()
             .route(
-                "/api/cmp/same",
+                "/cmp/same",
                 get(|| async { reply(StatusCode::OK, JSON, SAME) }),
             )
             .route(
-                "/api/cmp/reordered",
+                "/cmp/reordered",
                 get(|| async { reply(StatusCode::OK, JSON, r#"{"b":[1,2],"a":1}"#) }),
             )
             .route(
-                "/api/cmp/differs",
+                "/cmp/differs",
                 get(|| async { reply(StatusCode::OK, JSON, r#"{"a":1,"b":[1,"native-value"]}"#) }),
             )
             .route(
-                "/api/cmp/status",
+                "/cmp/status",
                 get(|| async { reply(StatusCode::NOT_FOUND, JSON, SAME) }),
             )
             .route(
-                "/api/cmp/cached",
+                "/cmp/cached",
                 get(|| async {
                     let mut response = reply(StatusCode::OK, JSON, SAME);
                     response
@@ -88,14 +90,14 @@ impl RouteFamily<FrontDoorState> for CompareFamily {
                 }),
             )
             .route(
-                "/api/cmp/text",
+                "/cmp/text",
                 get(|| async { reply(StatusCode::OK, TEXT, r#"{"b":2,"a":1}"#) }),
             )
-            .route("/api/cmp/broken", get(broken_body))
-            .route("/api/cmp/panics", get(panics))
-            .route("/api/cmp/write", post(native_post))
-            .route("/api/cmp/write-bad", post(native_post))
-            .route("/api/cmp/unchecked", post(native_post))
+            .route("/cmp/broken", get(broken_body))
+            .route("/cmp/panics", get(panics))
+            .route("/cmp/write", post(native_post))
+            .route("/cmp/write-bad", post(native_post))
+            .route("/cmp/unchecked", post(native_post))
     }
     fn check_proxied<'a>(
         &'a self,
@@ -110,7 +112,7 @@ impl RouteFamily<FrontDoorState> for CompareFamily {
             .expect("checked")
             .push((path.to_owned(), request.to_vec(), status.as_u16()));
         let check = match path {
-            "/api/cmp/unchecked" => ProxiedCheck::Skipped,
+            "/cmp/unchecked" => ProxiedCheck::Skipped,
             _ if response == WRITE_OK.as_bytes() => ProxiedCheck::Verified,
             _ => ProxiedCheck::Mismatch("/id".into()),
         };
@@ -146,10 +148,10 @@ async fn native_post() -> StatusCode {
 /// What the stub Python backend answers for each request.
 fn python_answer(method: &Method, path: &str) -> (StatusCode, &'static str, &'static str) {
     match (method.as_str(), path) {
-        ("GET", "/api/cmp/differs") => (StatusCode::OK, JSON, r#"{"a":1,"b":[1,"proxied-value"]}"#),
-        ("GET", "/api/cmp/text") => (StatusCode::OK, TEXT, r#"{"a":1,"b":2}"#),
+        ("GET", "/cmp/differs") => (StatusCode::OK, JSON, r#"{"a":1,"b":[1,"proxied-value"]}"#),
+        ("GET", "/cmp/text") => (StatusCode::OK, TEXT, r#"{"a":1,"b":2}"#),
         ("GET", _) => (StatusCode::OK, JSON, SAME),
-        ("POST", "/api/cmp/write-bad") => (StatusCode::CREATED, JSON, r#"{"id":"other"}"#),
+        ("POST", "/cmp/write-bad") => (StatusCode::CREATED, JSON, r#"{"id":"other"}"#),
         ("POST", _) => (StatusCode::CREATED, JSON, WRITE_OK),
         _ => (StatusCode::NOT_FOUND, TEXT, ""),
     }
@@ -283,12 +285,12 @@ async fn get_compare_records_match_and_diff_without_values() {
         &table,
         &state,
         Method::GET,
-        "/api/cmp/same?token=query-value",
+        "/cmp/same?token=query-value",
         b"",
     )
     .await;
     assert_eq!(same, (StatusCode::OK, Bytes::from_static(SAME.as_bytes())));
-    let differs = send(&table, &state, Method::GET, "/api/cmp/differs", b"").await;
+    let differs = send(&table, &state, Method::GET, "/cmp/differs", b"").await;
     assert_eq!(
         differs,
         (
@@ -297,9 +299,9 @@ async fn get_compare_records_match_and_diff_without_values() {
         ),
         "the caller receives the proxied response"
     );
-    let status = send(&table, &state, Method::GET, "/api/cmp/status", b"").await;
+    let status = send(&table, &state, Method::GET, "/cmp/status", b"").await;
     assert_eq!(status.0, StatusCode::OK);
-    let cached = send(&table, &state, Method::GET, "/api/cmp/cached", b"").await;
+    let cached = send(&table, &state, Method::GET, "/cmp/cached", b"").await;
     assert_eq!(cached.0, StatusCode::OK);
 
     let records = records(home.path());
@@ -317,10 +319,10 @@ async fn get_compare_records_match_and_diff_without_values() {
     assert_eq!(
         summary,
         vec![
-            json!(["/api/cmp/same", "match", 200, null]),
-            json!(["/api/cmp/differs", "diff", 200, "/b/1"]),
-            json!(["/api/cmp/status", "diff", 404, "status"]),
-            json!(["/api/cmp/cached", "diff", 200, "header:cache-control"]),
+            json!(["/cmp/same", "match", 200, null]),
+            json!(["/cmp/differs", "diff", 200, "/b/1"]),
+            json!(["/cmp/status", "diff", 404, "status"]),
+            json!(["/cmp/cached", "diff", 200, "header:cache-control"]),
         ]
     );
     for record in &records {
@@ -345,12 +347,12 @@ async fn json_bodies_compare_by_value() {
     let home = tempfile::tempdir().expect("home");
     let (state, table) = compare_state(backend, home.path());
 
-    let reordered = send(&table, &state, Method::GET, "/api/cmp/reordered", b"").await;
+    let reordered = send(&table, &state, Method::GET, "/cmp/reordered", b"").await;
     assert_eq!(
         reordered,
         (StatusCode::OK, Bytes::from_static(SAME.as_bytes()))
     );
-    let text = send(&table, &state, Method::GET, "/api/cmp/text", b"").await;
+    let text = send(&table, &state, Method::GET, "/cmp/text", b"").await;
     assert_eq!(
         text,
         (StatusCode::OK, Bytes::from_static(br#"{"a":1,"b":2}"#))
@@ -363,8 +365,8 @@ async fn json_bodies_compare_by_value() {
     assert_eq!(
         outcomes,
         vec![
-            json!(["/api/cmp/reordered", "match", null]),
-            json!(["/api/cmp/text", "diff", "bytes"]),
+            json!(["/cmp/reordered", "match", null]),
+            json!(["/cmp/text", "diff", "bytes"]),
         ],
         "JSON compares by value; other bodies compare byte for byte"
     );
@@ -376,19 +378,12 @@ async fn non_get_requests_run_only_the_proxied_leg() {
     let home = tempfile::tempdir().expect("home");
     let (state, table) = compare_state(backend, home.path());
 
-    let write = send(&table, &state, Method::POST, "/api/cmp/write", WRITE_BODY).await;
+    let write = send(&table, &state, Method::POST, "/cmp/write", WRITE_BODY).await;
     assert_eq!(
         write,
         (StatusCode::CREATED, Bytes::from_static(WRITE_OK.as_bytes()))
     );
-    let bad = send(
-        &table,
-        &state,
-        Method::POST,
-        "/api/cmp/write-bad",
-        WRITE_BODY,
-    )
-    .await;
+    let bad = send(&table, &state, Method::POST, "/cmp/write-bad", WRITE_BODY).await;
     assert_eq!(
         bad,
         (
@@ -396,14 +391,7 @@ async fn non_get_requests_run_only_the_proxied_leg() {
             Bytes::from_static(br#"{"id":"other"}"#)
         )
     );
-    let unchecked = send(
-        &table,
-        &state,
-        Method::POST,
-        "/api/cmp/unchecked",
-        WRITE_BODY,
-    )
-    .await;
+    let unchecked = send(&table, &state, Method::POST, "/cmp/unchecked", WRITE_BODY).await;
     assert_eq!(unchecked.0, StatusCode::CREATED);
 
     assert_eq!(
@@ -411,7 +399,7 @@ async fn non_get_requests_run_only_the_proxied_leg() {
         0,
         "the native router is never reached"
     );
-    let paths = ["/api/cmp/write", "/api/cmp/write-bad", "/api/cmp/unchecked"];
+    let paths = ["/cmp/write", "/cmp/write-bad", "/cmp/unchecked"];
     let backend_saw: Vec<_> = seen.lock().expect("seen").clone();
     assert_eq!(
         backend_saw,
@@ -453,9 +441,9 @@ async fn non_get_requests_run_only_the_proxied_leg() {
     assert_eq!(
         outcomes,
         vec![
-            json!(["POST", "/api/cmp/write", "verified", null, 201, null]),
-            json!(["POST", "/api/cmp/write-bad", "mismatch", null, 201, "/id"]),
-            json!(["POST", "/api/cmp/unchecked", "skipped", null, 201, null]),
+            json!(["POST", "/cmp/write", "verified", null, 201, null]),
+            json!(["POST", "/cmp/write-bad", "mismatch", null, 201, "/id"]),
+            json!(["POST", "/cmp/unchecked", "skipped", null, 201, null]),
         ]
     );
 }
@@ -466,7 +454,7 @@ async fn native_failure_returns_the_proxied_response() {
     let home = tempfile::tempdir().expect("home");
     let (state, table) = compare_state(backend, home.path());
 
-    for path in ["/api/cmp/broken", "/api/cmp/panics"] {
+    for path in ["/cmp/broken", "/cmp/panics"] {
         let response = send(&table, &state, Method::GET, path, b"").await;
         assert_eq!(
             response,
@@ -482,8 +470,8 @@ async fn native_failure_returns_the_proxied_response() {
     assert_eq!(
         outcomes,
         vec![
-            json!(["/api/cmp/broken", "native_error", 200]),
-            json!(["/api/cmp/panics", "native_error", 200]),
+            json!(["/cmp/broken", "native_error", 200]),
+            json!(["/cmp/panics", "native_error", 200]),
         ]
     );
 }
@@ -875,8 +863,8 @@ async fn unreachable_backend_records_skipped() {
     let (state, table) = compare_state(backend, home.path());
 
     for (method, path) in [
-        (Method::GET, "/api/cmp/same"),
-        (Method::POST, "/api/cmp/write-refused"),
+        (Method::GET, "/cmp/same"),
+        (Method::POST, "/cmp/write-refused"),
     ] {
         let (status, body) = send(&table, &state, method, path, WRITE_BODY).await;
         assert_eq!(
@@ -894,7 +882,7 @@ async fn unreachable_backend_records_skipped() {
             .lock()
             .expect("checked")
             .iter()
-            .all(|(path, _, _)| path != "/api/cmp/write-refused"),
+            .all(|(path, _, _)| path != "/cmp/write-refused"),
         "check_proxied is skipped when Python gave no answer"
     );
     let outcomes: Vec<_> = records(home.path())
@@ -912,16 +900,10 @@ async fn unreachable_backend_records_skipped() {
     assert_eq!(
         outcomes,
         vec![
-            json!([
-                "GET",
-                "/api/cmp/same",
-                "skipped",
-                null,
-                "backend_unavailable"
-            ]),
+            json!(["GET", "/cmp/same", "skipped", null, "backend_unavailable"]),
             json!([
                 "POST",
-                "/api/cmp/write-refused",
+                "/cmp/write-refused",
                 "skipped",
                 null,
                 "backend_unavailable"

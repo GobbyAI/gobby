@@ -17,32 +17,16 @@ use axum::Router;
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::routing::{MethodFilter, MethodRouter, on};
+use gobby_core::admission::{self, CallerClass};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 
-/// Who sent a request, as the front door's authentication left it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Caller {
-    /// An API key the front door resolved: the request carries `x-gobby-key-id`.
-    Operator,
-}
-
-impl Caller {
-    pub const ALL: &[Caller] = &[Caller::Operator];
-
-    fn of(parts: &Parts) -> Option<Self> {
-        parts
-            .headers
-            .contains_key("x-gobby-key-id")
-            .then_some(Caller::Operator)
-    }
-}
-
-/// One natively served route. `path` uses axum 0.8 route syntax.
+/// One natively served route. `path` uses axum 0.8 route syntax; `callers` are the
+/// admitted caller classes the family serves it for.
 pub struct NativeRoute {
     pub method: Method,
     pub path: &'static str,
-    pub callers: &'static [Caller],
+    pub callers: &'static [CallerClass],
     pub gate: Option<fn(&Parts) -> bool>,
 }
 
@@ -51,19 +35,19 @@ pub const NATIVE_ROUTES: &[NativeRoute] = &[
     NativeRoute {
         method: Method::GET,
         path: "/api/config/effective",
-        callers: &[Caller::Operator],
+        callers: &[CallerClass::ApiKey],
         gate: None,
     },
     NativeRoute {
         method: Method::GET,
         path: "/api/runtime/config",
-        callers: &[Caller::Operator],
+        callers: &[CallerClass::ApiKey],
         gate: Some(grant::interactive_gate),
     },
     NativeRoute {
         method: Method::POST,
         path: "/api/runtime/handshake",
-        callers: &[Caller::Operator],
+        callers: &[CallerClass::ApiKey],
         gate: None,
     },
 ];
@@ -134,7 +118,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
         routes.with_state(self.state.clone())
     }
     fn claims(&self, parts: &Parts) -> bool {
-        let Some(caller) = Caller::of(parts) else {
+        let Some(caller) = admission::of(parts).class() else {
             return false;
         };
         NATIVE_ROUTES.iter().any(|row| {
