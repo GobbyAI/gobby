@@ -384,3 +384,78 @@ fn sticky_class(error: &WorkerCallError) -> &'static str {
         WorkerCallError::Fenced(_) => "fenced",
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::Arc;
+
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::recovery_step::RecoveryProgress;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::lifecycle::backend::{BackendConfig, crash_delay};
+    use crate::lifecycle::pid_file::{Role, claim_pid_file};
+    use crate::lifecycle::recovery::driver::RecoveryDriver;
+    use crate::lifecycle::worker_handshake::RunnerMode;
+
+    #[tokio::test]
+    async fn readiness_reply_during_drain_leaves_the_row_pending_in_backoff() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
+            .expect("the test PID file is claimable");
+        let config = BackendConfig::from_command_json(home.path(), Some(r#"["/usr/bin/true"]"#))?;
+        let mut backend = BackendChild::spawn(&config, None).await?;
+        // The drain has a child handle to reap, with no live worker or group to signal.
+        backend.group = None;
+        assert!(backend.child.wait().await?.success());
+
+        let driver = RecoveryDriver::new(
+            &[],
+            Vec::new(),
+            Vec::new(),
+            FamilyContext::unconfigured(),
+            RecoveryProgress::new(),
+            RunMode::Standalone,
+            0,
+        );
+        let supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust)
+            .with_recovery(Arc::new(driver));
+        let mut pulse = Pulse::new(&supervisor);
+
+        let row = shared();
+        row.mark_recovery_pending();
+        let (reply_observed, observed) = tokio::sync::oneshot::channel();
+        let in_flight = Box::pin(async {
+            // The readiness reply writes the same row while the drain owns the exchange.
+            row.mark_recovery_ready();
+            reply_observed
+                .send(())
+                .expect("the test holds the receiver");
+            std::future::pending().await
+        });
+        supervisor
+            .drain_uncommitted_start(&mut backend, Some(in_flight), &mut pulse)
+            .await?;
+        observed
+            .await
+            .expect("the drain polled the readiness reply");
+
+        let (_signal, mut shutdown) = watch::channel(false);
+        let mut requests = supervisor.stop_requests.try_lock()?;
+        let backoff = pulse.back_off(crash_delay(0), &mut shutdown, &mut requests);
+        tokio::pin!(backoff);
+        tokio::select! { biased;
+            _ = &mut backoff => panic!("the crash backoff ended immediately"),
+            () = std::future::ready(()) => {}
+        }
+        let progress: Value = serde_json::from_slice(&row.body())?;
+        assert_eq!(
+            progress["restart_recovery_pending"],
+            json!(true),
+            "no worker is ready during crash backoff"
+        );
+        Ok(())
+    }
+}
