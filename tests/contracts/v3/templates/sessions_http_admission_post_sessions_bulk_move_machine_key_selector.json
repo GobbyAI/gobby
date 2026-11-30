@@ -1,0 +1,82 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_bulk_move_machine_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/bulk-move",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/bulk-move",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "32ff2395-0ad9-5ed6-86f2-19f9e0fe486c"
+    },
+    "body": {
+      "session_ids": [
+        "32ff2395-0ad9-5ed6-86f2-19f9e0fe486c",
+        "9cfa713d-5b9b-5668-a9ff-53ffd00c5ba6",
+        "synthetic-not-a-uuid"
+      ],
+      "target_project_id": "f5dfa576-e1a1-5d45-a362-8c66c124f69a"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_bulk_move_machine_key_selector.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ]
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

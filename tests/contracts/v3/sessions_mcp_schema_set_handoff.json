@@ -1,0 +1,153 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_set_handoff",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "set_handoff",
+      "project_id": "a9752aa1-f65b-5972-8b3c-3858e7753bb6"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"set_handoff\",\n    \"description\": \"Store a structured handoff and compact the current session in place.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"current_state\": {\n          \"type\": \"string\",\n          \"minLength\": 1\n        },\n        \"next_steps\": {\n          \"type\": \"array\",\n          \"minItems\": 1,\n          \"items\": {\n            \"type\": \"string\",\n            \"minLength\": 1\n          }\n        },\n        \"what_was_accomplished\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\",\n            \"minLength\": 1\n          },\n          \"default\": []\n        },\n        \"key_decisions\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\",\n            \"minLength\": 1\n          },\n          \"default\": []\n        },\n        \"problems_encountered\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\",\n            \"minLength\": 1\n          },\n          \"default\": []\n        },\n        \"what_didnt_work\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\",\n            \"minLength\": 1\n          },\n          \"default\": []\n        },\n        \"blockers\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\",\n            \"minLength\": 1\n          },\n          \"default\": []\n        },\n        \"notes\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\",\n            \"minLength\": 1\n          },\n          \"default\": []\n        },\n        \"references\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"string\",\n            \"minLength\": 1\n          },\n          \"default\": []\n        },\n        \"found_work\": {\n          \"type\": \"array\",\n          \"default\": [],\n          \"description\": \"Findings this epoch placed on the found-work ladder. Each entry names the finding, its disposition, and the ref that proves it: 'fixed' with the #N task this session or a spawned descendant claimed or closed; 'escalated' with the active owner session ref after send_message; 'filed-task' with the #N rung-3 task this session created carrying needs-decision, needs-planning, or clean-window. A finding without a disposition belongs in the ladder, not the handoff. Entries render under Notes; a consumed handoff with an entry not marked fixed arms the continuing session's found-work gate.\",\n          \"items\": {\n            \"type\": \"object\",\n            \"properties\": {\n              \"finding\": {\n                \"type\": \"string\",\n                \"minLength\": 1\n              },\n              \"disposition\": {\n                \"type\": \"string\",\n                \"enum\": [\n                  \"fixed\",\n                  \"escalated\",\n                  \"filed-task\"\n                ]\n              },\n              \"ref\": {\n                \"type\": \"string\",\n                \"minLength\": 1\n              }\n            },\n            \"required\": [\n              \"finding\",\n              \"disposition\",\n              \"ref\"\n            ],\n            \"additionalProperties\": false\n          }\n        }\n      },\n      \"required\": [\n        \"current_state\",\n        \"next_steps\"\n      ],\n      \"additionalProperties\": false\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "set_handoff",
+          "description": "Store a structured handoff and compact the current session in place.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "current_state": {
+                "type": "string",
+                "minLength": 1
+              },
+              "next_steps": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "what_was_accomplished": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "default": []
+              },
+              "key_decisions": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "default": []
+              },
+              "problems_encountered": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "default": []
+              },
+              "what_didnt_work": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "default": []
+              },
+              "blockers": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "default": []
+              },
+              "notes": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "default": []
+              },
+              "references": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "default": []
+              },
+              "found_work": {
+                "type": "array",
+                "default": [],
+                "description": "Findings this epoch placed on the found-work ladder. Each entry names the finding, its disposition, and the ref that proves it: 'fixed' with the #N task this session or a spawned descendant claimed or closed; 'escalated' with the active owner session ref after send_message; 'filed-task' with the #N rung-3 task this session created carrying needs-decision, needs-planning, or clean-window. A finding without a disposition belongs in the ladder, not the handoff. Entries render under Notes; a consumed handoff with an entry not marked fixed arms the continuing session's found-work gate.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "finding": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "disposition": {
+                      "type": "string",
+                      "enum": [
+                        "fixed",
+                        "escalated",
+                        "filed-task"
+                      ]
+                    },
+                    "ref": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "finding",
+                    "disposition",
+                    "ref"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "current_state",
+              "next_steps"
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,85 @@
+{
+  "family": "agents_http",
+  "cannot_record": [
+    {
+      "item": "success POST /api/agents/runs/{run_id}/cancel",
+      "reason": "Cancelling a running or pending run calls kill_agent, which signals the run's process and terminal; a daemon case may not launch or signal, so only the unknown, foreign-machine and inactive refusals are recorded here",
+      "owner": "the agents_launch vector family (cancel and stop on the fake launcher)"
+    },
+    {
+      "item": "The managed terminal spawn of POST /api/agents/spawn and /api/agents/spawn/batch",
+      "reason": "A spawn that is not a web chat goes past the task lookup into the terminal launch; the recorded successes are the web-chat branch, which writes one session and starts no run or terminal",
+      "owner": "the agents_launch vector family (local and remote spawn on the fake launcher)"
+    },
+    {
+      "item": "The stale transition of POST /api/agents/cleanup",
+      "reason": "A stale run's transition delivers the run and reaps its sandbox resources, which reach host processes; the recorded success is a sweep that finds no stale run",
+      "owner": "the agents_completion vector family (run lifecycle transitions)"
+    },
+    {
+      "item": "success POST /api/attention/{entry_id}/respond",
+      "reason": "An accepted answer captures the episode's live pane and writes the answer to its terminal through the write coordinator; a daemon case may not seed or write to a terminal, so the respond row records its refusals here, each answered before any pane is resolved or written",
+      "owner": "the turn_attention vector family (respond vectors)"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "http": [
+      {
+        "method": "GET",
+        "route": "/api/agents/running"
+      },
+      {
+        "method": "GET",
+        "route": "/api/agents/runs"
+      },
+      {
+        "method": "GET",
+        "route": "/api/agents/runs/{run_id}"
+      },
+      {
+        "method": "GET",
+        "route": "/api/agents/runs/{run_id}/name"
+      },
+      {
+        "method": "POST",
+        "route": "/api/agents/cleanup"
+      },
+      {
+        "method": "POST",
+        "route": "/api/agents/runs/{run_id}/cancel"
+      },
+      {
+        "method": "POST",
+        "route": "/api/agents/spawn"
+      },
+      {
+        "method": "POST",
+        "route": "/api/agents/spawn/batch"
+      },
+      {
+        "method": "POST",
+        "route": "/api/agents/spawn/prompt-preview"
+      }
+    ],
+    "attention": [
+      {
+        "method": "GET",
+        "route": "/api/attention/roster"
+      },
+      {
+        "method": "POST",
+        "route": "/api/attention/{entry_id}/metadata"
+      },
+      {
+        "method": "POST",
+        "route": "/api/attention/{entry_id}/seen"
+      },
+      {
+        "method": "POST",
+        "route": "/api/attention/{entry_id}/respond"
+      }
+    ]
+  },
+  "tools": {}
+}

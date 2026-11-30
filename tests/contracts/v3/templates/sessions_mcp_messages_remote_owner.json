@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_messages_remote_owner",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "debt:sessions.mcp-get-session-messages.remote-owner-served"
+  ],
+  "ledger_key": "MCP gobby-sessions:get_session_messages",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_session_messages",
+    "arguments": {
+      "session_id": "804b5a52-de07-580b-9b8e-6b645243d46f"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "synthetic/transcript.jsonl": "{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic question.\"}}\n{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000002\", \"parentUuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:05.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic follow-up.\"}}\n"
+      }
+    },
+    {
+      "sql": "sessions_mcp_messages_remote_owner.sql"
+    }
+  ],
+  "mask": []
+}

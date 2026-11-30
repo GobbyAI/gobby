@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_stop_machine_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/e9890e9b-9b01-5b82-bb08-8d8b388d2bb0/stop",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "e9890e9b-9b01-5b82-bb08-8d8b388d2bb0"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_stop_machine_key_selector.sql"
+    }
+  ],
+  "mask": []
+}

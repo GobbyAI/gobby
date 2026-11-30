@@ -51,6 +51,19 @@ class RecorderError(RuntimeError):
     """A recording or replay could not run to a comparable result."""
 
 
+def seed_sql_path(name: object, *, seed_dir: Path) -> Path:
+    """The file a seed step's ``sql`` names: a relative ``.sql`` name whose resolved target,
+    symlinks followed, stays inside ``seed_dir``. Any other name is refused before a read."""
+    text = str(name)
+    relative = Path(text)
+    if not isinstance(name, str) or relative.is_absolute() or relative.suffix != ".sql":
+        raise RecorderError(f"seed sql {text!r} is not a relative .sql name")
+    resolved = (seed_dir / relative).resolve()
+    if not resolved.is_relative_to(seed_dir.resolve()):
+        raise RecorderError(f"seed sql {text!r} resolves outside the seed directory")
+    return resolved
+
+
 class ProviderEdgeLog(Protocol):
     """A provider edge's arrival log: every arrival since the last clear, in arrival order.
 

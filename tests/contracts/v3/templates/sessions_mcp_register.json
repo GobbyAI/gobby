@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_register",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:register_session",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "register_session",
+    "arguments": {
+      "external_id": "sessions_mcp_register/subject",
+      "source": "claude",
+      "project_id": "f95630d1-e07d-5bbb-ba10-6e5ee2da598d"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "normalizers": {
+    "/response/result/session_id": "uuid_ordinal"
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "external_id",
+        "project_id",
+        "source",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,97 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_claim_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-worktrees:claim_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-worktrees",
+    "tool": "claim_worktree",
+    "arguments": {
+      "worktree_id": "35b93329-a990-5887-9bea-0b4de20927fd",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_claim_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_claim_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "event": {
+        "event_type": "worktree_claimed",
+        "worktree_id": "35b93329-a990-5887-9bea-0b4de20927fd",
+        "project_id": "15f7d1f8-18ee-5af8-83d2-6003d4b1a3a8",
+        "branch_name": "synthetic-candidate",
+        "session_id": "e0bdc9bc-dad6-59fc-a551-c5e0d3228b30"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "agent_session_id",
+            "before": null,
+            "after": "e0bdc9bc-dad6-59fc-a551-c5e0d3228b30"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

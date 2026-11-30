@@ -1,0 +1,839 @@
+{
+  "cases": [
+    {
+      "id": "set_handoff_gate_headless_agent_run",
+      "kind": "set_handoff",
+      "operation": "gate",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-parent",
+          "source": "claude"
+        },
+        {
+          "name": "synthetic-seat",
+          "source": "grok",
+          "agent_depth": 1
+        }
+      ],
+      "agent_runs": [
+        {
+          "name": "synthetic-run",
+          "parent": "synthetic-parent",
+          "session": "synthetic-seat",
+          "provider": "grok"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "compacted": false,
+          "reason": "This grok agent run is headless: the CLI reads nothing from its terminal, so no compaction command can be delivered",
+          "error_code": "headless_agent_run",
+          "retry_guidance": "Do not call set_handoff again in this run. Continue the task with the remaining context, keep tool results small, and finish with end_agent_run."
+        },
+        "terminal_calls": [],
+        "state": {
+          "synthetic-parent": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          },
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_gate_terminal_target_unavailable",
+      "kind": "set_handoff",
+      "operation": "gate",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "expect": {
+        "tool_result": {
+          "compacted": false,
+          "reason": "No live managed terminal for session @synthetic-seat@",
+          "error_code": "terminal_target_unavailable"
+        },
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_gate_terminal_target_not_live",
+      "kind": "set_handoff",
+      "operation": "gate",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "dead": true
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "compacted": false,
+          "reason": "native target @synthetic-pane@ is not live",
+          "error_code": "terminal_target_not_live"
+        },
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_gate_expired_reactivation_refused",
+      "kind": "set_handoff",
+      "operation": "gate",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "status": "expired",
+          "created_minutes_ago": 60,
+          "transcript_path": "transcripts/seat.jsonl",
+          "terminal_context": {
+            "parent_pid": 4194310,
+            "parent_create_time": 1.0
+          }
+        },
+        {
+          "name": "synthetic-later-seat",
+          "source": "claude",
+          "status": "active",
+          "message_count": 5,
+          "created_minutes_ago": 10,
+          "terminal_context": {
+            "parent_pid": 4194310,
+            "parent_create_time": 1.0
+          }
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "compacted": false,
+          "reason": "compact_identity_conflict: Compact session identity conflicts with populated or retained terminal rows.",
+          "error": "Compact session identity conflicts with populated or retained terminal rows.",
+          "error_code": "compact_identity_conflict",
+          "conflicting_session_ids": [
+            "@synthetic-later-seat@"
+          ]
+        },
+        "terminal_calls": [],
+        "state": {
+          "synthetic-later-seat": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          },
+          "synthetic-seat": {
+            "status": "expired",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_gate_interrupt_observation_unavailable",
+      "kind": "set_handoff",
+      "operation": "gate",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/missing.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "compacted": false,
+          "continuation_pending": false,
+          "reason": "transcript is unavailable: <home>/transcripts/missing.jsonl: [Errno 2] No such file or directory: '<home>/transcripts/missing.jsonl'",
+          "error_code": "interrupt_observation_unavailable"
+        },
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_gate_staging_refused_during_shutdown",
+      "kind": "set_handoff",
+      "operation": "gate",
+      "caller": "synthetic-seat",
+      "shutdown": true,
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "compacted": false,
+          "reason": "failed to stage handoff: Daemon shutdown is in progress; retry set_handoff after restart. Nothing was staged.",
+          "error_code": "staging_failed"
+        },
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_reuses_pending_compact_attempt",
+      "kind": "set_handoff",
+      "operation": "reuse",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "first_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native",
+          "reused_attempt": true
+        },
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_stages_compact_claude",
+      "kind": "set_handoff",
+      "operation": "stage",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_stages_compress_droid",
+      "kind": "set_handoff",
+      "operation": "stage",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "droid",
+          "status": "paused"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compress",
+          "cli": "droid",
+          "via": "native"
+        },
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "paused",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "paused",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_claim_marks_dispatch_started",
+      "kind": "set_handoff",
+      "operation": "claim",
+      "caller": "synthetic-seat",
+      "claims": 1,
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "claims": [
+          {
+            "session_id": "@synthetic-seat@",
+            "attempt_id": "@hex:1@",
+            "handoff_record_id": "@uuid:1@",
+            "clear_session": false,
+            "reclaimed_dispatch_started_at": null
+          }
+        ],
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "dispatch_owner": "@dispatch-owner@",
+                "dispatch_started_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "delivery_pending": true,
+                "handoff_staged": true
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_claim_rejects_duplicate",
+      "kind": "set_handoff",
+      "operation": "claim",
+      "caller": "synthetic-seat",
+      "claims": 2,
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "claims": [
+          {
+            "session_id": "@synthetic-seat@",
+            "attempt_id": "@hex:1@",
+            "handoff_record_id": "@uuid:1@",
+            "clear_session": false,
+            "reclaimed_dispatch_started_at": null
+          },
+          null
+        ],
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "dispatch_owner": "@dispatch-owner@",
+                "dispatch_started_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "context_compact_handoff_result": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "delivery_pending": true,
+                "handoff_staged": true
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "set_handoff_restore_keeps_staged_row",
+      "kind": "set_handoff",
+      "operation": "restore",
+      "caller": "synthetic-seat",
+      "handoff": {
+        "current_state": "synthetic state",
+        "next_steps": [
+          "synthetic next step"
+        ],
+        "notes": [
+          "synthetic note"
+        ]
+      },
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "transcript_path": "transcripts/seat.jsonl"
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-pane",
+          "state": "live",
+          "session": "synthetic-seat"
+        }
+      ],
+      "transcripts": {
+        "transcripts/seat.jsonl": [
+          {
+            "type": "system",
+            "subtype": "turn_duration"
+          }
+        ]
+      },
+      "panes": {
+        "synthetic-pane": {
+          "screen": "synthetic prompt"
+        }
+      },
+      "expect": {
+        "tool_result": {
+          "success": true,
+          "handoff_staged": true,
+          "delivery_pending": true,
+          "attempt_id": "@hex:1@",
+          "session_id": "@synthetic-seat@",
+          "clear_session": false,
+          "command": "/compact",
+          "cli": "claude",
+          "via": "native"
+        },
+        "restored": true,
+        "terminal_calls": [],
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {
+              "failed_handoff_attempt": {
+                "attempt_id": "@hex:1@",
+                "delivery_state": "failed_not_deliverable",
+                "found_work": [],
+                "handoff_record_id": "@uuid:1@"
+              }
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        }
+      }
+    }
+  ]
+}

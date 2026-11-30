@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_attention_roster_machine_key_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "group": "machine_wide",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/attention/roster",
+  "request": {
+    "method": "GET",
+    "path": "/api/attention/roster",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "c566cae3-dc12-54b0-938f-a1c49d54c0a2"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

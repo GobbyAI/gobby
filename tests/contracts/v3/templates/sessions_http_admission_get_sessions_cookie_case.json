@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_cookie_case",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP GET /api/sessions",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions",
+    "query": {
+      "project_id": "155429f7-621a-5b2c-a17f-b2a5b7b04019"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_cookie_case.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/response_time_ms"
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_attention_seen_unknown",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/seen",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:fb385fa8-a543-524f-9ce1-44427864c27c/seen",
+    "query": {},
+    "headers": {},
+    "body": {
+      "attention_id": "80a3a90b-8c58-50a4-8654-bf6081439c3d"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "attention_states",
+      "key": [
+        "entry_id"
+      ],
+      "columns": [
+        "entry_id",
+        "attention_id",
+        "state",
+        "reason",
+        "kind",
+        "fingerprint"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

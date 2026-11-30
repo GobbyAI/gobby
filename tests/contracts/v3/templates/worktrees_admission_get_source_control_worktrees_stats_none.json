@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_admission_get_source_control_worktrees_stats_none",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/source-control/worktrees/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/worktrees/stats",
+    "query": {
+      "project_id": "e42e6424-6c04-5948-bcf0-a98cfd0fc995"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_admission_get_source_control_worktrees_stats_none/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_admission_get_source_control_worktrees_stats_none.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

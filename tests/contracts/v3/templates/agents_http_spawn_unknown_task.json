@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_spawn_unknown_task",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/agents/spawn",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn",
+    "query": {},
+    "headers": {},
+    "body": {
+      "task_id": "5e55ea11-0000-4000-8000-00000000dead",
+      "claim": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

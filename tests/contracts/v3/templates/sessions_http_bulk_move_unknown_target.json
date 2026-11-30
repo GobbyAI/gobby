@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_bulk_move_unknown_target",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/bulk-move",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/bulk-move",
+    "query": {},
+    "headers": {},
+    "body": {
+      "session_ids": [
+        "4627cda2-31d8-57f0-8c1d-649ee34154ec"
+      ],
+      "target_project_id": "b28a3f96-36ec-571d-b75a-22f92827bfe1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_bulk_move_unknown_target.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ]
+    }
+  ],
+  "mask": []
+}

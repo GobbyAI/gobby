@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_get",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/099bd0d4-2e93-53b0-b931-f68b7899c878",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_get.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/response_time_ms"
+  ]
+}

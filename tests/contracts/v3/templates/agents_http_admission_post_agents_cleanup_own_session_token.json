@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_cleanup_own_session_token",
+  "kind": "http",
+  "family": "agents_http",
+  "group": "machine_wide",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP POST /api/agents/cleanup",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/cleanup",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "agents_http_admission_post_agents_cleanup_own_session_token.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,1535 @@
+{
+  "cases": [
+    {
+      "id": "idle-reprompt-held-by-a-draft-composer-writes-nothing",
+      "kind": "watchdog_reprompt",
+      "provenance": "synthetic",
+      "description": "An idle reprompt into a terminal whose composer holds an operator draft is held: nothing is written, no failed delivery is counted and the run keeps running.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {
+          "composer": "draft"
+        },
+        "op": "idle"
+      },
+      "expect": {
+        "result": false,
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "attention_states": []
+        }
+      }
+    },
+    {
+      "id": "idle-reprompt-drains-the-composer-then-sends-the-prompt",
+      "kind": "watchdog_reprompt",
+      "provenance": "synthetic",
+      "description": "An idle reprompt into an empty composer writes the drain keys, then the reprompt text and Enter, under the terminal's action lock.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {},
+        "op": "idle"
+      },
+      "expect": {
+        "result": true,
+        "calls": [
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "idle-reprompt-clear:@run@",
+              "steps": [
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ]
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "idle-reprompt:@run@",
+              "steps": [
+                [
+                  "text",
+                  "Continue working on your task. When your work is complete, call gobby-agents:end_agent_run with current_state and next_steps to end this agent run."
+                ],
+                [
+                  "key",
+                  "enter"
+                ]
+              ]
+            },
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "attention_states": []
+        }
+      }
+    },
+    {
+      "id": "idle-reprompt-failed-drain-interrupts-then-sends",
+      "kind": "watchdog_reprompt",
+      "provenance": "synthetic",
+      "description": "When the drain write fails, the idle reprompt interrupts the live terminal with Ctrl-C and Enter, then sends the reprompt.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {},
+        "write_failures": {
+          "idle-reprompt-clear": 1
+        },
+        "op": "idle"
+      },
+      "expect": {
+        "result": true,
+        "calls": [
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "idle-reprompt-clear:@run@",
+              "steps": [
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ]
+              ]
+            },
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "watchdog-interrupt:@run@",
+              "steps": [
+                [
+                  "text",
+                  "\u0003"
+                ],
+                [
+                  "key",
+                  "enter"
+                ]
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "idle-reprompt:@run@",
+              "steps": [
+                [
+                  "text",
+                  "Continue working on your task. When your work is complete, call gobby-agents:end_agent_run with current_state and next_steps to end this agent run."
+                ],
+                [
+                  "key",
+                  "enter"
+                ]
+              ]
+            },
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "attention_states": []
+        }
+      }
+    },
+    {
+      "id": "idle-reprompt-undeliverable-at-the-bound-fails-the-run",
+      "kind": "watchdog_reprompt",
+      "provenance": "synthetic",
+      "description": "An idle reprompt that cannot be delivered on any attempt fails the run once the failed deliveries reach the reprompt attempt bound.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {},
+        "write_failures": {
+          "idle-reprompt-clear": -1,
+          "watchdog-interrupt": -1
+        },
+        "max_reprompt_attempts": 2,
+        "attempts": 2,
+        "op": "idle"
+      },
+      "expect": {
+        "result": false,
+        "calls": [
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "idle-reprompt-clear:@run@",
+              "steps": [
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ]
+              ]
+            },
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "watchdog-interrupt:@run@",
+              "steps": [
+                [
+                  "text",
+                  "\u0003"
+                ],
+                [
+                  "key",
+                  "enter"
+                ]
+              ]
+            },
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "idle-reprompt-clear:@run@",
+              "steps": [
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ]
+              ]
+            },
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "watchdog-interrupt:@run@",
+              "steps": [
+                [
+                  "text",
+                  "\u0003"
+                ],
+                [
+                  "key",
+                  "enter"
+                ]
+              ]
+            },
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "runtime",
+            "method": "kill",
+            "args": [
+              "@terminal@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "error",
+                "error": "Agent idle: idle reprompt undeliverable after 2 attempts\n\n--- Last 20 lines of terminal output ---\nsynthetic agent output\nsynthetic idle prompt\n[full capture in agent_runs.result]",
+                "run_id": "@run@"
+              },
+              "message": "Agent @run@ failed",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "error",
+              "agent_name": "synthetic-agent",
+              "error": "Agent idle: idle reprompt undeliverable after 2 attempts\n\n--- Last 20 lines of terminal output ---\nsynthetic agent output\nsynthetic idle prompt\n[full capture in agent_runs.result]",
+              "result": "--- GOBBY TERMINAL CAPTURE @uuid:1@ ---\n{\"truncated\":false,\"dropped_bytes\":0,\"total_bytes\":45}\nsynthetic agent output\nsynthetic idle prompt\n\n--- END GOBBY TERMINAL CAPTURE @uuid:1@ ---",
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": {
+                "loop_dismissal_count": 0,
+                "spawn_lease_run_id": null
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "expired",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "exited",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "attention_states": []
+        }
+      }
+    },
+    {
+      "id": "capacity-reprompt-draft-composer-blocks-attention-without-a-write",
+      "kind": "watchdog_reprompt",
+      "provenance": "synthetic",
+      "description": "A provider-capacity retry into a composer holding an operator draft writes nothing and blocks the seat's attention on the capacity error line.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {
+          "composer": "draft"
+        },
+        "op": "capacity"
+      },
+      "expect": {
+        "result": true,
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "codex",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "attention_states": [
+            {
+              "entry_id": "session:@session:child@",
+              "run_id": null,
+              "session_id": "@session:child@",
+              "state": "blocked",
+              "reason": "stall",
+              "kind": "non_actionable",
+              "fingerprint": "capacity:3"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "capacity-reprompt-drains-the-composer-then-sends-the-capacity-prompt",
+      "kind": "watchdog_reprompt",
+      "provenance": "synthetic",
+      "description": "A provider-capacity retry into an empty composer writes one sequence: the drain keys, the capacity retry prompt and Enter, and blocks no attention.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {},
+        "op": "capacity"
+      },
+      "expect": {
+        "result": true,
+        "calls": [
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "interactive-capacity:@session:child@:3",
+              "steps": [
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "text",
+                  "Your last turn ended on a provider capacity error. Continue where you left off."
+                ],
+                [
+                  "key",
+                  "enter"
+                ]
+              ]
+            },
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "codex",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "attention_states": []
+        }
+      }
+    },
+    {
+      "id": "capacity-reprompt-failed-sequence-is-retried-without-an-interrupt",
+      "kind": "watchdog_reprompt",
+      "provenance": "synthetic",
+      "description": "A provider-capacity retry whose one write sequence fails below the attempt bound counts the failed delivery and writes nothing more: unlike the idle path it sends no interrupt.",
+      "tags": [
+        "known_bad_candidate:capacity-reprompt-failed-sequence-sends-no-interrupt"
+      ],
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {},
+        "write_failures": {
+          "interactive-capacity": 1
+        },
+        "op": "capacity"
+      },
+      "expect": {
+        "result": true,
+        "calls": [
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "interactive-capacity:@session:child@:3",
+              "steps": [
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "text",
+                  "Your last turn ended on a provider capacity error. Continue where you left off."
+                ],
+                [
+                  "key",
+                  "enter"
+                ]
+              ]
+            },
+            "outcome": "failed"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "codex",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "attention_states": []
+        }
+      }
+    },
+    {
+      "id": "capacity-reprompt-failed-writes-at-the-bound-block-the-provider-failure",
+      "kind": "watchdog_reprompt",
+      "provenance": "synthetic",
+      "description": "A provider-capacity retry whose failed deliveries reach the attempt bound records a non-retryable capacity failure and blocks the seat's attention as a provider error.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "watched": {},
+        "write_failures": {
+          "interactive-capacity": -1
+        },
+        "max_reprompt_attempts": 1,
+        "op": "capacity"
+      },
+      "expect": {
+        "result": true,
+        "calls": [
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "interactive-capacity:@session:child@:3",
+              "steps": [
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "text",
+                  "Your last turn ended on a provider capacity error. Continue where you left off."
+                ],
+                [
+                  "key",
+                  "enter"
+                ]
+              ]
+            },
+            "outcome": "failed"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "codex",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "idle",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "attention_states": [
+            {
+              "entry_id": "session:@session:child@",
+              "run_id": null,
+              "session_id": "@session:child@",
+              "state": "blocked",
+              "reason": "provider_error",
+              "kind": "non_actionable",
+              "fingerprint": "provider_error:0:1"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

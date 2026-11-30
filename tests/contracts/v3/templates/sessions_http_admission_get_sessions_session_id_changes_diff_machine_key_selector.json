@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_changes_diff_machine_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes/diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/dc5d70f2-3e25-5386-a25c-271bc73802da/changes/diff",
+    "query": {
+      "path": "README.md"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "dc5d70f2-3e25-5386-a25c-271bc73802da"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "README.md": "Synthetic base.\nSynthetic dirty line.\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_changes_diff_machine_key_selector.sql"
+    }
+  ],
+  "mask": []
+}

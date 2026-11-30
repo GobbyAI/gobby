@@ -1,0 +1,2 @@
+{"type": "user", "message": {"role": "user", "content": "Say hello."}}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hello."}]}}

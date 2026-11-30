@@ -51,6 +51,59 @@ pub fn exclusive_file_lock(_path: &Path) -> io::Result<FileLock> {
     ))
 }
 
+/// One non-blocking attempt at the exclusive lock on an open sidecar: `Ok(false)` while another
+/// holder has it. Unix takes `flock(LOCK_EX | LOCK_NB)`, Python's POSIX lock; an interrupted
+/// attempt returns `ErrorKind::Interrupted` for the caller's poll to count.
+#[cfg(unix)]
+pub fn try_exclusive_lock(file: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+
+    // SAFETY: `flock` reads only the descriptor, which `file` owns and keeps open here.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        return Ok(false);
+    }
+    Err(error)
+}
+
+/// One non-blocking attempt at the exclusive lock on an open sidecar: `Ok(false)` while another
+/// holder has it. Windows takes `LockFileEx` on byte range [0, 1), the byte Python's
+/// `msvcrt.locking(fd, LK_NBLCK, 1)` locks at offset 0, so the two interlock.
+#[cfg(windows)]
+pub fn try_exclusive_lock(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let mut overlapped = OVERLAPPED::default();
+    // SAFETY: the handle is owned by `file` and open for the call; `overlapped` is a zeroed
+    // structure naming offset 0 that outlives the synchronous, fail-immediately call.
+    let locked = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if locked != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        return Ok(false);
+    }
+    Err(error)
+}
+
 /// Atomically replaces `path` with `bytes` at `mode` and verifies the result: an exclusive
 /// `.<name>.<uuid>.tmp` sibling is written and synced, renamed over `path` (a symlink there is
 /// replaced, never written through), the directory is synced, and the file is read back.

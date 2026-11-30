@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_stop_managed_cookie",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/e5b221a3-f746-5811-b84e-42c22f48090b/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_stop_managed_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "has_signal": true,
+      "session_id": "e5b221a3-f746-5811-b84e-42c22f48090b",
+      "reason": "Synthetic stop.",
+      "source": "synthetic",
+      "signaled_at": "2026-01-01T00:00:00+00:00",
+      "acknowledged": false,
+      "acknowledged_at": null
+    }
+  },
+  "mask": []
+}

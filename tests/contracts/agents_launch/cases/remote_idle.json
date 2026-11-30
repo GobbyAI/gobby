@@ -1,0 +1,1291 @@
+{
+  "cases": [
+    {
+      "id": "remote-idle-reprompted",
+      "kind": "remote_idle",
+      "provenance": "synthetic",
+      "description": "A remote run its node reports idle past the window is reprompted through its node.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "node": [
+          {
+            "command": "agent.spawn",
+            "result": {
+              "accepted": true
+            }
+          },
+          {
+            "command": "terminal.write",
+            "result": {}
+          }
+        ],
+        "idle": {
+          "status": "idle",
+          "turn_in_flight": false,
+          "unsubmitted_input": false,
+          "queued_message_prompt": false,
+          "capacity_message": null,
+          "quota": null
+        },
+        "reprompts": 0
+      },
+      "expect": {
+        "result": {
+          "handled": 1,
+          "reprompts": 1
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.spawn",
+            "payload": {
+              "project_name": "synthetic-launch-project",
+              "run_id": "@uuid:1@",
+              "session_id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "project_id": "@project@",
+              "terminal_id": "@uuid:3@",
+              "agent_depth": 1,
+              "max_agent_depth": 5,
+              "workflow_name": null,
+              "provider": "claude",
+              "model": null,
+              "prompt": "Run the synthetic launch",
+              "provider_args": [],
+              "reasoning_effort": null,
+              "sandbox": {
+                "enabled": true,
+                "backend": "srt",
+                "mode": "permissive",
+                "allow_network": false,
+                "extra_read_paths": [],
+                "extra_write_paths": [],
+                "extra_deny_read_paths": [],
+                "extra_deny_write_paths": [],
+                "allowed_domains": [],
+                "denied_domains": [],
+                "allow_git_network": false,
+                "allow_package_registries": false,
+                "allow_unix_sockets": []
+              },
+              "timeout_seconds": 0,
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "build_root": "<case>/gobby/cache",
+              "credential_authority_roots": [
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/.secret_kek",
+                "<case>/gobby/grants",
+                "<case>/gobby/tools/srt",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/session-credentials",
+                "<case>/gobby/capability_signing_key",
+                "<case>/gobby/.capability_signing_key-staging",
+                "<account-home>/.gobby/bootstrap.yaml",
+                "<account-home>/.gobby/break_glass",
+                "<account-home>/.gobby/.break_glass-staging"
+              ],
+              "workspace": {
+                "mode": "none",
+                "path": null,
+                "branch_name": null,
+                "base_branch": null
+              },
+              "agent_name": "synthetic-agent",
+              "api_base": null,
+              "api_token": null,
+              "codex_oss_provider": null,
+              "resume_session_id": null,
+              "execution_mode": null,
+              "code_index_preflight": null,
+              "task_id": null,
+              "extra_env": {},
+              "codex_config_overrides": [],
+              "droid_mode": "exec",
+              "prewarm_pre_commit_store": true,
+              "monitor": {
+                "auto_enter_agent_terminals": true,
+                "auto_enter_agent_interval_seconds": 30,
+                "auto_enter_approval_prompts": true,
+                "init_timeout_seconds": 120
+              }
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_u",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_k",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "backspace",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "delete",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_u",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_k",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "backspace",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "delete",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_u",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_k",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "backspace",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "delete",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_u",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_k",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "backspace",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "delete",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_u",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_k",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "backspace",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "delete",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_u",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_k",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "backspace",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "delete",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_u",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_k",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "backspace",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "delete",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_u",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "ctrl_k",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "backspace",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "delete",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "text",
+              "data": "Continue working on your task. When your work is complete, call gobby-agents:end_agent_run with current_state and next_steps to end this agent run.",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "terminal.write",
+            "payload": {
+              "terminal_id": "@uuid:3@",
+              "kind": "key",
+              "data": "enter",
+              "submit": false
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@uuid:3@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            },
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-idle-reprompts-exhausted",
+      "kind": "remote_idle",
+      "provenance": "synthetic",
+      "description": "A remote run still idle after its last reprompt is failed and stopped through its node.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "node": [
+          {
+            "command": "agent.spawn",
+            "result": {
+              "accepted": true
+            }
+          },
+          {
+            "command": "agent.cancel",
+            "result": {
+              "stopped": true
+            }
+          },
+          {
+            "command": "terminal.write",
+            "result": {}
+          }
+        ],
+        "idle": {
+          "status": "idle",
+          "turn_in_flight": false,
+          "unsubmitted_input": false,
+          "queued_message_prompt": false,
+          "capacity_message": null,
+          "quota": null
+        },
+        "reprompts": 2
+      },
+      "expect": {
+        "result": {
+          "handled": 1,
+          "reprompts": 0
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.spawn",
+            "payload": {
+              "project_name": "synthetic-launch-project",
+              "run_id": "@uuid:1@",
+              "session_id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "project_id": "@project@",
+              "terminal_id": "@uuid:3@",
+              "agent_depth": 1,
+              "max_agent_depth": 5,
+              "workflow_name": null,
+              "provider": "claude",
+              "model": null,
+              "prompt": "Run the synthetic launch",
+              "provider_args": [],
+              "reasoning_effort": null,
+              "sandbox": {
+                "enabled": true,
+                "backend": "srt",
+                "mode": "permissive",
+                "allow_network": false,
+                "extra_read_paths": [],
+                "extra_write_paths": [],
+                "extra_deny_read_paths": [],
+                "extra_deny_write_paths": [],
+                "allowed_domains": [],
+                "denied_domains": [],
+                "allow_git_network": false,
+                "allow_package_registries": false,
+                "allow_unix_sockets": []
+              },
+              "timeout_seconds": 0,
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "build_root": "<case>/gobby/cache",
+              "credential_authority_roots": [
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/.secret_kek",
+                "<case>/gobby/grants",
+                "<case>/gobby/tools/srt",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/session-credentials",
+                "<case>/gobby/capability_signing_key",
+                "<case>/gobby/.capability_signing_key-staging",
+                "<account-home>/.gobby/bootstrap.yaml",
+                "<account-home>/.gobby/break_glass",
+                "<account-home>/.gobby/.break_glass-staging"
+              ],
+              "workspace": {
+                "mode": "none",
+                "path": null,
+                "branch_name": null,
+                "base_branch": null
+              },
+              "agent_name": "synthetic-agent",
+              "api_base": null,
+              "api_token": null,
+              "codex_oss_provider": null,
+              "resume_session_id": null,
+              "execution_mode": null,
+              "code_index_preflight": null,
+              "task_id": null,
+              "extra_env": {},
+              "codex_config_overrides": [],
+              "droid_mode": "exec",
+              "prewarm_pre_commit_store": true,
+              "monitor": {
+                "auto_enter_agent_terminals": true,
+                "auto_enter_agent_interval_seconds": 30,
+                "auto_enter_approval_prompts": true,
+                "init_timeout_seconds": 120
+              }
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.cancel",
+            "payload": {
+              "run_id": "@uuid:1@",
+              "terminal_id": "@uuid:3@",
+              "signal": "TERM",
+              "close_terminal": true
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "cleanup",
+            "method": "cleanup_agent",
+            "args": [
+              {
+                "id": "@uuid:1@",
+                "parent_session_id": "@parent@",
+                "machine_id": "@remote-machine@",
+                "provider": "claude",
+                "prompt": "Run the synthetic launch",
+                "status": "running",
+                "created_at": "<datetime>",
+                "updated_at": "<datetime>",
+                "child_session_id": "@uuid:2@",
+                "claimed_session_id": null,
+                "workflow_name": null,
+                "agent_name": "synthetic-agent",
+                "model": null,
+                "is_local": false,
+                "requested_reasoning_effort": null,
+                "effective_reasoning_effort": null,
+                "reasoning_required": false,
+                "reasoning_status": "not_requested",
+                "reasoning_message": null,
+                "result": null,
+                "error": null,
+                "tool_calls_count": 0,
+                "turns_used": 0,
+                "started_at": "<datetime>",
+                "completed_at": null,
+                "sdk_session_id": null,
+                "continuation_prompt": null,
+                "task_id": null,
+                "pid": null,
+                "terminal_id": "@uuid:3@",
+                "worktree_id": null,
+                "clone_id": null,
+                "timeout_seconds": null,
+                "terminal_reason": null,
+                "resume_metadata_json": {
+                  "claim": true
+                },
+                "capture_id": null,
+                "capture_revision": 0,
+                "pending_terminal_action": null,
+                "pending_terminal_reason": null,
+                "termination_requested_at": null,
+                "child_status": "active",
+                "wait_kind": null,
+                "blocked_on_parent": false,
+                "last_progress_at": "<datetime>",
+                "progress_age_seconds": 0.0,
+                "stall_suspected": false
+              }
+            ],
+            "kwargs": {
+              "terminal_payload": "Agent idle: idle after max reprompt attempts\n\n--- Last 20 lines of terminal output ---\nReading files...\n[full capture in agent_runs.result]"
+            },
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@uuid:3@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": "--- GOBBY TERMINAL CAPTURE @uuid:4@ ---\n{\"truncated\":false,\"dropped_bytes\":null,\"total_bytes\":null}\nReading files...\n\n--- END GOBBY TERMINAL CAPTURE @uuid:4@ ---"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            },
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "exited",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-idle-context-full-fails",
+      "kind": "remote_idle",
+      "provenance": "synthetic",
+      "description": "A remote run its node reports out of context is failed and stopped through its node.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "node": [
+          {
+            "command": "agent.spawn",
+            "result": {
+              "accepted": true
+            }
+          },
+          {
+            "command": "agent.cancel",
+            "result": {
+              "stopped": true
+            }
+          },
+          {
+            "command": "terminal.write",
+            "result": {}
+          }
+        ],
+        "idle": {
+          "status": "context_full",
+          "turn_in_flight": false,
+          "unsubmitted_input": false,
+          "queued_message_prompt": false,
+          "capacity_message": null,
+          "quota": null
+        },
+        "reprompts": 0
+      },
+      "expect": {
+        "result": {
+          "handled": 1,
+          "reprompts": 0
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.spawn",
+            "payload": {
+              "project_name": "synthetic-launch-project",
+              "run_id": "@uuid:1@",
+              "session_id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "project_id": "@project@",
+              "terminal_id": "@uuid:3@",
+              "agent_depth": 1,
+              "max_agent_depth": 5,
+              "workflow_name": null,
+              "provider": "claude",
+              "model": null,
+              "prompt": "Run the synthetic launch",
+              "provider_args": [],
+              "reasoning_effort": null,
+              "sandbox": {
+                "enabled": true,
+                "backend": "srt",
+                "mode": "permissive",
+                "allow_network": false,
+                "extra_read_paths": [],
+                "extra_write_paths": [],
+                "extra_deny_read_paths": [],
+                "extra_deny_write_paths": [],
+                "allowed_domains": [],
+                "denied_domains": [],
+                "allow_git_network": false,
+                "allow_package_registries": false,
+                "allow_unix_sockets": []
+              },
+              "timeout_seconds": 0,
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "build_root": "<case>/gobby/cache",
+              "credential_authority_roots": [
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/.secret_kek",
+                "<case>/gobby/grants",
+                "<case>/gobby/tools/srt",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/session-credentials",
+                "<case>/gobby/capability_signing_key",
+                "<case>/gobby/.capability_signing_key-staging",
+                "<account-home>/.gobby/bootstrap.yaml",
+                "<account-home>/.gobby/break_glass",
+                "<account-home>/.gobby/.break_glass-staging"
+              ],
+              "workspace": {
+                "mode": "none",
+                "path": null,
+                "branch_name": null,
+                "base_branch": null
+              },
+              "agent_name": "synthetic-agent",
+              "api_base": null,
+              "api_token": null,
+              "codex_oss_provider": null,
+              "resume_session_id": null,
+              "execution_mode": null,
+              "code_index_preflight": null,
+              "task_id": null,
+              "extra_env": {},
+              "codex_config_overrides": [],
+              "droid_mode": "exec",
+              "prewarm_pre_commit_store": true,
+              "monitor": {
+                "auto_enter_agent_terminals": true,
+                "auto_enter_agent_interval_seconds": 30,
+                "auto_enter_approval_prompts": true,
+                "init_timeout_seconds": 120
+              }
+            },
+            "timeout_ms": 30000
+          },
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.cancel",
+            "payload": {
+              "run_id": "@uuid:1@",
+              "terminal_id": "@uuid:3@",
+              "signal": "TERM",
+              "close_terminal": true
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "cleanup",
+            "method": "cleanup_agent",
+            "args": [
+              {
+                "id": "@uuid:1@",
+                "parent_session_id": "@parent@",
+                "machine_id": "@remote-machine@",
+                "provider": "claude",
+                "prompt": "Run the synthetic launch",
+                "status": "running",
+                "created_at": "<datetime>",
+                "updated_at": "<datetime>",
+                "child_session_id": "@uuid:2@",
+                "claimed_session_id": null,
+                "workflow_name": null,
+                "agent_name": "synthetic-agent",
+                "model": null,
+                "is_local": false,
+                "requested_reasoning_effort": null,
+                "effective_reasoning_effort": null,
+                "reasoning_required": false,
+                "reasoning_status": "not_requested",
+                "reasoning_message": null,
+                "result": null,
+                "error": null,
+                "tool_calls_count": 0,
+                "turns_used": 0,
+                "started_at": "<datetime>",
+                "completed_at": null,
+                "sdk_session_id": null,
+                "continuation_prompt": null,
+                "task_id": null,
+                "pid": null,
+                "terminal_id": "@uuid:3@",
+                "worktree_id": null,
+                "clone_id": null,
+                "timeout_seconds": null,
+                "terminal_reason": null,
+                "resume_metadata_json": {
+                  "claim": true
+                },
+                "capture_id": null,
+                "capture_revision": 0,
+                "pending_terminal_action": null,
+                "pending_terminal_reason": null,
+                "termination_requested_at": null,
+                "child_status": "active",
+                "wait_kind": null,
+                "blocked_on_parent": false,
+                "last_progress_at": "<datetime>",
+                "progress_age_seconds": 0.0,
+                "stall_suspected": false
+              }
+            ],
+            "kwargs": {
+              "terminal_payload": "Agent idle: context window exhausted\n\n--- Last 20 lines of terminal output ---\nReading files...\n[full capture in agent_runs.result]"
+            },
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@uuid:3@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": "--- GOBBY TERMINAL CAPTURE @uuid:4@ ---\n{\"truncated\":false,\"dropped_bytes\":null,\"total_bytes\":null}\nReading files...\n\n--- END GOBBY TERMINAL CAPTURE @uuid:4@ ---"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            },
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "exited",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-idle-draft-holds",
+      "kind": "remote_idle",
+      "provenance": "synthetic",
+      "description": "A remote run whose node reports a held draft is neither reprompted nor failed.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "node": [
+          {
+            "command": "agent.spawn",
+            "result": {
+              "accepted": true
+            }
+          },
+          {
+            "command": "terminal.write",
+            "result": {}
+          }
+        ],
+        "idle": {
+          "status": "idle",
+          "turn_in_flight": false,
+          "unsubmitted_input": true,
+          "queued_message_prompt": false,
+          "capacity_message": null,
+          "quota": null
+        },
+        "composer": "draft",
+        "reprompts": 1
+      },
+      "expect": {
+        "result": {
+          "handled": 0,
+          "reprompts": 0
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.spawn",
+            "payload": {
+              "project_name": "synthetic-launch-project",
+              "run_id": "@uuid:1@",
+              "session_id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "project_id": "@project@",
+              "terminal_id": "@uuid:3@",
+              "agent_depth": 1,
+              "max_agent_depth": 5,
+              "workflow_name": null,
+              "provider": "claude",
+              "model": null,
+              "prompt": "Run the synthetic launch",
+              "provider_args": [],
+              "reasoning_effort": null,
+              "sandbox": {
+                "enabled": true,
+                "backend": "srt",
+                "mode": "permissive",
+                "allow_network": false,
+                "extra_read_paths": [],
+                "extra_write_paths": [],
+                "extra_deny_read_paths": [],
+                "extra_deny_write_paths": [],
+                "allowed_domains": [],
+                "denied_domains": [],
+                "allow_git_network": false,
+                "allow_package_registries": false,
+                "allow_unix_sockets": []
+              },
+              "timeout_seconds": 0,
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "build_root": "<case>/gobby/cache",
+              "credential_authority_roots": [
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/.secret_kek",
+                "<case>/gobby/grants",
+                "<case>/gobby/tools/srt",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/session-credentials",
+                "<case>/gobby/capability_signing_key",
+                "<case>/gobby/.capability_signing_key-staging",
+                "<account-home>/.gobby/bootstrap.yaml",
+                "<account-home>/.gobby/break_glass",
+                "<account-home>/.gobby/.break_glass-staging"
+              ],
+              "workspace": {
+                "mode": "none",
+                "path": null,
+                "branch_name": null,
+                "base_branch": null
+              },
+              "agent_name": "synthetic-agent",
+              "api_base": null,
+              "api_token": null,
+              "codex_oss_provider": null,
+              "resume_session_id": null,
+              "execution_mode": null,
+              "code_index_preflight": null,
+              "task_id": null,
+              "extra_env": {},
+              "codex_config_overrides": [],
+              "droid_mode": "exec",
+              "prewarm_pre_commit_store": true,
+              "monitor": {
+                "auto_enter_agent_terminals": true,
+                "auto_enter_agent_interval_seconds": 30,
+                "auto_enter_approval_prompts": true,
+                "init_timeout_seconds": 120
+              }
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": "@uuid:3@",
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            },
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_local_operator",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/{session_ref}/dirty-path-approvals",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/b7632df5-e849-589d-bad7-58ea0cf46a55/dirty-path-approvals",
+    "query": {},
+    "headers": {},
+    "body": {
+      "checkout_root": "@checkout@",
+      "paths": [
+        "README.md"
+      ],
+      "reason": "Synthetic approval."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base"
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_local_operator.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}
