@@ -1052,6 +1052,18 @@ fn browser_confinement_is_native() {
         .await;
         assert_eq!(answer.status, StatusCode::FORBIDDEN);
         assert_eq!(answer.body, json!({"error": "Browser project mismatch"}));
+        // The operation is checked before the project: a write on another project names the
+        // route, not the project.
+        let answer = send(
+            &door,
+            post(
+                Some(&node_key),
+                &[],
+                ask_class_b("files.write", OTHER_PROJECT, &live),
+            ),
+        )
+        .await;
+        assert_refusal(&answer, 403, "browser_authority_refused");
         // A session the registry does not hold is not admitted.
         let answer = send(
             &door,

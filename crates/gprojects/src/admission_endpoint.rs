@@ -20,7 +20,7 @@ use gobby_core::admission::{
 use gobby_core::route_family::{Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
 use serde_json::{Value, json};
 
-use crate::node_admission::{NodeOperation, operation};
+use crate::node_admission::{Access, NodeOperation, operation};
 use crate::services::ProjectServices;
 
 /// The largest question the endpoint reads. A question is a few hundred bytes.
@@ -154,19 +154,19 @@ async fn decide(
                 project_id,
                 session_id,
             } => {
+                let method: Method = op.method.parse().map_err(|_| unavailable())?;
+                if op.access != Access::Read || !browser_route_allowed(&method, op.path) {
+                    return Err(Refusal::new(
+                        StatusCode::FORBIDDEN,
+                        Some("browser_authority_refused"),
+                    ));
+                }
                 if project_id != question.project_id {
                     return Err(Refusal {
                         status: StatusCode::FORBIDDEN,
                         code: None,
                         message: Cow::Borrowed(PROJECT_MISMATCH),
                     });
-                }
-                let method: Method = op.method.parse().map_err(|_| unavailable())?;
-                if !browser_route_allowed(&method, op.path) {
-                    return Err(Refusal::new(
-                        StatusCode::FORBIDDEN,
-                        Some("browser_authority_refused"),
-                    ));
                 }
                 Ok(Decision::Admitted {
                     class: "browser_testing",
