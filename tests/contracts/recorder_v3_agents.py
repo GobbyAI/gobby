@@ -127,11 +127,14 @@ def apply_run_startup(
     The fake agents go into the run root's ``path-bin``; the fixture MCP servers are installed,
     started and registered by ``recorder_v3_mcp_fixtures``. The family startup applies an
     ``engines`` key on run-unique stores, issued for removal at exit, with embeddings at the
-    shared LLM edge (``recorder_v3_engines.apply_engines``), as a recording does.
+    shared LLM edge (``recorder_v3_engines.apply_engines``), as a recording does. An entry with
+    ``engines`` that also declares a key the engines own is refused before anything is written.
     """
     from tests.contracts.recorder_v3_mcp_fixtures import MCP_FIXTURES_KEY, install_mcp_fixtures
     from tests.contracts.recorder_v3_startup import apply_family_startup
+    from tests.contracts.recorder_v3_stores import refuse_engine_owned_keys
 
+    refuse_engine_owned_keys(entry)
     written: set[str] = set()
     run_keys = (FAKE_AGENTS_KEY, MCP_FIXTURES_KEY)
     family = {key: value for key, value in entry.items() if key not in run_keys}

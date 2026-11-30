@@ -90,6 +90,22 @@ class EngineStartupError(ValueError):
     """An engines block is malformed, or a family's config names a key the engines own."""
 
 
+def refuse_engine_owned_keys(block: Mapping[str, Any]) -> None:
+    """Refuse a startup block with ``engines`` that also declares what the engines own.
+
+    The run-time key and every engine-owned config key come from the harness alone, so a
+    block declaring one is refused before anything of it is written.
+    """
+    if ENGINES_KEY not in block:
+        return
+    if ENGINE_RUN_KEY in block:
+        raise EngineStartupError(f"{ENGINE_RUN_KEY} is added at run time, never declared")
+    config = block.get("config", {}) or {}
+    owned = sorted(key for key in config if key.startswith(_ENGINE_CONFIG_PREFIXES))
+    if owned:
+        raise EngineStartupError(f"the family config names {owned[0]!r}, which the engines own")
+
+
 @dataclass(frozen=True)
 class RunStores:
     """The store names one recording run uses on the test stack."""
@@ -167,13 +183,9 @@ def engine_startup_entry(
     entry = {key: value for key, value in block.items() if key != ENGINES_KEY}
     if ENGINES_KEY not in block:
         return entry
-    if ENGINE_RUN_KEY in block:
-        raise EngineStartupError(f"{ENGINE_RUN_KEY} is added at run time, never declared")
+    refuse_engine_owned_keys(block)
     switches = _switches(block[ENGINES_KEY])
     config: dict[str, Any] = dict(block.get("config", {}) or {})
-    owned = sorted(key for key in config if key.startswith(_ENGINE_CONFIG_PREFIXES))
-    if owned:
-        raise EngineStartupError(f"the family config names {owned[0]!r}, which the engines own")
     for switch, key in _SWITCH_CONFIG.items():
         if switch in switches:
             config[key] = switches[switch]

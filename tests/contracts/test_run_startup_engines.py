@@ -57,6 +57,8 @@ def test_an_engines_startup_refuses_an_engine_owned_family_config_key_before_any
 ) -> None:
     home = tmp_path / "home"
     owned_key = "databases.qdrant.url"
+    config = ConfigMutations(postgres_db, secret_store=SecretStore(postgres_db, gobby_home=home))
+    config_before = dict(config.repository.read().values)
     before = recorder_v3_engines.issued_stores()
     with pytest.raises(EngineStartupError, match=owned_key):
         apply_run_startup(
@@ -72,6 +74,5 @@ def test_an_engines_startup_refuses_an_engine_owned_family_config_key_before_any
         )
     assert recorder_v3_engines.issued_stores() == before, "a refused startup issued stores"
     assert not (tmp_path / PATH_BIN_NAME).exists(), "a refused startup installed fake agents"
-    secrets = SecretStore(postgres_db, gobby_home=home)
-    values = ConfigMutations(postgres_db, secret_store=secrets).repository.read().values
-    assert owned_key not in values, "a refused startup wrote the family config"
+    config_after = dict(config.repository.read().values)
+    assert config_after == config_before, "a refused startup wrote the family config"

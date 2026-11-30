@@ -343,10 +343,13 @@ def apply_family_startup(
 
     The code-index family applies its own ``sql`` seed files, last, against the database the
     other keys have written; for any other family ``sql`` stays with the pilot applier.
-    ``signer_secrets`` are the daemon's halves of the run's signer keys, by secret name.
+    ``signer_secrets`` are the daemon's halves of the run's signer keys, by secret name. An
+    entry with ``engines`` that also declares a key the engines own is refused before any write.
     """
+    from tests.contracts.recorder_v3_stores import refuse_engine_owned_keys
     from tests.contracts.recorder_v3_support import apply_startup
 
+    refuse_engine_owned_keys(entry)
     landed = {
         key: value
         for key, value in entry.items()
