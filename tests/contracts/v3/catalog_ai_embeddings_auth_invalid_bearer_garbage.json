@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "invalid:bearer_garbage",
   "tags": [
-    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+    "head:f7fbd52e2061a6e159917f03970f7e00c99a2b89"
   ],
   "ledger_key": "HTTP POST /api/embeddings",
   "request": {
@@ -24,7 +24,7 @@
       "content-type": "application/json"
     },
     "body": {
-      "error": "Authentication required",
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
       "code": "missing_auth"
     }
   },
