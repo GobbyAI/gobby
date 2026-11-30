@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
+import uuid
 from collections.abc import Sequence
 from typing import cast
 
 from gobby.code_index.models import IndexedProject, IndexWriteMode
 from gobby.storage.hub.protocol import HubDatabase, Transaction
 from gobby.utils.machine_id import require_machine_id
+
+logger = logging.getLogger(__name__)
 
 
 class CodeIndexProjectStorageMixin:
@@ -144,14 +148,44 @@ class CodeIndexProjectStorageMixin:
         An adopted row is an orphan, so the maintenance sweep can clear its graph namespace
         under a maintenance grant and then purge it. Returns the ids adopted.
         """
-        del project_ids
-        return []
+        candidates: list[str] = []
+        for project_id in project_ids:
+            try:
+                canonical = str(uuid.UUID(project_id))
+            except ValueError:
+                canonical = None
+            # A non-canonical spelling would be cleared under its canonical id, miss the
+            # graph's own nodes, and come back on the next listing.
+            if canonical != project_id:
+                logger.warning(
+                    "Skipping graph project id that is not a canonical UUID: %r", project_id
+                )
+                continue
+            if project_id not in candidates:
+                candidates.append(project_id)
+        if not candidates:
+            return []
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """INSERT INTO code_indexed_projects (id)
+                   SELECT x FROM unnest(%s::uuid[]) AS x
+                   WHERE NOT EXISTS (SELECT 1 FROM projects r WHERE r.id = x)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM code_indexed_project_states s WHERE s.project_id = x
+                     )
+                   ON CONFLICT (id) DO NOTHING
+                   RETURNING id::text AS id""",
+                (candidates,),
+            ).fetchall()
+        return [str(row["id"]) for row in rows]
 
     def purge_index_project(self, project_id: str) -> dict[str, int]:
         """Delete a shared indexed project row; the FK chain cascades its content.
 
-        Its overlay pins go in the same transaction, on every machine: they have no foreign
-        key to the row, and left behind they keep the parent's pinned versions referenced.
+        Refuses (``projects == 0``, nothing deleted) when the id has come back alive: a
+        machine selects it again, or a registry row now owns it. Its overlay pins go in the
+        same transaction as the row, on every machine: they have no foreign key to it, and
+        left behind they keep the parent's pinned versions referenced.
         """
         counted = {
             "files": "SELECT COUNT(*) AS cnt FROM code_indexed_files WHERE project_id = %s",
@@ -170,16 +204,25 @@ class CodeIndexProjectStorageMixin:
             for key, sql in counted.items():
                 row = conn.execute(sql, (project_id,)).fetchone()
                 counts[key] = int(row["cnt"]) if row else 0
+            cursor = conn.execute(
+                """DELETE FROM code_indexed_projects p
+                   WHERE p.id = %s
+                     AND NOT EXISTS (
+                         SELECT 1 FROM code_indexed_project_states s WHERE s.project_id = p.id
+                     )
+                     AND NOT EXISTS (SELECT 1 FROM projects r WHERE r.id = p.id)""",
+                (project_id,),
+            )
+            counts["projects"] = cursor.rowcount
+            if counts["projects"] == 0:
+                for key in counted:
+                    counts[key] = 0
+                return
             pins = conn.execute(
                 "DELETE FROM code_overlay_pins WHERE overlay_project_id = %s",
                 (project_id,),
             )
             counts["pins"] = pins.rowcount
-            cursor = conn.execute(
-                "DELETE FROM code_indexed_projects WHERE id = %s",
-                (project_id,),
-            )
-            counts["projects"] = cursor.rowcount
 
         with self.db.transaction() as conn:
             _write(conn)

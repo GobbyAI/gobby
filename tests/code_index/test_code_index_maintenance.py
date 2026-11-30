@@ -949,16 +949,35 @@ async def test_maintenance_retains_orphaned_index_project_when_projection_cleanu
     assert "qdrant unavailable" in caplog.text
 
 
-async def test_maintenance_orphan_sweep_skips_when_a_projection_store_is_disabled() -> None:
+async def test_maintenance_orphan_sweep_skips_when_both_projection_stores_are_disabled() -> None:
     storage = _orphan_storage(["orphan-1"])
     gcode_gateway = RecordingGcodeGateway()
 
-    await _run_maintenance(_orphan_sweep_context(storage, gcode_gateway, graph_enabled=False))
+    await _run_maintenance(
+        _orphan_sweep_context(storage, gcode_gateway, graph_enabled=False, embedding_enabled=False)
+    )
 
     storage.list_orphaned_index_projects.assert_not_called()
     storage.purge_index_project.assert_not_called()
     assert gcode_gateway.graph_cleared == []
     assert gcode_gateway.dropped_collections == []
+
+
+async def test_orphan_sweep_clears_vectors_and_keeps_the_row_when_the_graph_is_disabled() -> None:
+    """Vector clear needs only the embedding store; the purge waits for both stores."""
+    storage = _orphan_storage(["orphan-1"])
+    gcode_gateway = RecordingGcodeGateway()
+
+    purged = await _sweep_orphaned_index_projects(
+        _orphan_sweep_context(storage, gcode_gateway, graph_enabled=False)
+    )
+
+    assert gcode_gateway.graph_cleared == ["vector:orphan-1"], (
+        "no graph clear runs while the graph store is disabled"
+    )
+    assert gcode_gateway.dropped_collections == ["orphan-1"]
+    storage.purge_index_project.assert_not_called()
+    assert purged == 0
 
 
 async def test_reconciling_unregistered_selector_purges_the_orphan_in_the_same_pass(
@@ -1105,6 +1124,35 @@ async def test_adopts_graph_ids_unknown_to_hub(
         "the adopted row is purged after its clear"
     )
     assert code_storage.get_project_stats(overlay_id) is not None
+
+
+class _ListingFailsGcodeGateway(RecordingGcodeGateway):
+    async def graph_projects(
+        self, project_root: Path, *, env: dict[str, str] | None = None
+    ) -> list[str]:
+        self.graph_projects_calls.append((project_root, env))
+        raise RuntimeError("unrecognized subcommand 'projects'")
+
+
+async def test_graph_listing_failure_adopts_nothing_and_keeps_the_reindex_healthy(
+    code_storage: CodeIndexStorage, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A gcode without the listing costs one warning; the reindex and its breaker are untouched."""
+    root = tmp_path / "repo"
+    _active_registry_project(code_storage, root)
+    gcode_gateway = _ListingFailsGcodeGateway()
+    context = _orphan_sweep_context(code_storage, gcode_gateway)
+
+    with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
+        await _run_maintenance(context)
+
+    assert gcode_gateway.maintenance_calls == [(root, 900)]
+    assert gcode_gateway.graph_projects_calls == [(root, _LAUNCH_ENV)]
+    assert context.daemon_config_breaker.state is BreakerState.CLOSED
+    assert gcode_gateway.graph_cleared == []
+    assert code_storage.list_orphaned_index_projects() == []
+    assert "Listing code-index graph projects failed" in caplog.text
+    assert "Maintenance reindex failed" not in caplog.text
 
 
 async def test_adopted_graph_id_is_purged_only_after_its_graph_clear_succeeds(

@@ -316,6 +316,20 @@ class GcodeGateway(GcodeReconcileMixin):
         project_id = _validate_user_gcode_value("project_id", project_id)
         return await self._run_json(["graph", "clear", f"--project-id={project_id}"], env=env)
 
+    async def graph_projects(
+        self, project_root: Path, *, env: Mapping[str, str] | None = None
+    ) -> list[str]:
+        """Every project namespace the code-index graph holds, read through ``project_root``."""
+        result = await self._run_json(
+            ["graph", "projects", "--project", str(project_root)], env=env
+        )
+        project_ids = result.get("project_ids")
+        if not isinstance(project_ids, list) or not all(
+            isinstance(project_id, str) for project_id in project_ids
+        ):
+            raise GcodeJsonError("gcode graph projects returned no project_ids string list")
+        return list(project_ids)
+
     async def graph_rebuild(self, project_root: Path) -> dict[str, Any]:
         return await self._run_json(
             ["graph", "rebuild", "--project", str(project_root)],
