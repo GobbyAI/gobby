@@ -162,11 +162,10 @@ fn try_retire_unpinned_copies(ctx: &Context, unpinned: &[String]) -> anyhow::Res
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
     retire::retire_overlay_paths(ctx, &acquired, db::connect_readwrite).map_err(|failure| {
-        anyhow::anyhow!(
-            "{}: {}",
-            failure.file_path.as_deref().unwrap_or_default(),
-            failure.message
-        )
+        match failure.file_path {
+            Some(path) => anyhow::anyhow!("{path}: {}", failure.message),
+            None => anyhow::anyhow!("{}", failure.message),
+        }
     })
 }
 

@@ -450,7 +450,7 @@ pub(crate) fn run_index_locked(
         outcome
             .degraded
             .push(IndexDegradation::ProjectionCleanupFailed {
-                file_path: failure.file_path.unwrap_or_default(),
+                file_path: failure.file_path,
                 target: ProjectionTarget::Graph,
                 message: failure.message,
             });

@@ -169,6 +169,7 @@ pub(crate) fn retire_after_event(
 /// failed path and every path after it keep their versions until the overlay's namespace is
 /// cleared. The caller holds the exclusive lock of every path or the exclusive project lock.
 /// `connect` opens the hub connection, so a freshness refresh keeps its bounded lock waits.
+/// A failure to open the hub connection or the graph session reached no path, so it names none.
 pub(crate) fn retire_overlay_paths(
     ctx: &Context,
     paths: &[String],
@@ -177,24 +178,26 @@ pub(crate) fn retire_overlay_paths(
     if paths.is_empty() || !retires_on_events(ctx) || ctx.falkordb.is_none() {
         return Ok(());
     }
-    let mut current = paths[0].as_str();
-    let result = connect(&ctx.database_url).and_then(|mut conn| {
-        code_graph::with_code_graph(ctx, |graph| {
-            for path in paths {
-                current = path.as_str();
-                retire_after_event(ctx, graph, &mut conn, path)?;
-            }
-            Ok(())
-        })
-    });
+    let mut current: Option<&str> = None;
+    let result = connect(&ctx.database_url)
+        .context("open the hub connection")
+        .and_then(|mut conn| {
+            code_graph::with_code_graph(ctx, |graph| {
+                for path in paths {
+                    current = Some(path.as_str());
+                    retire_after_event(ctx, graph, &mut conn, path)?;
+                }
+                Ok(())
+            })
+        });
     result.map_err(|error| RetireFailure {
-        file_path: Some(current.to_string()),
+        file_path: current.map(str::to_string),
         message: format!("{error:#}"),
     })
 }
 
 /// A retirement pass that failed and why, with the path it failed on when the failure is one
-/// path's.
+/// path's. A failure that reached no path, such as a refused hub connection, has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RetireFailure {
     pub(crate) file_path: Option<String>,

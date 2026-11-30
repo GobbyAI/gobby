@@ -324,13 +324,18 @@ fn refresh_files(ctx: &Context, explicit_files: Vec<PathBuf>) -> anyhow::Result<
 }
 
 /// The degraded detail a read reports for a failed retirement of the paths its refresh
-/// deselected.
+/// deselected. A failure that reached no path names the deselected paths as a whole.
 fn retire_failure_detail(failure: retire::RetireFailure) -> anyhow::Error {
-    anyhow::anyhow!(
-        "retire the graph versions of deselected {}: {}",
-        failure.file_path.as_deref().unwrap_or_default(),
-        failure.message
-    )
+    match failure.file_path {
+        Some(path) => anyhow::anyhow!(
+            "retire the graph versions of deselected {path}: {}",
+            failure.message
+        ),
+        None => anyhow::anyhow!(
+            "retire the graph versions of the deselected paths: {}",
+            failure.message
+        ),
+    }
 }
 
 fn freshness_from_lock(result: IndexLockResult<Result<(), String>>) -> FreshnessStatus {

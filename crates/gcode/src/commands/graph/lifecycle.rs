@@ -358,8 +358,7 @@ fn retire_replaced_versions(
         retire::retire_overlay_paths(ctx, &[file_path.to_string()], db::connect_readwrite)
     {
         anyhow::bail!(
-            "retire the graph versions {} no longer selects: {}",
-            failure.file_path.as_deref().unwrap_or_default(),
+            "retire the graph versions {file_path} no longer selects: {}",
             failure.message
         );
     }

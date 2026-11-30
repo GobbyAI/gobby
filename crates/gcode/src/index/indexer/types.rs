@@ -57,8 +57,11 @@ pub enum IndexDegradation {
     ProjectionSyncSkipped {
         reason: String,
     },
+    /// `file_path` names the path the cleanup failed on; a failure that reached no path, such
+    /// as a refused hub connection, omits it.
     ProjectionCleanupFailed {
-        file_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
         target: ProjectionTarget,
         message: String,
     },
