@@ -19,7 +19,7 @@ use gobby_core::admission::{
 use gobby_core::route_family::BoxFut;
 use gobby_projects::inventory::ROUTES;
 use gobby_projects::node_admission::{
-    Access, HUB_TIMEOUT, NODE_ADMISSION_OPERATIONS, NodeInbound, check, operation,
+    Access, HUB_TIMEOUT, NODE_ADMISSION_OPERATIONS, NodeBody, NodeInbound, check, operation,
 };
 use serde_json::{Value, json};
 
@@ -143,7 +143,10 @@ impl Inbound {
         NodeInbound {
             headers: &self.headers,
             query: self.query.as_deref(),
-            body: self.body.as_ref(),
+            body: match &self.body {
+                Some(body) => NodeBody::Json(body),
+                None => NodeBody::Absent,
+            },
         }
     }
 }

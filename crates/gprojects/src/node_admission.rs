@@ -123,14 +123,25 @@ const HUB_CODES: [&str; 13] = [
     "unknown_operation",
 ];
 
+/// The state of the node's inbound request body, as far as the selector checks read it.
+#[derive(Clone, Copy, Debug)]
+pub enum NodeBody<'a> {
+    /// The request has no body, or an empty one.
+    Absent,
+    /// The request body is JSON.
+    Json(&'a Value),
+    /// The request body is not empty and not JSON, so its selectors cannot be read.
+    Unparsed,
+}
+
 /// The node's inbound request, as far as the selector checks read it.
 pub struct NodeInbound<'a> {
     /// The request headers.
     pub headers: &'a HeaderMap,
     /// The raw query string, without the `?`.
     pub query: Option<&'a str>,
-    /// The request's parsed JSON body, when it has one.
-    pub body: Option<&'a Value>,
+    /// The request body's state.
+    pub body: NodeBody<'a>,
 }
 
 /// Checks the hub's answer to `request` before any local I/O. The request is admitted only
@@ -212,9 +223,10 @@ fn selectors_hold(inbound: &NodeInbound<'_>, project_id: &str, session_id: Optio
             }
         })
     });
-    let body = inbound
-        .body
-        .is_none_or(|body| selectors_match(body, project_id, session_id));
+    let body = match inbound.body {
+        NodeBody::Json(body) => selectors_match(body, project_id, session_id),
+        NodeBody::Absent | NodeBody::Unparsed => true,
+    };
     headers && query && body
 }
 
