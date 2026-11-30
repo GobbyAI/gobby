@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import httpx
+import psutil
 import pytest
 
 from tests.contracts import corpus_v3, recorder_v3
@@ -284,13 +285,13 @@ def test_crash_refuses_a_resource_tracker_before_killing(
         "from multiprocessing.resource_tracker import main",
     ]
     root.children.return_value = [worker, tracker]
-    monkeypatch.setattr(daemon_restart.psutil, "Process", Mock(return_value=root))
-    monkeypatch.setattr(daemon_restart.psutil, "wait_procs", Mock(return_value=([], [])))
+    monkeypatch.setattr(psutil, "Process", Mock(return_value=root))
+    monkeypatch.setattr(psutil, "wait_procs", Mock(return_value=([], [])))
     instance = Mock()
     instance.process.pid = root.pid
     instance.process.poll.return_value = None
     owned = CatalogRecorderDaemon(
-        "http://127.0.0.1:10001", 10002, tmp_path, tmp_path, root.pid, launch=(instance, 10002)
+        "http://127.0.0.1:10001", 10002, tmp_path, tmp_path, root.pid, launch=(instance, Mock())
     )
 
     with pytest.raises(AssertionError, match=r"resource tracker.*103"):

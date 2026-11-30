@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import psutil
 
+from tests.contracts.pilot_teardown import is_resource_tracker
 from tests.contracts.recorder_v3_seeds import wait_held
 from tests.contracts.recorder_v3_support import RecorderError
 
@@ -89,7 +90,10 @@ def _kill_launch(daemon: RecorderDaemon) -> None:
     if instance.process.poll() is not None:
         raise RecorderError(f"owned daemon PID {daemon.pid} exited before the crash")
     children = root.children(recursive=True)
-    for process in (root, *children):
+    victims = (root, *children)
+    trackers = [process.pid for process in victims if is_resource_tracker(process)]
+    assert trackers == [], f"owned daemon tree has resource tracker PIDs {trackers}"
+    for process in victims:
         with suppress(psutil.NoSuchProcess):
             process.kill()
     instance.process.wait(timeout=20)
