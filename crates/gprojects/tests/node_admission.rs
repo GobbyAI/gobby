@@ -606,6 +606,122 @@ async fn unbound_result_with_a_differing_project_selector_is_refused() {
 }
 
 #[tokio::test]
+async fn conflicting_query_session_selectors_are_refused() {
+    for query in [
+        "session_id=s-1&session_id=s-2",
+        "session_id=s-2&session_id=s-1",
+    ] {
+        let transport = Scripted::one(reply(200, &admitted("browser_testing", Some(SESSION))));
+        let home = FilesHome::default();
+        let inbound = Inbound::default().query(query);
+        let result = decide(
+            &transport,
+            NodeCredentialKind::BrowserTestingCookie,
+            &inbound,
+            &home,
+        )
+        .await;
+        assert_refused(result, 403, Some("node_admission_mismatch"), &home);
+    }
+}
+
+#[tokio::test]
+async fn conflicting_body_session_selectors_are_refused() {
+    // A JSON object holds one value per key, so a repeated body key cannot be sent. The
+    // conflict is a nested selector against the top-level one, or a body against a header.
+    let cases = [
+        Inbound::default().body(json!({
+            "session_id": SESSION,
+            "items": [{"conversation_id": "s-2"}],
+        })),
+        Inbound::default()
+            .header("x-gobby-session-id", "s-2")
+            .body(json!({"session_id": SESSION})),
+    ];
+    for inbound in cases {
+        let transport = Scripted::one(reply(200, &admitted("browser_testing", Some(SESSION))));
+        let home = FilesHome::default();
+        let result = decide(
+            &transport,
+            NodeCredentialKind::BrowserTestingCookie,
+            &inbound,
+            &home,
+        )
+        .await;
+        assert_refused(result, 403, Some("node_admission_mismatch"), &home);
+    }
+}
+
+#[tokio::test]
+async fn caller_project_header_that_differs_is_refused_for_a_session_bound_result() {
+    let transport = Scripted::one(reply(200, &admitted("browser_testing", Some(SESSION))));
+    let home = FilesHome::default();
+    let inbound = Inbound::default()
+        .header("x-gobby-session-id", SESSION)
+        .header("x-gobby-caller-project-id", "p-2");
+    let result = decide(
+        &transport,
+        NodeCredentialKind::BrowserTestingCookie,
+        &inbound,
+        &home,
+    )
+    .await;
+    assert_refused(result, 403, Some("node_admission_mismatch"), &home);
+}
+
+#[tokio::test]
+async fn admitted_false_with_a_full_body_is_node_admission_refused() {
+    let body = json!({
+        "admitted": false,
+        "class": "browser_testing",
+        "user_id": "u-1",
+        "project_id": PROJECT,
+        "session_id": SESSION,
+        "machine_id": OWN_MACHINE,
+    });
+    let transport = Scripted::one(reply(200, &body));
+    let home = FilesHome::default();
+    let inbound = Inbound::default()
+        .header("x-gobby-session-id", SESSION)
+        .query("session_id=s-1&project_id=p-1")
+        .body(json!({"session_id": SESSION, "project_id": PROJECT}));
+    let result = decide(
+        &transport,
+        NodeCredentialKind::BrowserTestingCookie,
+        &inbound,
+        &home,
+    )
+    .await;
+    assert_refused(result, 403, Some("node_admission_refused"), &home);
+    assert_eq!(transport.calls(), 1, "one hub call per check");
+}
+
+#[tokio::test]
+async fn unbound_admission_with_matching_project_selectors_is_served_once() {
+    let transport = Scripted::one(reply(200, &admitted("operator", None)));
+    let home = FilesHome::default();
+    let inbound = Inbound::default()
+        .query("project_id=p-1&projectId=p-1")
+        .header("x-gobby-project-id", PROJECT)
+        .header("x-gobby-caller-project-id", PROJECT)
+        .body(json!({"project_id": PROJECT, "items": [{"projectId": PROJECT}]}));
+    let result = decide(&transport, NodeCredentialKind::ApiKey, &inbound, &home).await;
+    assert_served(result, &home);
+}
+
+#[tokio::test]
+async fn unbound_admission_does_not_read_session_selectors() {
+    let transport = Scripted::one(reply(200, &admitted("operator", None)));
+    let home = FilesHome::default();
+    let inbound = Inbound::default()
+        .header("x-gobby-session-id", "s-2")
+        .query("session_id=s-2")
+        .body(json!({"sessionId": "s-2"}));
+    let result = decide(&transport, NodeCredentialKind::ApiKey, &inbound, &home).await;
+    assert_served(result, &home);
+}
+
+#[tokio::test]
 async fn repeated_equal_session_headers_are_admitted() {
     let transport = Scripted::one(reply(200, &admitted("browser_testing", Some(SESSION))));
     let home = FilesHome::default();
