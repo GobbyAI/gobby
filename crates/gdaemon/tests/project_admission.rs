@@ -779,6 +779,23 @@ fn credentials_match_python() {
         .await;
         assert_refusal(&answer, 404, "project_not_found");
 
+        // A class A cookie no session row holds is not admitted, as an expired or revoked one is.
+        let answer = send(
+            &door,
+            post(
+                Some(&node_key),
+                &[],
+                ask(
+                    "session_cookie",
+                    &token_hash("class-a-never-inserted"),
+                    "files.read",
+                    PROJECT,
+                ),
+            ),
+        )
+        .await;
+        assert_refused_reply(&answer);
+
         // A live class A cookie on the outer request is a browser, not a node: refused before
         // any lookup on the authority.
         let live = "gobby_session=class-a-live".to_owned();
@@ -1210,6 +1227,38 @@ fn admission_is_explicit_and_cors_is_outer() {
         assert_refused_reply(&answer);
         assert_cors(&answer);
     });
+
+    // An expired class A cookie on the outer request is refused by the real verifier, with CORS.
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    seed(&mut client, &[]);
+    insert_session(&mut client, "class-a-expired", "-1 hour");
+    let (pool, _) = database_door(run.url());
+    let sessions = Arc::new(SessionCookieVerifier::new(Arc::clone(&pool)));
+    rt.block_on(async {
+        let (_counting, authority) = Counting::arc(false);
+        let door = build_door(
+            "127.0.0.1:1".parse().expect("an address"),
+            Keys::arc(&[], false),
+            Some(authority),
+            true,
+            move |state| state.with_session_cookies(sessions),
+        )
+        .await;
+        let expired = "gobby_session=class-a-expired".to_owned();
+        let answer = send(
+            &door,
+            post(
+                None,
+                &[("origin", ORIGIN), ("cookie", expired.as_str())],
+                ask("api_key", "ab", "files.read", PROJECT),
+            ),
+        )
+        .await;
+        assert_refusal(&answer, 401, "session_invalid");
+        assert_cors(&answer);
+    });
 }
 
 #[test]
@@ -1290,8 +1339,10 @@ fn node_admission_extension_is_scoped() {
         assert_refusal(&answer, 403, "node_credential_required");
         assert_eq!(counting.lookups(), 0, "the hub's own key looks nothing up");
 
-        // Every other admitted caller is refused as a node credential by the handler itself.
-        let family = started(Some(Counting::arc(false).1)).await;
+        // Every other admitted caller is refused as a node credential by the handler itself, and
+        // the one authority the family holds is never asked about any of them.
+        let (scoped, scoped_authority) = Counting::arc(false);
+        let family = started(Some(scoped_authority)).await;
         for admission in [
             Admission::Admitted(Caller::BreakGlass),
             Admission::Admitted(Caller::Browser {
@@ -1318,6 +1369,7 @@ fn node_admission_extension_is_scoped() {
         // An admission the front door did not set is a wiring fault, refused as unavailable.
         let answer = answer_of(family, post(None, &[], base.clone())).await;
         assert_refusal(&answer, 503, "admission_unavailable");
+        assert_eq!(scoped.lookups(), 0, "a non-node caller looks nothing up");
 
         // An admitted remote key whose machine is not the hub's answers the question. A
         // refused question is the hub's reply, and the question was looked up exactly once.
@@ -1535,16 +1587,20 @@ fn node_listener_refuses_admission() {
             .expect("node claim");
         let node = FrontDoor::node(services, false);
 
-        for method in [Method::POST, Method::GET] {
-            let request = Request::builder()
-                .method(method)
-                .uri(NODE_ADMISSION_PATH)
-                .header("content-type", "application/json")
-                .body(Body::from("{}"))
-                .expect("a request");
-            let answer = send(&node, request).await;
-            assert_eq!(answer.status, StatusCode::NOT_FOUND);
-            assert_eq!(answer.body, json!({"error": "not_found"}));
+        // A percent-encoded segment decodes to the same path, so the node answers the same not
+        // found for it and never relays it.
+        for path in [NODE_ADMISSION_PATH, "/api/nodes/%61dmission"] {
+            for method in [Method::POST, Method::GET] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .expect("a request");
+                let answer = send(&node, request).await;
+                assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+                assert_eq!(answer.body, json!({"error": "not_found"}), "{path}");
+            }
         }
         assert!(hub.requests().is_empty(), "the node never relays the route");
     });
@@ -1602,6 +1658,60 @@ fn node_transport_sends_the_question_under_the_node_key() {
             seen[0].body,
             serde_json::to_value(&question).expect("the question")
         );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn unreachable_hub_is_hub_unavailable_through_the_checker() {
+    use gobby_core::bootstrap::parse_hub_database_bootstrap;
+    use gobby_daemon::state::NodeServices;
+    use gobby_projects::node_admission::{NodeBody, NodeInbound, check};
+
+    let rt = runtime();
+    rt.block_on(async {
+        // Nothing listens on the hub's address, so the relay's connect fails.
+        let home = tempfile::tempdir().expect("node home");
+        let origin = format!("http://{}", common::refused_addr().await);
+        let path = common::channel::write_bootstrap(home.path(), &origin, None, None);
+        let bootstrap =
+            parse_hub_database_bootstrap(&std::fs::read_to_string(&path).expect("read node"))
+                .expect("parse node")
+                .expect("node config");
+        let (services, _claim) = NodeServices::prepare(&bootstrap, &path, home.path())
+            .expect("prepare node")
+            .expect("node claim");
+        let transport = HubAdmissionTransport::new(services);
+        let question = NodeAdmissionRequest {
+            credential: NodeCredential {
+                kind: NodeCredentialKind::ApiKey,
+                sha256: "ab".repeat(32),
+            },
+            operation: "files.read".into(),
+            project_id: PROJECT.into(),
+        };
+
+        // The relay answers a connect failure as a server error, never as an error value.
+        let (status, _body) = transport
+            .admit(&question)
+            .await
+            .expect("the relay answers an unreachable hub");
+        assert!(status.is_server_error(), "{status}");
+
+        // The checker turns that into its own unavailable refusal, with no local I/O.
+        let headers = HeaderMap::new();
+        let inbound = NodeInbound {
+            headers: &headers,
+            query: None,
+            body: NodeBody::Absent,
+        };
+        match check(&transport, NODE, &inbound, &question).await {
+            Err(refusal) => {
+                assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(refusal.code, Some("hub_unavailable"));
+            }
+            Ok(_) => panic!("an unreachable hub admits nothing"),
+        }
     });
 }
 
