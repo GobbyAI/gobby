@@ -1,0 +1,364 @@
+{
+  "cases": [
+    {
+      "id": "expiry_cycle_step_order",
+      "kind": "expiry",
+      "operation": "cycle_order",
+      "config": {
+        "active_session_pause_minutes": 45,
+        "stale_session_timeout_hours": 12
+      },
+      "step_results": {
+        "idle_inactive_active_sessions": 1,
+        "expire_orphaned_handoff_sessions": 2,
+        "prune_stale_compact_workflow_instances": 3,
+        "expire_stale_sessions": 4,
+        "retire_expired_session_hook_effects": 5,
+        "prune_startup_marks": 6,
+        "prune_thread_hosts": 7,
+        "expire_empty_sessions": 8,
+        "prune_empty_sessions": 9
+      },
+      "expect": {
+        "returned": 24,
+        "calls": [
+          {
+            "collaborator": "session_manager",
+            "method": "idle_inactive_active_sessions",
+            "args": [],
+            "kwargs": {
+              "timeout_minutes": 45
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "expire_orphaned_handoff_sessions",
+            "args": [],
+            "kwargs": {
+              "timeout_minutes": 30
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "prune_stale_compact_workflow_instances",
+            "args": [],
+            "kwargs": {
+              "retention_hours": 24
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "cleanup_expired_session_state",
+            "args": [],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "expire_stale_sessions",
+            "args": [],
+            "kwargs": {
+              "timeout_hours": 12
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "retire_expired_session_hook_effects",
+            "args": [
+              "<session_manager.db>"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "prune_startup_marks",
+            "args": [
+              "<session_manager.db>"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "prune_thread_hosts",
+            "args": [
+              "<session_manager.db>"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "expire_empty_sessions",
+            "args": [],
+            "kwargs": {
+              "timeout_hours": 2
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "session_manager",
+            "method": "prune_empty_sessions",
+            "args": [],
+            "kwargs": {
+              "min_age_hours": 1
+            },
+            "outcome": "ok"
+          }
+        ]
+      }
+    },
+    {
+      "id": "expiry_cycle_on_seeded_rows",
+      "kind": "expiry",
+      "operation": "cycle",
+      "config": {
+        "active_session_pause_minutes": 30,
+        "stale_session_timeout_hours": 24
+      },
+      "sessions": [
+        {
+          "name": "synthetic-cycle-quiet",
+          "status": "active",
+          "message_count": 3,
+          "last_activity_minutes_ago": 45
+        },
+        {
+          "name": "synthetic-cycle-working",
+          "status": "active",
+          "message_count": 3,
+          "last_activity_minutes_ago": 5
+        },
+        {
+          "name": "synthetic-cycle-stale",
+          "status": "paused",
+          "message_count": 3,
+          "last_activity_minutes_ago": 1500
+        },
+        {
+          "name": "synthetic-cycle-empty",
+          "status": "active",
+          "message_count": 0,
+          "last_activity_minutes_ago": 180
+        },
+        {
+          "name": "synthetic-cycle-handoff",
+          "status": "awaiting_handoff",
+          "message_count": 3,
+          "updated_minutes_ago": 45,
+          "last_activity_minutes_ago": 45
+        },
+        {
+          "name": "synthetic-cycle-ghost",
+          "status": "expired",
+          "message_count": 0,
+          "updated_minutes_ago": 120,
+          "last_activity_minutes_ago": 180
+        },
+        {
+          "name": "synthetic-codex-live",
+          "status": "active",
+          "source": "codex",
+          "message_count": 3,
+          "last_activity_minutes_ago": 5
+        }
+      ],
+      "startup_marks": [
+        {
+          "external_id": "synthetic-old-mark",
+          "age_minutes": 14400
+        },
+        {
+          "external_id": "synthetic-new-mark",
+          "age_minutes": 1
+        }
+      ],
+      "thread_hosts": [
+        {
+          "external_id": "synthetic-codex-gone",
+          "age_minutes": 14400
+        },
+        {
+          "external_id": "synthetic-codex-live",
+          "age_minutes": 14400
+        },
+        {
+          "external_id": "synthetic-codex-fresh",
+          "age_minutes": 1
+        }
+      ],
+      "expect": {
+        "returned": 6,
+        "transitions": [
+          [
+            "synthetic-cycle-empty",
+            "expired"
+          ],
+          [
+            "synthetic-cycle-empty",
+            "idle"
+          ],
+          [
+            "synthetic-cycle-ghost",
+            "deleted"
+          ],
+          [
+            "synthetic-cycle-handoff",
+            "expired"
+          ],
+          [
+            "synthetic-cycle-quiet",
+            "idle"
+          ],
+          [
+            "synthetic-cycle-stale",
+            "expired"
+          ]
+        ],
+        "state": {
+          "sessions": {
+            "synthetic-codex-live": "active",
+            "synthetic-cycle-empty": "expired",
+            "synthetic-cycle-ghost": "absent",
+            "synthetic-cycle-handoff": "expired",
+            "synthetic-cycle-quiet": "idle",
+            "synthetic-cycle-stale": "expired",
+            "synthetic-cycle-working": "active"
+          },
+          "startup_marks": [
+            "synthetic-new-mark"
+          ],
+          "thread_hosts": [
+            "synthetic-codex-fresh",
+            "synthetic-codex-live"
+          ]
+        }
+      }
+    },
+    {
+      "id": "expiry_loop_interval_and_hub_sweep",
+      "kind": "expiry",
+      "operation": "loop",
+      "config": {
+        "expire_check_interval_minutes": 15
+      },
+      "iterations": 2,
+      "expect": {
+        "calls": [
+          {
+            "collaborator": "lifecycle",
+            "method": "_sweep_shared_rows",
+            "args": [
+              "<active config>"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_cleanup_prompt_files",
+            "args": [],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_sweep_shared_rows",
+            "args": [
+              "<active config>"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_cleanup_prompt_files",
+            "args": [],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "sleeps": [
+          900.0,
+          900.0
+        ]
+      }
+    },
+    {
+      "id": "expiry_loop_machine_local_only",
+      "kind": "expiry",
+      "operation": "loop",
+      "config": {
+        "expire_check_interval_minutes": 15
+      },
+      "iterations": 2,
+      "machine_local_only": true,
+      "expect": {
+        "calls": [
+          {
+            "collaborator": "lifecycle",
+            "method": "_cleanup_prompt_files",
+            "args": [],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_cleanup_prompt_files",
+            "args": [],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "sleeps": [
+          900.0,
+          900.0
+        ]
+      }
+    },
+    {
+      "id": "expiry_sweep_continues_after_step_failure",
+      "kind": "expiry",
+      "operation": "sweep",
+      "failing_steps": [
+        "_expire_stale_sessions",
+        "_purge_soft_deleted_definitions"
+      ],
+      "expect": {
+        "calls": [
+          {
+            "collaborator": "lifecycle",
+            "method": "_expire_stale_sessions",
+            "args": [
+              "<session_lifecycle config>"
+            ],
+            "kwargs": {},
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_purge_soft_deleted_definitions",
+            "args": [],
+            "kwargs": {},
+            "outcome": "failed"
+          },
+          {
+            "collaborator": "lifecycle",
+            "method": "_purge_dream_hidden_memories",
+            "args": [
+              "<memory.dream config>"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "completed": true
+      }
+    }
+  ]
+}

@@ -47,8 +47,9 @@ pub const NO_NATIVE_BACKEND: &str = "no-native-backend";
 /// Method and path of each request a stub backend received, in arrival order.
 pub type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-/// A test-only family under `/api/probe`. Its one native route answers `native-answer`; every
-/// other probe path has no native handler, so it falls through to the proxy.
+/// A test-only family under `/probe`. Its one native route answers `native-answer`; every
+/// other probe path has no native handler, so it falls through to the proxy. The prefix is
+/// outside the protected prefixes, so a case sent with no credential is served natively.
 pub struct Probe;
 
 impl RouteFamily<FrontDoorState> for Probe {
@@ -56,10 +57,10 @@ impl RouteFamily<FrontDoorState> for Probe {
         "probe"
     }
     fn prefixes(&self) -> &'static [&'static str] {
-        &["/api/probe"]
+        &["/probe"]
     }
     fn router(&self) -> Router<FrontDoorState> {
-        Router::new().route("/api/probe/native", get(|| async { NATIVE_ANSWER }))
+        Router::new().route("/probe/native", get(|| async { NATIVE_ANSWER }))
     }
 }
 
@@ -389,7 +390,7 @@ async fn backend_per_family_comes_from_the_constructor() {
         let addr = start_listener(&[&PROBE], &backends, target, home.path()).await;
         seen.lock().expect("seen").clear();
 
-        let (status, text) = get_text(addr, "/api/probe/native").await;
+        let (status, text) = get_text(addr, "/probe/native").await;
         assert_eq!((status, text.as_str()), (200, body), "{backends:?}");
         assert_eq!(
             seen.lock().expect("seen").len(),
@@ -407,10 +408,10 @@ async fn get_makes_two_stub_requests_and_records_match() {
     let addr = start_listener(&[&PROBE], &backends, target, home.path()).await;
 
     // The probe has no handler for this path, so the native leg falls through to the same stub.
-    let (status, text) = get_text(addr, "/api/probe/shared").await;
+    let (status, text) = get_text(addr, "/probe/shared").await;
     assert_eq!((status, text.as_str()), (200, STUB_ANSWER));
     let requests = seen.lock().expect("seen").clone();
-    let get = ("GET".to_owned(), "/api/probe/shared".to_owned());
+    let get = ("GET".to_owned(), "/probe/shared".to_owned());
     assert_eq!(requests, vec![get.clone(), get], "both legs reach the stub");
 
     let records = read_records(home.path());

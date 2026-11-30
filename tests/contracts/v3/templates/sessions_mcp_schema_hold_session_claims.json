@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_hold_session_claims",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "hold_session_claims",
+      "project_id": "62f2f758-5eaa-5b85-ad7d-c84ee40e4456"
+    }
+  },
+  "mask": []
+}

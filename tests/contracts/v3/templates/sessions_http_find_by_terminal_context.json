@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_find_by_terminal_context",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/find_by_terminal_context",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/find_by_terminal_context",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "654c4de6-cf46-501e-97a5-27c85227caca",
+      "parent_pid": 424242,
+      "terminal_context": {
+        "parent_pid": 424242,
+        "tmux_pane": "%synthetic"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_find_by_terminal_context.sql"
+    }
+  ],
+  "mask": []
+}

@@ -2507,6 +2507,7 @@ dependencies = [
  "dirs",
  "fernet",
  "gobby-test-support",
+ "hmac 0.13.0",
  "httpdate",
  "ignore",
  "jsonschema",
@@ -2531,6 +2532,7 @@ dependencies = [
  "ureq",
  "urlencoding",
  "uuid",
+ "windows-sys 0.61.2",
  "yaml_serde",
 ]
 
@@ -2549,6 +2551,7 @@ dependencies = [
  "fancy-regex",
  "futures-util",
  "gobby-core",
+ "gobby-projects",
  "gobby-runtime",
  "gobby-terminals",
  "gobby-test-support",
@@ -2637,6 +2640,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-projects"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "gobby-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "gobby-runtime"
 version = "0.5.2"
 dependencies = [
@@ -2717,6 +2730,8 @@ name = "gobby-test-support"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "hmac 0.13.0",
  "nix 0.29.0",
  "rand 0.8.6",
  "serde_json",

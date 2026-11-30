@@ -1,0 +1,894 @@
+{
+  "cases": [
+    {
+      "id": "relaunch-finalizes-the-successor-and-moves-its-subscribers",
+      "kind": "relaunch",
+      "provenance": "synthetic",
+      "description": "Resuming a daemon-stop parked run launches its successor on the fake launcher, finalizes the hand-off, consumes the original and moves the original's durable subscribers to the successor.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "paused"
+            }
+          }
+        },
+        "parked": [
+          {
+            "run": "original",
+            "child": "child",
+            "age_minutes": 60
+          }
+        ],
+        "durable": [
+          "parent"
+        ]
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "run_id": "@uuid:1@",
+          "child_session_id": "@session:child@",
+          "error": null
+        },
+        "calls": [
+          {
+            "collaborator": "srt",
+            "method": "verify_srt_installation_for_launch",
+            "args": [],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "srt",
+            "method": "prepare_sandbox_launch",
+            "args": [
+              "claude"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "trust",
+            "method": "pre_approve",
+            "args": [
+              "claude",
+              "<case>/checkout",
+              []
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "daemon_stop_resume_consumed_at": "<datetime>",
+                "daemon_stop_resume_consumed_by_run_id": "@uuid:1@",
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            },
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@uuid:2@",
+              "resume_metadata_json": {
+                "_local_context_observation": null,
+                "_local_context_route": null,
+                "config_overrides": [],
+                "cwd": "<case>/checkout",
+                "daemon_stop_resume_finalized_at": "<datetime>",
+                "daemon_stop_resume_phase": "finalized",
+                "daemon_stop_resume_pre_bind_session_status": "paused",
+                "daemon_stop_resume_spawn_key": "@uuid:2@",
+                "daemon_stop_resume_terminal_id": "@uuid:2@",
+                "env": {
+                  "CARGO_HOME": "<case>/gobby/cache/cargo-home",
+                  "UV_CACHE_DIR": "<tmp>/gobby/uv-cache/@session:child@-<digest>"
+                },
+                "initial_variables": {
+                  "_local_context_observation": null,
+                  "_local_context_route": null,
+                  "daemon_stop_resume": true,
+                  "resumed_from_agent_run_id": "@run@"
+                },
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "resumed_from_run_id": "@run@",
+                "sandbox": {
+                  "backend": "srt",
+                  "enforced": true,
+                  "managed_bootstrap_path": null,
+                  "policy_hash": null,
+                  "policy_path": "/synthetic/policy/settings.json",
+                  "policy_schema_version": null,
+                  "provider_executable": "/synthetic/provider",
+                  "runtime_version": null,
+                  "violation_path": "/synthetic/policy/violations.jsonl",
+                  "wrap_prefix": [
+                    "/synthetic/node",
+                    "/synthetic/runner.mjs",
+                    "--settings",
+                    "/synthetic/policy/settings.json",
+                    "--violations",
+                    "/synthetic/policy/violations.jsonl",
+                    "--"
+                  ]
+                },
+                "sandbox_args": [],
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                },
+                "sandbox_env": {}
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:2@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "completion_subscribers": [
+            {
+              "completion_id": "@uuid:1@",
+              "session_id": "@parent@"
+            }
+          ],
+          "inter_session_messages": [
+            {
+              "from_session": "@session:child@",
+              "to_session": "@parent@",
+              "content": "Child agent relaunched after daemon restart as run @uuid:1@; session state preserved.",
+              "message_type": "agent_recovery",
+              "priority": "normal",
+              "metadata": "{\"child_session_id\":\"@session:child@\",\"event\":\"agent_relaunched\",\"run_id\":\"@uuid:1@\"}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "relaunch-unresolved-definition-is-refused-before-a-successor",
+      "kind": "relaunch",
+      "provenance": "synthetic",
+      "description": "Resuming a parked run whose agent definition no longer resolves is refused before any successor is written, and the original is fenced for the orphan reaper.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "paused"
+            }
+          }
+        },
+        "parked": [
+          {
+            "run": "original",
+            "child": "child",
+            "age_minutes": 60,
+            "metadata": {
+              "agent_slug": "synthetic-missing-agent"
+            }
+          }
+        ],
+        "durable": [
+          "parent"
+        ]
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "run_id": null,
+          "child_session_id": null,
+          "error": "resume_agent_definition_unavailable:synthetic-missing-agent"
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": "resume_agent_definition_unavailable:synthetic-missing-agent",
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "agent_slug": "synthetic-missing-agent",
+                "cwd": "<case>/checkout",
+                "daemon_stop_orphan_reap_requested_at": "<datetime>",
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "paused",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@parent@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "relaunch-failed-sandbox-launch-rolls-back-the-successor",
+      "kind": "relaunch",
+      "provenance": "synthetic",
+      "description": "A sandbox preparation that fails closed after the successor is written rolls the successor back: the successor row is deleted and the child session is bound to the original again.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "paused"
+            }
+          }
+        },
+        "parked": [
+          {
+            "run": "original",
+            "child": "child",
+            "age_minutes": 60
+          }
+        ],
+        "durable": [
+          "parent"
+        ],
+        "sandbox": "fails"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "run_id": "@uuid:1@",
+          "child_session_id": null,
+          "error": "resume_sandbox_failed_closed:SrtRuntimeError:synthetic sandbox preparation failure"
+        },
+        "calls": [
+          {
+            "collaborator": "srt",
+            "method": "verify_srt_installation_for_launch",
+            "args": [],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "srt",
+            "method": "prepare_sandbox_launch",
+            "args": [
+              "claude"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "paused",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@run@",
+              "session_id": "@parent@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "relaunch-provisional-successor-is-finalized-at-its-first-hook",
+      "kind": "relaunch",
+      "provenance": "synthetic",
+      "description": "The first managed hook from a provisional resume successor's session is accepted for the successor and finalizes the hand-off: the original is consumed and its durable subscribers move over.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "parked": [
+          {
+            "run": "original",
+            "child": "child",
+            "age_minutes": 60
+          },
+          {
+            "run": "other",
+            "child": "child",
+            "status": "running",
+            "phase": "runtime_persisted",
+            "resumed_from": "original",
+            "age_minutes": 30
+          }
+        ],
+        "durable": [
+          "parent"
+        ],
+        "op": "first_hook"
+      },
+      "expect": {
+        "result": {
+          "accepted": true,
+          "managed": true,
+          "run_id": "@other-run@",
+          "ambiguous": false,
+          "reason": null
+        },
+        "calls": [
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "daemon_stop_resume_consumed_at": "<datetime>",
+                "daemon_stop_resume_consumed_by_run_id": "@other-run@",
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            },
+            {
+              "id": "@other-run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "daemon_stop_resume_finalized_at": "<datetime>",
+                "daemon_stop_resume_phase": "finalized",
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "resumed_from_run_id": "@run@",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@other-run@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@other-run@",
+              "session_id": "@parent@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "relaunch-refused-placement-parks-the-successor",
+      "kind": "relaunch",
+      "provenance": "synthetic",
+      "description": "Resuming a placed run with no pane reserver refuses the placement after the successor exists, and the successor is parked as a daemon-stop run without a launch.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "paused"
+            }
+          }
+        },
+        "parked": [
+          {
+            "run": "original",
+            "child": "child",
+            "age_minutes": 60,
+            "metadata": {
+              "placement": {
+                "kind": "tab",
+                "workspace_id": "synthetic-workspace",
+                "title": "synthetic-seat",
+                "beside_pane_id": null,
+                "axis": null
+              }
+            }
+          }
+        ],
+        "durable": [
+          "parent"
+        ]
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "run_id": "@uuid:1@",
+          "child_session_id": null,
+          "error": "placement_error:placement_unavailable"
+        },
+        "calls": [
+          {
+            "collaborator": "srt",
+            "method": "verify_srt_installation_for_launch",
+            "args": [],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "srt",
+            "method": "prepare_sandbox_launch",
+            "args": [
+              "claude"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "trust",
+            "method": "pre_approve",
+            "args": [
+              "claude",
+              "<case>/checkout",
+              []
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "daemon_stop_resume_consumed_at": "<datetime>",
+                "daemon_stop_resume_consumed_by_run_id": "@uuid:1@",
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "placement": {
+                  "axis": null,
+                  "beside_pane_id": null,
+                  "kind": "tab",
+                  "title": "synthetic-seat",
+                  "workspace_id": "synthetic-workspace"
+                },
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            },
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "_local_context_observation": null,
+                "_local_context_route": null,
+                "config_overrides": [],
+                "cwd": "<case>/checkout",
+                "daemon_stop_dispatch_lease_held": false,
+                "daemon_stop_resume_finalized_at": "<datetime>",
+                "daemon_stop_resume_phase": "finalized",
+                "daemon_stop_resume_pre_bind_session_status": "paused",
+                "env": {
+                  "CARGO_HOME": "<case>/gobby/cache/cargo-home",
+                  "UV_CACHE_DIR": "<tmp>/gobby/uv-cache/@session:child@-<digest>"
+                },
+                "initial_variables": {
+                  "_local_context_observation": null,
+                  "_local_context_route": null,
+                  "daemon_stop_resume": true,
+                  "resumed_from_agent_run_id": "@run@"
+                },
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "placement": {
+                  "axis": null,
+                  "beside_pane_id": null,
+                  "kind": "tab",
+                  "title": "synthetic-seat",
+                  "workspace_id": "synthetic-workspace"
+                },
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "resumed_from_run_id": "@run@",
+                "sandbox": {
+                  "backend": "srt",
+                  "enforced": true,
+                  "managed_bootstrap_path": null,
+                  "policy_hash": null,
+                  "policy_path": "/synthetic/policy/settings.json",
+                  "policy_schema_version": null,
+                  "provider_executable": "/synthetic/provider",
+                  "runtime_version": null,
+                  "violation_count": 0,
+                  "violation_count_truncated": false,
+                  "violation_path": "/synthetic/policy/violations.jsonl",
+                  "wrap_prefix": [
+                    "/synthetic/node",
+                    "/synthetic/runner.mjs",
+                    "--settings",
+                    "/synthetic/policy/settings.json",
+                    "--violations",
+                    "/synthetic/policy/violations.jsonl",
+                    "--"
+                  ]
+                },
+                "sandbox_args": [],
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                },
+                "sandbox_env": {},
+                "spawn_lease_run_id": null
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "idle",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [
+            {
+              "completion_id": "@uuid:1@",
+              "session_id": "@parent@"
+            }
+          ],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "relaunch-parked-retry-stops-at-the-failure-bound",
+      "kind": "relaunch",
+      "provenance": "synthetic",
+      "description": "The parked-run retry skips a run already at the failure bound and counts the failure of a run below it whose provider cannot resume, relaunching neither.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "paused"
+            },
+            "other-child": {
+              "status": "paused"
+            }
+          }
+        },
+        "parked": [
+          {
+            "run": "original",
+            "child": "child",
+            "age_minutes": 60,
+            "metadata": {
+              "daemon_stop_resume_failure_count": 3
+            }
+          },
+          {
+            "run": "other",
+            "child": "other-child",
+            "age_minutes": 30,
+            "metadata": {
+              "daemon_stop_resume_failure_count": 2,
+              "provider": "synthetic-provider"
+            }
+          }
+        ],
+        "op": "retry"
+      },
+      "expect": {
+        "result": 0,
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "daemon_stop_resume_failure_count": 3,
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "claude",
+                "provider_native_session_id": "synthetic-native-session",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            },
+            {
+              "id": "@other-run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:other-child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": null,
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "cwd": "<case>/checkout",
+                "daemon_stop_resume_failure_count": 3,
+                "machine_id": "@local-machine@",
+                "parent_session_id": "@parent@",
+                "project_id": "@project@",
+                "provider": "synthetic-provider",
+                "provider_native_session_id": "synthetic-native-session",
+                "sandbox_config": {
+                  "backend": "srt",
+                  "enabled": true
+                }
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "paused",
+              "agent_run_id": "@run@"
+            },
+            {
+              "id": "@session:other-child@",
+              "parent_session_id": "@parent@",
+              "status": "paused",
+              "agent_run_id": "@other-run@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    }
+  ]
+}

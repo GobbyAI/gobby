@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_wait_reply_no_parent",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-agents:wait_for_coordination",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "wait_for_coordination",
+    "arguments": {
+      "reply": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "coordination_waits",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "waiter_session_id",
+        "owner_session_id",
+        "condition_key",
+        "coordination_key",
+        "statuses",
+        "outcome"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "waiter_session_id": "uuid_ordinal",
+        "owner_session_id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

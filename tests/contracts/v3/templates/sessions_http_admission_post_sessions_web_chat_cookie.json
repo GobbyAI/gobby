@@ -1,0 +1,87 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_web_chat_cookie",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP POST /api/sessions/web-chat",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/web-chat",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "f7b4f82c-d9bf-58c9-9521-12984558481d",
+      "provider": "claude"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "normalizers": {
+    "/response/body/session/id": "uuid_ordinal"
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "source",
+        "status",
+        "session_type"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": [
+    "/response/body/session/external_id",
+    "/response/body/session/sandbox_policy_hash",
+    "/response/body/session/created_at",
+    "/response/body/session/updated_at",
+    "/response/body/session/last_activity"
+  ]
+}

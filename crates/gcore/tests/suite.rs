@@ -29,6 +29,10 @@ mod json_dumps;
 #[path = "mcp_contract.rs"]
 mod mcp_contract;
 
+#[cfg(unix)]
+#[path = "project_metadata.rs"]
+mod project_metadata;
+
 #[path = "public_boundary.rs"]
 mod public_boundary;
 

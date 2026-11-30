@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_status_line_other_session",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-sessions:set_status_line",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "set_status_line",
+    "arguments": {
+      "status_line": "Synthetic status.",
+      "session_id": "37de5384-ca36-5bbb-8e33-aaff779e7324"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    },
+    {
+      "sql": "sessions_mcp_status_line_other_session.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "external_id",
+        "status_line"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

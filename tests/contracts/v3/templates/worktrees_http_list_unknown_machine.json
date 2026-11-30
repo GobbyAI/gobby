@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_list_unknown_machine",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/source-control/worktrees",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/worktrees",
+    "query": {
+      "machine_id": "5e55ea11-0000-4000-8000-00000000dead"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

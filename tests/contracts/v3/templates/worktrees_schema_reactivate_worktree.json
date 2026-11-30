@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_reactivate_worktree",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-worktrees",
+      "tool_name": "reactivate_worktree",
+      "project_id": "ad8190a4-5c48-5a74-9405-e7304d5e77e1"
+    }
+  },
+  "mask": []
+}

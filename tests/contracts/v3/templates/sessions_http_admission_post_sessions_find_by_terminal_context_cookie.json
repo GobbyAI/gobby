@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_find_by_terminal_context_cookie",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP POST /api/sessions/find_by_terminal_context",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/find_by_terminal_context",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "33146c1a-1109-5fa1-8498-649efff35a5e",
+      "parent_pid": 424242,
+      "terminal_context": {
+        "parent_pid": 424242,
+        "tmux_pane": "%synthetic"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_find_by_terminal_context_cookie.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -23,6 +23,7 @@ pub mod degradation;
 #[cfg(unix)]
 pub mod descriptor_seal;
 pub mod durable_file;
+pub mod files_home;
 pub mod grant;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
@@ -38,6 +39,7 @@ pub mod markdown;
 pub mod mcp;
 pub mod mermaid;
 pub mod progress;
+pub mod project_metadata;
 pub mod session_credential;
 pub mod startup_step;
 pub mod telemetry;
@@ -83,6 +85,12 @@ pub mod search;
 #[cfg(feature = "graph-analytics")]
 pub mod graph_analytics;
 
+#[cfg(feature = "route-family")]
+pub mod admission;
+#[cfg(feature = "route-family")]
+pub mod capability_signing_key;
+#[cfg(feature = "route-family")]
+pub mod capability_token;
 #[cfg(feature = "route-family")]
 pub mod family;
 #[cfg(feature = "route-family")]

@@ -3431,26 +3431,6 @@
       "test_name": ""
     },
     {
-      "fingerprint": "tests/servers/test_session_endpoints.py::::mypy:assignment",
-      "issue_code": "mypy:assignment",
-      "line": 830,
-      "message": "Incompatible types in assignment (expression has type \"None\", variable has type \"FakeStopRegistry\")",
-      "occurrences": 1,
-      "path": "tests/servers/test_session_endpoints.py",
-      "severity": "high",
-      "test_name": ""
-    },
-    {
-      "fingerprint": "tests/servers/test_session_endpoints.py::::mypy:attr-defined",
-      "issue_code": "mypy:attr-defined",
-      "line": 725,
-      "message": "\"Callable[[MutableMapping[str, Any], Callable[[], Awaitable[MutableMapping[str, Any]]], Callable[[MutableMapping[str, Any]], Awaitable[None]]], Awaitable[None]]\" has no attribute \"state\"",
-      "occurrences": 3,
-      "path": "tests/servers/test_session_endpoints.py",
-      "severity": "high",
-      "test_name": ""
-    },
-    {
       "fingerprint": "tests/servers/test_websocket_chat.py::::mypy:type-arg",
       "issue_code": "mypy:type-arg",
       "line": 26,

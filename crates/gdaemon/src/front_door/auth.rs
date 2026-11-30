@@ -1,4 +1,4 @@
-//! Operator API-key identity at the public HTTP and WebSocket boundary.
+//! API-key identity at the public HTTP and WebSocket boundary.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -9,10 +9,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use gobby_core::api_key_format;
 use gobby_core::family::IDENTITY_ENTRY_HEADERS;
 use gobby_core::postgres_pool::Pool;
+
+use super::admission::browser::class_b_candidate;
+use super::admission::cookie::bearer_token;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyIdentity {
@@ -123,46 +126,94 @@ impl AuthState {
         })
     }
 
-    pub async fn authenticate(&self, headers: &mut HeaderMap) -> Result<(), Box<Response<Body>>> {
-        for name in authenticated_headers().chain(INBOUND_STRIPPED_ONLY) {
-            headers.remove(name);
+    /// Resolves the request's API key and stamps the identity and proof headers, after
+    /// removing any a client sent.
+    ///
+    /// A value is resolved only when `to_str` accepts it (visible ASCII, spaces and tabs),
+    /// the text before its first space is `bearer` in any case, and the rest, with leading
+    /// and trailing spaces and tabs trimmed, parses as an API key. So a key after more than
+    /// one space, or followed by a trailing tab, is resolved too. Any other value Python
+    /// reads as a bearer (an agent token, the scheme alone, a credential that does not
+    /// parse as an API key, one whose scheme is followed by a tab or another whitespace
+    /// character instead of a space, or one with a byte outside visible ASCII) goes on with
+    /// no identity and no proof, so Python, or native admission, answers it as Python does.
+    ///
+    /// A class B candidate skips bearer resolution: Python reads the class B cookie before
+    /// it looks at Authorization, so only the stamped headers are stripped, and
+    /// Authorization reaches Python, or the native class B decision, unchanged.
+    pub async fn authenticate<B>(
+        &self,
+        request: &mut Request<B>,
+    ) -> Result<(), Box<Response<Body>>> {
+        let candidate = class_b_candidate(request.headers(), &super::request_path::of(request));
+        let headers = request.headers_mut();
+        strip_authenticated(headers);
+        if candidate {
+            return Ok(());
         }
         let Some(authorization) = headers.get("authorization") else {
             return Ok(());
         };
-        let authorization = authorization.to_str().map_err(|_| missing_auth())?;
-        let Some((scheme, bearer)) = authorization.split_once(' ') else {
-            return Err(missing_auth());
+        let Some((scheme, bearer)) = authorization
+            .to_str()
+            .ok()
+            .and_then(|authorization| authorization.split_once(' '))
+        else {
+            // A value outside visible ASCII, or one with no space: a bearer (the scheme
+            // alone, or a token after a tab) is Python's to answer; anything else is refused.
+            // Python names the bearer scheme by splitting the latin-1 value on any
+            // whitespace.
+            return if bearer_token(headers).is_some() {
+                Ok(())
+            } else {
+                Err(missing_auth())
+            };
         };
         if !scheme.eq_ignore_ascii_case("bearer") {
             return Ok(());
         }
-        let bearer = bearer.trim();
-        if bearer.starts_with("gobby-agent-v1.") {
+        let Some(key) = api_key_format::parse(bearer.trim()) else {
             return Ok(());
-        }
-        let key = api_key_format::parse(bearer).ok_or_else(missing_auth)?;
+        };
         let resolver = self.resolver.as_ref().ok_or_else(resolver_unavailable)?;
         let identity = resolver
             .resolve(&api_key_format::hash(key))
             .await
             .map_err(|_| resolver_unavailable())?
             .ok_or_else(missing_auth)?;
+        if !self.stamp_key(headers, &identity) {
+            return Err(resolver_unavailable());
+        }
+        request.extensions_mut().insert(ResolvedKey(identity));
+        Ok(())
+    }
+
+    /// Writes `identity` and the front-door proof into `headers`. Returns false, writing
+    /// nothing, when a value is empty or is not a valid header value.
+    pub(crate) fn stamp_key(&self, headers: &mut HeaderMap, identity: &KeyIdentity) -> bool {
+        let mut stamped = Vec::with_capacity(4);
         for (name, value) in authenticated_headers().zip([
             identity.user_id.as_str(),
             identity.machine_id.as_str(),
             identity.key_id.as_str(),
             self.secret.as_str(),
         ]) {
-            if value.is_empty() {
-                return Err(resolver_unavailable());
+            match HeaderValue::from_str(value) {
+                Ok(value) if !value.is_empty() => stamped.push((name, value)),
+                _ => return false,
             }
-            let value = HeaderValue::from_str(value).map_err(|_| resolver_unavailable())?;
+        }
+        for (name, value) in stamped {
             headers.insert(name, value);
         }
-        Ok(())
+        true
     }
 }
+
+/// The identity of the API key `authenticate` resolved for this request. Only
+/// authentication inserts it, so admission reads it instead of the stamped headers.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedKey(pub(crate) KeyIdentity);
 
 /// The header carrying the front-door secret, which proves to the backend that a request
 /// passed the front door. Checks that run before authentication read it; authentication
@@ -172,6 +223,14 @@ pub const FRONT_DOOR_PROOF_HEADER: &str = "x-gobby-front-door";
 /// The internal-call headers only gdaemon's own outbound client presents to the backend.
 /// Authentication removes them from every inbound request and never writes them.
 pub const INBOUND_STRIPPED_ONLY: [&str; 2] = ["x-gobby-internal-call", "x-gobby-caller-class"];
+
+/// Removes every header authentication writes, so only authentication can supply them,
+/// and the internal-call headers, which no inbound request may carry.
+pub fn strip_authenticated(headers: &mut HeaderMap) {
+    for name in authenticated_headers().chain(INBOUND_STRIPPED_ONLY) {
+        headers.remove(name);
+    }
+}
 
 /// The headers authentication writes, in order: the caller identity, then the proof.
 pub fn authenticated_headers() -> impl Iterator<Item = &'static str> {

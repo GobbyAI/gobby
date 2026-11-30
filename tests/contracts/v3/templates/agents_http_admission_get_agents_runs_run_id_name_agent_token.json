@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_runs_run_id_name_agent_token",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "agent_run:runner",
+  "ledger_key": "HTTP GET /api/agents/runs/{run_id}/name",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/runs/f3efe2b2-19e3-5b1f-bfea-688123a4bac4/name",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-runner",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "agents_http_admission_get_agents_runs_run_id_name_agent_token.sql"
+    }
+  ],
+  "mask": []
+}

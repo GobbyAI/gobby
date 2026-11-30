@@ -1,0 +1,385 @@
+{
+  "cases": [
+    {
+      "id": "status_live_messages",
+      "kind": "status",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "files": [
+        {
+          "path": "work/live.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: describe widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"id\":\"msg-2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 1 done.\"}]}}\n"
+        },
+        {
+          "path": "work/codex-content.jsonl",
+          "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+        }
+      ],
+      "sessions": {
+        "synthetic-live": {
+          "source": "claude",
+          "transcript": "work/live.jsonl"
+        },
+        "synthetic-mismatch": {
+          "source": "claude",
+          "transcript": "work/codex-content.jsonl"
+        }
+      },
+      "queries": [
+        "synthetic-live",
+        "synthetic-mismatch"
+      ],
+      "expect": {
+        "answers": [
+          {
+            "session_id": "synthetic-live",
+            "status": {
+              "session_id": "synthetic-live",
+              "live_exists": true,
+              "archive_exists": false,
+              "availability": "live",
+              "content_state": "messages",
+              "session_source": "claude",
+              "detected_source": "claude",
+              "source_mismatch": false,
+              "raw_record_count": 4,
+              "parsed_message_count": 4
+            }
+          },
+          {
+            "session_id": "synthetic-mismatch",
+            "status": {
+              "session_id": "synthetic-mismatch",
+              "live_exists": true,
+              "archive_exists": false,
+              "availability": "live",
+              "content_state": "messages",
+              "session_source": "claude",
+              "detected_source": "codex",
+              "source_mismatch": true,
+              "raw_record_count": 3,
+              "parsed_message_count": 2
+            }
+          }
+        ],
+        "session_writes": [],
+        "archive_dir": "<home>/.gobby/session_transcripts"
+      }
+    },
+    {
+      "id": "status_archive_only",
+      "kind": "status",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "files": [
+        {
+          "path": ".gobby/session_transcripts/archived.jsonl.gz",
+          "gzip_text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 1: describe widget step 1.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"id\":\"msg-2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 1 done.\"}]}}\n"
+        },
+        {
+          "path": ".gobby/session_transcripts/corrupt.jsonl.gz",
+          "raw_text": "not a gzip archive\n"
+        },
+        {
+          "path": "work/live.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+        }
+      ],
+      "sessions": {
+        "synthetic-archived": {
+          "source": "claude",
+          "transcript": "work/gone.jsonl",
+          "external_id": "archived"
+        },
+        "synthetic-corrupt": {
+          "source": "claude",
+          "external_id": "corrupt"
+        },
+        "synthetic-live-and-archived": {
+          "source": "claude",
+          "transcript": "work/live.jsonl",
+          "external_id": "archived"
+        }
+      },
+      "queries": [
+        "synthetic-archived",
+        "synthetic-corrupt",
+        "synthetic-live-and-archived"
+      ],
+      "expect": {
+        "answers": [
+          {
+            "session_id": "synthetic-archived",
+            "status": {
+              "session_id": "synthetic-archived",
+              "live_exists": false,
+              "archive_exists": true,
+              "availability": "archive_only",
+              "content_state": "messages",
+              "session_source": "claude",
+              "detected_source": "claude",
+              "source_mismatch": false,
+              "raw_record_count": 4,
+              "parsed_message_count": 4
+            }
+          },
+          {
+            "session_id": "synthetic-corrupt",
+            "status": {
+              "session_id": "synthetic-corrupt",
+              "live_exists": false,
+              "archive_exists": true,
+              "availability": "archive_only",
+              "content_state": "unparseable",
+              "session_source": "claude",
+              "detected_source": null,
+              "source_mismatch": false,
+              "raw_record_count": 0,
+              "parsed_message_count": 0
+            }
+          },
+          {
+            "session_id": "synthetic-live-and-archived",
+            "status": {
+              "session_id": "synthetic-live-and-archived",
+              "live_exists": true,
+              "archive_exists": true,
+              "availability": "live",
+              "content_state": "messages",
+              "session_source": "claude",
+              "detected_source": "claude",
+              "source_mismatch": false,
+              "raw_record_count": 2,
+              "parsed_message_count": 2
+            }
+          }
+        ],
+        "session_writes": [],
+        "archive_dir": "<home>/.gobby/session_transcripts"
+      }
+    },
+    {
+      "id": "status_missing",
+      "kind": "status",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "sessions": {
+        "synthetic-no-files": {
+          "source": "claude",
+          "transcript": "work/none.jsonl",
+          "external_id": "absent"
+        },
+        "synthetic-no-external": {
+          "source": "claude"
+        },
+        "synthetic-remote": {
+          "source": "claude",
+          "transcript": "work/none.jsonl",
+          "machine_id": "remote"
+        }
+      },
+      "queries": [
+        "synthetic-unknown",
+        "synthetic-no-files",
+        "synthetic-no-external",
+        "synthetic-remote"
+      ],
+      "expect": {
+        "answers": [
+          {
+            "session_id": "synthetic-unknown",
+            "status": {
+              "session_id": "synthetic-unknown",
+              "live_exists": false,
+              "archive_exists": false,
+              "availability": "missing",
+              "content_state": "missing",
+              "session_source": null,
+              "detected_source": null,
+              "source_mismatch": false,
+              "raw_record_count": 0,
+              "parsed_message_count": 0
+            }
+          },
+          {
+            "session_id": "synthetic-no-files",
+            "status": {
+              "session_id": "synthetic-no-files",
+              "live_exists": false,
+              "archive_exists": false,
+              "availability": "missing",
+              "content_state": "missing",
+              "session_source": "claude",
+              "detected_source": null,
+              "source_mismatch": false,
+              "raw_record_count": 0,
+              "parsed_message_count": 0
+            }
+          },
+          {
+            "session_id": "synthetic-no-external",
+            "status": {
+              "session_id": "synthetic-no-external",
+              "live_exists": false,
+              "archive_exists": false,
+              "availability": "missing",
+              "content_state": "missing",
+              "session_source": "claude",
+              "detected_source": null,
+              "source_mismatch": false,
+              "raw_record_count": 0,
+              "parsed_message_count": 0
+            }
+          },
+          {
+            "session_id": "synthetic-remote",
+            "status": {
+              "error": "RemoteSessionOwnershipError",
+              "message": "Session synthetic-remote belongs to remote machine synthetic-remote-machine; local machine is synthetic-machine"
+            }
+          }
+        ],
+        "session_writes": [],
+        "archive_dir": "<home>/.gobby/session_transcripts"
+      }
+    },
+    {
+      "id": "status_content_states",
+      "kind": "status",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "files": [
+        {
+          "path": "work/empty.jsonl",
+          "text": ""
+        },
+        {
+          "path": "work/garbage.jsonl",
+          "text": "not json\nstill not json\n"
+        },
+        {
+          "path": "work/blank.jsonl",
+          "text": "\n\n"
+        },
+        {
+          "path": "work/meta-only.jsonl",
+          "text": "{\"type\":\"summary\",\"summary\":\"Widget work\",\"leafUuid\":\"u9\"}\n"
+        },
+        {
+          "path": "work/messages.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+        }
+      ],
+      "sessions": {
+        "synthetic-empty": {
+          "source": "claude",
+          "transcript": "work/empty.jsonl"
+        },
+        "synthetic-garbage": {
+          "source": "claude",
+          "transcript": "work/garbage.jsonl"
+        },
+        "synthetic-blank": {
+          "source": "claude",
+          "transcript": "work/blank.jsonl"
+        },
+        "synthetic-meta-only": {
+          "source": "claude",
+          "transcript": "work/meta-only.jsonl"
+        },
+        "synthetic-no-source": {
+          "source": null,
+          "transcript": "work/messages.jsonl"
+        }
+      },
+      "queries": [
+        "synthetic-empty",
+        "synthetic-garbage",
+        "synthetic-blank",
+        "synthetic-meta-only",
+        "synthetic-no-source"
+      ],
+      "expect": {
+        "answers": [
+          {
+            "session_id": "synthetic-empty",
+            "status": {
+              "session_id": "synthetic-empty",
+              "live_exists": true,
+              "archive_exists": false,
+              "availability": "live",
+              "content_state": "empty",
+              "session_source": "claude",
+              "detected_source": null,
+              "source_mismatch": false,
+              "raw_record_count": 0,
+              "parsed_message_count": 0
+            }
+          },
+          {
+            "session_id": "synthetic-garbage",
+            "status": {
+              "session_id": "synthetic-garbage",
+              "live_exists": true,
+              "archive_exists": false,
+              "availability": "live",
+              "content_state": "unparseable",
+              "session_source": "claude",
+              "detected_source": null,
+              "source_mismatch": false,
+              "raw_record_count": 2,
+              "parsed_message_count": 0
+            }
+          },
+          {
+            "session_id": "synthetic-blank",
+            "status": {
+              "session_id": "synthetic-blank",
+              "live_exists": true,
+              "archive_exists": false,
+              "availability": "live",
+              "content_state": "empty",
+              "session_source": "claude",
+              "detected_source": null,
+              "source_mismatch": false,
+              "raw_record_count": 0,
+              "parsed_message_count": 0
+            }
+          },
+          {
+            "session_id": "synthetic-meta-only",
+            "status": {
+              "session_id": "synthetic-meta-only",
+              "live_exists": true,
+              "archive_exists": false,
+              "availability": "live",
+              "content_state": "empty",
+              "session_source": "claude",
+              "detected_source": "claude",
+              "source_mismatch": false,
+              "raw_record_count": 1,
+              "parsed_message_count": 0
+            }
+          },
+          {
+            "session_id": "synthetic-no-source",
+            "status": {
+              "session_id": "synthetic-no-source",
+              "live_exists": true,
+              "archive_exists": false,
+              "availability": "live",
+              "content_state": "messages",
+              "session_source": null,
+              "detected_source": "claude",
+              "source_mismatch": false,
+              "raw_record_count": 2,
+              "parsed_message_count": 2
+            }
+          }
+        ],
+        "session_writes": [],
+        "archive_dir": "<home>/.gobby/session_transcripts"
+      }
+    }
+  ]
+}

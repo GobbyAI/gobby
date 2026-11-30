@@ -4,6 +4,8 @@ The family modules are written by the recorder's ``--pins``; ``ALL`` is the mani
 """
 
 from tests.contracts.v3_pins.a1 import A1 as A1
+from tests.contracts.v3_pins.agents_http import AGENTS_HTTP as AGENTS_HTTP
+from tests.contracts.v3_pins.agents_mcp import AGENTS_MCP as AGENTS_MCP
 from tests.contracts.v3_pins.auth import AUTH as AUTH
 from tests.contracts.v3_pins.callers import CALLERS as CALLERS
 from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
@@ -14,10 +16,13 @@ from tests.contracts.v3_pins.landed import LANDED as LANDED
 from tests.contracts.v3_pins.obs import OBS as OBS
 from tests.contracts.v3_pins.obs_mcp import OBS_MCP as OBS_MCP
 from tests.contracts.v3_pins.projects import PROJECTS as PROJECTS
+from tests.contracts.v3_pins.sessions_http import SESSIONS_HTTP as SESSIONS_HTTP
+from tests.contracts.v3_pins.sessions_mcp import SESSIONS_MCP as SESSIONS_MCP
 from tests.contracts.v3_pins.tasks_http import TASKS_HTTP as TASKS_HTTP
 from tests.contracts.v3_pins.tasks_mcp import TASKS_MCP as TASKS_MCP
 from tests.contracts.v3_pins.terminal_gap import TERMINAL_GAP as TERMINAL_GAP
 from tests.contracts.v3_pins.workspace_gap import WORKSPACE_GAP as WORKSPACE_GAP
+from tests.contracts.v3_pins.worktrees import WORKTREES as WORKTREES
 
 ALL: tuple[str, ...] = (
     *LANDED,
@@ -27,6 +32,11 @@ ALL: tuple[str, ...] = (
     *CLOSURE,
     *GATEWAY,
     *CALLERS,
+    *SESSIONS_HTTP,
+    *SESSIONS_MCP,
+    *AGENTS_HTTP,
+    *AGENTS_MCP,
+    *WORKTREES,
     *A1,
     *AUTH,
     *OBS,

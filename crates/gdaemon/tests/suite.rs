@@ -14,11 +14,40 @@ mod host_process_fixture;
 #[path = "node_support/mod.rs"]
 mod node_support;
 
+#[path = "admission_agent.rs"]
+#[cfg(unix)]
+mod admission_agent;
+
+#[path = "admission_cookie.rs"]
+mod admission_cookie;
+
+#[path = "admission_cors.rs"]
+mod admission_cors;
+
+#[path = "admission_internal.rs"]
+mod admission_internal;
+
+#[path = "admission_isolation.rs"]
+mod admission_isolation;
+
+#[path = "admission_local.rs"]
+#[cfg(unix)]
+mod admission_local;
+
+#[path = "admission_wiring.rs"]
+mod admission_wiring;
+
+#[path = "callers_replay.rs"]
+mod callers_replay;
+
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
 #[path = "compare.rs"]
 mod compare;
+
+#[path = "decoded_path.rs"]
+mod decoded_path;
 
 #[path = "family_lifecycle.rs"]
 mod family_lifecycle;
@@ -34,6 +63,9 @@ mod front_door;
 
 #[path = "full_daemon.rs"]
 mod full_daemon;
+
+#[path = "full_daemon_session_token.rs"]
+mod full_daemon_session_token;
 
 #[path = "heartbeat.rs"]
 mod heartbeat;

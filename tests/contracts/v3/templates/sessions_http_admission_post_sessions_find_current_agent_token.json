@@ -1,0 +1,69 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_find_current_agent_token",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "agent_run:runner",
+  "ledger_key": "HTTP POST /api/sessions/find_current",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/find_current",
+    "query": {},
+    "headers": {},
+    "body": {
+      "external_id": "sessions_http_admission_post_sessions_find_current_agent_token/subject",
+      "source": "claude",
+      "project_id": "437c30e3-e883-5bcc-bc88-081650908529"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-runner",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_find_current_agent_token.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

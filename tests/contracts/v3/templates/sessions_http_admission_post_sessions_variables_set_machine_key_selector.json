@@ -1,0 +1,84 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_variables_set_machine_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/variables/set",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/af4399ea-71f4-55e6-87ae-ba7c4c1d4f08/variables/set",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "af4399ea-71f4-55e6-87ae-ba7c4c1d4f08"
+    },
+    "body": {
+      "name": "synthetic_flag",
+      "value": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

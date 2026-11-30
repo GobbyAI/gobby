@@ -1,0 +1,99 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_admit_team_from_seat",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-agents:admit_team",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "admit_team",
+    "arguments": {
+      "task": "#1",
+      "checkout_mode": "none"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "team": {
+        "pipeline": "synthetic-team-flow",
+        "seats": {
+          "synthetic-seat": {
+            "label": "seat",
+            "agent": "synthetic-team-seat"
+          }
+        },
+        "holder": "synthetic-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "caller session @pattern@ is not a pipeline child: admit_team admits only a team pipeline's admission step; launch the team with run_pipeline",
+    "error_code": "team_caller_invalid"
+  },
+  "db_delta": [
+    {
+      "table": "pipeline_executions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "pipeline_name",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "step_executions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "step_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "seq_rank"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/error": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+      "sample": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  "mask": []
+}

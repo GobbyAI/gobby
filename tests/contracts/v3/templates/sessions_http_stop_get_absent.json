@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_get_absent",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/cbfefcdd-9307-5e58-9072-85b0f2831fa0/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_get_absent.sql"
+    }
+  ],
+  "mask": []
+}

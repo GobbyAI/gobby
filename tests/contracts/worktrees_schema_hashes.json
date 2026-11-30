@@ -1,0 +1,126 @@
+[
+  {
+    "tool": "gobby-clones:claim_clone",
+    "sha256": "0b32fde05cc36af2513e0487733d9f51bc78ca78adf41b6118b73404cfd7816b"
+  },
+  {
+    "tool": "gobby-clones:cleanup_stale_clones",
+    "sha256": "7a4acae9fef7e41ddfda4968982131a00feb5485e18584576e64f2bf842c3ed1"
+  },
+  {
+    "tool": "gobby-clones:create_clone",
+    "sha256": "a936670110116a5a903cce5d335bf20850af67fbabb5394596f84d7a91041278"
+  },
+  {
+    "tool": "gobby-clones:delete_clone",
+    "sha256": "0954aea1784992325b2811fe75687ea522d13356a29e2a6f05dbc626f93c8aee"
+  },
+  {
+    "tool": "gobby-clones:detect_stale_clones",
+    "sha256": "b1b80b4be60416a6dd786c2fa94fd476819fb6e26414d498352b7514ce250179"
+  },
+  {
+    "tool": "gobby-clones:get_clone",
+    "sha256": "662b2b9ec222d1ca9f3e5030ceb715b7755ce96821ca962033133339ef3213d0"
+  },
+  {
+    "tool": "gobby-clones:get_clone_by_task",
+    "sha256": "249ecba7d99fb459afcafcbdfd8cac07cc6dc183940b32dd8256eb30d474cf59"
+  },
+  {
+    "tool": "gobby-clones:get_clone_stats",
+    "sha256": "d808d1016d8c5632862aa371d7eec0e5a41c11db97060b5826f06b87dcf159f4"
+  },
+  {
+    "tool": "gobby-clones:link_task_to_clone",
+    "sha256": "c0cf45790784bc4827dd4d9e488fc5b90ce4a98fab236acb4d373ba36556a810"
+  },
+  {
+    "tool": "gobby-clones:list_clones",
+    "sha256": "f4a750d9f042ad2ed85014d3705590ed36a1056357ed1f02003fb2d65fc472f1"
+  },
+  {
+    "tool": "gobby-clones:merge_clone",
+    "sha256": "cb3cad288d9c46312131654753b06a98da47f8927a408f1b5151e3f226bf8665"
+  },
+  {
+    "tool": "gobby-clones:release_clone",
+    "sha256": "1df7ac040739e56881d0c3f3d6fc7c3f2148a219ec9c0da6d2faffc422779d67"
+  },
+  {
+    "tool": "gobby-clones:sync_clone",
+    "sha256": "4b1c7ec2bfcc7a4d68914b8722b5c91b8219da1b54123672e9c100a4548e15fe"
+  },
+  {
+    "tool": "gobby-worktrees:abandon_worktree",
+    "sha256": "daa38ee602fe28ba64a5d0be37a0916dffca2901427524e9833d01475add155a"
+  },
+  {
+    "tool": "gobby-worktrees:claim_worktree",
+    "sha256": "7bafb7ceed6a98005ec043ee35b3da208b2895e3af881d4b4f74b994cda84920"
+  },
+  {
+    "tool": "gobby-worktrees:cleanup_stale_worktrees",
+    "sha256": "4c530cd409c19e21da231d0a1e75367f3025e78dbb44dc8e9f46af7eb4bc7514"
+  },
+  {
+    "tool": "gobby-worktrees:create_worktree",
+    "sha256": "3c77aa0cf8cacec7180ddb6ce11622e951dea19c007d4350d0434e9c4887ffba"
+  },
+  {
+    "tool": "gobby-worktrees:delete_worktree",
+    "sha256": "17b8acf11a61d7b6225a4c6f359ad5fb4eb25e07efe9ba302ddb6b24f7f146bc"
+  },
+  {
+    "tool": "gobby-worktrees:detect_stale_worktrees",
+    "sha256": "8d6e04b61e3ce030d4d567798a3077b1df5b07b0b9098c23c1a7c1b6c3284084"
+  },
+  {
+    "tool": "gobby-worktrees:get_worktree",
+    "sha256": "9dba8ced32722a3b87bdf90cdde0172b822107efb6b9b8fbdb5f5a3a69a1a3e8"
+  },
+  {
+    "tool": "gobby-worktrees:get_worktree_by_task",
+    "sha256": "e409958f0ebff2f4da9dd1b2b9a5a8072aaf340939f25833d247f6791bd2191f"
+  },
+  {
+    "tool": "gobby-worktrees:get_worktree_stats",
+    "sha256": "0d31c1ba88e13fdcbfcbce24fb0a0e67db514078260378b0c91e566c0bbdead9"
+  },
+  {
+    "tool": "gobby-worktrees:link_task_to_worktree",
+    "sha256": "c763227865e77ef60995a6c9782d15eeec16853c35de88b03d58b74e325caef4"
+  },
+  {
+    "tool": "gobby-worktrees:list_worktrees",
+    "sha256": "f62bbdbcc80968a210bae5bd646a87df9310583b9d1146ee809c4af2c816c2cf"
+  },
+  {
+    "tool": "gobby-worktrees:mark_worktree_merged",
+    "sha256": "192bd8a0c275b1e0c05a06ed2527566c963816186bcef769947f00425aca3834"
+  },
+  {
+    "tool": "gobby-worktrees:merge_worktree",
+    "sha256": "d13c0d62e4a09765698840f7ee82d0dcc415488049cc276305c9f3753472092f"
+  },
+  {
+    "tool": "gobby-worktrees:push_branch",
+    "sha256": "591009a1fdb6afe89b9594536cf99c9a4c75c67d15c55a024dbcfaa939e31ee6"
+  },
+  {
+    "tool": "gobby-worktrees:reactivate_worktree",
+    "sha256": "8ffacc27041785f70625cf15a21f1cfed819fa9540cf88b68f3aa70a2332b010"
+  },
+  {
+    "tool": "gobby-worktrees:release_worktree",
+    "sha256": "3c832b2f07059b0dac79aab43377a16d79b9ebda853edbaef684ad65093987ca"
+  },
+  {
+    "tool": "gobby-worktrees:set_worktree_note",
+    "sha256": "4d81dc76a75f60397476a0283693c2c779f3d107cfee068c9247113ec4240ebe"
+  },
+  {
+    "tool": "gobby-worktrees:sync_worktree",
+    "sha256": "76883af2bd8d2ecea23aa7bd843a8aab533e3850869dd042869fcfb917652899"
+  }
+]

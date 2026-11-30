@@ -1,0 +1,1509 @@
+{
+  "cases": [
+    {
+      "id": "remote-spawn-routes-one-frame",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A remote spawn the node accepts sends exactly one agent.spawn frame.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "run_id": "@uuid:1@",
+          "status": "pending",
+          "child_session_id": "@uuid:2@",
+          "terminal_id": "@uuid:3@",
+          "claim": true
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.spawn",
+            "payload": {
+              "project_name": "synthetic-launch-project",
+              "run_id": "@uuid:1@",
+              "session_id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "project_id": "@project@",
+              "terminal_id": "@uuid:3@",
+              "agent_depth": 1,
+              "max_agent_depth": 5,
+              "workflow_name": null,
+              "provider": "claude",
+              "model": null,
+              "prompt": "Run the synthetic launch",
+              "provider_args": [],
+              "reasoning_effort": null,
+              "sandbox": {
+                "enabled": true,
+                "backend": "srt",
+                "mode": "permissive",
+                "allow_network": false,
+                "extra_read_paths": [],
+                "extra_write_paths": [],
+                "extra_deny_read_paths": [],
+                "extra_deny_write_paths": [],
+                "allowed_domains": [],
+                "denied_domains": [],
+                "allow_git_network": false,
+                "allow_package_registries": false,
+                "allow_unix_sockets": []
+              },
+              "timeout_seconds": 0,
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "build_root": "<case>/gobby/cache",
+              "credential_authority_roots": [
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/.secret_kek",
+                "<case>/gobby/grants",
+                "<case>/gobby/tools/srt",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/session-credentials",
+                "<case>/gobby/capability_signing_key",
+                "<case>/gobby/.capability_signing_key-staging",
+                "<account-home>/.gobby/bootstrap.yaml",
+                "<account-home>/.gobby/break_glass",
+                "<account-home>/.gobby/.break_glass-staging"
+              ],
+              "workspace": {
+                "mode": "none",
+                "path": null,
+                "branch_name": null,
+                "base_branch": null
+              },
+              "agent_name": "synthetic-agent",
+              "api_base": null,
+              "api_token": null,
+              "codex_oss_provider": null,
+              "resume_session_id": null,
+              "execution_mode": null,
+              "code_index_preflight": null,
+              "task_id": null,
+              "extra_env": {},
+              "codex_config_overrides": [],
+              "droid_mode": "exec",
+              "prewarm_pre_commit_store": true,
+              "monitor": {
+                "auto_enter_agent_terminals": true,
+                "auto_enter_agent_interval_seconds": 30,
+                "auto_enter_approval_prompts": true,
+                "init_timeout_seconds": 120
+              }
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-loopback-endpoint-frame",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A loopback generation endpoint is sent unchanged in one frame and marks the run local.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "local_model": true,
+        "request": {
+          "model": "endpoint:synthetic-loopback"
+        },
+        "daemon_config": {
+          "ai": {
+            "generation": {
+              "endpoints": {
+                "synthetic-loopback": {
+                  "protocol": "openai-compatible",
+                  "wire_api": "chat-completions",
+                  "api_base": "http://127.0.0.1:18080/v1",
+                  "model": "synthetic-local-model"
+                }
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "run_id": "@uuid:1@",
+          "status": "pending",
+          "child_session_id": "@uuid:2@",
+          "terminal_id": "@uuid:3@",
+          "claim": true
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.spawn",
+            "payload": {
+              "project_name": "synthetic-launch-project",
+              "run_id": "@uuid:1@",
+              "session_id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "project_id": "@project@",
+              "terminal_id": "@uuid:3@",
+              "agent_depth": 1,
+              "max_agent_depth": 5,
+              "workflow_name": null,
+              "provider": "claude",
+              "model": "synthetic-local-model",
+              "prompt": "Run the synthetic launch",
+              "provider_args": [],
+              "reasoning_effort": null,
+              "sandbox": {
+                "enabled": true,
+                "backend": "srt",
+                "mode": "permissive",
+                "allow_network": false,
+                "extra_read_paths": [],
+                "extra_write_paths": [],
+                "extra_deny_read_paths": [],
+                "extra_deny_write_paths": [],
+                "allowed_domains": [],
+                "denied_domains": [],
+                "allow_git_network": false,
+                "allow_package_registries": false,
+                "allow_unix_sockets": []
+              },
+              "timeout_seconds": 0,
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "build_root": "<case>/gobby/cache",
+              "credential_authority_roots": [
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/.secret_kek",
+                "<case>/gobby/grants",
+                "<case>/gobby/tools/srt",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/session-credentials",
+                "<case>/gobby/capability_signing_key",
+                "<case>/gobby/.capability_signing_key-staging",
+                "<account-home>/.gobby/bootstrap.yaml",
+                "<account-home>/.gobby/break_glass",
+                "<account-home>/.gobby/.break_glass-staging"
+              ],
+              "workspace": {
+                "mode": "none",
+                "path": null,
+                "branch_name": null,
+                "base_branch": null
+              },
+              "agent_name": "synthetic-agent",
+              "api_base": "http://127.0.0.1:18080/v1",
+              "api_token": null,
+              "codex_oss_provider": null,
+              "resume_session_id": null,
+              "execution_mode": null,
+              "code_index_preflight": null,
+              "task_id": null,
+              "extra_env": {},
+              "codex_config_overrides": [],
+              "droid_mode": "exec",
+              "prewarm_pre_commit_store": true,
+              "monitor": {
+                "auto_enter_agent_terminals": true,
+                "auto_enter_agent_interval_seconds": 30,
+                "auto_enter_approval_prompts": true,
+                "init_timeout_seconds": 120
+              }
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "launches": [],
+        "calls": [
+          {
+            "collaborator": "local_model",
+            "method": "ensure_local_model",
+            "args": [
+              "http://127.0.0.1:18080/v1",
+              "synthetic-local-model"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "local_model",
+            "method": "refresh_local_model_context",
+            "args": [
+              "synthetic-loopback",
+              "synthetic-local-model"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": "synthetic-local-model",
+              "is_local": true,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-machine-cap-reached",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A remote machine already at its agent limit refuses the spawn before any row.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "fill_remote": 20
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "machine_cap_reached",
+          "error": "@remote-machine@ is at its agent limit",
+          "stage": "none"
+        },
+        "frames": [],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:1@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-0",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-1",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-2",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:4@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-3",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:5@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-4",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:6@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-5",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:7@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-6",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:8@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-7",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:9@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-8",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:10@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-9",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:11@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-10",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:12@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-11",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:13@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-12",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:14@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-13",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:15@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-14",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:16@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-15",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:17@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-16",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:18@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-17",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:19@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-18",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            },
+            {
+              "id": "@uuid:20@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-occupant-19",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-spawn-in-doubt-partial-delivery",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A partially delivered spawn frame leaves the run and terminal rows in doubt.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "node": [
+          {
+            "command": "agent.spawn",
+            "code": "node_timeout",
+            "stage": "partial"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "spawn_in_doubt",
+          "error": "node_timeout",
+          "stage": "partial",
+          "run_id": "@uuid:1@",
+          "terminal_id": "@uuid:2@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.spawn",
+            "payload": {
+              "project_name": "synthetic-launch-project",
+              "run_id": "@uuid:1@",
+              "session_id": "@uuid:3@",
+              "parent_session_id": "@parent@",
+              "project_id": "@project@",
+              "terminal_id": "@uuid:2@",
+              "agent_depth": 1,
+              "max_agent_depth": 5,
+              "workflow_name": null,
+              "provider": "claude",
+              "model": null,
+              "prompt": "Run the synthetic launch",
+              "provider_args": [],
+              "reasoning_effort": null,
+              "sandbox": {
+                "enabled": true,
+                "backend": "srt",
+                "mode": "permissive",
+                "allow_network": false,
+                "extra_read_paths": [],
+                "extra_write_paths": [],
+                "extra_deny_read_paths": [],
+                "extra_deny_write_paths": [],
+                "allowed_domains": [],
+                "denied_domains": [],
+                "allow_git_network": false,
+                "allow_package_registries": false,
+                "allow_unix_sockets": []
+              },
+              "timeout_seconds": 0,
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "build_root": "<case>/gobby/cache",
+              "credential_authority_roots": [
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/.secret_kek",
+                "<case>/gobby/grants",
+                "<case>/gobby/tools/srt",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/session-credentials",
+                "<case>/gobby/capability_signing_key",
+                "<case>/gobby/.capability_signing_key-staging",
+                "<account-home>/.gobby/bootstrap.yaml",
+                "<account-home>/.gobby/break_glass",
+                "<account-home>/.gobby/.break_glass-staging"
+              ],
+              "workspace": {
+                "mode": "none",
+                "path": null,
+                "branch_name": null,
+                "base_branch": null
+              },
+              "agent_name": "synthetic-agent",
+              "api_base": null,
+              "api_token": null,
+              "codex_oss_provider": null,
+              "resume_session_id": null,
+              "execution_mode": null,
+              "code_index_preflight": null,
+              "task_id": null,
+              "extra_env": {},
+              "codex_config_overrides": [],
+              "droid_mode": "exec",
+              "prewarm_pre_commit_store": true,
+              "monitor": {
+                "auto_enter_agent_terminals": true,
+                "auto_enter_agent_interval_seconds": 30,
+                "auto_enter_approval_prompts": true,
+                "init_timeout_seconds": 120
+              }
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:3@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": "@uuid:3@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-spawn-in-doubt-reply-lost",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A spawn frame whose reply is lost leaves the run and terminal rows in doubt.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "node": [
+          {
+            "command": "agent.spawn",
+            "code": "node_reply_lost"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "spawn_in_doubt",
+          "error": "node_reply_lost",
+          "stage": null,
+          "run_id": "@uuid:1@",
+          "terminal_id": "@uuid:2@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.spawn",
+            "payload": {
+              "project_name": "synthetic-launch-project",
+              "run_id": "@uuid:1@",
+              "session_id": "@uuid:3@",
+              "parent_session_id": "@parent@",
+              "project_id": "@project@",
+              "terminal_id": "@uuid:2@",
+              "agent_depth": 1,
+              "max_agent_depth": 5,
+              "workflow_name": null,
+              "provider": "claude",
+              "model": null,
+              "prompt": "Run the synthetic launch",
+              "provider_args": [],
+              "reasoning_effort": null,
+              "sandbox": {
+                "enabled": true,
+                "backend": "srt",
+                "mode": "permissive",
+                "allow_network": false,
+                "extra_read_paths": [],
+                "extra_write_paths": [],
+                "extra_deny_read_paths": [],
+                "extra_deny_write_paths": [],
+                "allowed_domains": [],
+                "denied_domains": [],
+                "allow_git_network": false,
+                "allow_package_registries": false,
+                "allow_unix_sockets": []
+              },
+              "timeout_seconds": 0,
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "build_root": "<case>/gobby/cache",
+              "credential_authority_roots": [
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/.secret_kek",
+                "<case>/gobby/grants",
+                "<case>/gobby/tools/srt",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/session-credentials",
+                "<case>/gobby/capability_signing_key",
+                "<case>/gobby/.capability_signing_key-staging",
+                "<account-home>/.gobby/bootstrap.yaml",
+                "<account-home>/.gobby/break_glass",
+                "<account-home>/.gobby/.break_glass-staging"
+              ],
+              "workspace": {
+                "mode": "none",
+                "path": null,
+                "branch_name": null,
+                "base_branch": null
+              },
+              "agent_name": "synthetic-agent",
+              "api_base": null,
+              "api_token": null,
+              "codex_oss_provider": null,
+              "resume_session_id": null,
+              "execution_mode": null,
+              "code_index_preflight": null,
+              "task_id": null,
+              "extra_env": {},
+              "codex_config_overrides": [],
+              "droid_mode": "exec",
+              "prewarm_pre_commit_store": true,
+              "monitor": {
+                "auto_enter_agent_terminals": true,
+                "auto_enter_agent_interval_seconds": 30,
+                "auto_enter_approval_prompts": true,
+                "init_timeout_seconds": 120
+              }
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "pending",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:3@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": "@uuid:3@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-spawn-refused-before-delivery",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A node with no live channel refuses before delivery and the rows settle.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "node": [
+          {
+            "command": "agent.spawn",
+            "code": "node_offline",
+            "stage": "none"
+          }
+        ]
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "node_offline",
+          "error": "node_offline",
+          "stage": "none",
+          "run_id": "@uuid:1@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "agent.spawn",
+            "payload": {
+              "project_name": "synthetic-launch-project",
+              "run_id": "@uuid:1@",
+              "session_id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "project_id": "@project@",
+              "terminal_id": "@uuid:3@",
+              "agent_depth": 1,
+              "max_agent_depth": 5,
+              "workflow_name": null,
+              "provider": "claude",
+              "model": null,
+              "prompt": "Run the synthetic launch",
+              "provider_args": [],
+              "reasoning_effort": null,
+              "sandbox": {
+                "enabled": true,
+                "backend": "srt",
+                "mode": "permissive",
+                "allow_network": false,
+                "extra_read_paths": [],
+                "extra_write_paths": [],
+                "extra_deny_read_paths": [],
+                "extra_deny_write_paths": [],
+                "allowed_domains": [],
+                "denied_domains": [],
+                "allow_git_network": false,
+                "allow_package_registries": false,
+                "allow_unix_sockets": []
+              },
+              "timeout_seconds": 0,
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "build_root": "<case>/gobby/cache",
+              "credential_authority_roots": [
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/.secret_kek",
+                "<case>/gobby/grants",
+                "<case>/gobby/tools/srt",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/bootstrap.yaml",
+                "<case>/gobby/break_glass",
+                "<case>/gobby/.break_glass-staging",
+                "<case>/gobby/session-credentials",
+                "<case>/gobby/capability_signing_key",
+                "<case>/gobby/.capability_signing_key-staging",
+                "<account-home>/.gobby/bootstrap.yaml",
+                "<account-home>/.gobby/break_glass",
+                "<account-home>/.gobby/.break_glass-staging"
+              ],
+              "workspace": {
+                "mode": "none",
+                "path": null,
+                "branch_name": null,
+                "base_branch": null
+              },
+              "agent_name": "synthetic-agent",
+              "api_base": null,
+              "api_token": null,
+              "codex_oss_provider": null,
+              "resume_session_id": null,
+              "execution_mode": null,
+              "code_index_preflight": null,
+              "task_id": null,
+              "extra_env": {},
+              "codex_config_overrides": [],
+              "droid_mode": "exec",
+              "prewarm_pre_commit_store": true,
+              "monitor": {
+                "auto_enter_agent_terminals": true,
+                "auto_enter_agent_interval_seconds": 30,
+                "auto_enter_approval_prompts": true,
+                "init_timeout_seconds": 120
+              }
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "expired",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "exited",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-invalid-model",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A model naming an unconfigured generation endpoint is refused before any row.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "request": {
+          "model": "endpoint:synthetic-missing"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "invalid_model",
+          "error": "Unknown generation endpoint: synthetic-missing",
+          "stage": "none"
+        },
+        "frames": [],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-prepare-failed",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A preparation the child depth limit refuses fails before any terminal row.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "session_max_depth": 0
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "prepare_failed",
+          "error": "Max agent depth (0) exceeded. Current depth: 0",
+          "stage": "none"
+        },
+        "frames": [],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-sandbox-required",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A remote spawn without the enabled srt sandbox is refused before any row.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "daemon_config": {
+          "agent_sandbox": {
+            "enabled": false
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "sandbox_required",
+          "error": "A remote run needs the enabled srt sandbox",
+          "stage": "none"
+        },
+        "frames": [],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-spawn-refused",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A parent at the runner's agent depth limit is refused before any row.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "runner_max_depth": 0
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "spawn_refused",
+          "error": "Max agent depth (0) exceeded. Current depth: 0",
+          "stage": "none"
+        },
+        "frames": [],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-terminal-row-failed",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A terminal row that cannot be written settles the prepared run unlaunched.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "request": {
+          "reserved_run_id": "a1a00000-0000-4000-8003-000000000001"
+        },
+        "occupied_spawn_keys": [
+          "remote:a1a00000-0000-4000-8003-000000000001"
+        ]
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "spawn_failed",
+          "error": "duplicate key value violates unique constraint \"idx_terminals_spawn_key\"\nDETAIL:  Key (spawn_key)=(remote:@uuid:1@) already exists.",
+          "stage": "none",
+          "run_id": "@uuid:1@"
+        },
+        "frames": [],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "expired",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "exited",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-lease-attach-failed",
+      "kind": "remote_spawn",
+      "provenance": "synthetic",
+      "description": "A task lease that cannot attach to the run settles it unlaunched.",
+      "input": {
+        "seed": {
+          "parent_machine": "remote"
+        },
+        "lease": "attach_refused"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "spawn_mutex_failed",
+          "error": "synthetic mutex row missing",
+          "stage": "none",
+          "run_id": "@uuid:1@"
+        },
+        "frames": [],
+        "launches": [],
+        "calls": [
+          {
+            "collaborator": "lease",
+            "method": "acquire",
+            "args": [],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lease",
+            "method": "attach",
+            "args": [
+              "@uuid:1@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "lease",
+            "method": "release_unattached",
+            "args": [],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@uuid:1@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@uuid:2@",
+              "machine_id": "@remote-machine@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": "synthetic-agent",
+              "workflow_name": null,
+              "model": null,
+              "is_local": false,
+              "task_id": null,
+              "terminal_id": null,
+              "worktree_id": null,
+              "clone_id": null,
+              "error": null,
+              "result": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            },
+            {
+              "id": "@uuid:2@",
+              "parent_session_id": "@parent@",
+              "machine_id": "@remote-machine@",
+              "source": "claude",
+              "status": "expired",
+              "agent_run_id": "@uuid:1@",
+              "workflow_name": null,
+              "agent_depth": 1
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@uuid:3@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "exited",
+              "spawn_key": "remote:@uuid:1@",
+              "title": null,
+              "session_id": "@uuid:2@",
+              "agent_run_id": "@uuid:1@"
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    }
+  ]
+}

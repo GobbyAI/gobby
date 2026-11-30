@@ -1,0 +1,5 @@
+-- A completed run on this machine.
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity)
+VALUES ('d0675f8d-e939-5143-bbfc-d44a3125a58b', 'agents_http_admission_post_agents_runs_run_id_cancel_local_operator/parent', '21000000-0000-4000-8000-000000000002', 'claude', '93d70303-599e-55f1-a93d-cd99cab6da96', 'active', 1, TRUE, '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00');
+INSERT INTO agent_runs (id, machine_id, parent_session_id, agent_name, provider, status, prompt, result, resume_metadata_json, started_at, completed_at, created_at, updated_at)
+VALUES ('dfc72c81-7198-57ef-9e3d-60e2f1612f0d', '21000000-0000-4000-8000-000000000002', 'd0675f8d-e939-5143-bbfc-d44a3125a58b', 'synthetic-runner', 'claude', 'completed', 'Synthetic prompt.', NULL, NULL, '2100-01-01T00:00:00+00:00', '2100-01-01T00:05:00+00:00', '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00');

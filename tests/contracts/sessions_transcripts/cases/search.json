@@ -1,0 +1,652 @@
+{
+  "cases": [
+    {
+      "id": "search_claude_golden_path",
+      "kind": "search",
+      "provenance": "provider_fixture",
+      "fixture": "claude-golden-path",
+      "queries": [
+        {
+          "query": "widget",
+          "limit": 5
+        },
+        {
+          "query": "WIDGET",
+          "limit": 1
+        },
+        {
+          "query": "compacting",
+          "limit": 5
+        },
+        {
+          "query": "no such words",
+          "limit": 5
+        }
+      ],
+      "expect": {
+        "rendered_groups": 4,
+        "answers": [
+          {
+            "query": {
+              "query": "widget",
+              "limit": 5
+            },
+            "results": [
+              {
+                "session_id": "synthetic-session",
+                "message": {
+                  "id": "synthetic-session-user-0",
+                  "role": "user",
+                  "content": "Implement the widget golden path.",
+                  "timestamp": "2026-11-23T12:00:00+00:00",
+                  "content_blocks": [
+                    {
+                      "type": "text",
+                      "content": "Implement the widget golden path.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 0,
+                      "block_type": null
+                    }
+                  ],
+                  "model": null,
+                  "usage": null
+                },
+                "snippet": "Implement the widget golden path.\nImplement the widget golden path."
+              }
+            ]
+          },
+          {
+            "query": {
+              "query": "WIDGET",
+              "limit": 1
+            },
+            "results": [
+              {
+                "session_id": "synthetic-session",
+                "message": {
+                  "id": "synthetic-session-user-0",
+                  "role": "user",
+                  "content": "Implement the widget golden path.",
+                  "timestamp": "2026-11-23T12:00:00+00:00",
+                  "content_blocks": [
+                    {
+                      "type": "text",
+                      "content": "Implement the widget golden path.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 0,
+                      "block_type": null
+                    }
+                  ],
+                  "model": null,
+                  "usage": null
+                },
+                "snippet": "Implement the widget golden path.\nImplement the widget golden path."
+              }
+            ]
+          },
+          {
+            "query": {
+              "query": "compacting",
+              "limit": 5
+            },
+            "results": [
+              {
+                "session_id": "synthetic-session",
+                "message": {
+                  "id": "synthetic-session-assistant-synthetic-session:claude:18",
+                  "role": "assistant",
+                  "content": "Compacting.",
+                  "timestamp": "2026-11-23T12:00:00+00:00",
+                  "content_blocks": [
+                    {
+                      "type": "tool_chain",
+                      "content": null,
+                      "tool_calls": [
+                        {
+                          "id": "claude-compact",
+                          "tool_name": "mcp__gobby__call_tool",
+                          "server_name": "gobby-sessions",
+                          "tool_type": "mcp",
+                          "arguments": {
+                            "server_name": "gobby-sessions",
+                            "tool_name": "compact_self",
+                            "arguments": {}
+                          },
+                          "result": {
+                            "content": {
+                              "content": "{\"success\":true}",
+                              "is_error": false
+                            },
+                            "kind": "json",
+                            "truncated": false,
+                            "metadata": {}
+                          },
+                          "status": "completed",
+                          "error": null
+                        }
+                      ],
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 18,
+                      "block_type": null
+                    },
+                    {
+                      "type": "text",
+                      "content": "Compacting.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 19,
+                      "block_type": null
+                    }
+                  ],
+                  "model": null,
+                  "usage": null
+                },
+                "snippet": "Compacting.\nCompacting."
+              }
+            ]
+          },
+          {
+            "query": {
+              "query": "no such words",
+              "limit": 5
+            },
+            "results": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "search_refusals_and_snippets",
+      "kind": "search",
+      "provenance": "synthetic",
+      "cli_format": "claude",
+      "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Find the needle please.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-1\",\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"Thinking about where the needle could be.\"},{\"type\":\"text\",\"text\":\"lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words the NEEDLE sits here trailing words trailing words trailing words trailing words trailing words trailing words trailing words trailing words\"},{\"type\":\"tool_use\",\"id\":\"tool-1\",\"name\":\"Bash\",\"input\":{\"command\":\"grep haystack-only\"}}]}}\n{\"type\":\"user\",\"uuid\":\"r2\",\"timestamp\":\"2026-08-27T12:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-1\",\"content\":\"haystack-only output\"}]}}\n{\"type\":\"assistant\",\"uuid\":\"a3\",\"timestamp\":\"2026-08-27T12:00:03Z\",\"message\":{\"id\":\"msg-3\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Short needle reply.\"}]}}\n",
+      "queries": [
+        {
+          "query": "needle",
+          "limit": 5
+        },
+        {
+          "query": "needle",
+          "limit": 1
+        },
+        {
+          "query": "NeEdLe",
+          "limit": 5
+        },
+        {
+          "query": "haystack-only",
+          "limit": 5
+        },
+        {
+          "query": "",
+          "limit": 5
+        },
+        {
+          "query": "needle",
+          "limit": 0
+        },
+        {
+          "query": "needle",
+          "limit": -1
+        },
+        {
+          "query": "needle",
+          "limit": true
+        },
+        {
+          "query": "needle",
+          "limit": "3"
+        },
+        {
+          "query": "needle",
+          "limit": 5,
+          "full_content": true
+        }
+      ],
+      "expect": {
+        "rendered_groups": 2,
+        "answers": [
+          {
+            "query": {
+              "query": "needle",
+              "limit": 5
+            },
+            "results": [
+              {
+                "session_id": "synthetic-session",
+                "message": {
+                  "id": "synthetic-session-user-0",
+                  "role": "user",
+                  "content": "Find the needle please.",
+                  "timestamp": "2026-08-27T12:00:00+00:00",
+                  "content_blocks": [
+                    {
+                      "type": "text",
+                      "content": "Find the needle please.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 0,
+                      "block_type": null
+                    }
+                  ],
+                  "model": null,
+                  "usage": null
+                },
+                "snippet": "Find the needle please.\nFind the needle please."
+              },
+              {
+                "session_id": "synthetic-session",
+                "message": {
+                  "id": "synthetic-session-assistant-msg-1",
+                  "role": "assistant",
+                  "content": "lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words the NEEDLE sits here trailing words trailing words trailing words trailing words trailing words trailing words trailing words trailing wordsShort needle reply.",
+                  "timestamp": "2026-08-27T12:00:01+00:00",
+                  "content_blocks": [
+                    {
+                      "type": "text",
+                      "content": "lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words the NEEDLE sits here trailing words trailing words trailing words trailing words trailing words trailing words trailing words trailing words",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 1,
+                      "block_type": null
+                    },
+                    {
+                      "type": "tool_chain",
+                      "content": null,
+                      "tool_calls": [
+                        {
+                          "id": "tool-1",
+                          "tool_name": "Bash",
+                          "server_name": "unknown",
+                          "tool_type": "bash",
+                          "arguments": {
+                            "command": "grep haystack-only"
+                          },
+                          "result": {
+                            "content": {
+                              "content": "haystack-only output",
+                              "is_error": false
+                            },
+                            "kind": "json",
+                            "truncated": false,
+                            "metadata": {
+                              "exit_code": null,
+                              "stdout_lines": 0,
+                              "stderr_lines": 0
+                            }
+                          },
+                          "status": "completed",
+                          "error": null
+                        }
+                      ],
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 2,
+                      "block_type": null
+                    },
+                    {
+                      "type": "thinking",
+                      "content": "Thinking about where the needle could be.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 3,
+                      "block_type": null
+                    },
+                    {
+                      "type": "text",
+                      "content": "Short needle reply.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 5,
+                      "block_type": null
+                    }
+                  ],
+                  "model": null,
+                  "usage": null
+                },
+                "snippet": "... words lead-in words lead-in words lead-in words lead-in words lead-in words the NEEDLE sits here trailing words trailing words trailing words trailing words trailing ..."
+              }
+            ]
+          },
+          {
+            "query": {
+              "query": "needle",
+              "limit": 1
+            },
+            "results": [
+              {
+                "session_id": "synthetic-session",
+                "message": {
+                  "id": "synthetic-session-user-0",
+                  "role": "user",
+                  "content": "Find the needle please.",
+                  "timestamp": "2026-08-27T12:00:00+00:00",
+                  "content_blocks": [
+                    {
+                      "type": "text",
+                      "content": "Find the needle please.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 0,
+                      "block_type": null
+                    }
+                  ],
+                  "model": null,
+                  "usage": null
+                },
+                "snippet": "Find the needle please.\nFind the needle please."
+              }
+            ]
+          },
+          {
+            "query": {
+              "query": "NeEdLe",
+              "limit": 5
+            },
+            "results": [
+              {
+                "session_id": "synthetic-session",
+                "message": {
+                  "id": "synthetic-session-user-0",
+                  "role": "user",
+                  "content": "Find the needle please.",
+                  "timestamp": "2026-08-27T12:00:00+00:00",
+                  "content_blocks": [
+                    {
+                      "type": "text",
+                      "content": "Find the needle please.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 0,
+                      "block_type": null
+                    }
+                  ],
+                  "model": null,
+                  "usage": null
+                },
+                "snippet": "Find the needle please.\nFind the needle please."
+              },
+              {
+                "session_id": "synthetic-session",
+                "message": {
+                  "id": "synthetic-session-assistant-msg-1",
+                  "role": "assistant",
+                  "content": "lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words the NEEDLE sits here trailing words trailing words trailing words trailing words trailing words trailing words trailing words trailing wordsShort needle reply.",
+                  "timestamp": "2026-08-27T12:00:01+00:00",
+                  "content_blocks": [
+                    {
+                      "type": "text",
+                      "content": "lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words the NEEDLE sits here trailing words trailing words trailing words trailing words trailing words trailing words trailing words trailing words",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 1,
+                      "block_type": null
+                    },
+                    {
+                      "type": "tool_chain",
+                      "content": null,
+                      "tool_calls": [
+                        {
+                          "id": "tool-1",
+                          "tool_name": "Bash",
+                          "server_name": "unknown",
+                          "tool_type": "bash",
+                          "arguments": {
+                            "command": "grep haystack-only"
+                          },
+                          "result": {
+                            "content": {
+                              "content": "haystack-only output",
+                              "is_error": false
+                            },
+                            "kind": "json",
+                            "truncated": false,
+                            "metadata": {
+                              "exit_code": null,
+                              "stdout_lines": 0,
+                              "stderr_lines": 0
+                            }
+                          },
+                          "status": "completed",
+                          "error": null
+                        }
+                      ],
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 2,
+                      "block_type": null
+                    },
+                    {
+                      "type": "thinking",
+                      "content": "Thinking about where the needle could be.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 3,
+                      "block_type": null
+                    },
+                    {
+                      "type": "text",
+                      "content": "Short needle reply.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 5,
+                      "block_type": null
+                    }
+                  ],
+                  "model": null,
+                  "usage": null
+                },
+                "snippet": "... words lead-in words lead-in words lead-in words lead-in words lead-in words the NEEDLE sits here trailing words trailing words trailing words trailing words trailing ..."
+              }
+            ]
+          },
+          {
+            "query": {
+              "query": "haystack-only",
+              "limit": 5
+            },
+            "results": []
+          },
+          {
+            "query": {
+              "query": "",
+              "limit": 5
+            },
+            "results": []
+          },
+          {
+            "query": {
+              "query": "needle",
+              "limit": 0
+            },
+            "results": []
+          },
+          {
+            "query": {
+              "query": "needle",
+              "limit": -1
+            },
+            "results": []
+          },
+          {
+            "query": {
+              "query": "needle",
+              "limit": true
+            },
+            "results": []
+          },
+          {
+            "query": {
+              "query": "needle",
+              "limit": "3"
+            },
+            "results": []
+          },
+          {
+            "query": {
+              "query": "needle",
+              "limit": 5,
+              "full_content": true
+            },
+            "results": [
+              {
+                "session_id": "synthetic-session",
+                "message": {
+                  "id": "synthetic-session-user-0",
+                  "role": "user",
+                  "content": "Find the needle please.",
+                  "timestamp": "2026-08-27T12:00:00+00:00",
+                  "content_blocks": [
+                    {
+                      "type": "text",
+                      "content": "Find the needle please.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 0,
+                      "block_type": null
+                    }
+                  ],
+                  "model": null,
+                  "usage": null
+                },
+                "snippet": "Find the needle please.\nFind the needle please."
+              },
+              {
+                "session_id": "synthetic-session",
+                "message": {
+                  "id": "synthetic-session-assistant-msg-1",
+                  "role": "assistant",
+                  "content": "lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words the NEEDLE sits here trailing words trailing words trailing words trailing words trailing words trailing words trailing words trailing wordsShort needle reply.",
+                  "timestamp": "2026-08-27T12:00:01+00:00",
+                  "content_blocks": [
+                    {
+                      "type": "text",
+                      "content": "lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words lead-in words the NEEDLE sits here trailing words trailing words trailing words trailing words trailing words trailing words trailing words trailing words",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 1,
+                      "block_type": null
+                    },
+                    {
+                      "type": "tool_chain",
+                      "content": null,
+                      "tool_calls": [
+                        {
+                          "id": "tool-1",
+                          "tool_name": "Bash",
+                          "server_name": "unknown",
+                          "tool_type": "bash",
+                          "arguments": {
+                            "command": "grep haystack-only"
+                          },
+                          "result": {
+                            "content": {
+                              "content": "haystack-only output",
+                              "is_error": false
+                            },
+                            "kind": "json",
+                            "truncated": false,
+                            "metadata": {
+                              "exit_code": null,
+                              "stdout_lines": 0,
+                              "stderr_lines": 0
+                            }
+                          },
+                          "status": "completed",
+                          "error": null
+                        }
+                      ],
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 2,
+                      "block_type": null
+                    },
+                    {
+                      "type": "thinking",
+                      "content": "Thinking about where the needle could be.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 3,
+                      "block_type": null
+                    },
+                    {
+                      "type": "text",
+                      "content": "Short needle reply.",
+                      "tool_calls": null,
+                      "tool_name": null,
+                      "server_name": null,
+                      "source": null,
+                      "raw": null,
+                      "source_line": 5,
+                      "block_type": null
+                    }
+                  ],
+                  "model": null,
+                  "usage": null
+                },
+                "snippet": "... words lead-in words lead-in words lead-in words lead-in words lead-in words the NEEDLE sits here trailing words trailing words trailing words trailing words trailing ..."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

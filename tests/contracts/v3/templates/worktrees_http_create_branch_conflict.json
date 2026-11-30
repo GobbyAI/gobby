@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_create_branch_conflict",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/source-control/worktrees",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/worktrees",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "2aa8a15d-69fa-55e2-b35d-01f531745d9a",
+      "branch_name": "synthetic-candidate",
+      "base_branch": "trunk",
+      "workspace_role": "client"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_http_create_branch_conflict/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_http_create_branch_conflict.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

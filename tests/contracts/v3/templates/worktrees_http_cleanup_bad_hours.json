@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_cleanup_bad_hours",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/source-control/worktrees/cleanup",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/worktrees/cleanup",
+    "query": {
+      "project_id": "5e55ea11-0000-4000-8000-00000000dead",
+      "hours": "soon"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,94 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_feedback",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-sessions:feedback",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "feedback",
+    "arguments": {
+      "observations": [
+        {
+          "source": "gobby-sessions:feedback",
+          "kind": "useful",
+          "evidence": "Synthetic evidence.",
+          "impact": "Synthetic impact.",
+          "frequency": "once"
+        }
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "created": 1,
+      "feedback_ids": [
+        "@mask@"
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_feedback",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "source",
+        "kind",
+        "evidence",
+        "impact",
+        "frequency",
+        "reviewed"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "session_id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "session_id": "@uuid:2@",
+            "source": "gobby-sessions:feedback",
+            "kind": "useful",
+            "evidence": "Synthetic evidence.",
+            "impact": "Synthetic impact.",
+            "frequency": "once",
+            "reviewed": false
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/result/feedback_ids/0"
+  ]
+}

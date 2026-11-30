@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_clone_sync_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-clones:sync_clone",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-clones",
+    "tool": "sync_clone",
+    "arguments": {
+      "clone_id": "adaca821-af93-5958-b8d4-bbcfa76efd0a"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_clone_sync_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ],
+      "dirty": {
+        ".git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n\tautocrlf = false\n\tabbrev = 12\n[commit]\n\tgpgsign = false\n[user]\n\tname = Corpus\n\temail = corpus@example.test\n[remote \"origin\"]\n\turl = .\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"synthetic-candidate\"]\n\tremote = origin\n\tmerge = refs/heads/synthetic-candidate\n"
+      }
+    },
+    {
+      "sql": "worktrees_clone_sync_ok.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,7 @@
+-- Three resumable sessions; a one-row resumable page reports no cursor.
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity)
+SELECT 'c1972e35-72ec-53dc-8376-c616170df939', 'sessions_http_list_resumability_exact_page/first', '21000000-0000-4000-8000-000000000002', 'claude', 'dbb43a37-d77a-51a5-80ca-047656c16467', 'active', 1, TRUE, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00';
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity)
+SELECT 'd2820bb3-3047-501c-a845-9659021b65f6', 'sessions_http_list_resumability_exact_page/second', '21000000-0000-4000-8000-000000000002', 'claude', 'dbb43a37-d77a-51a5-80ca-047656c16467', 'active', 2, TRUE, '2026-01-01T00:00:00+00:00', '2026-01-01T00:01:00+00:00', '2026-01-01T00:01:00+00:00';
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity)
+SELECT '22069550-2849-5830-be13-3778383ba78a', 'sessions_http_list_resumability_exact_page/third', '21000000-0000-4000-8000-000000000002', 'claude', 'dbb43a37-d77a-51a5-80ca-047656c16467', 'active', 3, TRUE, '2026-01-01T00:00:00+00:00', '2026-01-01T00:02:00+00:00', '2026-01-01T00:02:00+00:00';

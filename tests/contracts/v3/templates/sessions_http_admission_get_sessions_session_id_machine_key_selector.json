@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_machine_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/b8831e22-8c39-537b-92ec-8511a15a3c9e",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "b8831e22-8c39-537b-92ec-8511a15a3c9e"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_machine_key_selector.sql"
+    }
+  ],
+  "mask": []
+}

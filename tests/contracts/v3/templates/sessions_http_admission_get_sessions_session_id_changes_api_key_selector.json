@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_changes_api_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/b9d09d7a-5020-5af5-8619-36c544105a33/changes",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "b9d09d7a-5020-5af5-8619-36c544105a33"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "README.md": "Synthetic base.\nSynthetic dirty line.\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_changes_api_key_selector.sql"
+    }
+  ],
+  "mask": []
+}

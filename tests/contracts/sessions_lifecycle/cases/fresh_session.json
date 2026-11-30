@@ -1,0 +1,376 @@
+{
+  "cases": [
+    {
+      "id": "fresh_session_clear_retires_predecessor",
+      "kind": "fresh_session",
+      "operation": "successor",
+      "caller": "synthetic-successor",
+      "sessions": [
+        {
+          "name": "synthetic-predecessor",
+          "source": "claude",
+          "created_minutes_ago": 30,
+          "terminal_context": {
+            "parent_pid": 4194380,
+            "parent_create_time": 1.0
+          }
+        },
+        {
+          "name": "synthetic-successor",
+          "source": "claude",
+          "created_minutes_ago": 1,
+          "terminal_context": {
+            "parent_pid": 4194380,
+            "parent_create_time": 1.0
+          }
+        }
+      ],
+      "session_variables": [
+        {
+          "session": "synthetic-predecessor",
+          "variables": {
+            "handoff_pull_pending": true,
+            "_handoff_turn_end_pending": true
+          }
+        }
+      ],
+      "expect": {
+        "retired": "@synthetic-predecessor@",
+        "terminal_calls": [],
+        "runs": {},
+        "tasks": {},
+        "state": {
+          "synthetic-predecessor": {
+            "status": "expired",
+            "variables": {
+              "fresh_session_retired": true
+            },
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          },
+          "synthetic-successor": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    },
+    {
+      "id": "fresh_session_new_releases_claims_without_completion",
+      "kind": "fresh_session",
+      "operation": "successor",
+      "caller": "synthetic-successor",
+      "sessions": [
+        {
+          "name": "synthetic-predecessor",
+          "source": "codex",
+          "created_minutes_ago": 30,
+          "terminal_context": {
+            "parent_pid": 4194390,
+            "parent_create_time": 2.0
+          }
+        },
+        {
+          "name": "synthetic-successor",
+          "source": "codex",
+          "created_minutes_ago": 1,
+          "terminal_context": {
+            "parent_pid": 4194390,
+            "parent_create_time": 2.0
+          }
+        }
+      ],
+      "tasks": [
+        {
+          "name": "synthetic-task",
+          "claimed_by": "synthetic-predecessor"
+        }
+      ],
+      "expect": {
+        "retired": "@synthetic-predecessor@",
+        "terminal_calls": [],
+        "runs": {},
+        "tasks": {
+          "synthetic-task": {
+            "claimed_by": null,
+            "closed": false
+          }
+        },
+        "state": {
+          "synthetic-predecessor": {
+            "status": "expired",
+            "variables": {
+              "fresh_session_retired": true
+            },
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          },
+          "synthetic-successor": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    },
+    {
+      "id": "fresh_session_spawned_clear_tears_down_without_successor",
+      "kind": "fresh_session",
+      "operation": "spawned_clear",
+      "caller": "synthetic-child",
+      "sessions": [
+        {
+          "name": "synthetic-parent",
+          "source": "claude"
+        },
+        {
+          "name": "synthetic-child",
+          "source": "claude",
+          "agent_depth": 1,
+          "terminal_context": {
+            "parent_pid": 4194400,
+            "parent_create_time": 3.0
+          }
+        }
+      ],
+      "terminals": [
+        {
+          "name": "synthetic-child-pane",
+          "state": "exited"
+        }
+      ],
+      "agent_runs": [
+        {
+          "name": "synthetic-run",
+          "parent": "synthetic-parent",
+          "session": "synthetic-child",
+          "provider": "claude",
+          "terminal": "synthetic-child-pane"
+        }
+      ],
+      "expect": {
+        "stopped": true,
+        "terminal_calls": [],
+        "runs": {
+          "synthetic-run": "cancelled"
+        },
+        "tasks": {},
+        "state": {
+          "synthetic-child": {
+            "status": "expired",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          },
+          "synthetic-parent": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    },
+    {
+      "id": "fresh_session_operator_clear_resets_identity",
+      "kind": "fresh_session",
+      "operation": "operator_clear",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude"
+        }
+      ],
+      "session_variables": [
+        {
+          "session": "synthetic-seat",
+          "variables": {
+            "_agent_type": "synthetic-role",
+            "_agent_definition_keys": [
+              "synthetic_flag"
+            ],
+            "synthetic_flag": true,
+            "_persona_name": "synthetic-persona",
+            "task_claimed": true,
+            "claimed_tasks": [
+              "synthetic-claim"
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "variables": {
+          "_active_rule_names": [],
+          "_active_skill_names": null,
+          "_agent_blocked_mcp_tools": [],
+          "_agent_blocked_tools": [],
+          "_agent_context_injected": false,
+          "_agent_definition_hash": null,
+          "_agent_definition_keys": [],
+          "_agent_identity_reinject": true,
+          "_agent_type": "default",
+          "_clear_identity_reset": true,
+          "_persona_name": null,
+          "_skill_format": null,
+          "_standing_directives_injected": false,
+          "claimed_tasks": [
+            "synthetic-claim"
+          ],
+          "is_spawned_agent": false,
+          "step_workflow_complete": null,
+          "synthetic_flag": null,
+          "task_claimed": true
+        },
+        "terminal_calls": [],
+        "runs": {},
+        "tasks": {},
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    },
+    {
+      "id": "fresh_session_retires_legacy_clear_attempt",
+      "kind": "fresh_session",
+      "operation": "retire_legacy",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude",
+          "status": "awaiting_handoff"
+        }
+      ],
+      "session_variables": [
+        {
+          "session": "synthetic-seat",
+          "variables": {
+            "set_handoff_pending": {
+              "attempt_id": "synthetic-attempt",
+              "handoff_record_id": "synthetic-record",
+              "clear_session": true,
+              "prior_status": "paused"
+            },
+            "context_compact_handoff_result": {
+              "attempt_id": "synthetic-attempt",
+              "clear_session": true,
+              "handoff_staged": true,
+              "delivery_pending": true
+            },
+            "clear_attempt": {
+              "attempt_id": "synthetic-attempt"
+            },
+            "handoff_pull_pending": true,
+            "set_handoff_found_work": []
+          }
+        }
+      ],
+      "expect": {
+        "retired": true,
+        "variables": {
+          "failed_handoff_attempt": {
+            "attempt_id": "synthetic-attempt",
+            "delivery_state": "failed_not_deliverable",
+            "found_work": [],
+            "handoff_record_id": "synthetic-record"
+          },
+          "set_handoff_found_work": []
+        },
+        "terminal_calls": [],
+        "runs": {},
+        "tasks": {},
+        "state": {
+          "synthetic-seat": {
+            "status": "paused",
+            "variables": {
+              "set_handoff_found_work": [],
+              "failed_handoff_attempt": {
+                "attempt_id": "synthetic-attempt",
+                "delivery_state": "failed_not_deliverable",
+                "found_work": [],
+                "handoff_record_id": "synthetic-record"
+              }
+            },
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    },
+    {
+      "id": "fresh_session_retires_orphan_pull_gate",
+      "kind": "fresh_session",
+      "operation": "retire_legacy",
+      "caller": "synthetic-seat",
+      "sessions": [
+        {
+          "name": "synthetic-seat",
+          "source": "claude"
+        }
+      ],
+      "session_variables": [
+        {
+          "session": "synthetic-seat",
+          "variables": {
+            "handoff_pull_pending": true,
+            "_handoff_turn_end_pending": true
+          }
+        }
+      ],
+      "expect": {
+        "retired": true,
+        "variables": {},
+        "terminal_calls": [],
+        "runs": {},
+        "tasks": {},
+        "state": {
+          "synthetic-seat": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        },
+        "signals": [],
+        "probes": []
+      }
+    }
+  ]
+}

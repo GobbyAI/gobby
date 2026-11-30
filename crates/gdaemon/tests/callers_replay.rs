@@ -1,0 +1,1189 @@
+//! Replays the recorded `callers_*` front-door cases through the native front door.
+//!
+//! The pilot loader lives in the private `http_replay` module tree, so this module includes the
+//! same source files by path rather than editing that tree. Each case is sent through an
+//! in-process front door whose only family is a probe that claims every path except the signed
+//! and runtime-grant routes, and answers an admitted request with its caller class. The recorded
+//! cases on those routes stay Python's at the front door and are not replayed. The hub the front
+//! door reads is test doubles: a liveness table for agent and session tokens, a key resolver, the
+//! class B cookie registry, and a class A cookie table in an isolated run database.
+//!
+//! A recorded answer is an admission refusal when Python's authentication layer wrote it: the
+//! `{error, code}` refusal body, or the middleware's own `{error}` body. Refusals are compared
+//! whole, status, body and CORS headers. Every other recorded answer is an admitted answer, and
+//! only the caller class the admission decided is compared.
+
+// The suite already loads the `http_replay` tree, whose loader is private to it. These three files
+// are included again by path, deliberately, so the replay reads the pilot loader without editing
+// that tree. `duplicate_mod` names exactly this double inclusion.
+
+// Included again by path: the `http_replay` tree keeps this module private to its own binary.
+// The replay reads the loader alone, so the helpers the `http_replay` tree sends with go unused.
+#[allow(clippy::duplicate_mod, dead_code)]
+#[path = "http_replay/corpus_pilot.rs"]
+mod corpus_pilot;
+
+// Included again by path: the `http_replay` tree keeps this module private to its own binary.
+#[allow(clippy::duplicate_mod)]
+#[path = "http_replay/normalize.rs"]
+mod normalize;
+
+// Included again by path: the `http_replay` tree keeps this module private to its own binary.
+#[allow(clippy::duplicate_mod)]
+#[path = "http_replay/corpus.rs"]
+mod corpus;
+
+/// The one item `corpus_pilot` reads from `http_replay/platform_http.rs`, whose own imports
+/// reach the rest of that tree. The definition is that file's, unchanged.
+mod platform_http {
+    use base64::alphabet::STANDARD;
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+
+    /// Base64 as Python's `base64.b64decode(text, validate=True)` reads it: the standard
+    /// alphabet with its padding required, and the unused bits of a last symbol not checked.
+    pub const PYTHON_BASE64: GeneralPurpose = GeneralPurpose::new(
+        &STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+}
+
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::request::Parts;
+use axum::http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use axum::routing::any;
+use gobby_core::admission::{
+    Admission, AgentClaims, BrowserScope, Caller, CallerClass, ObjectScope,
+};
+use gobby_core::api_key_format;
+use gobby_core::bootstrap::RouteBackend;
+use gobby_core::capability_token::SESSION_TOKEN_KIND;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::{BoxFut, PathMatch, RouteFamily};
+use gobby_core::schema::SchemaRunner;
+use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::admission::browser::{
+    BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
+};
+use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
+use gobby_daemon::front_door::admission::grant_route::match_grant_route;
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::registry::{selectable, surfaces};
+use gobby_daemon::front_door::routes::RouteTable;
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, mint_session_token, write_capability_signing_key,
+};
+use gobby_test_support::database::{RunDatabase, start_run_database};
+use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+
+use corpus::Case;
+
+/// The front door's shared secret. It is not a credential any recording sends.
+const FRONT_DOOR_SECRET: &str = "callers-replay-front-door-secret";
+/// The break-glass value the replay writes into the Gobby home.
+const BREAK_GLASS_VALUE: &str = "callers-replay-break-glass";
+/// The loopback peer every recorded request arrives from.
+const PEER: &str = "127.0.0.1:4100";
+/// The Host header every replayed request carries.
+const HOST: &str = "127.0.0.1:60887";
+/// A backend address nothing listens on, for the requests the front door would proxy.
+const DEAD_BACKEND: &str = "127.0.0.1:9";
+/// The origin the recipes send with every cookie request, inside the default CORS list.
+const ALLOWED_ORIGIN: &str = "http://localhost:5173";
+/// The capability signing key the replay writes into the Gobby home.
+const SIGNING_KEY: [u8; 32] = [0x5a; 32];
+/// The user every cookie and browser session belongs to.
+const USER: &str = "41000000-0000-4000-8000-000000000001";
+/// The lifetime of a minted token, in seconds.
+const TOKEN_TTL_SECONDS: i64 = 3600;
+
+/// The project and machine every credential names.
+const PROJECT: &str = "7a000000-0000-4000-8000-000000000001";
+const MACHINE: &str = "7a000000-0000-4000-8000-000000000002";
+/// The seeded principals, by the label a recording gives them.
+const LIVE_SESSION: &str = "7b000000-0000-4000-8000-000000000001";
+const CALLER_SESSION: &str = "7b000000-0000-4000-8000-000000000002";
+const ENDED_SESSION: &str = "7b000000-0000-4000-8000-000000000003";
+const DONE_SESSION: &str = "7b000000-0000-4000-8000-000000000004";
+const LIVE_RUN: &str = "7c000000-0000-4000-8000-000000000001";
+const DONE_RUN: &str = "7c000000-0000-4000-8000-000000000002";
+
+/// The class A cookie a sign-in leaves in the run database, and one a logout removed.
+const CALLER_COOKIE: &str = "callers-replay-cookie-caller";
+const REVOKED_COOKIE: &str = "callers-replay-cookie-revoked";
+/// A cookie no row names.
+const UNKNOWN_COOKIE: &str = "callers-replay-cookie-unknown";
+
+/// The API key the recorded minted-key case presents: a hub-minted key the resolver knows.
+const MINTED_KEY_SEED: [u8; 32] = [0x2b; 32];
+
+/// Recorded answers that Python's browser-confinement checks write as an `{error}` body with no
+/// code (`src/gobby/servers/middleware/auth.py:134-151`): the session, body and project refusals.
+/// The middleware can also write an error-only body for a hub-database refusal or a decision
+/// with no code (`auth.py:155-158`, `184-194`); no recorded case carries one, and a case that
+/// did would be read as admitted and fail the replay as a mismatch.
+const MIDDLEWARE_REFUSALS: [&str; 3] = [
+    "Browser session mismatch",
+    "Browser body refused",
+    "Browser project mismatch",
+];
+
+/// Python's signed-request routes, as `_SIGNED_ROUTES` in
+/// `src/gobby/runtime_grants/signed_request.py` lists them. The native door has no table for them
+/// yet, so the replay reads this copy from `tests/fixtures/signed_routes.json`, and
+/// `tests/runtime_grants/test_signed_routes_fixture.py` pins that fixture to Python's table.
+fn signed_routes() -> &'static [(String, String)] {
+    static ROUTES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    ROUTES.get_or_init(|| {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/signed_routes.json");
+        let entries: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(&path).expect("the signed-route fixture"))
+                .expect("the signed-route fixture is JSON");
+        entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry["method"]
+                        .as_str()
+                        .expect("a signed method")
+                        .to_owned(),
+                    entry["path"].as_str().expect("a signed path").to_owned(),
+                )
+            })
+            .collect()
+    })
+}
+
+/// Whether `route` lies at or under `prefix`, on a path segment boundary.
+fn under_prefix(route: &str, prefix: &str) -> bool {
+    route
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The parts of a request for `method` and `route`, carrying the admission the front door attaches
+/// for an API key. A family reads that admission in `claims`.
+fn admitted_parts(method: &Method, route: &str) -> Parts {
+    let (mut parts, ()) = Request::builder()
+        .method(method.clone())
+        .uri(route)
+        .body(())
+        .expect("a signed request")
+        .into_parts();
+    parts.extensions.insert(Admission::Admitted(Caller::ApiKey {
+        user_id: "callers-replay-user".to_owned(),
+        machine_id: "callers-replay-machine".to_owned(),
+        key_id: "callers-replay-api-key".to_owned(),
+    }));
+    parts
+}
+
+/// The front-door recordings whose method and path name a signed or runtime-grant route.
+const SIGNED_OR_GRANT_CASES: usize = 93;
+
+/// Whether `method` and `path` name a signed route or one of the runtime-grant routes, which no
+/// native family may claim.
+fn is_signed_or_grant(method: &Method, path: &str) -> bool {
+    match_grant_route(method, path).is_some()
+        || signed_routes().iter().any(|(signed_method, route)| {
+            signed_method.eq_ignore_ascii_case(method.as_str())
+                && route.trim_matches('/') == path.trim_matches('/')
+        })
+}
+
+/// Whether a recorded case names a signed or runtime-grant route by its method and path.
+fn is_signed_or_grant_case(case: &Case) -> bool {
+    let spec = case
+        .request
+        .as_ref()
+        .expect("an http case carries a request");
+    let method =
+        Method::from_bytes(spec["method"].as_str().expect("method").as_bytes()).expect("a method");
+    is_signed_or_grant(&method, spec["path"].as_str().expect("path"))
+}
+
+fn v3_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts/v3")
+}
+
+/// The callers cases of the v3 manifest, in manifest order.
+fn callers_cases() -> Vec<Case> {
+    corpus::load_manifest(&v3_dir().join("manifest.json"))
+        .expect("v3 manifest")
+        .into_iter()
+        .filter(|case| case.family == "callers")
+        .collect()
+}
+
+/// The raw recording file of a case, read for the fields the loader does not keep.
+fn recording(name: &str) -> Value {
+    let path = v3_dir().join(format!("{name}.json"));
+    serde_json::from_slice(&std::fs::read(&path).expect("a recording file")).expect("json")
+}
+
+/// Claims every path and answers an admitted request with its caller class, so the replay can
+/// read the class the admission decided. A confined caller reaches every path under the
+/// selector checks alone, which is how Python confines these routes.
+struct CallersProbe;
+
+impl RouteFamily<FrontDoorState> for CallersProbe {
+    fn name(&self) -> &'static str {
+        "callers_probe"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &["/api"]
+    }
+
+    fn router(&self) -> Router<FrontDoorState> {
+        // `Entry::new` installs the proxy as this router's fallback, so the probe answers through
+        // a route that matches every path beneath its prefix.
+        Router::new().route("/{*rest}", any(answer))
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
+
+    fn claims(&self, parts: &Parts) -> bool {
+        !is_signed_or_grant(&parts.method, parts.uri.path())
+    }
+
+    fn preflight_owned(&self, method: &Method, path: &str) -> bool {
+        !is_signed_or_grant(method, path)
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&SelectorScope)
+    }
+}
+
+/// Serves every route to a confined caller under the selector checks alone.
+struct SelectorScope;
+
+impl BrowserScope for SelectorScope {
+    fn object_scope(&self, _method: &Method, _path: &str) -> Option<ObjectScope> {
+        Some(ObjectScope::ProjectSelector)
+    }
+}
+
+static PROBE: CallersProbe = CallersProbe;
+
+async fn answer(request: Request<axum::body::Body>) -> Response<Body> {
+    let class = request
+        .extensions()
+        .get::<Admission>()
+        .and_then(Admission::class)
+        .map(|class| format!("{class:?}"));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "admitted": class }).to_string()))
+        .expect("the probe answer")
+}
+
+/// Makes `path` owner-only, as the break-glass credential file is written.
+#[cfg(unix)]
+fn owner_only(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .expect("an owner-only break-glass file");
+}
+
+#[cfg(not(unix))]
+fn owner_only(_path: &Path) {}
+
+/// The seeded API key: a well-formed key the replay's hub resolves to the replay's user.
+fn seeded_api_key() -> String {
+    api_key_format::encode(&[7; 32])
+}
+
+/// The API key a minted-key recording presents.
+fn minted_key() -> String {
+    api_key_format::encode(&MINTED_KEY_SEED)
+}
+
+/// Resolves the seeded API key's hash and the minted key's hash to their identities, and every
+/// other hash to no row, as a hub holding only those keys answers. A test double: no production
+/// key or environment variable.
+struct ReplayKeys {
+    seeded_api_key_hash: String,
+    minted_hash: String,
+}
+
+impl KeyResolver for ReplayKeys {
+    fn resolve<'a>(&'a self, key_hash: &'a str) -> ResolveFuture<'a> {
+        let identity = if key_hash == self.seeded_api_key_hash.as_str() {
+            Some(KeyIdentity {
+                user_id: "callers-replay-user".to_owned(),
+                machine_id: "callers-replay-machine".to_owned(),
+                key_id: "callers-replay-api-key".to_owned(),
+            })
+        } else if key_hash == self.minted_hash.as_str() {
+            Some(KeyIdentity {
+                user_id: "callers-replay-user".to_owned(),
+                machine_id: "callers-replay-machine".to_owned(),
+                key_id: "callers-replay-minted".to_owned(),
+            })
+        } else {
+            None
+        };
+        Box::pin(async move { Ok(identity) })
+    }
+}
+
+/// The hub state the replay's principals are read from: which sessions and runs exist, and
+/// which of them are live. It answers both the agent authority and the class B liveness, as the
+/// hub answers both from one set of rows.
+struct Hub {
+    sessions: HashSet<&'static str>,
+    live_sessions: HashSet<&'static str>,
+    live_runs: HashSet<&'static str>,
+}
+
+impl Hub {
+    /// The seeded hub: the live principals are the live session and run, and the caller's
+    /// session. The ended session and the finished run are known but not live.
+    fn seeded() -> Self {
+        Self {
+            sessions: [LIVE_SESSION, CALLER_SESSION, ENDED_SESSION, DONE_SESSION]
+                .into_iter()
+                .collect(),
+            live_sessions: [LIVE_SESSION, CALLER_SESSION].into_iter().collect(),
+            live_runs: [LIVE_RUN].into_iter().collect(),
+        }
+    }
+
+    /// Whether the session, or the agent run a claim names, is live. A session-kind claim with
+    /// no run is live while its session is.
+    fn live(&self, claims: &AgentClaims) -> bool {
+        match claims.agent_run_id.as_deref() {
+            Some(run) => self.live_runs.contains(run),
+            None => self.live_sessions.contains(claims.session_id.as_str()),
+        }
+    }
+}
+
+impl AgentAuthority for Hub {
+    fn is_live<'a>(
+        &'a self,
+        claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async move { Ok(self.live(claims)) })
+    }
+
+    fn resolve_session<'a>(
+        &'a self,
+        reference: &'a str,
+        _project_id: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, AuthorityUnavailable>> {
+        Box::pin(async move {
+            Ok(self
+                .sessions
+                .contains(reference)
+                .then(|| reference.to_owned()))
+        })
+    }
+}
+
+impl CapabilityLiveness for Hub {
+    fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async move { self.live(claims) })
+    }
+}
+
+/// A front door over the probe family alone, with the replay's Gobby home, the run database's
+/// class A verifier, the hub's agent authority and the native class B registry.
+fn door(
+    home: &Path,
+    run_url: &str,
+    hub: &Arc<Hub>,
+    registry: &Arc<BrowserTestingRegistry>,
+) -> FrontDoor {
+    let resolver: Arc<dyn KeyResolver> = Arc::new(ReplayKeys {
+        seeded_api_key_hash: api_key_format::hash(&seeded_api_key()),
+        minted_hash: api_key_format::hash(&minted_key()),
+    });
+    let auth = Arc::new(
+        AuthState::new(FRONT_DOOR_SECRET.to_owned(), Some(resolver), PathBuf::new())
+            .expect("auth state"),
+    );
+    let backend: SocketAddr = DEAD_BACKEND.parse().expect("the dead backend address");
+    let pool = Pool::build(
+        run_url,
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-callers-replay-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )
+    .expect("a run database pool");
+    let verifier = Arc::new(SessionCookieVerifier::new(Arc::new(pool)));
+    let liveness: Arc<dyn CapabilityLiveness> = hub.clone();
+    let state = FrontDoorState::new(backend, BackendState::Down, auth)
+        .with_credential_home(home.to_path_buf())
+        .with_session_cookies(verifier)
+        .with_agent_authority(hub.clone())
+        .with_browser_testing(BrowserTestingOwner::Native, registry.clone(), liveness);
+    let table = RouteTable::new(&[&PROBE], &BTreeMap::new(), &state);
+    FrontDoor::new(state, table)
+}
+
+fn bearer(value: &str) -> (String, String) {
+    ("Authorization".to_owned(), format!("Bearer {value}"))
+}
+
+fn header(name: &str, value: &str) -> (String, String) {
+    (name.to_owned(), value.to_owned())
+}
+
+fn cookie_header(token: &str) -> Vec<(String, String)> {
+    vec![
+        header("Cookie", &format!("gobby_session={token}")),
+        header("Origin", ALLOWED_ORIGIN),
+    ]
+}
+
+fn now_seconds() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_secs(),
+    )
+    .expect("the clock fits in an i64")
+}
+
+/// The seeded principal a label names: its session and, for a run, its agent run.
+fn seat(label: &str) -> Option<(&'static str, Option<&'static str>)> {
+    match label {
+        "live" => Some((LIVE_SESSION, Some(LIVE_RUN))),
+        "done" => Some((DONE_SESSION, Some(DONE_RUN))),
+        "ended" => Some((ENDED_SESSION, None)),
+        "caller" => Some((CALLER_SESSION, None)),
+        _ => None,
+    }
+}
+
+/// A session-kind token for `session_id`, as Python's `issue_session_api_token` mints it.
+fn session_token(session_id: &str, ttl_seconds: i64) -> String {
+    mint_session_token(
+        &SIGNING_KEY,
+        session_id,
+        PROJECT,
+        MACHINE,
+        now_seconds(),
+        ttl_seconds,
+    )
+}
+
+/// A run-kind token for `run_id` in `session_id`, as Python's `issue_agent_api_token` mints it.
+fn run_token(run_id: &str, session_id: &str) -> String {
+    let now = now_seconds();
+    mint_agent_token(
+        &SIGNING_KEY,
+        &AgentTokenClaims {
+            session_id,
+            project_id: PROJECT,
+            machine_id: MACHINE,
+            iat: now,
+            exp: now + TOKEN_TTL_SECONDS,
+            agent_run_id: Some(run_id),
+            managed_execution_id: None,
+            kind: Some("agent_run"),
+        },
+    )
+}
+
+/// The headers a bound agent or session credential sends: the bearer, the identity headers and
+/// the caller project. The unbound form sends the same identity without the project.
+fn identity_headers(
+    token: String,
+    session_id: &str,
+    run_id: Option<&str>,
+    bound: bool,
+) -> Vec<(String, String)> {
+    let mut headers = vec![bearer(&token), header("X-Gobby-Session-Id", session_id)];
+    if let Some(run_id) = run_id {
+        headers.push(header("X-Gobby-Agent-Run-Id", run_id));
+    }
+    if bound {
+        headers.push(header("X-Gobby-Project-Id", PROJECT));
+    }
+    headers
+}
+
+/// The headers the credential's recipe sends, or the reason the replay cannot build it
+/// in-process. A cookie credential must already have its row in the run database, which
+/// [`hub_run_database`] seeds.
+fn credential_headers(
+    credential: &str,
+    home: &Path,
+    registry: &BrowserTestingRegistry,
+) -> Result<Vec<(String, String)>, String> {
+    let (kind, label) = credential.split_once(':').unwrap_or((credential, ""));
+    match (kind, label) {
+        ("none", _) => Ok(vec![]),
+        // "operator" is the label the recordings give the seeded API key. It is matched as recorded
+        // data, not as a name the front door knows.
+        ("operator", _) => Ok(vec![bearer(&seeded_api_key())]),
+        ("break_glass", _) => {
+            let value = std::fs::read_to_string(home.join("break_glass"))
+                .expect("the replay wrote the break-glass file");
+            Ok(vec![header("X-Gobby-Break-Glass", value.trim())])
+        }
+        ("api_key", "minted") => Ok(vec![bearer(&minted_key())]),
+        ("cookie", "caller") => Ok(cookie_header(CALLER_COOKIE)),
+        ("cookie_revoked", "caller") => Ok(cookie_header(REVOKED_COOKIE)),
+        ("browser", "caller") => {
+            let claims = AgentClaims {
+                kind: SESSION_TOKEN_KIND.to_owned(),
+                session_id: CALLER_SESSION.to_owned(),
+                project_id: PROJECT.to_owned(),
+                machine_id: MACHINE.to_owned(),
+                agent_run_id: None,
+                managed_execution_id: None,
+                iat: now_seconds(),
+                exp: now_seconds() + TOKEN_TTL_SECONDS,
+            };
+            Ok(cookie_header(&registry.mint(USER, &claims)))
+        }
+        ("session", label) => {
+            let (session, _) = seat(label).ok_or_else(|| format!("no seeded seat {label}"))?;
+            Ok(identity_headers(
+                session_token(session, TOKEN_TTL_SECONDS),
+                session,
+                None,
+                true,
+            ))
+        }
+        ("agent_run", label) => {
+            let (session, run) = seat(label).ok_or_else(|| format!("no seeded seat {label}"))?;
+            let run = run.ok_or_else(|| format!("seat {label} has no agent run"))?;
+            Ok(identity_headers(
+                run_token(run, session),
+                session,
+                Some(run),
+                true,
+            ))
+        }
+        ("agent_run_unbound", label) => {
+            let (session, run) = seat(label).ok_or_else(|| format!("no seeded seat {label}"))?;
+            let run = run.ok_or_else(|| format!("seat {label} has no agent run"))?;
+            Ok(identity_headers(
+                run_token(run, session),
+                session,
+                Some(run),
+                false,
+            ))
+        }
+        ("invalid", "bearer_empty") => Ok(vec![header("Authorization", "Bearer")]),
+        ("invalid", "bearer_garbage") => Ok(vec![bearer("callers-replay-garbage")]),
+        ("invalid", "basic") => Ok(vec![header(
+            "Authorization",
+            &format!("Basic {}", base64_of("corpus:callers-replay-garbage")),
+        )]),
+        // The prefix and an unsigned random body with no further separator, as the recipe sends.
+        ("invalid", "agent_bad_mac") => Ok(vec![bearer(
+            "gobby-agent-v1.callers-replay-unsigned-token-body-0000000000000000000000",
+        )]),
+        ("invalid", "agent_expired") => {
+            // The recording seeds a project, so the token names a real one and the refusal is
+            // the expiry check's.
+            let session = uuid::Uuid::new_v4().to_string();
+            let token =
+                mint_session_token(&SIGNING_KEY, &session, PROJECT, MACHINE, now_seconds(), -60);
+            Ok(vec![bearer(&token)])
+        }
+        ("invalid", "cookie_unknown") => Ok(vec![header(
+            "Cookie",
+            &format!("gobby_session={UNKNOWN_COOKIE}"),
+        )]),
+        ("invalid", "api_key_unknown") => Ok(vec![bearer(&api_key_format::encode(&[9; 32]))]),
+        ("invalid", "front_door_forged") => {
+            Ok(vec![header("X-Gobby-Front-Door", "callers-replay-forged")])
+        }
+        ("invalid", "break_glass_wrong") => {
+            Ok(vec![header("X-Gobby-Break-Glass", "callers-replay-wrong")])
+        }
+        _ => Err(format!("no native recipe for credential {credential}")),
+    }
+}
+
+/// The caller class a recorded credential is admitted as on a route that answers the admitted
+/// caller. A credential with no class here is never admitted by an admitted expectation.
+fn expected_class(credential: &str) -> Option<CallerClass> {
+    let kind = credential
+        .split_once(':')
+        .map_or(credential, |(kind, _)| kind);
+    match kind {
+        // "operator" is the recordings' label for a seeded API key, matched as recorded data.
+        "operator" | "api_key" => Some(CallerClass::ApiKey),
+        "break_glass" => Some(CallerClass::BreakGlass),
+        "cookie" => Some(CallerClass::Browser),
+        "browser" => Some(CallerClass::BrowserConfined),
+        "agent_run" | "agent_run_unbound" | "session" => Some(CallerClass::Agent),
+        _ => None,
+    }
+}
+
+/// Whether Python's `AuthMiddleware` passes `path` on without authenticating it when the request
+/// carries no browser cookie (`middleware/auth.py:34-56`, `88-92`). Such a request has no caller
+/// class, whatever credential it sends; the recorded answer comes from the handler.
+fn middleware_public(path: &str) -> bool {
+    const PUBLIC_PATHS: [&str; 7] = [
+        "/",
+        "/api/health",
+        "/api/admin/startup-progress",
+        "/api/runtime/handshake/challenge",
+        "/api/runtime/signed-request/nonce",
+        "/favicon.ico",
+        "/logo.png",
+    ];
+    const PUBLIC_PREFIXES: [&str; 3] = ["/api/auth", "/api/comms/webhooks", "/assets"];
+    PUBLIC_PATHS.contains(&path)
+        || PUBLIC_PREFIXES.iter().any(|prefix| {
+            path == *prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+}
+
+fn base64_of(text: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for index in 0..4 {
+            if index <= chunk.len() {
+                let shift = 18 - 6 * index;
+                out.push(ALPHABET[((n >> shift) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// What the recording expects of a case.
+#[derive(Debug, PartialEq, Eq)]
+enum Expect {
+    /// A CORS preflight: its status, text body and `access-control-` headers are compared.
+    Preflight,
+    /// An admission refusal, as Python's authentication layer wrote it: status, body and CORS
+    /// headers are compared.
+    Refusal,
+    /// Admitted at the admission layer, with the answer that followed: the caller class is
+    /// compared.
+    Admitted,
+}
+
+/// Whether a recorded answer is one Python's authentication layer wrote. Its refusals render
+/// `{error, code}`, with the code omitted when there is none; of its error-only bodies, only the
+/// confinement refusals in `MIDDLEWARE_REFUSALS` are recorded. A route handler writes the other
+/// shapes: a `detail` body, or a body with more keys, such as the handshake's claims mismatch.
+fn is_admission_refusal(response: &Value) -> bool {
+    let Some(body) = response.get("body").and_then(Value::as_object) else {
+        return false;
+    };
+    if body.contains_key("code") {
+        return body.contains_key("error")
+            && body.keys().all(|key| key == "error" || key == "code");
+    }
+    body.len() == 1
+        && body
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|text| MIDDLEWARE_REFUSALS.contains(&text))
+}
+
+fn expectation(case: &Case) -> Expect {
+    let method = case
+        .request
+        .as_ref()
+        .and_then(|request| request["method"].as_str());
+    let response = case.response.clone().unwrap_or(Value::Null);
+    if method == Some("OPTIONS") && case.cors_headers {
+        Expect::Preflight
+    } else if is_admission_refusal(&response) {
+        Expect::Refusal
+    } else {
+        Expect::Admitted
+    }
+}
+
+/// The `access-control-` headers as sorted name and value pairs.
+fn cors_of<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, String)> {
+    let mut cors: Vec<(String, String)> = pairs
+        .filter(|(name, _)| name.starts_with("access-control-"))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    cors.sort();
+    cors
+}
+
+/// A replayed case as the front door answered it.
+struct Observed {
+    status: u16,
+    body: Value,
+    cors: Vec<(String, String)>,
+    /// Whether the probe family answered, so the class it names is the admission's.
+    answered: bool,
+    class: Option<String>,
+}
+
+/// The percent-encoded target of a recorded request: its path and query.
+fn target(path: &str, query: &Value) -> String {
+    let mut pairs = Vec::new();
+    for (name, value) in query.as_object().into_iter().flatten() {
+        let values: Vec<Value> = match value {
+            Value::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        };
+        for item in values {
+            let text = item
+                .as_str()
+                .map_or_else(|| item.to_string(), str::to_owned);
+            pairs.push(format!("{}={}", percent(name), percent(&text)));
+        }
+    }
+    if pairs.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", pairs.join("&"))
+    }
+}
+
+fn percent(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+/// Sends one recorded case. The Host is the replay's, the credential's headers come next, and
+/// the recorded request's own headers come last, as Python's template headers do.
+async fn send(door: &FrontDoor, case: &Case, credential: &[(String, String)]) -> Observed {
+    let spec = case
+        .request
+        .as_ref()
+        .expect("an http case carries a request");
+    let method =
+        Method::from_bytes(spec["method"].as_str().expect("method").as_bytes()).expect("a method");
+    let uri = target(
+        spec["path"].as_str().expect("path"),
+        spec.get("query").unwrap_or(&Value::Null),
+    );
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(match &spec["body"] {
+            Value::Null => Body::empty(),
+            Value::String(text) => Body::from(text.clone()),
+            other => Body::from(other.to_string()),
+        })
+        .expect("a request");
+    let map = request.headers_mut();
+    map.insert("host", HeaderValue::from_static(HOST));
+    for (name, value) in credential {
+        map.insert(
+            HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+            HeaderValue::from_str(value).expect("a header value"),
+        );
+    }
+    for (name, value) in spec["headers"].as_object().into_iter().flatten() {
+        let value = value.as_str().expect("a recorded header value is text");
+        map.insert(
+            HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+            HeaderValue::from_str(value).expect("a header value"),
+        );
+    }
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let response = door.handle(request, peer, false).await;
+    let status = response.status().as_u16();
+    let cors_pairs: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+        })
+        .collect();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("a response body")
+        .to_bytes();
+    let body: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    let answered = body.get("admitted").is_some();
+    let class = body
+        .get("admitted")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let cors = cors_of(
+        cors_pairs
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    );
+    Observed {
+        status,
+        body,
+        cors,
+        answered,
+        class,
+    }
+}
+
+/// The recorded `access-control-` headers, as sorted pairs.
+fn recorded_cors(case: &Case) -> Vec<(String, String)> {
+    let headers = case
+        .response
+        .as_ref()
+        .and_then(|response| response.get("headers"))
+        .and_then(Value::as_object);
+    let pairs: Vec<(String, String)> = headers
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((name.to_ascii_lowercase(), value.as_str()?.to_owned())))
+        .collect();
+    cors_of(
+        pairs
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    )
+}
+
+/// The credential a recording names. The loader's `Case` keeps the recorded request and response
+/// but not the credential, so the recording file is read for that one key.
+fn credential_of(case: &Case) -> String {
+    recording(&case.name)["credential"]
+        .as_str()
+        .expect("a recorded credential")
+        .to_owned()
+}
+
+/// The mismatch lines for one replayed case against an expected status and body, empty when
+/// they agree. The CORS headers are compared too when the recording carries them.
+fn compare_refusal(
+    name: &str,
+    expected: (u16, &Value),
+    cors: Option<&[(String, String)]>,
+    observed: &Observed,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if observed.status != expected.0 {
+        lines.push(format!(
+            "{name}: status recorded {} native {}",
+            expected.0, observed.status
+        ));
+    }
+    if &observed.body != expected.1 {
+        lines.push(format!(
+            "{name}: body recorded {} native {}",
+            expected.1, observed.body
+        ));
+    }
+    if let Some(cors) = cors
+        && observed.cors != cors
+    {
+        lines.push(format!(
+            "{name}: cors recorded {cors:?} native {:?}",
+            observed.cors
+        ));
+    }
+    lines
+}
+
+/// The mismatch lines for one replayed case, empty when the native answer agrees.
+fn compare(case: &Case, credential: &str, observed: &Observed) -> Vec<String> {
+    let response = case.response.as_ref().expect("a recorded response");
+    let recorded_status = response["status"].as_u64().expect("a recorded status") as u16;
+    let recorded_body = response.get("body").cloned().unwrap_or(Value::Null);
+    match expectation(case) {
+        Expect::Preflight | Expect::Refusal => {
+            let cors = case.cors_headers.then(|| recorded_cors(case));
+            compare_refusal(
+                &case.name,
+                (recorded_status, &recorded_body),
+                cors.as_deref(),
+                observed,
+            )
+        }
+        Expect::Admitted => {
+            let path = case
+                .request
+                .as_ref()
+                .and_then(|request| request["path"].as_str())
+                .unwrap_or_default();
+            let class = if middleware_public(path) {
+                None
+            } else {
+                expected_class(credential)
+            };
+            let expected = class.map(|class| format!("{class:?}"));
+            if !observed.answered {
+                vec![format!(
+                    "{}: not admitted to the probe, native status {} body {}",
+                    case.name, observed.status, observed.body
+                )]
+            } else if observed.class != expected {
+                vec![format!(
+                    "{}: class recorded {expected:?} native {:?} (status {}, body {})",
+                    case.name, observed.class, observed.status, observed.body
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// The run database the class A verifier reads, with the schema applied and the user and the
+/// cookie rows the callers recordings need. A logged-out cookie's row is removed again.
+fn hub_run_database() -> (RunDatabase, postgres::Client) {
+    let url = match database_url_for_tests() {
+        Ok(url) => url,
+        Err(DbUrlError::Unset) => panic!("DATABASE_URL must name the isolated test hub"),
+        Err(error) => panic!("{error}"),
+    };
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+        .expect("DATABASE_URL names the isolated test hub");
+    let run = start_run_database(&guard).expect("start a run database");
+    let mut client = connect_readwrite_without_grant(run.url()).expect("connect the run database");
+    SchemaRunner::new(&mut client, "public")
+        .expect("a schema runner")
+        .apply()
+        .expect("apply the schema");
+    client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash) \
+             VALUES ($1::text::uuid, 'callers@example.test', 'Fixture', 'fixture')",
+            &[&USER],
+        )
+        .expect("insert the user");
+    insert_session(&mut client, CALLER_COOKIE);
+    insert_session(&mut client, REVOKED_COOKIE);
+    client
+        .execute(
+            "DELETE FROM auth_sessions WHERE token_hash = $1",
+            &[&token_hash(REVOKED_COOKIE)],
+        )
+        .expect("log the revoked cookie out");
+    (run, client)
+}
+
+/// Insert a live session row for `token`, as sign-in stores it.
+fn insert_session(client: &mut postgres::Client, token: &str) {
+    client
+        .execute(
+            "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at) \
+             VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + interval '1 hour')",
+            &[&USER, &token_hash(token)],
+        )
+        .expect("insert the session row");
+}
+
+/// The whole replay: every front-door callers case, its outcome and the cases it could not
+/// build. A case is replayed once and compared once.
+struct Replayed {
+    replayed: usize,
+    unbuilt: Vec<String>,
+    mismatches: Vec<String>,
+}
+
+async fn replay_cases(
+    cases: &[Case],
+    door: &FrontDoor,
+    home: &Path,
+    registry: &BrowserTestingRegistry,
+) -> Replayed {
+    let mut outcome = Replayed {
+        replayed: 0,
+        unbuilt: Vec::new(),
+        mismatches: Vec::new(),
+    };
+    for case in cases {
+        let credential = credential_of(case);
+        let headers = match credential_headers(&credential, home, registry) {
+            Ok(headers) => headers,
+            Err(reason) => {
+                outcome
+                    .unbuilt
+                    .push(format!("{} ({credential}): {reason}", case.name));
+                continue;
+            }
+        };
+        let observed = send(door, case, &headers).await;
+        outcome
+            .mismatches
+            .extend(compare(case, &credential, &observed));
+        outcome.replayed += 1;
+    }
+    outcome
+}
+
+#[test]
+fn recorded_callers_corpus_loads_through_the_pilot_loader() {
+    let cases = callers_cases();
+    assert!(!cases.is_empty(), "the loader found zero callers cases");
+    let backend = cases.iter().filter(|case| case.target == "backend").count();
+    assert_eq!(cases.len(), 313, "callers cases in the v3 manifest");
+    assert_eq!(backend, 43, "callers cases with target backend");
+}
+
+/// `admission_local/units.rs` asserts the same for the runtime-grant routes, in
+/// `no_registered_family_or_surface_claims_a_grant_route`, so this test covers the signed routes
+/// only.
+#[test]
+fn recorded_callers_signed_routes_are_claimed_by_no_family() {
+    let home = Path::new("/nonexistent/gobby-home");
+    let pool = Arc::new(
+        Pool::build(
+            "postgresql://test@127.0.0.1:1/test",
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-callers-replay-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("a lazy pool"),
+    );
+    let families = selectable(Some(&pool), home);
+    let names: Vec<&str> = families.iter().map(|family| family.name()).collect();
+    assert!(names.contains(&"runtime"), "the pool selects every family");
+    let surfaces = surfaces();
+
+    let mut claimed = Vec::new();
+    for (method, route) in signed_routes() {
+        let method = Method::from_bytes(method.as_bytes()).expect("a signed method");
+        let route = route.as_str();
+        for family in &families {
+            for prefix in family.prefixes() {
+                if under_prefix(route, prefix) {
+                    claimed.push((family.name(), route, "prefix"));
+                }
+            }
+        }
+        for family in families.iter().chain(&surfaces) {
+            if family.preflight_owned(&method, route) {
+                claimed.push((family.name(), route, "preflight"));
+            }
+            // A route-table family's `claims` is consulted only for requests under its prefixes,
+            // so it is asked there, with the admission an API key carries.
+            if family
+                .prefixes()
+                .iter()
+                .any(|prefix| under_prefix(route, prefix))
+                && family.claims(&admitted_parts(&method, route))
+            {
+                claimed.push((family.name(), route, "claims"));
+            }
+            for claim in family.route_claims() {
+                // An upgrade row that names no path takes every WebSocket upgrade; a signed route
+                // is never one, so only a row naming a path is read for upgrades.
+                let names_path = !matches!(claim.path, PathMatch::Any);
+                if claim.matches(&method, route, false)
+                    || (names_path && claim.matches(&method, route, true))
+                {
+                    claimed.push((family.name(), route, "claim row"));
+                }
+            }
+        }
+    }
+
+    assert_eq!(claimed, Vec::new());
+}
+
+#[test]
+fn recorded_callers_cases_replay_through_the_native_front_door() {
+    let (run, client) = hub_run_database();
+    drop(client);
+    let home = tempfile::tempdir().expect("a Gobby home");
+    let file = home.path().join("break_glass");
+    std::fs::write(&file, BREAK_GLASS_VALUE).expect("break glass");
+    owner_only(&file);
+    write_capability_signing_key(home.path(), &SIGNING_KEY).expect("the signing key");
+    let hub = Arc::new(Hub::seeded());
+    let registry = Arc::new(BrowserTestingRegistry::new());
+    let front: Vec<Case> = callers_cases()
+        .into_iter()
+        .filter(|case| case.target != "backend")
+        .collect();
+    assert_eq!(front.len(), 270, "front-door callers cases");
+    let (excluded, cases): (Vec<Case>, Vec<Case>) =
+        front.into_iter().partition(is_signed_or_grant_case);
+    assert_eq!(
+        excluded.len(),
+        SIGNED_OR_GRANT_CASES,
+        "front-door cases on a signed or runtime-grant route"
+    );
+    let url = run.url().to_owned();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    let outcome = runtime.block_on(async {
+        let door = door(home.path(), &url, &hub, &registry);
+        replay_cases(&cases, &door, home.path(), &registry).await
+    });
+    run.teardown().expect("tear down the run database");
+    eprintln!(
+        "replayed {} of {} front-door callers cases; excluded {} on a signed or grant route",
+        outcome.replayed,
+        cases.len(),
+        excluded.len()
+    );
+    eprintln!("not built: {}", outcome.unbuilt.len());
+    for line in &outcome.unbuilt {
+        eprintln!("not built: {line}");
+    }
+    eprintln!("mismatches: {}", outcome.mismatches.len());
+    for line in &outcome.mismatches {
+        eprintln!("{line}");
+    }
+    assert_eq!(
+        outcome.replayed + outcome.unbuilt.len(),
+        cases.len(),
+        "every front-door case is replayed or named as not built"
+    );
+    assert!(
+        outcome.unbuilt.is_empty(),
+        "{} cases could not be built in-process: {:?}",
+        outcome.unbuilt.len(),
+        outcome.unbuilt
+    );
+    assert!(
+        outcome.mismatches.is_empty(),
+        "{} native disagreements: {:?}",
+        outcome.mismatches.len(),
+        outcome.mismatches
+    );
+}
