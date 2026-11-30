@@ -324,6 +324,9 @@ async def _sweep_orphaned_index_projects(context: CodeIndexContext) -> int:
     (and its cascaded files, symbols, calls, chunks, imports, and its overlay pins)
     goes only after both stores confirmed; a disabled or failing store retains
     the row for a later pass rather than stranding projections nothing references.
+    A failed clear or purge is logged to the maintenance log, keeps that orphan for
+    the next pass, and never stops the sweep or the pass; the sweep's warning
+    counts every orphan that failed.
     """
     gateway = context.gcode_gateway
     factory = context.launch_factory
@@ -338,6 +341,7 @@ async def _sweep_orphaned_index_projects(context: CodeIndexContext) -> int:
 
     orphan_ids = await context.run_db(context.storage.list_orphaned_index_projects)
     purged = 0
+    failed = 0
     for project_id in orphan_ids:
         try:
             async with open_launch_async(factory, project_id, timeout_seconds=60) as launch:
@@ -363,6 +367,7 @@ async def _sweep_orphaned_index_projects(context: CodeIndexContext) -> int:
                 project_id=project_id,
                 error=error,
             )
+            failed += 1
             continue
         if not (graph_enabled and embedding_enabled):
             logger.debug(
@@ -370,7 +375,22 @@ async def _sweep_orphaned_index_projects(context: CodeIndexContext) -> int:
                 project_id,
             )
             continue
-        counts = await context.run_db(context.storage.purge_index_project, project_id)
+        try:
+            counts = await context.run_db(context.storage.purge_index_project, project_id)
+        except Exception as error:
+            logger.warning(
+                "Orphaned code-index project %s purge failed; retaining for retry",
+                project_id,
+                exc_info=True,
+            )
+            log_gcode_maintenance_exception(
+                log_file=context.config.maintenance_log_file,
+                event="orphan_purge",
+                project_id=project_id,
+                error=error,
+            )
+            failed += 1
+            continue
         if not counts.get("projects", 0):
             logger.info("Orphaned code-index project %s came back alive; purge refused", project_id)
             continue
@@ -385,6 +405,12 @@ async def _sweep_orphaned_index_projects(context: CodeIndexContext) -> int:
         )
     if purged:
         logger.info("Purged %d orphaned code-index project(s)", purged)
+    if failed:
+        logger.warning(
+            "%d orphaned code-index project(s) failed cleanup or purge this pass; "
+            "retaining them for retry",
+            failed,
+        )
     return purged
 
 

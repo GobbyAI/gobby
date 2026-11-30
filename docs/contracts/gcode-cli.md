@@ -10,10 +10,11 @@ The machine-readable contract lives at `tests/contracts/gcode.contract.json`.
 Version 14 adds `graph projects`, which lists every project id that has a
 namespace in the code graph. Its JSON is `{"project_ids": [...]}`, sorted. It
 runs one label-anchored read per code-index node label and changes no graph
-data. Like every graph session, its connection first restores a snapshot
-`save` schedule that a bulk operation suspended and no live holder still holds
-(`CONFIG SET save`) and deletes the key that recorded it, so the command can
-write store configuration.
+data. It connects through the required-core graph connection path, the only
+graph connection path that restores the snapshot `save` schedule: before its
+read, that connection restores a schedule that a bulk operation suspended and no
+live holder still holds (`CONFIG SET save`) and deletes the key that recorded
+it, so the command can write store configuration.
 
 Version 13 replaces `vector cleanup-orphans` with `vector reconcile`. Without
 `--apply` it is a dry run: it scrolls Qdrant, reads PostgreSQL read-only, takes

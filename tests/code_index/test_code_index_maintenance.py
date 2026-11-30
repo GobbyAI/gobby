@@ -1112,15 +1112,12 @@ async def test_orphan_sweep_converges_after_a_failed_step_following_the_graph_cl
     else:
         gateway = RecordingGcodeGateway()
         context = _orphan_sweep_context(code_storage, gateway)
-        with (
-            patch.object(
-                code_storage,
-                "purge_index_project",
-                side_effect=RuntimeError("purge transaction failed"),
-            ),
-            pytest.raises(RuntimeError, match="purge transaction failed"),
+        with patch.object(
+            code_storage,
+            "purge_index_project",
+            side_effect=RuntimeError("purge transaction failed"),
         ):
-            await _sweep_orphaned_index_projects(context)
+            assert await _sweep_orphaned_index_projects(context) == 0
     assert gateway.graph_cleared[0] == overlay_id, "the first pass's graph clear ran"
     assert _hub_row_exists(code_storage, overlay_id), "the failed pass keeps the hub row"
     assert _pin_count(code_storage, overlay_id) == 1, "the failed pass keeps the pins"
