@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:bdd85134ba4daec5b547cae933f7e3508f6220b6"
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
   ],
   "ledger_key": "CLI gobby sessions delete",
   "invocation": {
@@ -19,6 +19,9 @@
     "stdin": ""
   },
   "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
     {
       "sql": "cli_v3_state.sql"
     },

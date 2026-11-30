@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:bdd85134ba4daec5b547cae933f7e3508f6220b6"
+    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
   ],
   "ledger_key": "CLI gobby sessions summarize",
   "invocation": {
@@ -33,6 +33,9 @@
         "text": "{\"type\":\"response_item\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Inspect the synthetic checkout.\"}]}}\n",
         "mtime": "2025-01-01T00:00:00Z"
       }
+    },
+    {
+      "sql": "cli_v3_reset.sql"
     },
     {
       "sql": "cli_v3_state.sql"
@@ -67,7 +70,7 @@
             },
             "column": "summary_markdown",
             "before": null,
-            "after": "### Commits This Session\n- `28584b5` Initial commit\n\n### Uncommitted Changes\n```\n?? .gobby-home/\n?? .gobby/\n?? git-histories/\n?? native-bin/\n?? path-bin/\n```\n\n## Notes\nSynthetic archival note."
+            "after": "### Commits This Session\n- `ca0731c` Initial commit\n\n### Uncommitted Changes\n```\n?? .gobby-home/\n?? .gobby/\n?? git-histories/\n?? native-bin/\n?? path-bin/\n```\n\n## Notes\nSynthetic archival note."
           }
         ]
       }
