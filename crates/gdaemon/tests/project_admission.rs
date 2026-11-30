@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -265,18 +265,7 @@ fn hub_authority(
     Arc::new(HubNodeAdmission::new(Some(keys), pool, browser))
 }
 
-/// The Gobby home of the hub, whose `machine_id` is `HUB` as the hub's daemon reads it.
-fn hub_home() -> &'static Path {
-    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
-    HOME.get_or_init(|| machine_home(Some(HUB))).path()
-}
-
-/// A Gobby home with no `machine_id`, so the hub's own machine cannot be read from it.
-fn unreadable_home() -> &'static Path {
-    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
-    HOME.get_or_init(|| machine_home(None)).path()
-}
-
+/// A Gobby home whose `machine_id` is `machine`, or that holds none.
 fn machine_home(machine: Option<&str>) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("a Gobby home");
     if let Some(machine) = machine {
@@ -308,21 +297,27 @@ fn context(authority: Option<Arc<dyn NodeAdmissionAuthority>>, home: &Path) -> F
     })
 }
 
-/// A Projects family started with `authority` in its context, as the daemon starts it, in the
-/// hub's home.
+/// A Projects family started with `authority` in its context, as the daemon starts it, in a
+/// home whose `machine_id` is `HUB`.
 async fn started(authority: Option<Arc<dyn NodeAdmissionAuthority>>) -> &'static ProjectsFamily {
-    started_in(authority, hub_home()).await
+    started_in(authority, Some(HUB)).await
 }
 
-/// A Projects family started with `authority` and the Gobby home `home` in its context.
+/// A Projects family started with `authority` in its context, in a home whose `machine_id` is
+/// `machine`, or that holds none. The family reads the machine once at start, so the home is
+/// removed when the start returns.
 async fn started_in(
     authority: Option<Arc<dyn NodeAdmissionAuthority>>,
-    home: &Path,
+    machine: Option<&str>,
 ) -> &'static ProjectsFamily {
+    let home = machine_home(machine);
     let family: &'static ProjectsFamily = Box::leak(Box::new(ProjectsFamily::new()));
-    <ProjectsFamily as RouteFamily<FrontDoorState>>::start(family, &context(authority, home))
-        .await
-        .expect("the Projects family starts");
+    <ProjectsFamily as RouteFamily<FrontDoorState>>::start(
+        family,
+        &context(authority, home.path()),
+    )
+    .await
+    .expect("the Projects family starts");
     family
 }
 
@@ -1704,7 +1699,7 @@ fn unreadable_hub_machine_is_unavailable_before_any_lookup() {
         // The hub's machine cannot be read from the home, so no key can be told apart from the
         // hub's own. The question is unavailable before the authority is asked anything.
         let (counting, authority) = Counting::arc(false);
-        let family = started_in(Some(authority), unreadable_home()).await;
+        let family = started_in(Some(authority), None).await;
         let mut request = post(
             None,
             &[],
