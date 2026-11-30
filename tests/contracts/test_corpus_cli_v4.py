@@ -326,6 +326,44 @@ def test_v4_loopback_model_replies_outlast_the_dream_status_poll() -> None:
     assert not unpaced, f"V4 loopback model replies not held past one status poll: {unpaced}"
 
 
+def _generation_endpoint_fakes(config: Mapping[str, Any]) -> set[str]:
+    """The loopback fakes a startup config serves as a generation endpoint's api_base."""
+    return {
+        match.group(1)
+        for key, value in config.items()
+        if key.startswith("ai.generation.endpoints.") and key.endswith(".api_base")
+        if (match := re.fullmatch(r"@loopback:([a-z0-9_]+)@.*", str(value)))
+    }
+
+
+def test_v4_cases_capturing_a_generation_endpoint_fake_run_on_their_own_daemon() -> None:
+    """A capture of a fake the startup serves as a generation endpoint never holds a probe.
+
+    The daemon probes every configured generation endpoint's model list when it starts and once
+    a minute after that (src/gobby/servers/generation_endpoint_health.py). On the family's
+    shared daemon a probe lands inside whichever case is open when the minute turns, so its
+    capture gains a GET that depends on how many cases ran first. A daemon of the case's own
+    takes its start probe before the case opens, and the case ends before the next probe.
+    """
+    startup = pilot_family.manifest()["startup"][FAMILY]
+    endpoint_fakes = _generation_endpoint_fakes(startup.get("config", {}))
+    assert endpoint_fakes, "the V4 startup serves no loopback fake as a generation endpoint"
+    capturing: dict[str, Any] = {}
+    for path in sorted((pilot_family.V3_DIR / "templates").glob("cli_v4_*.json")):
+        template = json.loads(path.read_text(encoding="utf-8"))
+        captured = {
+            str(name)
+            for effect in template.get("side_effects", [])
+            if effect["channel"] == "provider_loopback"
+            for name in effect["match"]["fakes"]
+        }
+        if captured & endpoint_fakes:
+            capturing[str(template["name"])] = template.get("daemon")
+    assert capturing, "no V4 template captures a generation endpoint fake"
+    shared = sorted(name for name, daemon in capturing.items() if daemon != "own")
+    assert not shared, f"V4 generation endpoint captures on the shared daemon: {shared}"
+
+
 def test_v4_goldens_match_their_templates(v4_cases: list[dict[str, Any]]) -> None:
     """Every V4 template has a golden recorded from its current text."""
     assert v4_cases, "V4 has no recordings"
