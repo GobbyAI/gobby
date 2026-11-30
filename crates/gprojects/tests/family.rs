@@ -13,7 +13,7 @@ use gobby_core::family::{
     PublishRefused, config_channel,
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::route_family::RouteFamily;
+use gobby_core::route_family::{Credential, Gate, Kind, PathMatch, PeerRule, RouteFamily};
 use gobby_projects::inventory::ROUTES;
 use gobby_projects::{PROJECTS, ProjectServices};
 
@@ -78,7 +78,15 @@ fn dispatch_is_exact() {
     let family = family();
     assert_eq!(family.name(), "projects");
     assert_eq!(family.default_backend(), RouteBackend::Proxy);
-    assert!(family.route_claims().is_empty(), "no claim rows");
+    let claims = family.route_claims();
+    assert_eq!(claims.len(), 1, "exactly the one admission row");
+    let row = &claims[0];
+    assert_eq!(row.method, Some(Method::POST));
+    assert!(matches!(row.path, PathMatch::Exact("/api/nodes/admission")));
+    assert!(matches!(row.gate, Gate::AfterRefusal));
+    assert!(matches!(row.credential, Credential::AfterAuthenticate));
+    assert!(matches!(row.peer, PeerRule::Any));
+    assert!(matches!(row.kind, Kind::Any));
 
     let prefixes: BTreeSet<&str> = family.prefixes().iter().copied().collect();
     assert_eq!(

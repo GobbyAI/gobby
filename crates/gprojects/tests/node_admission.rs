@@ -283,6 +283,22 @@ async fn hub_4xx_refusals_pass_their_status_and_code_through() {
             400,
             Some("unknown_field"),
         ),
+        (
+            reply(
+                400,
+                &json!({"error": "Invalid request", "code": "invalid_request"}),
+            ),
+            400,
+            Some("invalid_request"),
+        ),
+        (
+            reply(
+                413,
+                &json!({"error": "Payload too large", "code": "payload_too_large"}),
+            ),
+            413,
+            Some("payload_too_large"),
+        ),
     ];
     for (answer, status, code) in cases {
         let transport = Scripted::one(answer);
