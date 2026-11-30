@@ -16,6 +16,18 @@ use serde::Serialize;
 
 use crate::route_family::BoxFut;
 
+mod json_body;
+mod node;
+mod selectors;
+
+pub use json_body::{RepeatedJson, is_py_space, json_media_type, json_text, py_strip};
+pub use node::{
+    ApiKeyIdentity, AuthorityUnavailable, ClassBLookup, NODE_ADMISSION_PATH,
+    NodeAdmissionAuthority, NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport,
+    NodeAdmitted, NodeCredential, NodeCredentialKind, NodeTransportError, browser_route_allowed,
+};
+pub use selectors::{query_pairs, selectors_match};
+
 /// Python's login guidance, the message for a refusal with no code or with one of the
 /// codes `missing_auth`, `invalid_token` and `session_invalid`.
 pub const LOGIN_GUIDANCE: &str = "Authentication required. CLI clients need an API key in \
@@ -26,6 +38,10 @@ pub const REQUEST_REJECTED: &str = "Request rejected";
 
 /// The code an absent admission reads with.
 pub const ADMISSION_UNAVAILABLE: &str = "admission_unavailable";
+
+/// The message for a class B session's refusal that names another project. It carries no
+/// code, as Python's middleware renders it.
+pub const BROWSER_PROJECT_MISMATCH: &str = "Browser project mismatch";
 
 /// The admission decision for one request.
 #[derive(Clone, Debug, PartialEq, Eq)]

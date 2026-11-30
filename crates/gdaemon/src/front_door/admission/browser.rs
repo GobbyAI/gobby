@@ -20,13 +20,13 @@ use gobby_core::route_family::BoxFut;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rand::rngs::OsRng;
-use serde_json::Value;
 use sha2::Sha256;
 
 pub use super::confine::confine;
 pub use super::cookie::BROWSER_COOKIE_PREFIX;
-use super::cookie::session_cookie;
+use super::cookie::{session_cookie, token_hash};
 use super::is_protected;
+pub use gobby_core::admission::selectors_match;
 
 /// How long a minted session stays valid, in seconds.
 pub const SESSION_SECONDS: f64 = 3600.0;
@@ -81,18 +81,22 @@ pub struct BrowserSession {
     pub expires_at: f64,
 }
 
-/// The active sessions keyed by token body, with their mint order for eviction.
+/// The active sessions keyed by token body, with their mint order for eviction. Each
+/// session keeps its token's SHA-256, and `hashes` maps that digest back to the body, so
+/// a credential the hub holds only by digest finds its session.
 #[derive(Default)]
 struct Active {
-    sessions: HashMap<String, (u64, BrowserSession)>,
+    sessions: HashMap<String, (u64, BrowserSession, String)>,
+    hashes: HashMap<String, String>,
     order: BTreeMap<u64, String>,
     next: u64,
 }
 
 impl Active {
     fn remove(&mut self, body: &str) {
-        if let Some((seq, _)) = self.sessions.remove(body) {
+        if let Some((seq, _, hash)) = self.sessions.remove(body) {
             self.order.remove(&seq);
+            self.hashes.remove(&hash);
         }
     }
 }
@@ -154,12 +158,14 @@ impl BrowserTestingRegistry {
             claims: claims.clone(),
             expires_at,
         };
+        let token = format!("{BROWSER_COOKIE_PREFIX}{body}.{signature}");
+        let hash = token_hash(&token);
         let now = (self.clock)();
         let mut active = self.lock();
         let expired: Vec<String> = active
             .sessions
             .iter()
-            .filter(|(_, (_, held))| held.expires_at <= now)
+            .filter(|(_, (_, held, _))| held.expires_at <= now)
             .map(|(body, _)| body.clone())
             .collect();
         for body in expired {
@@ -173,8 +179,25 @@ impl BrowserTestingRegistry {
         let seq = active.next;
         active.next += 1;
         active.order.insert(seq, body.clone());
-        active.sessions.insert(body.clone(), (seq, session));
-        format!("{BROWSER_COOKIE_PREFIX}{body}.{signature}")
+        active.hashes.insert(hash.clone(), body.clone());
+        active.sessions.insert(body.clone(), (seq, session, hash));
+        token
+    }
+
+    /// The live session whose token has SHA-256 `hash`, if it has not expired. The digest
+    /// names only a token this registry minted, so no signature is read. An expired entry
+    /// is dropped on read, as `get` drops it.
+    pub fn get_by_hash(&self, hash: &str) -> Option<BrowserSession> {
+        let now = (self.clock)();
+        let mut active = self.lock();
+        let body = active.hashes.get(hash)?.clone();
+        if let Some((_, session, _)) = active.sessions.get(&body)
+            && session.expires_at > now
+        {
+            return Some(session.clone());
+        }
+        active.remove(&body);
+        None
     }
 
     /// The live session `token` names, if its signature holds and it has not expired. An
@@ -190,7 +213,7 @@ impl BrowserTestingRegistry {
         }
         let now = (self.clock)();
         let mut active = self.lock();
-        if let Some((_, session)) = active.sessions.get(body)
+        if let Some((_, session, _)) = active.sessions.get(body)
             && session.expires_at > now
         {
             return Some(session.clone());
@@ -267,52 +290,16 @@ pub fn class_b_candidate(headers: &HeaderMap, path: &str) -> bool {
         && session_cookie(headers).is_some_and(|token| token.starts_with(BROWSER_COOKIE_PREFIX))
 }
 
-/// Python's `browser_route_allowed`: the routes a class B session may reach.
+/// Python's `browser_route_allowed`: the routes a class B session may reach. The rule lives
+/// in the shared admission contract, where the families that decide class B read it too.
 pub fn route_allowed(method: &Method, path: &str) -> bool {
-    if path.starts_with("/api/auth/") {
-        return (method == Method::GET && path == "/api/auth/status")
-            || (method == Method::POST && path == "/api/auth/logout");
-    }
-    if path == "/api/users" || path.starts_with("/api/users/") {
-        return false;
-    }
-    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+    gobby_core::admission::browser_route_allowed(method, path)
 }
 
 /// The WebSocket route a class B session may reach: Python takes its upgrade at `/ws`
 /// alone, whatever the method.
 pub fn upgrade_allowed(path: &str) -> bool {
     path == "/ws"
-}
-
-/// Python's `browser_selectors_match`, with the session keys checked whenever a session
-/// is given: every project and session selector at any depth must equal the claim.
-pub fn selectors_match(body: &Value, project_id: &str, session_id: Option<&str>) -> bool {
-    let mut pending = vec![body];
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::Object(map) => {
-                for (key, item) in map {
-                    let key = key.as_str();
-                    if matches!(key, "project_id" | "projectId")
-                        && item.as_str() != Some(project_id)
-                    {
-                        return false;
-                    }
-                    if let Some(session) = session_id
-                        && matches!(key, "session_id" | "sessionId" | "conversation_id")
-                        && item.as_str() != Some(session)
-                    {
-                        return false;
-                    }
-                    pending.push(item);
-                }
-            }
-            Value::Array(items) => pending.extend(items),
-            _ => {}
-        }
-    }
-    true
 }
 
 /// Whether the capability behind a class B session is still live, read on every request.

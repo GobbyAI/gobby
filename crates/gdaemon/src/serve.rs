@@ -316,6 +316,26 @@ where
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
         }
+        // The hub answers node admission for the Projects family, which reads the authority
+        // when it starts and the hub's machine from the home. Without a readable hub machine id
+        // the family refuses a node's question as admission unavailable.
+        if let Err(error) = gobby_core::machine::read_machine_id_from_home(home) {
+            tracing::warn!(
+                target: TARGET,
+                "gdaemon serve: node admission is unavailable: {error}"
+            );
+        }
+        // One value decides class B for the node admission authority and every listener's front
+        // door, so the two cannot name different owners.
+        let browser_testing = crate::front_door::admission::browser::BrowserTesting::default();
+        crate::nodes::admission_api::install(
+            &mut extensions,
+            crate::nodes::admission_api::HubNodeAdmission::new(
+                auth.key_resolver(),
+                Arc::clone(&pool),
+                browser_testing.clone(),
+            ),
+        );
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -484,6 +504,7 @@ where
                 agent_authority: Some(Arc::new(HubAgentAuthority::new(Arc::clone(&pool)))),
                 session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
                 credential_home: Some(Arc::from(home)),
+                browser_testing,
             },
             async {
                 tokio::select! {
@@ -777,6 +798,9 @@ struct ListenerShared {
     credential_home: Option<Arc<Path>>,
     /// The hub liveness and session reads behind agent bearers; `None` refuses them.
     agent_authority: Option<Arc<dyn AgentAuthority>>,
+    /// Who decides class B cookies at each listener's native serving points. `run` shares the
+    /// value with the node admission authority.
+    browser_testing: crate::front_door::admission::browser::BrowserTesting,
 }
 
 async fn serve_with_runtime(
@@ -803,6 +827,7 @@ async fn serve_with_runtime(
             session_cookies: shared.session_cookies.clone(),
             credential_home: shared.credential_home.clone(),
             agent_authority: shared.agent_authority.clone(),
+            browser_testing: shared.browser_testing.clone(),
             ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
         };
         if let Some(native_ws) = &shared.native_ws {
