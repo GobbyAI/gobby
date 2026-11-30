@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:cfffebb4bfffbaac402b159739311dffba8ec322"
+    "head:009c98bdee5c736a8378fcb638a4fb54bd27f119"
   ],
   "ledger_key": "CLI gobby feedback status",
   "invocation": {
@@ -18,9 +18,14 @@
     "stdin": null,
     "sandbox": "test_hub"
   },
+  "seed": [
+    {
+      "sql": "cli_v4_feedback.sql"
+    }
+  ],
   "response": {
     "exit": 0,
-    "stdout": "{\n  \"success\": true,\n  \"backlog\": 0,\n  \"latest_run\": null,\n  \"schedule\": {\n    \"enabled\": true,\n    \"cron_expr\": \"0 3 * * *\",\n    \"timezone\": \"America/Chicago\",\n    \"next_run_at\": \"@ts:1@\",\n    \"last_status\": null\n  }\n}\n",
+    "stdout": "{\n  \"success\": true,\n  \"backlog\": 0,\n  \"latest_run\": {\n    \"id\": \"@uuid:1@\",\n    \"status\": \"completed\",\n    \"dry_run\": true,\n    \"window_start\": null,\n    \"window_end\": null,\n    \"rows_considered\": 1,\n    \"findings\": {},\n    \"actions\": {},\n    \"digest_md\": \"# Synthetic orchard feedback\",\n    \"error\": null,\n    \"created_at\": \"@ts:1@\",\n    \"completed_at\": \"@ts:2@\"\n  },\n  \"schedule\": {\n    \"enabled\": true,\n    \"cron_expr\": \"0 3 * * *\",\n    \"timezone\": \"America/Chicago\",\n    \"next_run_at\": \"@ts:3@\",\n    \"last_status\": null\n  }\n}\n",
     "stderr": ""
   },
   "mask": []
