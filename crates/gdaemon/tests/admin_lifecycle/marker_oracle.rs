@@ -13,10 +13,13 @@ def marker(record):
     if record is None:
         return None
     details = (record.raw or {}).get('details', {})
-    return [record.source, record.intent.value, record.drain_terminals, details.get('restart_scope')]
+    sender_pid_valid = isinstance(record.sender_pid, int) and record.sender_pid > 0
+    return [record.source, record.intent.value, record.drain_terminals, details.get('restart_scope'),
+            record.stale, sender_pid_valid]
 
 home = Path(sys.argv[1])
-print(json.dumps([marker(read_active_shutdown_intent(home=home)), marker(read_shutdown_source_record(home=home))]))
+print(json.dumps([marker(read_active_shutdown_intent(home=home)),
+                  marker(read_shutdown_source_record(home=home, max_age_seconds=120.0))]))
 "#;
 
 pub(crate) async fn marker_values(home: &Path) -> Value {
@@ -44,6 +47,6 @@ pub(crate) fn marker_pair(
     terminals: bool,
     scope: Option<&str>,
 ) -> Value {
-    let record = json!([source, intent, terminals, scope]);
+    let record = json!([source, intent, terminals, scope, false, true]);
     json!([record, record])
 }

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::task::Poll;
 
 use axum::body::{Body, to_bytes};
 use axum::http::header::AUTHORIZATION;
@@ -19,6 +20,7 @@ use crate::admin_lifecycle::{LEASE_HANDOFF_PATH, RESTART_PATH, SHUTDOWN_PATH};
 use crate::front_door::FrontDoor;
 use crate::front_door::admission::{AdmissionHandle, AdmissionWriter};
 use crate::front_door::registry::FAMILIES;
+use crate::lifecycle::shutdown_intent::ExitReadHold;
 use crate::lifecycle::stop::control::BeginError;
 
 struct AdminRun {
@@ -207,7 +209,8 @@ async fn signal_race(signal_first: bool) {
         ));
     } else {
         assert_eq!(lines.phases_since(since), PHASES);
-        // Only W5's committed-restart branch finishes the generation and clears this intent.
+        // Only stop.rs::stop_end's committed Restart arm calls finish_generation here,
+        // clearing both in_progress and exit_intent before returning Respawn.
         assert!(
             !stop.in_progress(),
             "W5 chose the restart's Respawn outcome"
@@ -261,6 +264,60 @@ struct HttpStopCase {
     exit: Option<SupervisorExit>,
 }
 
+struct ParkedMarkerRead {
+    held: watch::Sender<bool>,
+    parked: Arc<Notify>,
+}
+
+impl ParkedMarkerRead {
+    fn install(supervisor: &mut BackendSupervisor) -> Self {
+        let (held, receiver) = watch::channel(true);
+        let parked = Arc::new(Notify::new());
+        supervisor.hold_exit_reads(ExitReadHold {
+            held: receiver,
+            parked: parked.clone(),
+        });
+        Self { held, parked }
+    }
+
+    async fn check(self, home: &Path, expected: &Value) -> Result<(), String> {
+        tokio::time::timeout(SPAWN_WAIT, self.parked.notified())
+            .await
+            .map_err(|_| "committed stop did not reach the W5 marker read".to_owned())?;
+        let markers = marker_values(home).await;
+        if markers != *expected {
+            return Err(format!("unexpected markers before W5: {markers}"));
+        }
+        // W5 is parked after the worker's exit. The worker recorded both
+        // files at SIGTERM, so a marker published after SIGTERM cannot pass.
+        let signal = sigterm_of(home, 1).ok_or("worker did not record SIGTERM")?;
+        let at_sigterm = &signal["marker"];
+        let actual = json!([
+            at_sigterm["source"],
+            at_sigterm["intent"],
+            at_sigterm["drain_terminals"],
+            at_sigterm["restart_scope"],
+            at_sigterm["stale"],
+        ]);
+        let expected_at_sigterm = &expected[0].as_array().unwrap()[..5];
+        if actual != json!(expected_at_sigterm)
+            || !at_sigterm["active_sha"].is_string()
+            || at_sigterm["active_sha"] != at_sigterm["source_sha"]
+        {
+            return Err(format!("unexpected marker at worker SIGTERM: {at_sigterm}"));
+        }
+        self.held.send_replace(false);
+        Ok(())
+    }
+}
+
+async fn assert_markers_after_w5(home: &Path, mut expected: Value) {
+    if expected[0][1] == "stop" {
+        expected[0] = Value::Null;
+    }
+    assert_eq!(marker_values(home).await, expected);
+}
+
 async fn race_http(first: HttpStopCase, second: HttpStopCase) {
     let preflight = Arc::new(ParallelPreflight(Barrier::new(3)));
     let AdminRun {
@@ -268,14 +325,17 @@ async fn race_http(first: HttpStopCase, second: HttpStopCase) {
         mut supervisor,
         admission,
         door,
+        stop,
         life,
-        ..
     } = AdminRun::new(|ports| {
         ports.handoff = preflight.clone();
         ports.blockers = preflight.clone();
     });
+    let parked = ParkedMarkerRead::install(&mut supervisor);
     let ops = supervisor.worker_ops();
     let status = supervisor.subscribe();
+    let lines = logs();
+    let since = std::time::Instant::now();
     let (exit, observed) = life
         .run(&mut supervisor, async {
             let Some((pid, _)) = serving_generation(&life, &status, &admission, &ops, None).await
@@ -284,10 +344,19 @@ async fn race_http(first: HttpStopCase, second: HttpStopCase) {
             };
             let mut a = Box::pin(send(&door, first.path));
             let mut b = Box::pin(send(&door, second.path));
-            if futures_util::poll!(a.as_mut()).is_ready()
-                || futures_util::poll!(b.as_mut()).is_ready()
-            {
-                return Err("both HTTP stops must wait at preflight".to_owned());
+            if let Poll::Ready(response) = futures_util::poll!(a.as_mut()) {
+                return Err(format!(
+                    "{} answered {} before preflight",
+                    first.path,
+                    response.status()
+                ));
+            }
+            if let Poll::Ready(response) = futures_util::poll!(b.as_mut()) {
+                return Err(format!(
+                    "{} answered {} before preflight",
+                    second.path,
+                    response.status()
+                ));
             }
             let (a, b, _) =
                 tokio::time::timeout(SPAWN_WAIT, async { tokio::join!(a, b, preflight.0.wait()) })
@@ -309,6 +378,14 @@ async fn race_http(first: HttpStopCase, second: HttpStopCase) {
                     "overlap replied {accepted_status} and {rejected_status} {code:?}"
                 ));
             }
+            if stop.exit_intent().borrow().is_none()
+                || !matches!(stop.begin(Instant::now()), Err(BeginError::StopBusy))
+            {
+                return Err(
+                    "winning HTTP request answered without a committed reservation".to_owned(),
+                );
+            }
+            parked.check(home.path(), &winner.marker).await?;
             if winner.exit.is_none() {
                 if serving_generation(&life, &status, &admission, &ops, Some(pid))
                     .await
@@ -319,6 +396,15 @@ async fn race_http(first: HttpStopCase, second: HttpStopCase) {
             } else if !life.wait(SPAWN_WAIT, || life.exited()).await {
                 return Err("stop winner did not end the lifetime".to_owned());
             }
+            if lines
+                .phases_since(since)
+                .iter()
+                .filter(|phase| phase.as_str() == "stop phase admission_closed")
+                .count()
+                != 1
+            {
+                return Err("overlapping HTTP requests committed more than one stop".to_owned());
+            }
             Ok(winner)
         })
         .await;
@@ -327,7 +413,7 @@ async fn race_http(first: HttpStopCase, second: HttpStopCase) {
     if let Some(expected) = winner.exit {
         assert_eq!(exit, expected);
     }
-    assert_eq!(marker_values(home.path()).await, winner.marker);
+    assert_markers_after_w5(home.path(), winner.marker).await;
     assert_eq!(
         sigterms(home.path())
             .iter()
@@ -385,6 +471,7 @@ async fn stopping_http_case(
         life,
         ..
     } = AdminRun::new(|_| {});
+    let parked = ParkedMarkerRead::install(&mut supervisor);
     let ops = supervisor.worker_ops();
     let status = supervisor.subscribe();
     let (exit, observed) = life
@@ -402,6 +489,7 @@ async fn stopping_http_case(
             }
             let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let response = serde_json::from_slice::<Value>(&bytes).unwrap();
+            parked.check(home.path(), &marker).await?;
             if !life.wait(SPAWN_WAIT, || life.exited()).await {
                 return Err("committed stop did not end the lifetime".to_owned());
             }
@@ -414,7 +502,7 @@ async fn stopping_http_case(
         assert_eq!(response_obj.get(key), Some(value));
     }
     assert_eq!(exit.unwrap(), SupervisorExit::Stopped);
-    assert_eq!(marker_values(home.path()).await, marker);
+    assert_markers_after_w5(home.path(), marker).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
