@@ -111,6 +111,7 @@ def test_replay_targets_partition_whole_groups_in_manifest_order() -> None:
         test_catalog_replay_ai_06,
         test_catalog_replay_ai_07,
         test_catalog_replay_ai_08,
+        test_catalog_replay_ai_09,
     )
 
     targets = (
@@ -123,6 +124,7 @@ def test_replay_targets_partition_whole_groups_in_manifest_order() -> None:
         test_catalog_replay_ai_06.REPLAY_NAMES,
         test_catalog_replay_ai_07.REPLAY_NAMES,
         test_catalog_replay_ai_08.REPLAY_NAMES,
+        test_catalog_replay_ai_09.REPLAY_NAMES,
     )
     names = [name for target in targets for name in target]
     assert len(names) == len(set(names)), "replay targets repeat a recorded case"

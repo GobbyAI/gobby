@@ -7,7 +7,10 @@ import pytest
 from tests.contracts.catalog.catalog_ai.replay import CurrentReplayGroup, replay_case, replay_names
 from tests.contracts.catalog.catalog_ai.replay import replay_group as replay_group
 
-REPLAY_NAMES = replay_names("catalog_ai/llm_switch_abort_flipping")
+REPLAY_NAMES = replay_names(
+    "catalog_ai/llm_switch_abort_flipping",
+    "own:catalog_ai_switch_start_crash_complete_before_active",
+)
 
 
 @pytest.mark.parametrize("name", REPLAY_NAMES)
