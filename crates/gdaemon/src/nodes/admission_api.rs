@@ -38,17 +38,14 @@ pub struct HubNodeAdmission {
     pool: Arc<Pool>,
     sessions: SessionCookieVerifier,
     browser: BrowserTesting,
-    hub_machine_id: String,
 }
 
 impl HubNodeAdmission {
-    /// The authority over `keys` and `pool`, with class B decided by `browser`, on the hub
-    /// whose machine is `hub_machine_id`.
+    /// The authority over `keys` and `pool`, with class B decided by `browser`.
     pub fn new(
         keys: Option<Arc<dyn KeyResolver>>,
         pool: Arc<Pool>,
         browser: BrowserTesting,
-        hub_machine_id: String,
     ) -> Self {
         let sessions = SessionCookieVerifier::new(Arc::clone(&pool));
         Self {
@@ -56,7 +53,6 @@ impl HubNodeAdmission {
             pool,
             sessions,
             browser,
-            hub_machine_id,
         }
     }
 }
@@ -128,10 +124,6 @@ impl NodeAdmissionAuthority for HubNodeAdmission {
                 AuthorityUnavailable
             })
         })
-    }
-
-    fn hub_machine_id(&self) -> String {
-        self.hub_machine_id.clone()
     }
 }
 

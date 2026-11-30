@@ -200,8 +200,6 @@ pub trait NodeAdmissionAuthority: Send + Sync {
         &'a self,
         project_id: &'a str,
     ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>>;
-    /// The machine the hub runs on.
-    fn hub_machine_id(&self) -> String;
 }
 
 /// Python's `browser_route_allowed`: whether a class B session may reach `method` `path`.

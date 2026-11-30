@@ -317,23 +317,22 @@ where
             extensions.insert(progress.clone());
         }
         // The hub answers node admission for the Projects family, which reads the authority
-        // when it starts. Without a readable hub machine id no authority is installed, so a
-        // node's question is refused as admission unavailable.
-        match gobby_core::machine::read_machine_id_from_home(home) {
-            Ok(hub_machine_id) => crate::nodes::admission_api::install(
-                &mut extensions,
-                crate::nodes::admission_api::HubNodeAdmission::new(
-                    auth.key_resolver(),
-                    Arc::clone(&pool),
-                    crate::front_door::admission::browser::BrowserTesting::Python,
-                    hub_machine_id,
-                ),
-            ),
-            Err(error) => tracing::warn!(
+        // when it starts and the hub's machine from the home. Without a readable hub machine id
+        // the family refuses a node's question as admission unavailable.
+        if let Err(error) = gobby_core::machine::read_machine_id_from_home(home) {
+            tracing::warn!(
                 target: TARGET,
                 "gdaemon serve: node admission is unavailable: {error}"
-            ),
+            );
         }
+        crate::nodes::admission_api::install(
+            &mut extensions,
+            crate::nodes::admission_api::HubNodeAdmission::new(
+                auth.key_resolver(),
+                Arc::clone(&pool),
+                crate::front_door::admission::browser::BrowserTesting::Python,
+            ),
+        );
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {

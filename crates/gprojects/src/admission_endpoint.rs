@@ -66,12 +66,17 @@ pub async fn serve(services: Option<&ProjectServices>, request: Request<Body>) -
         }
         Admission::Rejected(refused) => return refusal(refused.clone()),
     };
+    // The hub's own machine is read from the home, so the refusal of the hub's key does not
+    // wait for an authority. A home that does not name the hub's machine answers unavailable.
+    let Some(hub) = services.and_then(ProjectServices::hub_machine_id) else {
+        return refusal(unavailable());
+    };
+    if hub == node {
+        return refusal(node_credential_required());
+    }
     let Some(authority) = services.and_then(ProjectServices::node_admission) else {
         return refusal(unavailable());
     };
-    if authority.hub_machine_id() == node {
-        return refusal(node_credential_required());
-    }
     let (question, op) = match read_question(body).await {
         Ok(read) => read,
         Err(error) => return refusal(error),

@@ -138,7 +138,7 @@ impl KeyResolver for Keys {
 }
 
 /// A hub authority that counts every lookup. Its answers are fixed: no key, no session and
-/// no class B cookie is known, every project exists, and the hub's machine is `HUB`. With
+/// no class B cookie is known and every project exists. With
 /// `down`, the key and session lookups fail.
 #[derive(Default)]
 struct Counting {
@@ -210,10 +210,6 @@ impl NodeAdmissionAuthority for Counting {
             Ok(true)
         })
     }
-
-    fn hub_machine_id(&self) -> String {
-        HUB.to_owned()
-    }
 }
 
 /// A liveness check with one fixed answer.
@@ -266,12 +262,7 @@ fn hub_authority(
     pool: Arc<Pool>,
     browser: BrowserTesting,
 ) -> Arc<dyn NodeAdmissionAuthority> {
-    Arc::new(HubNodeAdmission::new(
-        Some(keys),
-        pool,
-        browser,
-        HUB.to_owned(),
-    ))
+    Arc::new(HubNodeAdmission::new(Some(keys), pool, browser))
 }
 
 /// The Gobby home of the hub, whose `machine_id` is `HUB` as the hub's daemon reads it.
@@ -1719,14 +1710,20 @@ fn unreadable_hub_machine_is_unavailable_before_any_lookup() {
             &[],
             ask("api_key", &"ab".repeat(32), "files.read", PROJECT),
         );
-        request.extensions_mut().insert(Admission::Admitted(Caller::ApiKey {
-            user_id: USER.into(),
-            machine_id: NODE.into(),
-            key_id: "key".into(),
-        }));
+        request
+            .extensions_mut()
+            .insert(Admission::Admitted(Caller::ApiKey {
+                user_id: USER.into(),
+                machine_id: NODE.into(),
+                key_id: "key".into(),
+            }));
         let answer = answer_of(family, request).await;
         assert_refusal(&answer, 503, "admission_unavailable");
-        assert_eq!(counting.lookups(), 0, "an unreadable hub machine looks nothing up");
+        assert_eq!(
+            counting.lookups(),
+            0,
+            "an unreadable hub machine looks nothing up"
+        );
     });
 }
 

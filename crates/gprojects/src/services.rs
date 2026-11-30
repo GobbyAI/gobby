@@ -12,12 +12,14 @@ pub struct ProjectServices {
     serve_pool: Option<Arc<Pool>>,
     home: PathBuf,
     node_admission: Option<Arc<dyn NodeAdmissionAuthority>>,
+    hub_machine_id: Option<String>,
 }
 
 impl ProjectServices {
     /// Builds the service state from the context's handles. It opens no connection: the
     /// pool is carried as the context holds it. The node-admission authority is the one
-    /// the context carries, when the hub installed one.
+    /// the context carries, when the hub installed one. The hub's machine is read once from
+    /// the home; a home without one leaves it unknown, so no node question is admitted.
     pub fn from_context(ctx: &FamilyContext) -> Self {
         Self {
             serve_pool: ctx.serve_pool(),
@@ -25,12 +27,18 @@ impl ProjectServices {
             node_admission: ctx
                 .extension::<Arc<dyn NodeAdmissionAuthority>>()
                 .map(|authority| (*authority).clone()),
+            hub_machine_id: gobby_core::machine::read_machine_id_from_home(ctx.home()).ok(),
         }
     }
 
     /// The hub's node-admission authority, when the context carries one.
     pub fn node_admission(&self) -> Option<Arc<dyn NodeAdmissionAuthority>> {
         self.node_admission.clone()
+    }
+
+    /// The machine the hub runs on, when the home holds its machine id.
+    pub fn hub_machine_id(&self) -> Option<&str> {
+        self.hub_machine_id.as_deref()
     }
 
     /// True when a serve pool is present.
