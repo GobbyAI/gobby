@@ -159,6 +159,12 @@ enum Reply {
     ResultSse,
     /// A JSON-RPC error inside a 200.
     Error,
+    /// A JSON-RPC error inside a 200, as an SSE event.
+    ErrorSse,
+    /// The correlated response carrying an error member beside its result, as JSON.
+    ResultAndError,
+    /// The correlated response carrying an error member beside its result, as an SSE event.
+    ResultAndErrorSse,
     /// The SDK's 404 for an unknown session.
     NotFound,
     /// A 500.
@@ -271,14 +277,19 @@ impl InternalCall for FakeInternal {
                 body,
             });
             let result = json!({"jsonrpc": "2.0", "id": id, "result": {}});
+            let error =
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}});
+            let both = json!({"jsonrpc": "2.0", "id": id, "result": {}, "error": {"code": -32603, "message": "boom"}});
             let reply = *self.reply.lock().expect("reply");
             Ok(match reply {
                 Reply::Result => json_response(200, &result),
                 Reply::ResultSse => sse_response(format!("event: message\ndata: {result}\n\n")),
-                Reply::Error => json_response(
-                    200,
-                    &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}),
-                ),
+                Reply::Error => json_response(200, &error),
+                Reply::ErrorSse => sse_response(format!("event: message\ndata: {error}\n\n")),
+                Reply::ResultAndError => json_response(200, &both),
+                Reply::ResultAndErrorSse => {
+                    sse_response(format!("event: message\ndata: {both}\n\n"))
+                }
                 Reply::NotFound => json_response(404, &not_found_body()),
                 Reply::ServerError => Response::builder()
                     .status(500)
@@ -705,6 +716,60 @@ async fn only_a_correlated_initialize_result_creates_an_entry() {
     assert_eq!(observed, expected);
 }
 
+/// An `initialize` answer whose correlated response carries an error member beside a
+/// result with a protocol version is a failed handshake: it creates no entry, as JSON or as
+/// an SSE event, for an API key or a class A cookie, and the client gets it unchanged. The
+/// same answer without the error member creates one.
+#[tokio::test]
+async fn an_initialize_answer_carrying_an_error_member_beside_its_result_creates_no_entry() {
+    let ok = initialize_result(&json!(1));
+    let mut both = ok.clone();
+    if let Some(message) = both.as_object_mut() {
+        message.insert(
+            "error".into(),
+            json!({"code": -32603, "message": "initialize failed"}),
+        );
+    }
+    let api_key = api_key_owner("key-1");
+    let class_a = browser_owner("token-a");
+    let cases = [
+        ("result alone, json", &api_key, Handshake::json(&ok), true),
+        (
+            "result and error, json",
+            &api_key,
+            Handshake::json(&both),
+            false,
+        ),
+        (
+            "result and error, sse",
+            &api_key,
+            Handshake::sse(format!("event: message\ndata: {both}\n\n")),
+            false,
+        ),
+        (
+            "result and error, json, class A cookie",
+            &class_a,
+            Handshake::json(&both),
+            false,
+        ),
+        (
+            "result and error, sse, class A cookie",
+            &class_a,
+            Handshake::sse(format!("event: message\ndata: {both}\n\n")),
+            false,
+        ),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (label, owner, handshake, creates) in cases {
+        let sent = handshake.bytes();
+        let (created, read) = tee(handshake, owner.clone()).await;
+        observed.push((label, created, read));
+        expected.push((label, creates.then(|| owner.clone()), sent));
+    }
+    assert_eq!(observed, expected);
+}
+
 /// A client that stops reading before the result creates nothing; one that reads the same
 /// answer whole does.
 #[tokio::test]
@@ -856,6 +921,39 @@ async fn the_probe_passes_only_on_a_correlated_ping_result() {
             fx.internal.sent().len(),
         ));
         expected.push((reply, true, outcome, kept, 1));
+    }
+    assert_eq!(observed, expected);
+}
+
+/// A `ping` answer whose correlated response carries an error member relays and keeps the
+/// entry whether or not it also carries a result, as JSON or as an SSE event; only the
+/// result alone proceeds. Each case sends exactly one `ping`.
+#[tokio::test]
+async fn a_ping_answer_carrying_an_error_member_relays_even_beside_a_result() {
+    let cases = [
+        (Reply::Result, "proceed"),
+        (Reply::Error, "relay"),
+        (Reply::ErrorSse, "relay"),
+        (Reply::ResultAndError, "relay"),
+        (Reply::ResultAndErrorSse, "relay"),
+    ];
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (reply, outcome) in cases {
+        let fx = fixture(reply).await;
+        let created = open(&fx.table, SESSION, api_key_owner("key-1")).is_some();
+        let got = fx
+            .table
+            .probe(&parts_with(api_key_extensions("key-1")), SESSION)
+            .await;
+        observed.push((
+            reply,
+            created,
+            outcome_name(&got),
+            fx.table.entry(SESSION).is_some(),
+            fx.internal.sent().len(),
+        ));
+        expected.push((reply, true, outcome, true, 1));
     }
     assert_eq!(observed, expected);
 }
@@ -1435,11 +1533,26 @@ fn auth(resolver: Arc<dyn KeyResolver>) -> Arc<AuthState> {
     )
 }
 
-/// What the stub backend answers to a DELETE and to a POST in a session.
+/// What the stub backend answers to a DELETE, to a POST in a session, and whether its
+/// `initialize` result carries an error member beside it.
 #[derive(Clone, Copy)]
 struct Script {
     delete: u16,
     session_post: u16,
+    initialize_error: bool,
+}
+
+/// The stub backend's `initialize` answer body for request id `id`: one SSE event with the
+/// result, and an error member beside it when `error` is set.
+fn initialize_event(id: &Value, error: bool) -> String {
+    let mut reply = initialize_result(id);
+    if error && let Some(message) = reply.as_object_mut() {
+        message.insert(
+            "error".into(),
+            json!({"code": -32603, "message": "initialize failed"}),
+        );
+    }
+    format!("event: message\ndata: {reply}\n\n")
 }
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -1472,10 +1585,12 @@ fn stub_answer(
             .body(full(not_found_body().to_string()))
             .expect("a reply");
     }
-    let reply = if initialize {
-        initialize_result(&id)
+    let text = if initialize {
+        initialize_event(&id, script.initialize_error)
     } else {
-        json!({"jsonrpc": "2.0", "id": id, "result": {"content": [], "isError": false}})
+        let reply =
+            json!({"jsonrpc": "2.0", "id": id, "result": {"content": [], "isError": false}});
+        format!("event: message\ndata: {reply}\n\n")
     };
     let mut builder = Response::builder()
         .status(200)
@@ -1483,9 +1598,7 @@ fn stub_answer(
     if initialize {
         builder = builder.header("mcp-session-id", SESSION);
     }
-    builder
-        .body(full(format!("event: message\ndata: {reply}\n\n")))
-        .expect("a reply")
+    builder.body(full(text)).expect("a reply")
 }
 
 /// A backend that answers by [`Script`] and counts what it received.
@@ -1545,6 +1658,7 @@ impl Doors {
         let script = Arc::new(Mutex::new(Script {
             delete: 200,
             session_post: 200,
+            initialize_error: false,
         }));
         let (backend, received) = stub_backend(Arc::clone(&script)).await;
         let (status, receiver) = watch::channel(starting());
@@ -1730,6 +1844,38 @@ async fn only_an_api_key_initialize_creates_an_entry_through_the_native_mount() 
     );
 }
 
+/// On the native mount an API key's `initialize` that Python answers with an error member
+/// beside its result is relayed to the client byte for byte and creates no entry; the same
+/// answer without the error member creates one.
+#[tokio::test]
+async fn an_initialize_answer_carrying_an_error_member_creates_no_entry_through_the_native_mount() {
+    let doors = Doors::new().await;
+    let key = bearer_key();
+    let door = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-1")));
+    let sessions = doors.sessions();
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (label, error) in [("result alone", false), ("result and error", true)] {
+        doors.script(Script {
+            delete: 200,
+            session_post: 200,
+            initialize_error: error,
+        });
+        let pairs = [("authorization", key.as_str())];
+        let answer = send(&door, request(Method::POST, &pairs, Some(&initialize()))).await;
+        let owner = sessions.entry(SESSION).map(|entry| entry.owner);
+        observed.push((label, answer, doors.take_received(), owner));
+        expected.push((
+            label,
+            (200, initialize_event(&json!(1), error)),
+            1,
+            (!error).then(|| api_key_owner("key-1")),
+        ));
+        sessions.relayed_not_found(SESSION);
+    }
+    assert_eq!(observed, expected);
+}
+
 /// On the native mount a relayed `initialize` from a class A cookie creates an entry owned
 /// by its cookie session, and the compiled default mount creates none. Each answer is
 /// Python's, relayed. The class A session lives in a run database on the test hub.
@@ -1803,6 +1949,7 @@ async fn a_relayed_404_for_a_session_drops_its_entry_through_the_native_mount() 
         doors.script(Script {
             delete: 200,
             session_post: status,
+            initialize_error: false,
         });
         let (answered, _) = send(&door, request(Method::POST, &pairs, Some(&call))).await;
         observed.push((
@@ -1886,6 +2033,7 @@ async fn a_tracked_delete_counts_in_flight_until_its_answer_is_dropped() {
         doors.script(Script {
             delete,
             session_post: 200,
+            initialize_error: false,
         });
         let answer = tokio::time::timeout(
             Duration::from_secs(30),
@@ -1931,6 +2079,7 @@ async fn a_tracked_delete_through_the_native_mount_settles_on_pythons_answer() {
         doors.script(Script {
             delete,
             session_post: 200,
+            initialize_error: false,
         });
         let (status, _) = send(door, request(Method::DELETE, &pairs, None)).await;
         let state = state_of(&sessions, SESSION)

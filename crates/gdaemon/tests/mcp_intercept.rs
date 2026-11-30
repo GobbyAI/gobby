@@ -355,6 +355,12 @@ enum Ping {
     Result,
     NotFound,
     Error,
+    /// A JSON-RPC error inside a 200, as an SSE event.
+    ErrorSse,
+    /// The correlated response carrying an error member beside its result, as JSON.
+    ResultAndError,
+    /// The correlated response carrying an error member beside its result, as an SSE event.
+    ResultAndErrorSse,
 }
 
 /// An in-memory internal caller that answers every probe with its scripted [`Ping`] and
@@ -369,6 +375,17 @@ pub(crate) fn json_response(status: u16, body: &Value) -> Response<Body> {
         .status(status)
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
+        .expect("a response")
+}
+
+/// A 200 carrying `message` as one SSE event.
+fn event_response(message: &Value) -> Response<Body> {
+    Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .body(Body::from(format!(
+            "event: message\r\ndata: {message}\r\n\r\n"
+        )))
         .expect("a response")
 }
 
@@ -400,6 +417,16 @@ impl InternalCall for FakeInternal {
                 Ping::Error => json_response(
                     200,
                     &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}),
+                ),
+                Ping::ErrorSse => event_response(
+                    &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}),
+                ),
+                Ping::ResultAndError => json_response(
+                    200,
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {}, "error": {"code": -32603, "message": "boom"}}),
+                ),
+                Ping::ResultAndErrorSse => event_response(
+                    &json!({"jsonrpc": "2.0", "id": id, "result": {}, "error": {"code": -32603, "message": "boom"}}),
                 ),
             })
         })
@@ -1131,6 +1158,48 @@ async fn only_a_request_meeting_every_interception_condition_is_served_natively(
             effects,
             !matches!(prep, Prep::PingNotFound),
         ));
+    }
+    assert_eq!(observed, wanted);
+}
+
+/// A call meeting every other interception condition relays whole when the probe's `ping`
+/// answer carries an error member, with or without a result beside it, as JSON or as an SSE
+/// event: one probe, no policy pass, no dispatch, no post-dispatch hook call, Python's
+/// answer, and the entry kept. A `ping` result alone serves the call natively.
+#[tokio::test]
+async fn a_ping_answer_carrying_an_error_member_relays_the_call_with_no_native_effect() {
+    let gateway = Gateway::new().await;
+    let door = gateway.door(GatewayMount::Native, "key-1");
+    let rows = [
+        (Ping::Result, 2, Expect::Native(ECHO_TEXT)),
+        (Ping::Error, 3, Expect::RelayAfterProbe),
+        (Ping::ErrorSse, 4, Expect::RelayAfterProbe),
+        (Ping::ResultAndError, 5, Expect::RelayAfterProbe),
+        (Ping::ResultAndErrorSse, 6, Expect::RelayAfterProbe),
+    ];
+    let mut observed = Vec::new();
+    let mut wanted = Vec::new();
+    for (ping, id, expect) in rows {
+        let held = gateway.ensure_entry(api_key_owner("key-1"));
+        gateway.ping(ping);
+        let probe = Probe::call(id, "native_echo", json!({}));
+        let answer = send(&door, &probe).await;
+        let hooked = take(&gateway.hooked).len();
+        let entry = gateway
+            .sessions()
+            .is_some_and(|sessions| sessions.entry(SESSION).is_some());
+        observed.push((
+            ping,
+            held,
+            answer.status,
+            answer.body,
+            gateway.effects(),
+            hooked,
+            entry,
+        ));
+        let (body, effects) = expected(&probe, id, expect);
+        let hooks = usize::from(matches!(expect, Expect::Native(_)));
+        wanted.push((ping, true, 200, body, effects, hooks, true));
     }
     assert_eq!(observed, wanted);
 }
