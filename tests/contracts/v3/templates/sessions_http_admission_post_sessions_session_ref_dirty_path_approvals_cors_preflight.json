@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_session_ref_dirty_path_approvals_cors_preflight",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/sessions/{session_ref}/dirty-path-approvals",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/sessions/819ceae7-caf8-5804-8ca0-ef6ead45a385/dirty-path-approvals",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST",
+      "X-Gobby-Project-Id": "310b0ab8-a558-5f16-9193-dbdf2729b935"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

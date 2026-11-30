@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "projects_get_soft_deleted",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP GET /api/projects/{project_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects/65b410ce-bf85-586e-af04-d49d075ed632",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "projects_get_soft_deleted.sql"
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Project not found"
+    }
+  },
+  "mask": []
+}

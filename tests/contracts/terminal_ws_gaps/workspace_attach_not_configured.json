@@ -1,0 +1,16 @@
+{
+  "name": "workspace_attach_not_configured",
+  "ledger_key": "WS message workspace_attach",
+  "frames": [
+    {
+      "type": "workspace_attach",
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"terminal_failed\",\"reason\":\"Workspace ops are not configured\",\"request_id\":\"r1\",\"type\":\"workspace_error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

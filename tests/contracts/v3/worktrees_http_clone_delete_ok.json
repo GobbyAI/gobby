@@ -1,0 +1,85 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_clone_delete_ok",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP DELETE /api/source-control/clones/{clone_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/source-control/clones/28f7f361-9a31-51e1-9091-bdb8a006713b",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_http_clone_delete_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_http_clone_delete_ok.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "message": "Deleted clone 28f7f361-9a31-51e1-9091-bdb8a006713b",
+      "id": "28f7f361-9a31-51e1-9091-bdb8a006713b"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "68b6ce99-6dd8-5803-9062-3112dc972a34",
+            "branch_name": "synthetic-candidate",
+            "base_branch": "trunk",
+            "agent_session_id": null,
+            "status": "active"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

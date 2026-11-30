@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_web_chat",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/web-chat",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/web-chat",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "031db608-bdcd-5066-b1e0-af6e22e9a875",
+      "provider": "claude"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "normalizers": {
+    "/response/body/session/id": "uuid_ordinal"
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "source",
+        "status",
+        "session_type"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/session/external_id",
+    "/response/body/session/sandbox_policy_hash",
+    "/response/body/session/created_at",
+    "/response/body/session/updated_at",
+    "/response/body/session/last_activity"
+  ]
+}

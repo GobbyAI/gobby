@@ -1,0 +1,2 @@
+-- One task of the case project closed with no recorded session.
+INSERT INTO tasks (id, project_id, title, priority, task_type, review_status, category, review_fail_count, seq_num, path_cache, closed_reason, closed_at, closed_in_session_id, created_at, updated_at) VALUES ('590ed1dd-c52e-5012-9057-a9b03f022985', '0c394093-f1fb-5222-9951-86f7ba790a0f', 'Synthetic closed corpus task', 2, 'task', 'valid', 'code', 0, 1, '1', 'done', '2026-01-01T00:05:00Z', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:05:00Z');

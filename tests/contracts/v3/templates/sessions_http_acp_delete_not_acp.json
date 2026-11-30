@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_acp_delete_not_acp",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/acp/delete",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/d15d4436-c86f-5f63-b027-2239a420cb13/acp/delete",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_acp_delete_not_acp.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ]
+    }
+  ],
+  "mask": []
+}

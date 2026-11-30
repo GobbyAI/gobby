@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_surface_index_lines",
+  "kind": "mcp",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-memory:surface_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "surface_memories",
+    "arguments": {
+      "text": "How the corpus surfaces a pinned memory",
+      "trigger": "turn",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "caller", "agent": "synthetic-memory-seat"}},
+    {"sql": "memory_engines_graph_queue_settled.sql"},
+    {"http": {"method": "POST", "path": "/api/mcp/gobby-memory/tools/create_memory", "credential": "session:caller", "body": {"content": "The corpus surfaces a pinned memory with its reason.", "rationale": "Its reason becomes the when clause."}}},
+    {"http": {"method": "POST", "path": "/api/mcp/gobby-memory/tools/create_memory", "credential": "session:caller", "body": {"content": "The corpus surfaces a pinned memory without a reason.", "rationale": "This reason is cleared after create."}}},
+    {"sql": "memory_engines_surface_index_lines.sql"}
+  ],
+  "side_effects": [
+    {"channel": "llm_edge", "match": {"script": "memory_engines_surface.json"}}
+  ],
+  "normalizers": {
+    "/response/result/memories/0/updated_at": "timestamp",
+    "/response/result/memories/1/updated_at": "timestamp"
+  },
+  "mask": []
+}

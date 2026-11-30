@@ -358,6 +358,73 @@ def test_root_null_under_drop_policy_is_kept_and_reported() -> None:
     ]
 
 
+_LOOP_REF = "#/components/schemas/Loop"
+_COUNTED_LOOP: dict[str, Any] = {"type": "object", "properties": {"count": {"type": "integer"}}}
+_SELF_REFERENCING_SPEC: dict[str, Any] = {
+    "components": {"schemas": {"Loop": {**_COUNTED_LOOP, "allOf": [{"$ref": _LOOP_REF}]}}}
+}
+_MUTUALLY_REFERENCING_SPEC: dict[str, Any] = {
+    "components": {
+        "schemas": {
+            "Loop": {**_COUNTED_LOOP, "allOf": [{"$ref": "#/components/schemas/Partner"}]},
+            "Partner": {"allOf": [{"$ref": _LOOP_REF}]},
+        }
+    }
+}
+# Loop declares no type, so repair reaches Branch only through union branch selection, and
+# Branch's allOf names Loop again at the same path.
+_UNION_BRANCH_REFERENCING_SPEC: dict[str, Any] = {
+    "components": {
+        "schemas": {
+            "Loop": {"oneOf": [{"$ref": "#/components/schemas/Branch"}]},
+            "Branch": {**_COUNTED_LOOP, "allOf": [{"$ref": _LOOP_REF}]},
+        }
+    }
+}
+_RECURSIVE_SPECS = pytest.mark.parametrize(
+    "document",
+    [_SELF_REFERENCING_SPEC, _MUTUALLY_REFERENCING_SPEC, _UNION_BRANCH_REFERENCING_SPEC],
+    ids=[
+        "allof-names-itself",
+        "allof-names-a-schema-that-names-it-back",
+        "oneof-branch-whose-allof-names-the-union-back",
+    ],
+)
+
+
+def _repair_recursive(
+    payload: Any, document: dict[str, Any]
+) -> tuple[tuple[Any, list[dict[str, str]]] | None, RecursionError | None]:
+    try:
+        outcome = repair_value(payload, {"$ref": _LOOP_REF}, document=document, null_policy="drop")
+    except RecursionError as exc:
+        return None, exc
+    return outcome, None
+
+
+@_RECURSIVE_SPECS
+def test_recursive_all_of_schema_passes_a_conforming_payload_through(
+    document: dict[str, Any],
+) -> None:
+    outcome, raised = _repair_recursive({"count": 3}, document)
+
+    assert raised is None, "repair recursed without bound on an allOf that references its schema"
+    assert outcome == ({"count": 3}, [])
+
+
+@_RECURSIVE_SPECS
+def test_recursive_all_of_schema_still_repairs_its_own_properties(
+    document: dict[str, Any],
+) -> None:
+    outcome, raised = _repair_recursive({"count": "3"}, document)
+
+    assert raised is None, "repair recursed without bound on an allOf that references its schema"
+    assert outcome == (
+        {"count": 3},
+        [{"path": "$.count", "expected": "integer", "actual": "string", "action": "coerced"}],
+    )
+
+
 # ---------------------------------------------------------------------------
 # CallToolResult repair
 # ---------------------------------------------------------------------------

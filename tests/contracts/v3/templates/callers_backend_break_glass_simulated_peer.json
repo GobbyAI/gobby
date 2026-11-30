@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "callers_backend_break_glass_simulated_peer",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "break_glass",
+  "target": "backend",
+  "tags": [
+    "scope:simulated-peer"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {
+      "X-Forwarded-For": "203.0.113.9"
+    },
+    "body": null
+  },
+  "mask": []
+}

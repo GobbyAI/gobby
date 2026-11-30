@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_list_cross_project_tasks_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "session:plain",
+  "ledger_key": "MCP gobby-hub:list_cross_project_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_cross_project_tasks",
+    "arguments": {}
+  },
+  "seed": [
+    {"project": {}},
+    {"project": {"as": "peer"}},
+    {"principal": {"kind": "session", "label": "plain", "agent": "synthetic-plain"}},
+    {"sql": "tasks_mcp_list_cross_project_tasks_ok.sql"}
+  ],
+  "mask": []
+}

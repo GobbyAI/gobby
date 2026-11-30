@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_get_artifacts_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:6de551d3a9c2b4b30236ed52f7f1005e614e919b"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:get_artifacts",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "get_artifacts",
+    "arguments": {
+      "task_id": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_ops_get_artifacts_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "plan_file_path": "docs/plans/synthetic-plan.md",
+      "plan_file_hash": null,
+      "worktree_path": null,
+      "worktree_id": null,
+      "clone_path": null,
+      "clone_id": null,
+      "base_commit_sha": null,
+      "target_branch": "trunk",
+      "integration_branch": null,
+      "integration_workspace_id": null,
+      "integration_clone_id": null,
+      "expansion_run_id": null,
+      "expansion_attempts": 1,
+      "plan_enhancement_rounds": 0,
+      "plan_enhancement_rounds_completed": 0,
+      "plan_enhancement_converged": false
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_surface_memories_turn_five_word_prompt",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:surface_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "surface_memories",
+    "arguments": {
+      "text": "synthetic corpus prompt under floor",
+      "trigger": "turn",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "mask": []
+}

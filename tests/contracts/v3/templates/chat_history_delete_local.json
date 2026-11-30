@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "chat_history_delete_local",
+  "kind": "http",
+  "family": "chat_history",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/chat/{conversation_id}/messages",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/chat/corpus-chat-delete/messages",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {"sql": "chat_history_delete_local.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "chat_messages",
+      "key": ["id"],
+      "columns": ["id", "conversation_id", "role", "content", "seq"],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

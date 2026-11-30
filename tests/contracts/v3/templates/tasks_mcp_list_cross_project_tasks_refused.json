@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_list_cross_project_tasks_refused",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "ledger_key": "MCP gobby-hub:list_cross_project_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-hub",
+    "tool": "list_cross_project_tasks",
+    "arguments": {"limit": -1}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "reader", "agent": "synthetic-plain"}}
+  ],
+  "mask": []
+}

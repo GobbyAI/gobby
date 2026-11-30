@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_add_label",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "add_label",
+      "project_id": "5722f5f3-d227-51c0-ace9-a7c86ae545d3"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"add_label\",\n    \"description\": \"Add a label to a task.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID\"\n        },\n        \"label\": {\n          \"type\": \"string\",\n          \"description\": \"Label to add\"\n        }\n      },\n      \"required\": [\n        \"task_id\",\n        \"label\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "add_label",
+          "description": "Add a label to a task.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "description": "Task reference: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID"
+              },
+              "label": {
+                "type": "string",
+                "description": "Label to add"
+              }
+            },
+            "required": [
+              "task_id",
+              "label"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

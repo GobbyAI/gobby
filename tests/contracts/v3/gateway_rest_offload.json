@@ -1,0 +1,108 @@
+{
+  "schema_version": 3,
+  "name": "gateway_rest_offload",
+  "kind": "http",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "agent_run:caller",
+  "tags": [
+    "head:a40fb3db567b4ca28009c7f46c2da5f8344694f8"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/corpus-stdio/tools/big",
+    "query": {},
+    "headers": {},
+    "body": {
+      "n": 5000
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "result": {
+        "offloaded": true,
+        "server_name": "corpus-stdio",
+        "tool_name": "big",
+        "content_kind": "json",
+        "total_chars": 5018,
+        "stored_chars": 5018,
+        "retrieval_available": true,
+        "guidance": "Output exceeded 3000 chars and is retrievable for 7 days. Search it: call_tool('gobby-results','search_tool_result',{'result_id':'@pattern@','query':'...'}). Page raw content: get_tool_result. Tip: pass intent='<what you need>' on call_tool to get matched sections directly.",
+        "result_id": "@uuid:1@",
+        "structure": {
+          "type": "object",
+          "keys": {
+            "result": "string"
+          }
+        },
+        "preview": "{\n  \"result\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tool_results",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "session_id",
+        "server_name",
+        "tool_name",
+        "content_kind",
+        "total_chars",
+        "stored_chars"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "project_id": "5bff299b-f7fc-5956-9d1e-aac6deefdd0b",
+            "session_id": "9d64751e-684c-52cc-9d29-7d6dfd520eb5",
+            "server_name": "corpus-stdio",
+            "tool_name": "big",
+            "content_kind": "json",
+            "total_chars": 5018,
+            "stored_chars": 5018
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/result/result_id": "uuid_ordinal",
+    "/response/body/result/guidance": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+      "sample": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_variables_get_api_key",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/variables/get",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/084c63b0-7df4-5e5f-89e6-1f62c7d85a3b/variables/get",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic_flag"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_variables_get_api_key.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

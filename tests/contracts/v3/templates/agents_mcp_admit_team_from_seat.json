@@ -1,0 +1,81 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_admit_team_from_seat",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "ledger_key": "MCP gobby-agents:admit_team",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-agents",
+    "tool": "admit_team",
+    "arguments": {
+      "task": "#1",
+      "checkout_mode": "none"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "team": {
+        "pipeline": "synthetic-team-flow",
+        "seats": {
+          "synthetic-seat": {
+            "label": "seat",
+            "agent": "synthetic-team-seat"
+          }
+        },
+        "holder": "synthetic-seat"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/error": {
+      "name": "pattern",
+      "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+      "sample": "00000000-0000-4000-8000-000000000001"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "pipeline_executions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "pipeline_name",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "step_executions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "step_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "seq_rank"
+      }
+    }
+  ],
+  "mask": []
+}

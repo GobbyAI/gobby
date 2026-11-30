@@ -1,6 +1,7 @@
 """Tests for the ToolFallbackResolver module."""
 
 import logging
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import psycopg
@@ -8,6 +9,9 @@ import pytest
 from psycopg_pool import PoolTimeout
 
 from gobby.mcp_proxy.services.fallback import FallbackSuggestion, ToolFallbackResolver
+from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.mcp import LocalMCPManager
+from gobby.storage.projects import LocalProjectManager
 
 pytestmark = pytest.mark.unit
 
@@ -368,3 +372,67 @@ class TestToolFallbackResolver:
 
         with pytest.raises(TypeError, match="invalid row handling"):
             await fallback_resolver._get_tool_description("server", "tool")
+
+
+class RecordingSemanticSearch:
+    """Semantic search over the real hub database whose vector search records each query."""
+
+    def __init__(self, db: HubDatabase) -> None:
+        self.db = db
+        self.queries: list[str] = []
+
+    async def search_tools(self, *, query: str, **_scope: Any) -> list[Any]:
+        self.queries.append(query)
+        return []
+
+
+@pytest.mark.integration
+async def test_the_failed_tool_description_comes_from_the_dispatched_definition(
+    temp_db: HubDatabase, project_manager: LocalProjectManager
+) -> None:
+    """Two projects define a server and tool with the same names.
+
+    The search for each caller reads only the description of the definition its
+    call was dispatched to, never the other project's.
+    """
+    storage = LocalMCPManager(temp_db)
+    servers: dict[str, tuple[str, str]] = {}
+    for label in ("alpha", "beta"):
+        project = project_manager.create(name=f"fallback-{label}")
+        server = storage.upsert(
+            name="docs", transport="http", project_id=project.id, url="https://docs.test"
+        )
+        storage.cache_tools(
+            server.id, [{"name": "search", "description": f"{label} private notes"}]
+        )
+        servers[label] = (project.id, server.id)
+
+    for label, (project_id, server_id) in servers.items():
+        search = RecordingSemanticSearch(temp_db)
+        resolver = ToolFallbackResolver(semantic_search=cast(Any, search), metrics_manager=None)
+
+        await resolver.find_alternatives_for_error(
+            server_name="docs",
+            tool_name="search",
+            error_message="Tool execution failed",
+            project_id=project_id,
+            server_id=server_id,
+        )
+
+        other = "beta" if label == "alpha" else "alpha"
+        assert len(search.queries) == 1
+        assert f"{label} private notes" in search.queries[0], search.queries
+        assert f"{other} private notes" not in search.queries[0], search.queries
+
+    # A call with no dispatched definition (an internal server) still searches, by
+    # the tool name alone.
+    search = RecordingSemanticSearch(temp_db)
+    resolver = ToolFallbackResolver(semantic_search=cast(Any, search), metrics_manager=None)
+    await resolver.find_alternatives_for_error(
+        server_name="docs",
+        tool_name="search",
+        error_message="Tool execution failed",
+        project_id=servers["alpha"][0],
+    )
+    assert len(search.queries) == 1
+    assert "private notes" not in search.queries[0], search.queries

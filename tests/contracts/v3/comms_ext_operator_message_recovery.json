@@ -1,0 +1,192 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_operator_message_recovery",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:17b8ea0e0734ae705da886d2110fb7e95084f342"
+  ],
+  "ledger_key": "HTTP PUT /api/comms/channels/{channel_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+    "query": {},
+    "headers": {},
+    "body": {
+      "config": {
+        "allow_from": [
+          "700001"
+        ],
+        "operator_project_id": "e8116a1b-fcf6-58a6-bab7-34d62b865e10"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "seat",
+        "agent": "synthetic-comms-operator",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "comms_ext_operator_message_recovery.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+      "channel_type": "telegram",
+      "name": "corpus-telegram",
+      "enabled": true,
+      "config_json": {
+        "bot_token": "$secret:corpus_telegram_bot_token",
+        "allow_from": [
+          "700001"
+        ],
+        "operator_project_id": "e8116a1b-fcf6-58a6-bab7-34d62b865e10",
+        "telegram_agent_targets": {
+          "dm:700001": "779ce83b-b582-5ef5-9099-d8dda27f98c1"
+        }
+      },
+      "created_at": "@mask@",
+      "updated_at": "@ts:1@",
+      "active": true,
+      "init_error": null,
+      "retry_pending": false,
+      "retry_attempts": 0,
+      "next_retry_at": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "session_id",
+        "status",
+        "metadata_json"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "c0a1e2d3-0b5e-4c6d-8e7f-0c0a0c0a0311"
+            },
+            "column": "metadata_json",
+            "before": {
+              "chat_id": "700001",
+              "external_user_id": "700001",
+              "operator_pending": true,
+              "conversation_type": "private"
+            },
+            "after": {
+              "chat_id": "700001",
+              "external_user_id": "700001",
+              "conversation_type": "private"
+            }
+          },
+          {
+            "key": {
+              "id": "c0a1e2d3-0b5e-4c6d-8e7f-0c0a0c0a0311"
+            },
+            "column": "session_id",
+            "before": null,
+            "after": "779ce83b-b582-5ef5-9099-d8dda27f98c1"
+          },
+          {
+            "key": {
+              "id": "c0a1e2d3-0b5e-4c6d-8e7f-0c0a0c0a0312"
+            },
+            "column": "metadata_json",
+            "before": {
+              "chat_id": "700001",
+              "external_user_id": "700001",
+              "operator_pending": true,
+              "conversation_type": "private"
+            },
+            "after": {
+              "chat_id": "700001",
+              "external_user_id": "700001",
+              "conversation_type": "private"
+            }
+          },
+          {
+            "key": {
+              "id": "c0a1e2d3-0b5e-4c6d-8e7f-0c0a0c0a0312"
+            },
+            "column": "session_id",
+            "before": null,
+            "after": "779ce83b-b582-5ef5-9099-d8dda27f98c1"
+          }
+        ]
+      }
+    },
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "from_session",
+        "to_session",
+        "content",
+        "message_type",
+        "metadata_json"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "c0a1e2d3-0b5e-4c6d-8e7f-0c0a0c0a0312",
+            "from_session": "1b2e3c51-949f-577a-9ae7-b7e8e8bce4e2",
+            "to_session": "779ce83b-b582-5ef5-9099-d8dda27f98c1",
+            "content": "corpus operator line two",
+            "message_type": "telegram_message",
+            "metadata_json": {
+              "sender": "700001",
+              "channel": "corpus-telegram",
+              "callback_data": null,
+              "operator_comms": true,
+              "wake_requested": true,
+              "replied_to_post": null,
+              "sender_username": null,
+              "telegram_chat_id": "700001",
+              "reply_to_message_id": null,
+              "communications_message_id": "c0a1e2d3-0b5e-4c6d-8e7f-0c0a0c0a0312",
+              "telegram_platform_message_id": "9002"
+            }
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": [
+    "/response/body/created_at"
+  ]
+}

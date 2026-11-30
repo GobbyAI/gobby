@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_token_events",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/token-events",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/fda14c34-df89-5b76-8401-ff463f189349/token-events",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_token_events.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "session_id": "fda14c34-df89-5b76-8401-ff463f189349",
+      "events": [],
+      "count": 0
+    }
+  },
+  "mask": []
+}

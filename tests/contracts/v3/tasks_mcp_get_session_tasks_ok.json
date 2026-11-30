@@ -1,0 +1,116 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_get_session_tasks_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:5d1d8fd166dce6df75d6d8c84ac66bc26eef7ce2"
+  ],
+  "ledger_key": "MCP gobby-tasks:get_session_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "get_session_tasks",
+    "arguments": {
+      "session_id": "#2"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_get_session_tasks_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "session_id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5e03",
+      "tasks": [
+        {
+          "task": {
+            "ref": "#2",
+            "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5c32",
+            "seq_num": 2,
+            "title": "Synthetic discovered task",
+            "task_type": "task",
+            "category": "code",
+            "priority": 2,
+            "path_cache": "2",
+            "description": null,
+            "validation_criteria": null,
+            "labels": [],
+            "parent_task_id": null,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "state": {
+              "is_closed": false,
+              "closed_at": null,
+              "is_claimed": false,
+              "claimed_by_session_id": null,
+              "is_blocked": false,
+              "is_escalated": false
+            },
+            "dependencies": {
+              "blocked_by": [],
+              "blocking": []
+            },
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": [],
+            "attestations": []
+          },
+          "action": "discovered",
+          "link_created_at": "2026-01-02T00:00:00+00:00"
+        },
+        {
+          "task": {
+            "ref": "#1",
+            "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5c31",
+            "seq_num": 1,
+            "title": "Synthetic worked task",
+            "task_type": "task",
+            "category": "code",
+            "priority": 2,
+            "path_cache": "1",
+            "description": null,
+            "validation_criteria": null,
+            "labels": [],
+            "parent_task_id": null,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "state": {
+              "is_closed": false,
+              "closed_at": null,
+              "is_claimed": false,
+              "claimed_by_session_id": null,
+              "is_blocked": false,
+              "is_escalated": false
+            },
+            "dependencies": {
+              "blocked_by": [],
+              "blocking": []
+            },
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": [],
+            "attestations": []
+          },
+          "action": "worked_on",
+          "link_created_at": "2026-01-01T00:00:00+00:00"
+        }
+      ]
+    }
+  },
+  "mask": []
+}

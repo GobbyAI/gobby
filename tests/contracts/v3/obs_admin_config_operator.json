@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "obs_admin_config_operator",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:32984c5ce07400e89461491cd332310f2f2b4c48"
+  ],
+  "ledger_key": "HTTP GET /api/admin/config",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/config",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "success",
+      "config": {
+        "server": {
+          "port": "@mask@",
+          "test_mode": true,
+          "running": true,
+          "version": "@mask@"
+        },
+        "features": {
+          "session_manager": true,
+          "mcp_manager": true
+        },
+        "endpoints": {
+          "mcp": [
+            "/api/mcp/{server_name}/tools/{tool_name}"
+          ],
+          "sessions": [
+            "/api/sessions/register",
+            "/api/sessions/{id}"
+          ],
+          "admin": [
+            "/api/admin/status",
+            "/api/admin/metrics",
+            "/api/admin/config",
+            "/api/admin/shutdown"
+          ]
+        }
+      },
+      "response_time_ms": "@mask@"
+    }
+  },
+  "mask": [
+    "/response/body/config/server/port",
+    "/response/body/config/server/version",
+    "/response/body/response_time_ms"
+  ]
+}

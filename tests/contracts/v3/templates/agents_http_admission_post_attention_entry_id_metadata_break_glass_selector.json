@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_attention_entry_id_metadata_break_glass_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "ledger_key": "HTTP POST /api/attention/{entry_id}/metadata",
+  "request": {
+    "method": "POST",
+    "path": "/api/attention/session:5d4fe11a-bab1-59c0-a526-df848717d06d/metadata",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "5d4fe11a-bab1-59c0-a526-df848717d06d"
+    },
+    "body": {
+      "text": "Synthetic chip.",
+      "ttl_ms": 1000
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

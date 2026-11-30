@@ -1,0 +1,3 @@
+-- One memory of the case project whose created_at is the schema-valid 'infinity', which no Python datetime holds, so reading it fails; the seed rebuild of the project fails on it,
+-- so the rebuild job the status reports ends failed.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('937cc3a9-05e9-55b3-ad5d-263e2765a27c', '4ec2bb0b-f2f0-5d96-ba9c-6618fead6804', false, 'fact', 'Corpus memory for the memory_graph_rebuild_status_internal_error case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', 'infinity', '2026-01-01 00:00:00+00', NULL, NULL);

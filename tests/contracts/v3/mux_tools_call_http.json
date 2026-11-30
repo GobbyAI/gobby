@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "mux_tools_call_http",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/call",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/call",
+    "query": {},
+    "headers": {},
+    "body": {
+      "server_name": "mux-http",
+      "tool_name": "echo",
+      "arguments": {
+        "text": "hello"
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "result": {
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "mux-http",
+            "version": "1.0.0"
+          }
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "hello",
+            "annotations": null,
+            "_meta": null
+          }
+        ],
+        "structuredContent": null,
+        "isError": false,
+        "resultType": "complete"
+      }
+    }
+  },
+  "mask": []
+}

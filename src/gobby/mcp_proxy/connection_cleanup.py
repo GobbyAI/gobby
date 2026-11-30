@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 from collections.abc import MutableMapping
 from typing import Any
 
-from gobby.mcp_proxy.models import ConnectionState
+from gobby.mcp_proxy.models import ConnectionState, MCPError
 
 _DISCONNECT_ALL_TIMEOUT_SECONDS = 10.0
 
@@ -16,6 +17,38 @@ def describe_exception(exc: BaseException) -> str:
     """Return a useful error string even for exceptions with empty messages."""
     message = str(exc).strip()
     return message or type(exc).__name__
+
+
+def describe_connect_failure(exc: BaseException) -> str:
+    """Name a transport failure without repeating its text.
+
+    A third-party failure (httpx, an OS error, the SDK's own) can carry the request
+    URL with its credentials, or a remote server's own words, so it is named only by
+    its type and the HTTP status or errno name found on it or its causes. Gobby's own
+    ``MCPError`` messages are authored here and are kept.
+    """
+    while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    if isinstance(exc, MCPError):
+        return describe_exception(exc)
+    category = _failure_category(exc)
+    return f"{type(exc).__name__} ({category})" if category else type(exc).__name__
+
+
+def _failure_category(exc: BaseException) -> str | None:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        status = getattr(getattr(current, "response", None), "status_code", None)
+        if isinstance(status, int) and not isinstance(status, bool):
+            return f"HTTP {status}"
+        if isinstance(current, OSError) and current.errno is not None:
+            name = errno.errorcode.get(current.errno)
+            if name:
+                return name
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def clear_connection_state(

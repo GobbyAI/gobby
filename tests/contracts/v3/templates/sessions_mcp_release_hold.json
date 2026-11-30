@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_release_hold",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-sessions:release_session_claims_hold",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "release_session_claims_hold",
+    "arguments": {
+      "session_id": "da8b9498-50e7-5b1a-8e8f-3f2cfdf70afb"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    },
+    {
+      "sql": "sessions_mcp_release_hold.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_handoff_no_terminal_target",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-sessions:set_handoff",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "set_handoff",
+    "arguments": {
+      "current_state": "Synthetic state.",
+      "next_steps": [
+        "Synthetic step."
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "compacted": false,
+      "reason": "@mask@",
+      "error_code": "terminal_target_unavailable"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_handoffs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "session_id",
+        "current_state"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/result/reason"
+  ]
+}

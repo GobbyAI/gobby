@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_find_current_local_operator",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/find_current",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/find_current",
+    "query": {},
+    "headers": {},
+    "body": {
+      "external_id": "sessions_http_admission_post_sessions_find_current_local_operator/subject",
+      "source": "claude",
+      "project_id": "663513d9-8519-56b3-9240-139f07c0b6ed"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_find_current_local_operator.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

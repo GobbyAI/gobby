@@ -12,6 +12,7 @@ from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from opentelemetry.trace import Status, StatusCode
 
 from gobby.mcp_proxy.connection_cleanup import describe_exception, discard_connection
+from gobby.mcp_proxy.models import MCPConnectFailed
 from gobby.telemetry.tracing import create_span
 
 
@@ -50,8 +51,14 @@ async def call_tool(
     timeout: float | None,
     session_id: str | None,
     logger: logging.Logger,
+    *,
+    connect_failure: MCPConnectFailed | None = None,
 ) -> Any:
-    """Call a tool on a downstream MCP server with tracing and metrics."""
+    """Call a tool on a downstream MCP server with tracing and metrics.
+
+    ``connect_failure`` is this call's own connect failure, already spent by an
+    earlier step of the same call; the call answers it without connecting again.
+    """
     from gobby.mcp_proxy.browser_policy import enforce_browser_call
 
     enforce_browser_call(manager._configs.get(server_id), tool_name, arguments or {})
@@ -64,6 +71,8 @@ async def call_tool(
         attributes={"server_id": server_id, "server_name": server_label, "tool_name": tool_name},
     ) as span:
         try:
+            if connect_failure is not None:
+                raise connect_failure
             session = await manager.get_client_session(server_id)
             used_connection = manager._connections.get(server_id)
             try:
@@ -106,7 +115,8 @@ async def call_tool(
                 span.set_attribute("success", True)
             return result
         except Exception as exc:
-            if server_id in manager.health:
+            # The step that spent the connect attempts already recorded their failure.
+            if server_id in manager.health and exc is not connect_failure:
                 manager.health[server_id].record_failure(str(exc))
             if span.is_recording():
                 span.set_attribute("success", False)

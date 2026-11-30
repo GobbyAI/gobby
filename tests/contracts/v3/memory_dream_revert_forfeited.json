@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "memory_dream_revert_forfeited",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "waiver_branches",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.http-dream-revert.state-conflict-status"
+  ],
+  "ledger_key": "HTTP POST /memory/dream/{run_id}/revert",
+  "request": {
+    "method": "POST",
+    "path": "/memory/dream/56b16c30-4840-52f4-a2c0-0fb246946616/revert",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_dream_revert_forfeited.sql"
+    }
+  ],
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Dream run cannot be reverted because its snapshots were forfeited"
+    }
+  },
+  "mask": []
+}

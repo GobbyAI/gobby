@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_closed_parent",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "fcd2f578-e9c4-5423-baa6-038d3f9c487c"},
+    "body": {
+      "title": "Synthetic child of a closed parent",
+      "parent_task_id": "f7a4c8e0-5d3b-4e9f-a0b2-4d6e8f0a0601",
+      "project_id": "fcd2f578-e9c4-5423-baa6-038d3f9c487c"
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_create_closed_parent.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

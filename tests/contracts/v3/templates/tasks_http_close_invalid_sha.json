@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_close_invalid_sha",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/close",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/b4d1e7a0-2c3f-4e5a-8b6c-11a0c0de0001/close",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "254c0139-f839-5754-ab55-3e193076e759"},
+    "body": {"reason": "done", "commit_sha": "ffffffffffffffffffffffffffffffffffffffff"}
+  },
+  "seed": [
+    {"project": {}},
+    {"git": "base"},
+    {"sql": "tasks_http_close_invalid_sha.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "updated_at", "state_bucket", "closed_reason", "closed_commit_sha", "commits"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

@@ -4,7 +4,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
-use std::sync::{Mutex, Once};
 
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
@@ -17,6 +16,7 @@ use crate::bootstrap::{parse_files_home_view, parse_hub_database_bootstrap};
 use crate::durable_file::exclusive_file_lock;
 use crate::postgres::connect_readwrite_without_grant;
 use crate::schema::SchemaRunner;
+use crate::test_log::Captured;
 
 const MACHINE: &str = "21000000-0000-4000-8000-000000000002";
 const USER: &str = "31000000-0000-4000-8000-000000000001";
@@ -32,49 +32,12 @@ const CREDENTIAL_STATE_CHANGED: &str = "credential state changed; reread bootstr
      run `gobby datastores rotate-password postgres` to resume pending rotation";
 const INVALID_BOOTSTRAP: &str = "bootstrap.yaml is not a valid Gobby bootstrap; run gobby install";
 
-/// Every log record of the test, as `LEVEL: message`.
-struct CaptureLogger {
-    records: Mutex<Vec<String>>,
-}
-
-static LOGGER: CaptureLogger = CaptureLogger {
-    records: Mutex::new(Vec::new()),
-};
-static LOGGER_INIT: Once = Once::new();
-
-impl log::Log for CaptureLogger {
-    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        self.records
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(format!("{}: {}", record.level(), record.args()));
-    }
-
-    fn flush(&self) {}
-}
-
-/// Runs `f` and returns what it logged at any level.
+/// Runs `f` and returns what any thread of this process logged while it ran,
+/// at any level, as `LEVEL: message`. Every check on these lines is that a
+/// line is absent, so a record from a thread the adoption starts still counts.
 fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
-    LOGGER_INIT.call_once(|| {
-        // nextest runs each test in its own process, so this logger is the process's only one.
-        let _ = log::set_logger(&LOGGER);
-        log::set_max_level(log::LevelFilter::Trace);
-    });
-    let take = || {
-        std::mem::take(
-            &mut *LOGGER
-                .records
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    };
-    take();
-    let result = f();
-    (result, take())
+    let (result, records) = crate::test_log::capture_process(f);
+    (result, records.iter().map(Captured::line).collect())
 }
 
 /// A run database with the schema applied, the sole user and this machine, plus a temp dir.

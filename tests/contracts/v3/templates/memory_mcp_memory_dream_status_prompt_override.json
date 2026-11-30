@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_memory_dream_status_prompt_override",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "prompt_overrides",
+  "tags": [
+    "debt:memory.mcp-memory-dream-status.unsupported-prompt-syntax"
+  ],
+  "ledger_key": "MCP gobby-memory:memory_dream_status",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "memory_dream_status",
+    "arguments": {
+      "run_id": "e9c61a83-9c77-516b-9614-30fdece0c0f4"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_memory_dream_status_prompt_override.sql"
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/memory/dream",
+        "credential": "operator",
+        "body": {
+          "project_id": "fddce8fb-fe9a-553d-86b2-d8df5661706a",
+          "dry_run": false
+        },
+        "status": 202,
+        "settle": "memory_mcp_memory_dream_status_prompt_override_run_settled.sql"
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "memory_prompt_override_dream_mcp.json"
+      }
+    }
+  ],
+  "mask": [
+    "/response/result/run/summary/report_path",
+    "/response/result/run/summary/reconcile",
+    "/response/result/run/completed_at",
+    "/response/result/run/updated_at"
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "a1_runtime_challenge_managed_backend_ok",
+  "kind": "http",
+  "family": "a1_runtime",
+  "backend": "up",
+  "credential": "none",
+  "target": "backend",
+  "tags": [
+    "head:9f3a34471dd9ee4d4b2d3ff2bbe26fd7c571479d"
+  ],
+  "ledger_key": "HTTP POST /api/runtime/handshake/challenge",
+  "request": {
+    "method": "POST",
+    "path": "/api/runtime/handshake/challenge",
+    "query": {},
+    "headers": {},
+    "body": {
+      "nonce": "c3ludGhldGljLW5vbmNl",
+      "kind": "managed",
+      "claims": {
+        "session_id": "@session_id:seat@",
+        "project_id": "a5b748c6-9d8b-5bf5-9829-5bb48c374a52",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "agent_run_id": "@run_id:seat@",
+        "iat": 1767225600,
+        "exp": 4102444800
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "body": {
+      "proof": "@redacted:challenge_proof@"
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

@@ -1,0 +1,79 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_create_closed_parent",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:66721ab86af9e18d6ab663e179397e33021225e4"
+  ],
+  "ledger_key": "HTTP POST /api/tasks",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "fcd2f578-e9c4-5423-baa6-038d3f9c487c"
+    },
+    "body": {
+      "title": "Synthetic child of a closed parent",
+      "parent_task_id": "f7a4c8e0-5d3b-4e9f-a0b2-4d6e8f0a0601",
+      "project_id": "fcd2f578-e9c4-5423-baa6-038d3f9c487c"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_create_closed_parent.sql"
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Parent task #1 is closed. Reopen it, or choose an open parent, before attaching work to it."
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

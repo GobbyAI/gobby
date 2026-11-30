@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_link_task_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-worktrees:link_task_to_worktree",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-worktrees",
+    "tool": "link_task_to_worktree",
+    "arguments": {
+      "worktree_id": "14e41a3f-652d-5e39-a7f2-884c6816c770",
+      "task_id": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_link_task_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_link_task_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {}
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "task_id",
+            "before": null,
+            "after": "b516314c-4dd7-5892-9dcd-efc8079bdf5f"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

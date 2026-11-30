@@ -1,0 +1,128 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_delete_cookie_foreign_origin",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:a51b12f7d6fa26257b11298e441a6b2ea7107fae"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000005401",
+    "query": {},
+    "headers": {
+      "Origin": "http://foreign.corpus.test",
+      "X-Gobby-Project-Id": "c8c2dd13-5a67-56ce-a891-24bfcb51c3bf"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_delete_cookie_foreign_origin.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "deleted": true,
+      "id": "c0c0e512-4a1b-4c2d-8e3f-000000005401"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "parent_task_id",
+        "path_cache",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "c0c0e512-4a1b-4c2d-8e3f-000000005401",
+            "project_id": "c8c2dd13-5a67-56ce-a891-24bfcb51c3bf",
+            "seq_num": 1,
+            "parent_task_id": null,
+            "path_cache": "1",
+            "state_bucket": "open"
+          }
+        ],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_comments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "task_id",
+        "author",
+        "author_type",
+        "body"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "c0c0e513-4a1b-4c2d-8e3f-000000005401",
+            "task_id": "c0c0e512-4a1b-4c2d-8e3f-000000005401",
+            "author": "synthetic-author",
+            "author_type": "session",
+            "body": "Synthetic comment on the foreign origin leaf."
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_deleted",
+          "task_id": "c0c0e512-4a1b-4c2d-8e3f-000000005401",
+          "timestamp": "@ts:1@",
+          "task": {
+            "id": "c0c0e512-4a1b-4c2d-8e3f-000000005401",
+            "owner_session_ref": null
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

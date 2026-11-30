@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_close_preflight",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/tasks/{task_id}/close",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/tasks/7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6d29/close",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "POST",
+      "X-Gobby-Project-Id": "08c871fb-2676-526e-8386-1c93a12a21f2"
+    },
+    "body": null
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "cors_headers": true,
+  "mask": []
+}

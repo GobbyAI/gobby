@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "mux_templates_list",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP GET /api/mcp/templates",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/templates",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "templates": [
+        {
+          "name": "openapi",
+          "description": "Fixture MCP server template served by mux-gated",
+          "owner": "user",
+          "scope": "global",
+          "params": [
+            {
+              "name": "output_validation",
+              "required": false,
+              "secret": false,
+              "env": null,
+              "arg_flag": null,
+              "choices": [],
+              "description": ""
+            },
+            {
+              "name": "repair_null_policy",
+              "required": false,
+              "secret": false,
+              "env": null,
+              "arg_flag": null,
+              "choices": [],
+              "description": ""
+            },
+            {
+              "name": "spec_path",
+              "required": false,
+              "secret": false,
+              "env": null,
+              "arg_flag": null,
+              "choices": [],
+              "description": ""
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "mask": []
+}

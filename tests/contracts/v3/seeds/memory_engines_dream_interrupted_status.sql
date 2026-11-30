@@ -1,0 +1,4 @@
+-- A dream run of the case project that a daemon restart left interrupted, without the resume
+-- flag, so no admission reopens it. The daemon's startup reconcile runs before any case seed,
+-- so the interrupted row is seeded as that reconcile leaves it.
+INSERT INTO memory_dream_runs (id, project_id, status, dry_run, options, error, started_at, completed_at, created_at, updated_at) VALUES ('a1e00000-0000-4000-8000-000000000700', 'e2729aae-6988-589c-a5d8-d2db26b96d69', 'interrupted', false, '{"dry_run": false, "skip_consolidation": false, "memory_type": null, "project_id": "e2729aae-6988-589c-a5d8-d2db26b96d69", "global_only": false, "include_global": null, "full_sweep": false}'::jsonb, 'Interrupted: daemon restarted while the dream run was in progress', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00');

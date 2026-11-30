@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_running_api_key_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "group": "machine_wide",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP GET /api/agents/running",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/running",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "a4660dcc-d4f9-52ba-922f-41321753ef78"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

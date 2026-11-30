@@ -1,0 +1,173 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_record_attestation_claim_flow_stall",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:worker",
+  "tags": [
+    "head:fd931218238aa1fad7e73bb6033e92e4bb07806c"
+  ],
+  "ledger_key": "MCP gobby-tasks:record_attestation",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "record_attestation",
+    "arguments": {
+      "task_id": "#1",
+      "kind": "synthetic-implementation",
+      "result": "approved",
+      "summary": "Synthetic implementation recorded."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "team": {
+        "pipeline": "synthetic-claim-flow",
+        "seats": {
+          "synthetic-implement": {
+            "label": "worker",
+            "agent": "synthetic-worker"
+          },
+          "synthetic-review": {
+            "label": "reviewer",
+            "agent": "synthetic-reviewer"
+          }
+        },
+        "holder": "synthetic-implement"
+      }
+    },
+    {
+      "sql": "tasks_mcp_record_attestation_claim_flow_stall.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "record": {
+        "kind": "synthetic-implementation",
+        "result": "approved",
+        "summary": "Synthetic implementation recorded.",
+        "evidence": {},
+        "reference": null,
+        "supersedes_id": null,
+        "idempotency_key": null,
+        "id": "@uuid:1@",
+        "task_id": "@uuid:2@",
+        "sequence": 1,
+        "session_id": "@uuid:3@",
+        "agent_definition": "synthetic-worker",
+        "agent_definition_hash": "ada9a3ad35a9b8dcc1afbc3edb33430dff64c9c3e05b13bea61818b18eedf3ed",
+        "agent_capabilities": [],
+        "created_at": "@ts:1@"
+      },
+      "created": true,
+      "claim_flow_stalled": {
+        "execution_id": "@uuid:4@",
+        "definition_version": "2.0.0",
+        "stage": "synthetic-implement",
+        "unmet_kinds": [
+          "synthetic-review"
+        ]
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal",
+        "task_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_comments",
+      "key": [
+        "task_id",
+        "author_type"
+      ],
+      "columns": [
+        "task_id",
+        "author_type"
+      ],
+      "normalizers": {
+        "task_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "task_id": "@uuid:1@",
+            "author_type": "task_attestation"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/result/record/id": "uuid_ordinal",
+    "/response/result/record/task_id": "uuid_ordinal",
+    "/response/result/record/session_id": "uuid_ordinal",
+    "/response/result/record/created_at": "ts_rank",
+    "/response/result/claim_flow_stalled/execution_id": "uuid_ordinal"
+  },
+  "mask": []
+}

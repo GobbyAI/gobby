@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "projects_put_soft_deleted",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/projects/{project_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/projects/1204b047-63a3-5582-a338-b735d5def799",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "projects-deleted"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "projects_put_soft_deleted.sql"
+    }
+  ],
+  "mask": []
+}

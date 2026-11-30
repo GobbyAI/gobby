@@ -1,0 +1,109 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_update_null_affected_files",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:a32b217168cb6836477ea1c16229ee3ab26fb545"
+  ],
+  "ledger_key": "HTTP PATCH /api/tasks/{task_id}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/tasks/08b5d9f1-6e4c-4fa0-b1c3-5e7f9a1b1101",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "a91d798b-7ea4-50ea-82fa-a7c5512e93ec"
+    },
+    "body": {
+      "affected_files": null
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_update_null_affected_files.sql"
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "list_type",
+          "loc": [
+            "body",
+            "affected_files"
+          ],
+          "msg": "Input should be a valid list",
+          "input": null
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_affected_files",
+      "key": [
+        "task_id",
+        "file_path"
+      ],
+      "columns": [
+        "task_id",
+        "file_path",
+        "annotation_source"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "task_id",
+        "file_path"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

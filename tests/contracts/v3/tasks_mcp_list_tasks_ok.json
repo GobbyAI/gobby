@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_list_tasks_ok",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:reader",
+  "tags": [
+    "head:fd9e807404293dbaa27bcacca62e09f57176c837"
+  ],
+  "ledger_key": "MCP gobby-tasks:list_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "list_tasks",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "reader",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_list_tasks_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "tasks": [
+        {
+          "ref": "#1",
+          "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5a31",
+          "seq_num": 1,
+          "title": "Synthetic first listed task",
+          "task_type": "task",
+          "category": "code",
+          "priority": 1,
+          "path_cache": "1",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "state": {
+            "is_closed": false,
+            "closed_at": null,
+            "is_claimed": false,
+            "claimed_by_session_id": null,
+            "is_blocked": false,
+            "is_escalated": false
+          }
+        },
+        {
+          "ref": "#2",
+          "id": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b5a32",
+          "seq_num": 2,
+          "title": "Synthetic second listed task",
+          "task_type": "task",
+          "category": "code",
+          "priority": 3,
+          "path_cache": "2",
+          "updated_at": "2026-01-02T00:00:00+00:00",
+          "state": {
+            "is_closed": false,
+            "closed_at": null,
+            "is_claimed": false,
+            "claimed_by_session_id": null,
+            "is_blocked": false,
+            "is_escalated": false
+          }
+        }
+      ],
+      "count": 2
+    }
+  },
+  "mask": []
+}

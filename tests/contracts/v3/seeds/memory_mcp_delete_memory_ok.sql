@@ -1,0 +1,2 @@
+-- One live memory of the case project, which the case deletes.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('b0397cd3-c2c3-5ad3-bb68-95f49ecbf5b6', '08f89d2a-9e0c-59af-bce7-adb8cf04f2e0', false, 'fact', 'Corpus memory for the memory_mcp_delete_memory_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

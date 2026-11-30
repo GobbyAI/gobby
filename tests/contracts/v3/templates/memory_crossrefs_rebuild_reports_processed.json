@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "memory_crossrefs_rebuild_reports_processed",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "waiver_branches",
+  "tags": [
+    "debt:memory.http-crossrefs-rebuild.reported-failures"
+  ],
+  "ledger_key": "HTTP POST /api/memories/crossrefs/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/crossrefs/rebuild",
+    "query": {
+      "project_id": "3c8704a1-bf61-5f03-8578-ba9bfaa15eb3"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_crossrefs_rebuild_reports_processed.sql"
+    }
+  ],
+  "mask": []
+}

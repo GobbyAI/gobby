@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_memory_dream_decisions_absent",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:memory_dream_decisions",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "memory_dream_decisions",
+    "arguments": {
+      "run_id": "00000000-0000-4000-8000-00000000dead"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Unknown Dream run: 00000000-0000-4000-8000-00000000dead",
+    "error_code": "INVALID_ARGUMENTS",
+    "validation_errors": [
+      "Unknown Dream run: 00000000-0000-4000-8000-00000000dead"
+    ],
+    "server_name": "gobby-memory",
+    "tool_name": "memory_dream_decisions",
+    "hint": "Review the schema for the accepted arguments.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "default": 0
+        },
+        "limit": {
+          "type": "integer",
+          "default": 50
+        }
+      },
+      "required": [
+        "run_id"
+      ]
+    },
+    "fallback_suggestions": []
+  },
+  "mask": []
+}

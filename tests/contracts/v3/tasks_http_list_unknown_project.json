@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_list_unknown_project",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:baf137d181747f279f6b5f997ca86dff4f47e6d0"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {
+      "project_id": "d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8eff01"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "549c48e3-f25f-583e-9e9b-0e4b5e18ba35"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Project not found: d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8eff01"
+    }
+  },
+  "mask": []
+}

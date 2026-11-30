@@ -1,0 +1,88 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_check_runbook_seats",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "check_runbook_seats",
+      "project_id": "3146964e-666a-5587-aa0f-28e7153154c9"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"check_runbook_seats\",\n    \"description\": \"Read-only runbook seat guard, the runbook's first step. Call it from a pipeline mcp step. requested is comma-separated seat names; catalogue is a list of {name, title, agent}. Refuses when the same runbook is still launching for the same project in the same workspace on the same machine, or when a seat's agent definition is missing or disabled. report_to, if supplied, is a session ref that must be live and whose definition admits every seat launched; require_report_to rejects omission. launch names the seats to start; skip_live_seats leaves out each requested seat whose agent already runs on this machine with a live session in this project. live maps each such seat to that session: with task, every catalogue seat launched for that task, requested or not; without task, the requested seats only; when runs tie, the newest is mapped. tab_title names the runbook tab; with task it becomes '<tab_title> - #<seq>', and tab_exists reports that tab of the workspace. team_id limits live seats to that admitted team's runs and maps every catalogue seat with such a run under live, requested or not. parent_team_id (or a team_id admitted under a parent team) launches no seat whose agent definition declares team_manager; live maps it to the parent team's seat. seat_models maps a seat name to the model its launch takes; a seat that launches with no model there and none on its agent definition is refused. On success it returns the checked seats.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"requested\": {\n          \"type\": \"string\"\n        },\n        \"catalogue\": {\n          \"type\": \"array\"\n        },\n        \"workspace\": {\n          \"type\": \"string\"\n        },\n        \"report_to\": {\n          \"type\": \"string\"\n        },\n        \"require_report_to\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"skip_live_seats\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"team_id\": {\n          \"type\": \"string\"\n        },\n        \"parent_team_id\": {\n          \"type\": \"string\"\n        },\n        \"tab_title\": {\n          \"type\": \"string\"\n        },\n        \"task\": {\n          \"type\": \"string\"\n        },\n        \"seat_models\": {\n          \"type\": \"object\"\n        }\n      },\n      \"required\": [\n        \"requested\",\n        \"catalogue\",\n        \"workspace\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "check_runbook_seats",
+          "description": "Read-only runbook seat guard, the runbook's first step. Call it from a pipeline mcp step. requested is comma-separated seat names; catalogue is a list of {name, title, agent}. Refuses when the same runbook is still launching for the same project in the same workspace on the same machine, or when a seat's agent definition is missing or disabled. report_to, if supplied, is a session ref that must be live and whose definition admits every seat launched; require_report_to rejects omission. launch names the seats to start; skip_live_seats leaves out each requested seat whose agent already runs on this machine with a live session in this project. live maps each such seat to that session: with task, every catalogue seat launched for that task, requested or not; without task, the requested seats only; when runs tie, the newest is mapped. tab_title names the runbook tab; with task it becomes '<tab_title> - #<seq>', and tab_exists reports that tab of the workspace. team_id limits live seats to that admitted team's runs and maps every catalogue seat with such a run under live, requested or not. parent_team_id (or a team_id admitted under a parent team) launches no seat whose agent definition declares team_manager; live maps it to the parent team's seat. seat_models maps a seat name to the model its launch takes; a seat that launches with no model there and none on its agent definition is refused. On success it returns the checked seats.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "requested": {
+                "type": "string"
+              },
+              "catalogue": {
+                "type": "array"
+              },
+              "workspace": {
+                "type": "string"
+              },
+              "report_to": {
+                "type": "string"
+              },
+              "require_report_to": {
+                "type": "boolean",
+                "default": false
+              },
+              "skip_live_seats": {
+                "type": "boolean",
+                "default": false
+              },
+              "team_id": {
+                "type": "string"
+              },
+              "parent_team_id": {
+                "type": "string"
+              },
+              "tab_title": {
+                "type": "string"
+              },
+              "task": {
+                "type": "string"
+              },
+              "seat_models": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "requested",
+              "catalogue",
+              "workspace"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

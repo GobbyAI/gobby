@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_delete_leaf",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2c0101",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "56587e69-a42f-5643-9e1d-b5cff0743c31"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_delete_leaf.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "parent_task_id", "path_cache", "state_bucket"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "task_comments",
+      "key": ["id"],
+      "columns": ["id", "task_id", "author", "author_type", "body"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {"/timestamp": "ts_rank"}
+    }
+  ],
+  "mask": []
+}

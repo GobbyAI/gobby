@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_changes_diff_cookie",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes/diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/03db4321-5e31-5e10-ad6c-4491f76a549c/changes/diff",
+    "query": {
+      "path": "README.md"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "README.md": "Synthetic base.\nSynthetic dirty line.\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_changes_diff_cookie.sql"
+    }
+  ],
+  "mask": []
+}

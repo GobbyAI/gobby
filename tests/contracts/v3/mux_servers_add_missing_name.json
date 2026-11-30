@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_add_missing_name",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/servers",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/servers",
+    "query": {},
+    "headers": {},
+    "body": {
+      "transport": "stdio",
+      "command": "mux-stdio",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "success": false,
+        "error": "Required field: name (string)"
+      }
+    }
+  },
+  "mask": []
+}

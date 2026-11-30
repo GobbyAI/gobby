@@ -4,43 +4,59 @@ The launch route is tests/e2e/conftest.py's: the same gdaemon front door over th
 runner, the same readiness and cleanup helpers, and the same environment. This module only
 replaces the pytest fixtures that wrap them (``postgres_db``, ``e2e_config``) with plain
 context managers, so the recorder runs without pytest. Teardown follows this order:
-the daemon tree stops first, then the caller drops the per-run database.
+the fixture MCP servers stop first, then the daemon tree, then the caller drops the per-run
+database.
 """
 
 from __future__ import annotations
 
 import os
+import secrets
 import shutil
 import socket
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from gobby.identity import hash_password
 from gobby.storage.api_keys import ensure_local_api_key
 from gobby.storage.hub.postgres import PostgresHubDatabase
-from gobby.utils.dev import WORKTREE_DAEMON_OVERRIDE_ENV
+from gobby.utils.local_token import read_managed_signing_key
+from tests.contracts import pilot_key_set, pilot_policy, pilot_signing, pilot_teardown
 from tests.contracts.comms.fake_edge import FakeEdge
-from tests.contracts.recorder_v3_support import (
-    CAPTURE_QUIET_SECONDS,
-    E2E_MACHINE_ID,
-    apply_startup,
+from tests.contracts.recorder_v3_agents import (
+    FAKE_AGENTS_KEY,
+    apply_run_startup,
+    await_back_notice,
 )
+from tests.contracts.recorder_v3_code_index import (
+    CODE_INDEX_PROJECT_KEY,
+    index_code_index_project,
+)
+from tests.contracts.recorder_v3_isolation import (
+    GtermHostNotReadyError,
+    isolated_daemon_env,
+    prebuild_native_bin,
+    require_provider_edge,
+    start_isolated_daemon,
+)
+from tests.contracts.recorder_v3_mcp_fixtures import stop_mcp_fixtures
+from tests.contracts.recorder_v3_startup import daemon_variables
+from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
 from tests.e2e import conftest as e2e
-from tests.fixtures.gdaemon_binary import build_checkout_gdaemon
+from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
 from tests.fixtures.hub_guard import guard_worktree_override
-from tests.fixtures.postgres import (
-    TEST_USER_EMAIL,
-    TEST_USER_ID,
-    TEST_USER_NAME,
-    TEST_USER_PASSWORD_HASH,
-)
+from tests.fixtures.postgres import TEST_USER_EMAIL, TEST_USER_ID, TEST_USER_NAME
+
+if TYPE_CHECKING:
+    from tests.contracts.recorder_v3 import RunDatabase
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # The fixed row id of the startup Slack channel, written before the daemon starts.
@@ -49,6 +65,22 @@ SCHEMA_APPLY_TIMEOUT_SECONDS = 300
 LIVE_CHANNEL_CAP_SECONDS = 60.0
 POLL_INTERVAL_SECONDS = 0.5
 PROXY_NO_PROXY = "127.0.0.1,localhost,::1"
+# Starts of one daemon, each in a fresh run, when its picked ports are taken before it binds them.
+PORT_BIND_ATTEMPTS = 3
+# The daemon's error log text for a bind on a port another process holds.
+ADDRESS_IN_USE = "Address already in use"
+# One day between session expiry passes, longer than any recording or replay on one daemon:
+# only the start's own pass runs, so no pass idles or expires a seeded session mid-run.
+SESSION_EXPIRY_INTERVAL_MINUTES = 24 * 60
+# One day between terminal host health pings, for the same reason: every ping reconciles host
+# inventory, which would orphan a seeded live terminal row whose host epoch is synthetic.
+TERMINAL_HOST_HEALTH_INTERVAL_SECONDS = 24 * 60 * 60
+# The daemon resolves its runtime configuration from config_store rows, not from config.yaml, so
+# the quiet intervals are rows the run database holds before the start.
+QUIET_RUN_CONFIG: dict[str, object] = {
+    "session_lifecycle.expire_check_interval_minutes": SESSION_EXPIRY_INTERVAL_MINUTES,
+    "terminal_host.health_interval_seconds": TERMINAL_HOST_HEALTH_INTERVAL_SECONDS,
+}
 
 
 class RecorderDaemonError(RuntimeError):
@@ -64,6 +96,16 @@ class RecorderDaemon:
     home: Path
     project_dir: Path
     pid: int
+    test_user_password: str = field(default="", repr=False)
+    test_user_password_hash: str = field(default="", repr=False)
+    # The startup's named git histories, which a case's git seed builds in its checkout.
+    git_histories: Mapping[str, Any] = field(default_factory=dict)
+    # The run's signer keys by signed header block; the daemon holds their halves as secrets.
+    signer_keys: Mapping[str, pilot_signing.SignerKey] = field(default_factory=dict, repr=False)
+    # Every family's issued token declarations by block name, and the run's key for each, whose
+    # public half this daemon's provider edge serves as the declared key set.
+    issued_tokens: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    issued_keys: Mapping[str, pilot_key_set.RunKey] = field(default_factory=dict, repr=False)
 
     def operator_headers(self) -> dict[str, str]:
         """Bearer headers for the bootstrap key, read from the isolated home."""
@@ -94,6 +136,49 @@ def _free_port_pair() -> tuple[int, int]:
             continue
         ports.append(port)
     return ports[0], ports[1]
+
+
+def first_start_on_fresh_ports[Started](
+    start: Callable[[], Started], *, attempts: int = PORT_BIND_ATTEMPTS
+) -> Started:
+    """Call ``start`` until a start keeps its ports, at most ``attempts`` times; return it.
+
+    Another process can take a picked port before the daemon binds it. A start whose daemon
+    exits before health with an address-in-use bind error in its error log is made again from
+    the top: ``start`` prepares its own run database and run root and picks its ports each
+    call. A start whose gterm host missed its ready deadline is made again the same way, since
+    the run retries that host only on a one-day interval. Any other failure, and the last
+    attempt's, is raised as is.
+    """
+    if attempts < 1:
+        raise ValueError(f"a daemon start needs at least one attempt, not {attempts}")
+    for _ in range(attempts - 1):
+        try:
+            return start()
+        except e2e.DaemonHealthTimeoutError as error:
+            if not _lost_a_picked_port(error):
+                raise
+        except GtermHostNotReadyError:
+            continue
+    return start()
+
+
+@contextmanager
+def started_on_fresh_ports[Started](
+    start: Callable[[], AbstractContextManager[Started]],
+    *,
+    attempts: int = PORT_BIND_ATTEMPTS,
+) -> Iterator[Started]:
+    """Enter ``start()`` through ``first_start_on_fresh_ports`` and yield what it starts."""
+    with ExitStack() as stack:
+        yield first_start_on_fresh_ports(lambda: stack.enter_context(start()), attempts=attempts)
+
+
+def _lost_a_picked_port(error: e2e.DaemonHealthTimeoutError) -> bool:
+    """Whether the daemon exited before health because a picked port was already bound."""
+    tail = error.error_log_tail
+    exited = error.process_status.startswith("exited")
+    return exited and "failed to bind" in tail and ADDRESS_IN_USE in tail
 
 
 def _write_home(home: Path, *, database_url: str, http_port: int, ws_port: int) -> Path:
@@ -164,8 +249,12 @@ front_door:
 
 
 def _apply_schema(database_url: str, home: Path) -> None:
-    """Apply the checkout's gdaemon schema to the per-run database, under the isolated home."""
-    gdaemon = build_checkout_gdaemon(REPO_ROOT, os.environ, "gdaemon")
+    """Apply the checkout's gdaemon schema to the per-run database, under the isolated home.
+
+    The step runs the stable copy of the build output, which no other process's cargo run
+    removes while the schema applies.
+    """
+    gdaemon = stable_checkout_gdaemon(REPO_ROOT, os.environ, "gdaemon")
     env = {
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "HOME": str(home),
@@ -183,8 +272,11 @@ def _apply_schema(database_url: str, home: Path) -> None:
         raise RecorderDaemonError(f"gdaemon schema apply failed: {result.stderr.strip()}")
 
 
-def _seed_rows(database: PostgresHubDatabase) -> None:
-    """Insert the user and the machine the isolated daemon registers as, as the hub seed does."""
+def _seed_rows(database: PostgresHubDatabase, password_hash: str) -> None:
+    """Insert the user and the machine the isolated daemon registers as, as the hub seed does.
+
+    The user's password hash is computed from a password the run generates.
+    """
     with database.transaction() as connection:
         connection.execute(
             """
@@ -192,7 +284,7 @@ def _seed_rows(database: PostgresHubDatabase) -> None:
             VALUES (%s, %s, %s, %s)
             ON CONFLICT (id) DO NOTHING
             """,
-            (TEST_USER_ID, TEST_USER_EMAIL, TEST_USER_NAME, TEST_USER_PASSWORD_HASH),
+            (TEST_USER_ID, TEST_USER_EMAIL, TEST_USER_NAME, password_hash),
         )
         connection.execute(
             """
@@ -204,23 +296,28 @@ def _seed_rows(database: PostgresHubDatabase) -> None:
         )
 
 
-@contextmanager
-def _worktree_override(base_url: str) -> Iterator[None]:
-    """Allow the linked-worktree daemon for this run only, when the hub guard accepts the base.
+def seed_runtime_config(
+    database: PostgresHubDatabase, project_root: Path, socket_dir: Path
+) -> None:
+    """Write the e2e runtime state and the quiet run intervals as the daemon's config rows.
 
-    The daemon refuses a linked worktree unless GOBBY_ALLOW_WORKTREE_DAEMON is set. The guard
-    sets it only for an accepted base URL, and the previous value is restored on exit.
+    Both go in the e2e seed's one config patch, so the configuration revision a recorded case
+    reads is the same as without the quiet intervals.
     """
-    previous = os.environ.get(WORKTREE_DAEMON_OVERRIDE_ENV)
-    if not guard_worktree_override(os.environ, base_url, None):
-        raise RecorderDaemonError("the hub guard refused the worktree daemon override")
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(WORKTREE_DAEMON_OVERRIDE_ENV, None)
-        else:
-            os.environ[WORKTREE_DAEMON_OVERRIDE_ENV] = previous
+    e2e._seed_e2e_runtime_state(
+        database,
+        project_root,
+        terminal_host_socket_dir=socket_dir,
+        extra_values=QUIET_RUN_CONFIG,
+    )
+
+
+def worktree_override_accepted(base_url: str) -> bool:
+    """Whether the hub guard accepts the base URL for the linked-worktree daemon override.
+
+    The guard is given a copy of this environment, so nothing here writes ``os.environ``.
+    """
+    return guard_worktree_override(dict(os.environ), base_url, None)
 
 
 @contextmanager
@@ -236,40 +333,55 @@ def recorder_daemon(
     ``base_url`` is the guarded DATABASE_URL the run derives from; ``database_url`` is the run's
     own database. The caller owns the database and drops it after this context exits. ``startup``
     is one family's startup block: its config, channel rows and secrets are written before the
-    daemon starts. ``edge`` is the provider edge the daemon's outbound HTTPS is routed through.
+    daemon starts. ``edge`` is the provider edge the daemon's outbound HTTPS is routed through;
+    without one the daemon is refused before anything is prepared.
     """
-    with _daemon(database_url, base_url, startup, edge) as daemon:
+    require_provider_edge(edge, "a recorder daemon")
+    with isolated_daemon(database_url, base_url, startup, edge) as daemon:
         yield daemon
 
 
 @contextmanager
-def _provider_edge_environment(edge: FakeEdge | None) -> Iterator[None]:
-    """Route this process's HTTPS through the edge while a daemon starts, then restore it.
+def own_run_daemon(
+    *, startup: Mapping[str, Any] | None = None, edge: FakeEdge | None = None
+) -> Iterator[tuple[RunDatabase, RecorderDaemon]]:
+    """A run database of its own and a recorder daemon started on it, both closed on exit.
 
-    The daemon copies the environment when it is spawned, so the variables need to be set only
-    for the start. The loopback addresses stay direct, and the test authority is the trust root.
+    A start that loses a picked port is made again in a fresh run database, whose daemon has a
+    fresh temporary run root and freshly picked ports. A missing provider edge is refused before
+    any run database opens.
     """
-    if edge is None:
-        yield
-        return
+    from tests.contracts import recorder_v3
+
+    require_provider_edge(edge, "a recorder daemon in its own run")
+
+    @contextmanager
+    def own_run() -> Iterator[tuple[RunDatabase, RecorderDaemon]]:
+        with (
+            recorder_v3.open_run_database() as run,
+            recorder_daemon(
+                base_url=run.base_url, database_url=run.url, startup=startup, edge=edge
+            ) as daemon,
+        ):
+            yield run, daemon
+
+    with started_on_fresh_ports(own_run) as started:
+        yield started
+
+
+def provider_edge_variables(edge: FakeEdge) -> dict[str, str]:
+    """The child-map variables that route the daemon's HTTPS through the edge.
+
+    The loopback addresses stay direct, and the test authority is the trust root.
+    """
     host, port = edge.address
-    values = {
+    return {
         "HTTPS_PROXY": f"http://{host}:{port}",
         "https_proxy": f"http://{host}:{port}",
         "NO_PROXY": PROXY_NO_PROXY,
         "no_proxy": PROXY_NO_PROXY,
         "SSL_CERT_FILE": str(edge.ca_path()),
     }
-    previous = {name: os.environ.get(name) for name in values}
-    os.environ.update(values)
-    try:
-        yield
-    finally:
-        for name, value in previous.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
 
 
 def _await_quiet(edge: FakeEdge) -> None:
@@ -291,8 +403,13 @@ def _await_live_channel(daemon: RecorderDaemon, edge: FakeEdge) -> None:
     """
     deadline = time.monotonic() + LIVE_CHANNEL_CAP_SECONDS
     status: dict[str, Any] = {}
+    # A readiness poll of the daemon's own loopback port, never proxied.
     with httpx.Client(
-        base_url=daemon.http_url, headers=daemon.operator_headers(), timeout=10.0
+        base_url=daemon.http_url,
+        headers=daemon.operator_headers(),
+        timeout=10.0,
+        trust_env=False,
+        follow_redirects=False,
     ) as client:
         while True:
             response = client.get(f"/api/comms/channels/{CORPUS_SLACK_CHANNEL_ID}/status")
@@ -306,17 +423,74 @@ def _await_live_channel(daemon: RecorderDaemon, edge: FakeEdge) -> None:
     edge.clear()
 
 
+def apply_signed_startup(
+    startup: Mapping[str, Any],
+    *,
+    database: PostgresHubDatabase,
+    home: Path,
+    project_root: Path,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, pilot_signing.SignerKey], tuple[str, ...]]:
+    """Apply one daemon's startup entry with fresh signer keys for every signed header the
+    family files declare (``families`` when given): each secret a declaration names receives
+    the daemon's half. Return the keys the run's sender signs with, held in memory, and the
+    files the run startup installed on the run PATH."""
+    signer_keys, signer_secrets = pilot_signing.run_signers(families)
+    written = apply_run_startup(
+        startup,
+        database=database,
+        home=home,
+        project_root=project_root,
+        machine_id=E2E_MACHINE_ID,
+        signer_secrets=signer_secrets,
+    )
+    return signer_keys, written
+
+
+def serve_issued_keys(
+    edge: pilot_key_set.KeySetEdge,
+    families: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, pilot_key_set.RunKey]]:
+    """Every family's issued token declarations by block name (the family files on disk when
+    ``families`` is None), and one run's fresh key for each, whose public half ``edge`` now
+    serves at the declaration's key set URL. The keys stay in memory."""
+    families = families if families is not None else pilot_policy.load_family_policies()
+    declarations = {
+        str(entry): declaration
+        for document in families.values()
+        for entry, declaration in (document.get("issued_tokens") or {}).items()
+    }
+    return declarations, pilot_key_set.serve_run_key_sets(edge, declarations)
+
+
 @contextmanager
-def _daemon(
+def isolated_daemon(
     database_url: str,
     base_url: str,
     startup: Mapping[str, Any] | None,
     edge: FakeEdge | None,
+    *,
+    run_root: Path | None = None,
+    audit_root: Path | None = None,
+    path_bin_entries: Sequence[str] = (),
 ) -> Iterator[RecorderDaemon]:
-    root = Path(tempfile.mkdtemp(prefix="gobby_v3_")).resolve()
+    """Start one daemon through the recorder's own launcher, with an explicit child map.
+
+    The run root is the e2e project directory and holds the run home, the run-owned native bin
+    directory and the write-audit log. A root the caller does not pass is a fresh temporary
+    directory, removed on exit; a passed root is left for the caller. A missing provider edge
+    is refused before any directory, project or process is prepared.
+    Startup declares its PATH files alongside the caller's declared entries.
+    """
+    present_edge = require_provider_edge(edge, "an isolated daemon")
+    if not worktree_override_accepted(base_url):
+        raise RecorderDaemonError("the hub guard refused the worktree daemon override")
+    owned = run_root is None
+    root = (run_root or Path(tempfile.mkdtemp(prefix="gobby_v3_"))).resolve()
+    root.mkdir(parents=True, exist_ok=True)
     socket_dir = e2e.create_host_socket_dir()
-    gen: Any = None
     database: PostgresHubDatabase | None = None
+    password = secrets.token_urlsafe(32)
     try:
         e2e.build_e2e_project(root)
         home = root / ".gobby-home"
@@ -324,33 +498,78 @@ def _daemon(
         config_path = _write_home(
             home, database_url=database_url, http_port=http_port, ws_port=ws_port
         )
+        prebuild_native_bin(root)
         _apply_schema(database_url, home)
         database = PostgresHubDatabase(database_url)
-        _seed_rows(database)
-        e2e._seed_e2e_runtime_state(database, root, terminal_host_socket_dir=socket_dir)
+        password_hash = hash_password(password)
+        _seed_rows(database, password_hash)
+        seed_runtime_config(database, root, socket_dir)
         ensure_local_api_key(database, E2E_MACHINE_ID, home / "bootstrap.yaml")
+        # The persistent capability key exists before the start, so it is registered before the
+        # first case and the daemon reads the same key rather than creating one.
+        read_managed_signing_key(home / "bootstrap.yaml")
+        signer_keys: dict[str, pilot_signing.SignerKey] = {}
+        written: tuple[str, ...] = ()
+        issued_tokens: dict[str, Mapping[str, Any]] = {}
+        issued_keys: dict[str, pilot_key_set.RunKey] = {}
         if startup is not None:
-            apply_startup(startup, database=database, home=home, machine_id=E2E_MACHINE_ID)
-        with _worktree_override(base_url), _provider_edge_environment(edge):
-            gen = e2e._start_daemon_instance(root, (config_path, http_port, ws_port))
-            instance = next(gen)
-        daemon = RecorderDaemon(
-            http_url=instance.http_url,
-            ws_port=instance.ws_port,
-            home=home,
-            project_dir=root,
-            pid=instance.pid,
+            signer_keys, written = apply_signed_startup(
+                startup, database=database, home=home, project_root=root
+            )
+            # Served before the start, so the daemon's first key-set fetch reads this run's.
+            issued_tokens, issued_keys = serve_issued_keys(present_edge)
+        # The seeding pool is closed before the start: a daemon a replay module shares across
+        # its tests holds no pool of this process open past the test that started it.
+        database.close()
+        database = None
+        env = isolated_daemon_env(
+            home,
+            base_url=base_url,
+            edge_variables=provider_edge_variables(present_edge),
+            audit_root=audit_root,
+            path_bin_entries=(*path_bin_entries, *written) if written else path_bin_entries,
         )
-        if startup is not None and startup.get("channels"):
-            if edge is None:
-                raise RecorderDaemonError("a startup channel needs a provider edge")
-            _await_live_channel(daemon, edge)
-        yield daemon
+        env.update(daemon_variables(startup))
+        with start_isolated_daemon(
+            root, (config_path, http_port, ws_port), env=env, host_socket_dir=socket_dir
+        ) as instance:
+            try:
+                assert instance is not None
+                daemon = RecorderDaemon(
+                    http_url=instance.http_url,
+                    ws_port=instance.ws_port,
+                    home=home,
+                    project_dir=root,
+                    pid=instance.pid,
+                    test_user_password=password,
+                    test_user_password_hash=password_hash,
+                    git_histories=dict((startup or {}).get("git_histories") or {}),
+                    signer_keys=signer_keys,
+                    issued_tokens=issued_tokens,
+                    issued_keys=issued_keys,
+                )
+                if startup is not None and startup.get("channels"):
+                    _await_live_channel(daemon, present_edge)
+                if startup is not None and startup.get(FAKE_AGENTS_KEY):
+                    await_back_notice(home)
+                if startup is not None and startup.get(CODE_INDEX_PROJECT_KEY):
+                    index_code_index_project(
+                        run_root=root,
+                        home=home,
+                        daemon_url=daemon.http_url,
+                        database_url=database_url,
+                    )
+                yield daemon
+            finally:
+                # A fixture MCP server runs under the run root, and the start checks that no
+                # process of the run is left as its scope exits, so the fixtures stop here.
+                stop_mcp_fixtures(root)
     finally:
-        if gen is not None:
-            next(gen, None)
         if database is not None:
             database.close()
-        e2e.stop_terminal_host(socket_dir)
+        # A backstop for fixtures started before a start that never reached its scope.
+        stop_mcp_fixtures(root)
+        pilot_teardown.stop_run_hosts(socket_dir, root)
         shutil.rmtree(socket_dir, ignore_errors=True)
-        shutil.rmtree(root, ignore_errors=True)
+        if owned:
+            shutil.rmtree(root, ignore_errors=True)

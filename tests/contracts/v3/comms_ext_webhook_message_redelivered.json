@@ -1,0 +1,138 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_webhook_message_redelivered",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:fb49a774c0bf53d5935b8042094840f479258357"
+  ],
+  "ledger_key": "HTTP POST /api/comms/webhooks/{channel_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/webhooks/corpus-slack",
+    "query": {},
+    "headers": {},
+    "body": {
+      "type": "event_callback",
+      "event": {
+        "type": "message",
+        "user": "U0CORPUS0202",
+        "channel": "C0CORPUS0001",
+        "text": "corpus signed redelivered message",
+        "ts": "1700000002.000300"
+      }
+    }
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/webhooks/corpus-slack",
+        "credential": "none",
+        "body": {
+          "type": "event_callback",
+          "event": {
+            "type": "message",
+            "user": "U0CORPUS0202",
+            "channel": "C0CORPUS0001",
+            "text": "corpus signed redelivered message",
+            "ts": "1700000002.000300"
+          }
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "ok",
+      "messages": 1
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type",
+        "identity_id",
+        "session_id",
+        "platform_message_id",
+        "status"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "identity_id": "uuid_ordinal",
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "comms_identities",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "external_user_id",
+        "session_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      },
+      "recorded": []
+    },
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "communications_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/message/id": "uuid_ordinal",
+        "/message/identity_id": "uuid_ordinal",
+        "/message/session_id": "uuid_ordinal",
+        "/message/created_at": "ts_rank"
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

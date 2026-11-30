@@ -1,0 +1,17 @@
+{
+  "name": "confined_workspace_op_refused",
+  "ledger_key": "WS message workspace_op",
+  "frames": [
+    {
+      "type": "workspace_op",
+      "op": "tab.create",
+      "request_id": "r1"
+    }
+  ],
+  "replies": [
+    [
+      "{\"code\":\"ERROR\",\"message\":\"Browser message refused\",\"type\":\"error\"}\n"
+    ]
+  ],
+  "op_calls": []
+}

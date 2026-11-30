@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_api_memories_managed_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "HTTP POST /api/memories",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "mask": []
+}

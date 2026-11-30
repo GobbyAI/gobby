@@ -59,6 +59,7 @@ fn test_hub() -> Option<String> {
 /// is printed as the last line of stdout.
 const SEED_SCRIPT: &str = r#"
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -74,8 +75,8 @@ from tests.fixtures.postgres import (
     TEST_USER_PASSWORD_HASH,
 )
 
-url, home, project = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
-host_dir = Path(sys.argv[4])
+url = os.environ["SEED_DATABASE_URL"]
+home, project, host_dir = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 db = PostgresHubDatabase(url)
 db.execute(
     """
@@ -93,7 +94,6 @@ key = read_bootstrap_yaml(home / "bootstrap.yaml")["api_key"]
 print(json.dumps({"operator_key": key}))
 "#;
 
-/// The pre-start seed step: runs [`SEED_SCRIPT`] on the checkout's interpreter.
 /// The seed interpreter's fixed PATH on Unix. Windows has no such system PATH, and the harness
 /// refuses to launch there before the seed runs.
 #[cfg(unix)]
@@ -101,17 +101,19 @@ const SEED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 #[cfg(windows)]
 const SEED_PATH: &str = "";
 
-/// The installed-user seed step. Shared with the loopback tests in this suite binary.
+/// The installed-user seed step: runs [`SEED_SCRIPT`] on the checkout's interpreter. Shared
+/// with the loopback tests in this suite binary. The run database URL carries a password, so
+/// it reaches the seed through its environment and never through its argument list.
 pub(crate) fn python_seed(context: &SeedContext<'_>) -> Result<String, String> {
     let output = Command::new(context.python)
         .arg("-c")
         .arg(SEED_SCRIPT)
-        .arg(context.database_url)
         .arg(context.home)
         .arg(context.project_dir)
         .arg(context.terminal_host_dir)
         .current_dir(context.repo_root)
         .env_clear()
+        .env("SEED_DATABASE_URL", context.database_url)
         .env("PATH", SEED_PATH)
         .env("HOME", context.home)
         .env("GOBBY_HOME", context.home)
@@ -815,8 +817,9 @@ fn start_sweeps_dead_pid_database() {
     let dead = child.id();
     child.wait().expect("reap the child");
     let planted = format!("gobby_harness_{dead}_0123456789ab");
+    // Any concurrent harness start on the shared hub may sweep the planted database before this
+    // start does, so only its absence after start is asserted.
     create_database(&admin, &planted).expect("plant a dead pid's database");
-    assert!(database_exists(&admin, &planted).expect("probe"));
     let daemon = start_daemon().expect("the full daemon starts");
     daemon.teardown().expect("teardown");
     assert!(

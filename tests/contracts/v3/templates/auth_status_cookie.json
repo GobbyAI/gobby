@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "auth_status_cookie",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP GET /api/auth/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "platform_http": true,
+  "mask": []
+}

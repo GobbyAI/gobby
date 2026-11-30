@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_release_claimed",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/release-claim",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0908/release-claim",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "6b3e92ea-c08c-5994-b68a-74d89b178bcd"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "holder", "agent": "synthetic-plain"}},
+    {"sql": "tasks_http_release_claimed.sql"},
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2e0908/claim",
+        "credential": "operator",
+        "headers": {"X-Gobby-Project-Id": "6b3e92ea-c08c-5994-b68a-74d89b178bcd"},
+        "body": {"session_id": "#1"}
+      }
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "updated_at", "state_bucket"],
+      "normalizers": {"updated_at": "ts_rank"},
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    },
+    {
+      "table": "session_tasks",
+      "key": ["session_id", "task_id", "action"],
+      "columns": ["session_id", "task_id", "action"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {"types": ["task_event"]},
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank"
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": []
+}

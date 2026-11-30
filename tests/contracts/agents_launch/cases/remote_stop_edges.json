@@ -1,0 +1,98 @@
+{
+  "cases": [
+    {
+      "id": "remote-stop-terminal-without-run-sends-nothing",
+      "kind": "remote_stop",
+      "provenance": "synthetic",
+      "description": "Stopping a node terminal bound to no run logs a warning and sends the node nothing.",
+      "input": {
+        "setup": "no_run"
+      },
+      "expect": {
+        "result": {
+          "stopped": null
+        },
+        "frames": [],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@node-terminal@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-node-spawn-key",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    },
+    {
+      "id": "remote-stop-run-gone-sends-nothing",
+      "kind": "remote_stop",
+      "provenance": "synthetic",
+      "description": "Stopping a node terminal whose run no longer exists logs a warning and sends the node nothing.",
+      "input": {
+        "setup": "run_gone"
+      },
+      "expect": {
+        "result": {
+          "stopped": null
+        },
+        "frames": [],
+        "launches": [],
+        "calls": [],
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@node-terminal@",
+              "machine_id": "@remote-machine@",
+              "backend": "native",
+              "ownership": "gobby",
+              "state": "pending",
+              "spawn_key": "synthetic-node-spawn-key",
+              "title": null,
+              "session_id": null,
+              "agent_run_id": null
+            }
+          ],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    }
+  ]
+}

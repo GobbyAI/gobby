@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_user_put_not_object",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/files/user-md",
+  "request": {
+    "method": "PUT",
+    "path": "/api/files/user-md",
+    "query": {},
+    "headers": {},
+    "body": []
+  },
+  "side_effects": [
+    {
+      "channel": "files_home_write",
+      "match": {
+        "glob": "USER.md"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_messages_api_key",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/cf1f4e3a-7493-510f-9fb3-0aeb5582ab5c/messages",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "synthetic/transcript.jsonl": "{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic question.\"}}\n{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000002\", \"parentUuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:05.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic follow-up.\"}}\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_messages_api_key.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/body/messages/0/id": "alias",
+    "/response/body/messages/1/id": "alias"
+  },
+  "mask": [
+    "/response/body/response_time_ms"
+  ]
+}

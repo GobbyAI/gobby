@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_git_diff_modified",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/git-diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/git-diff",
+    "query": {
+      "project_id": "6f26625b-7913-51f0-a8f2-04223eaa95a5",
+      "path": "README.md"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files",
+      "dirty": {
+        "README.md": "Changed.\n"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "diff": "diff --git a/README.md b/README.md\nindex 36016743f88e..499841516ff4 100644\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-Files corpus.\n+Changed.\n",
+      "path": "README.md"
+    }
+  },
+  "mask": []
+}

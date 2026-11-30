@@ -128,6 +128,9 @@ class MemoryManagerFacadeMethods:
     def get_pending_graph_memories(self, limit: int = 20) -> list[Memory]:
         return self._lifecycle_service.get_pending_graph_memories(limit=limit)
 
+    def is_graph_pending(self, memory_id: str) -> bool:
+        return self._lifecycle_service.is_graph_pending(memory_id)
+
     def mark_graph_processed(self, memory_id: str) -> None:
         self._lifecycle_service.mark_graph_processed(memory_id)
 
@@ -676,6 +679,9 @@ class MemoryManagerFacadeMethods:
 
     async def clear_knowledge_graph(self, project_id: str | None = None) -> dict[str, Any]:
         return await self._kg_rebuild_service.clear_knowledge_graph(project_id=project_id)
+
+    async def clear_graph_projection(self, project_id: str | None = None) -> dict[str, Any] | None:
+        return await self._kg_rebuild_service.clear_graph_projection(project_id=project_id)
 
     async def get_knowledge_graph_counts(
         self,

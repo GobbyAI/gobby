@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "obs_traces_list_project",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "operator",
+  "group": "traces",
+  "ledger_key": "HTTP GET /api/traces",
+  "request": {
+    "method": "GET",
+    "path": "/api/traces",
+    "query": {
+      "project_id": "0b5e0000-0000-4000-8000-000000000d0a"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "obs_traces_spans.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/traces/0/timestamp",
+    "/response/body/traces/1/timestamp"
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_read_max_size_too_large",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/read",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/read",
+    "query": {
+      "project_id": "d634f066-19c0-5259-adb8-3f9d11af5fa7",
+      "path": "README.md",
+      "max_size": "16777217"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

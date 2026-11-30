@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_demote_from_global",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "demote_memory_from_global",
+      "project_id": "3ef8034c-eecc-5d05-8089-c540bb5c3e9e"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"demote_memory_from_global\",\n    \"description\": \"Restrict a globally visible memory to its owning project.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"memory_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"memory_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "demote_memory_from_global",
+          "description": "Restrict a globally visible memory to its owning project.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "memory_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "memory_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

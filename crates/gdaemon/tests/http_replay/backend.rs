@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +17,9 @@ use axum::http::{Request, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
+use gobby_daemon::front_door::admission::agent::AgentAuthority;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record, log_path};
 use gobby_daemon::front_door::health::BackendState;
@@ -34,6 +36,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+use super::differential::RecordedTarget;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The answer of the test-only family's one native route.
 const NATIVE_ANSWER: &str = "native-answer";
@@ -45,8 +49,9 @@ pub const NO_NATIVE_BACKEND: &str = "no-native-backend";
 /// Method and path of each request a stub backend received, in arrival order.
 pub type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-/// A test-only family under `/api/probe`. Its one native route answers `native-answer`; every
-/// other probe path has no native handler, so it falls through to the proxy.
+/// A test-only family under `/probe`. Its one native route answers `native-answer`; every
+/// other probe path has no native handler, so it falls through to the proxy. The prefix is
+/// outside the protected prefixes, so a case sent with no credential is served natively.
 pub struct Probe;
 
 impl RouteFamily<FrontDoorState> for Probe {
@@ -54,10 +59,10 @@ impl RouteFamily<FrontDoorState> for Probe {
         "probe"
     }
     fn prefixes(&self) -> &'static [&'static str] {
-        &["/api/probe"]
+        &["/probe"]
     }
     fn router(&self) -> Router<FrontDoorState> {
-        Router::new().route("/api/probe/native", get(|| async { NATIVE_ANSWER }))
+        Router::new().route("/probe/native", get(|| async { NATIVE_ANSWER }))
     }
 }
 
@@ -132,11 +137,96 @@ pub async fn start_listener_task(
     target: SocketAddr,
     home: &Path,
 ) -> (SocketAddr, JoinHandle<()>) {
-    let auth =
-        Arc::new(AuthState::new("driver-secret".into(), None, Default::default()).expect("auth"));
+    start_door_task(&Door::of(families), backends, target, home).await
+}
+
+/// An agent bearer a door presents, with what its admission verifies it against: the Gobby
+/// home holding the capability signing key the bearer was signed with, and the hub state its
+/// capability's liveness and identity headers are read from.
+#[derive(Clone)]
+pub struct AgentBearer {
+    pub home: PathBuf,
+    pub authority: Arc<dyn AgentAuthority>,
+    /// The `authorization` header value.
+    pub bearer: String,
+}
+
+/// The bearer credential an HTTP case sent through a door carries. A door that proxies the
+/// request whole needs none; one that authenticates the request itself needs the credential
+/// the recorder presented, which the driver mints in its place.
+#[derive(Clone, Default)]
+pub enum Presents {
+    /// The case's own headers, unchanged.
+    #[default]
+    AsRecorded,
+    /// The replay key, which the door's authentication resolves, as the recorder's request
+    /// carried its bootstrap key.
+    ReplayKey,
+    /// An agent bearer, which the door's admission verifies.
+    Agent(AgentBearer),
+}
+
+/// The route families a driver listener is built from, the family context its state holds,
+/// and the credential an HTTP case sent through it presents: [`Door::compiled`] is the
+/// compiled route families over the default context presenting each case as recorded, the
+/// door every replay uses unless its caller names another.
+#[derive(Clone)]
+pub struct Door {
+    pub families: Vec<&'static dyn RouteFamily<FrontDoorState>>,
+    pub context: Option<Arc<FamilyContext>>,
+    pub presents: Presents,
+}
+
+impl Door {
+    /// The compiled route families over the default family context.
+    pub fn compiled() -> Self {
+        Self::of(FAMILIES)
+    }
+
+    /// `families` over the default family context, presenting each case as recorded.
+    pub fn of(families: &[&'static dyn RouteFamily<FrontDoorState>]) -> Self {
+        Self {
+            families: families.to_vec(),
+            context: None,
+            presents: Presents::AsRecorded,
+        }
+    }
+
+    /// The `authorization` header an HTTP case sent through this door carries in place of its
+    /// own, if any.
+    pub fn bearer(&self) -> Option<String> {
+        match &self.presents {
+            Presents::AsRecorded => None,
+            Presents::ReplayKey => Some(super::mcp_session::replay_bearer()),
+            Presents::Agent(agent) => Some(agent.bearer.clone()),
+        }
+    }
+}
+
+/// As [`start_listener_task`], for the families and family context of `door`, resolving the
+/// replay key or verifying the agent bearer the door presents.
+pub async fn start_door_task(
+    door: &Door,
+    backends: &Backends,
+    target: SocketAddr,
+    home: &Path,
+) -> (SocketAddr, JoinHandle<()>) {
+    let resolver =
+        matches!(door.presents, Presents::ReplayKey).then(super::mcp_session::replay_resolver);
+    let auth = Arc::new(
+        AuthState::new("driver-secret".into(), resolver, driver_bootstrap(home)).expect("auth"),
+    );
     let mut state = FrontDoorState::new(target, BackendState::Down, auth);
+    if let Presents::Agent(agent) = &door.presents {
+        state = state
+            .with_credential_home(agent.home.clone())
+            .with_agent_authority(Arc::clone(&agent.authority));
+    }
+    if let Some(context) = &door.context {
+        state.context = Arc::clone(context);
+    }
     state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
-    let table = RouteTable::new(families, backends.routes(), &state);
+    let table = RouteTable::new(&door.families, backends.routes(), &state);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind listener");
@@ -147,6 +237,48 @@ pub async fn start_listener_task(
         let _ = serve_doors(doors, None, HeartbeatHost::new(), std::future::pending()).await;
     });
     (addr, task)
+}
+
+/// The listener's bootstrap file under `home`, written once with a run-generated `api_key`, as a
+/// daemon's home holds one: the front door keys its native interactive challenge proof from it.
+fn driver_bootstrap(home: &Path) -> std::path::PathBuf {
+    let path = home.join("bootstrap.yaml");
+    if !path.exists() {
+        let key = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        std::fs::write(&path, format!("api_key: {key}\n")).expect("write the driver bootstrap");
+    }
+    path
+}
+
+/// The tasks of one leg. Dropping the leg stops them, so no listener outlives its request, and
+/// the listener's proxy pool hangs up its backend connections while the test still runs (a
+/// connection still open when the process exits is closed from both ends at once, which leaves
+/// its ports in TIME_WAIT).
+pub struct Leg(pub Vec<JoinHandle<()>>);
+
+impl Leg {
+    /// Stop the leg's tasks, then `target`: the listener's proxy pool hangs up first, so the
+    /// target's connections close, and the target's accept error or a serve error of one of
+    /// its connections fails the leg.
+    pub async fn stop(self, target: Option<RecordedTarget>) -> std::io::Result<()> {
+        drop(self);
+        match target {
+            Some(target) => target.stop().await,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Leg {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }
 
 /// A stub Python backend: answers every request with `stub-answer` and records its method and
@@ -195,7 +327,7 @@ pub async fn stub_target_task() -> (SocketAddr, Seen, JoinHandle<()>) {
 
 /// A relay between the front door and a WS stub. It forwards the upgrade head unchanged, passes
 /// each later client chunk through `rewrite_client`, and after the stub's end of stream waits
-/// briefly and writes `late_reply` to the client.
+/// `late_delay` and writes `late_reply` to the client.
 #[derive(Debug, Clone, Default)]
 pub struct WsHop {
     /// Rewrites each client chunk after the upgrade head. `None` forwards the client bytes as sent.
@@ -203,6 +335,11 @@ pub struct WsHop {
     /// Bytes written to the client after the stub's reply and its end of stream. Empty writes
     /// nothing.
     pub late_reply: Vec<u8>,
+    /// The wait between the stub's end of stream and the late write. `None` waits [`LATE_DELAY`].
+    pub late_delay: Option<Duration>,
+    /// Keeps the hop's write half to the stub open after the client's end of stream, so the
+    /// stub's client leg never ends. `false` forwards the client's end of stream.
+    pub hold_client_leg: bool,
 }
 
 /// The delay between the stub's end of stream and the hop's late write.
@@ -211,7 +348,8 @@ const LATE_DELAY: Duration = Duration::from_millis(50);
 /// Starts a hop to `backend` for one connection and returns the address the front door should
 /// dial instead. The upgrade head crosses unchanged; the client bytes after it pass through
 /// `rewrite_client` chunk by chunk; the backend's bytes cross unchanged, and `late_reply` follows
-/// them after the backend's end of stream and [`LATE_DELAY`], before the client leg closes.
+/// them after the backend's end of stream and the hop's `late_delay` ([`LATE_DELAY`] when it is
+/// `None`), before the client leg closes.
 pub async fn start_ws_hop(backend: SocketAddr, hop: &WsHop) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hop");
     let addr = listener.local_addr().expect("hop addr");
@@ -226,6 +364,7 @@ pub async fn start_ws_hop(backend: SocketAddr, hop: &WsHop) -> SocketAddr {
         let (mut front_read, mut front_write) = inbound.into_split();
         let (mut back_read, mut back_write) = outbound.into_split();
         let rewrite = hop.rewrite_client;
+        let hold = hop.hold_client_leg;
         tokio::spawn(async move {
             let (head, rest) = crate::common::read_head(&mut front_read).await;
             if back_write.write_all(head.as_bytes()).await.is_err() {
@@ -247,9 +386,14 @@ pub async fn start_ws_hop(backend: SocketAddr, hop: &WsHop) -> SocketAddr {
                     Ok(read) => pending = chunk[..read].to_vec(),
                 }
             }
+            if hold {
+                // The write half stays open until the test's runtime drops this task.
+                std::future::pending::<()>().await;
+            }
             let _ = back_write.shutdown().await;
         });
         let late = hop.late_reply;
+        let delay = hop.late_delay.unwrap_or(LATE_DELAY);
         tokio::spawn(async move {
             let mut chunk = [0_u8; 4096];
             loop {
@@ -264,7 +408,7 @@ pub async fn start_ws_hop(backend: SocketAddr, hop: &WsHop) -> SocketAddr {
             }
             // The stub's reply has crossed; the late bytes follow it, before the client leg closes.
             if !late.is_empty() {
-                tokio::time::sleep(LATE_DELAY).await;
+                tokio::time::sleep(delay).await;
                 if front_write.write_all(&late).await.is_err() {
                     return;
                 }
@@ -332,7 +476,7 @@ async fn backend_per_family_comes_from_the_constructor() {
         let addr = start_listener(&[&PROBE], &backends, target, home.path()).await;
         seen.lock().expect("seen").clear();
 
-        let (status, text) = get_text(addr, "/api/probe/native").await;
+        let (status, text) = get_text(addr, "/probe/native").await;
         assert_eq!((status, text.as_str()), (200, body), "{backends:?}");
         assert_eq!(
             seen.lock().expect("seen").len(),
@@ -350,10 +494,10 @@ async fn get_makes_two_stub_requests_and_records_match() {
     let addr = start_listener(&[&PROBE], &backends, target, home.path()).await;
 
     // The probe has no handler for this path, so the native leg falls through to the same stub.
-    let (status, text) = get_text(addr, "/api/probe/shared").await;
+    let (status, text) = get_text(addr, "/probe/shared").await;
     assert_eq!((status, text.as_str()), (200, STUB_ANSWER));
     let requests = seen.lock().expect("seen").clone();
-    let get = ("GET".to_owned(), "/api/probe/shared".to_owned());
+    let get = ("GET".to_owned(), "/probe/shared".to_owned());
     assert_eq!(requests, vec![get.clone(), get], "both legs reach the stub");
 
     let records = read_records(home.path());

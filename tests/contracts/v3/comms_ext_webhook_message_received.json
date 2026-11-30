@@ -1,0 +1,168 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_webhook_message_received",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:fb49a774c0bf53d5935b8042094840f479258357"
+  ],
+  "ledger_key": "HTTP POST /api/comms/webhooks/{channel_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/webhooks/corpus-slack",
+    "query": {},
+    "headers": {},
+    "body": {
+      "type": "event_callback",
+      "event": {
+        "type": "message",
+        "user": "U0CORPUS0201",
+        "channel": "C0CORPUS0001",
+        "text": "corpus signed inbound message",
+        "ts": "1700000001.000200"
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "ok",
+      "messages": 1
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type",
+        "identity_id",
+        "session_id",
+        "platform_message_id",
+        "status"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "identity_id": "uuid_ordinal",
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+            "direction": "inbound",
+            "content": "corpus signed inbound message",
+            "content_type": "text",
+            "identity_id": "@uuid:2@",
+            "session_id": "@uuid:3@",
+            "platform_message_id": "1700000001.000200",
+            "status": "sent"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "comms_identities",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "external_user_id",
+        "session_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+            "external_user_id": "U0CORPUS0201",
+            "session_id": "@uuid:2@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      },
+      "recorded": []
+    },
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "communications_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/message/id": "uuid_ordinal",
+        "/message/identity_id": "uuid_ordinal",
+        "/message/session_id": "uuid_ordinal",
+        "/message/created_at": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "communications_event",
+          "event": "comms.message_received",
+          "timestamp": "@ts:2@",
+          "message": {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001",
+            "direction": "inbound",
+            "content": "corpus signed inbound message",
+            "created_at": "@ts:1@",
+            "identity_id": "@uuid:2@",
+            "content_type": "text",
+            "platform_message_id": "1700000001.000200",
+            "platform_thread_id": null,
+            "session_id": "@uuid:3@",
+            "status": "sent",
+            "error": null,
+            "metadata_json": {
+              "channel": "C0CORPUS0001",
+              "external_user_id": "U0CORPUS0201",
+              "external_username": "U0CORPUS0201",
+              "platform_channel_id": "C0CORPUS0001",
+              "text": "corpus signed inbound message",
+              "ts": "1700000001.000200",
+              "type": "message",
+              "user": "U0CORPUS0201"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

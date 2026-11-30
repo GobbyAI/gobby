@@ -330,14 +330,42 @@ class TestHTTPRunConnection:
             )
         )
         http_patch, client_patch = harness.patches()
-        with http_patch, client_patch, pytest.raises(MCPError, match="network unavailable"):
+        with (
+            http_patch,
+            client_patch,
+            pytest.raises(MCPError, match=r"^HTTP connection failed: OSError$"),
+        ):
             await conn.connect()
         assert "unhandled errors" not in caplog.text
+        assert "network unavailable" not in caplog.text
         assert any(record.levelname == "ERROR" for record in caplog.records)
 
     @pytest.mark.asyncio
+    async def test_a_failure_echoing_the_url_keeps_only_its_type_and_status(
+        self, conn: HTTPTransportConnection, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """httpx names the request URL, credentials and query included, in its errors."""
+        secret = "sentinel-credential-7f3a"
+        url = f"https://operator:{secret}@mcp.internal/rpc?token={secret}"
+        request = httpx2.Request("POST", url)
+        response = httpx2.Response(401, request=request)
+        status_error = httpx2.HTTPStatusError(
+            f"Client error '401 Unauthorized' for url '{url}'", request=request, response=response
+        )
+        leaf = RuntimeError(f"handshake against {url} failed")
+        leaf.__cause__ = status_error
+        harness = _ClientHarness(handshake_error=ExceptionGroup("task group", [leaf]))
+        http_patch, client_patch = harness.patches()
+
+        with http_patch, client_patch, pytest.raises(MCPError) as raised:
+            await conn.connect()
+
+        assert str(raised.value) == "HTTP connection failed: RuntimeError (HTTP 401)"
+        assert secret not in caplog.text
+
+    @pytest.mark.asyncio
     async def test_missing_url_sets_connection_error(self) -> None:
-        """When config.url is None, _run_connection records a ValueError-based MCPError."""
+        """When config.url is None, _run_connection records Gobby's own configuration error."""
         cfg = _make_config(url=None)
         # url validation in MCPServerConfig won't catch None at construction because
         # we need to bypass validate() — set url to None after construction
@@ -348,8 +376,7 @@ class TestHTTPRunConnection:
 
         await c._run_connection()
 
-        assert c._connection_error is not None
-        assert "HTTP connection failed" in str(c._connection_error)
+        assert str(c._connection_error) == "URL is required for HTTP server 'test-http'"
         assert c._session is None
         assert c.state == ConnectionState.DISCONNECTED
 
@@ -379,7 +406,7 @@ class TestHTTPRunConnection:
             await conn._run_connection()
 
         assert isinstance(conn._connection_error, MCPError)
-        assert "network down" in str(conn._connection_error)
+        assert str(conn._connection_error) == "HTTP connection failed: OSError"
         assert conn._session is None
         assert conn.state == ConnectionState.DISCONNECTED
         assert harness.http_client.is_closed
@@ -398,7 +425,7 @@ class TestHTTPRunConnection:
             await conn._run_connection()
 
         assert isinstance(conn._connection_error, MCPError)
-        assert "handshake boom" in str(conn._connection_error)
+        assert str(conn._connection_error) == "HTTP connection failed: RuntimeError"
         assert harness.lifecycle == [
             "streams-open",
             "transport-enter",
@@ -437,8 +464,7 @@ class TestHTTPRunConnection:
             await conn._run_connection()
 
         assert conn._connection_error is not None
-        assert "SilentError" in str(conn._connection_error)
-        assert "Connection closed or timed out" in str(conn._connection_error)
+        assert str(conn._connection_error) == "HTTP connection failed: SilentError"
 
     @pytest.mark.asyncio
     async def test_finally_clears_session_and_state(self, conn: HTTPTransportConnection) -> None:

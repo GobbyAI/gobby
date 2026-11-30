@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_reconcile_dry_run_invalid",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/memories/reconcile",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/reconcile",
+    "query": {
+      "dry_run": "maybe"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

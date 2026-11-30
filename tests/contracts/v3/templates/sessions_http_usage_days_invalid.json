@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_usage_days_invalid",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/usage",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/usage",
+    "query": {
+      "days": "0",
+      "project_id": "bf0a2bea-5a1e-5e52-9ec7-01d1fd1171a1"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

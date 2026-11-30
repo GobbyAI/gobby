@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_add_label_not_live_session",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:spawned",
+  "tags": [
+    "head:fd9e807404293dbaa27bcacca62e09f57176c837"
+  ],
+  "ledger_key": "MCP gobby-tasks:add_label",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "add_label",
+    "arguments": {
+      "task_id": "#1",
+      "label": "live-session"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "spawned",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_mcp_add_label_not_live_session.sql"
+    }
+  ],
+  "response": {
+    "error": "Spawned and automated sessions cannot change the live-session label.",
+    "success": false
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "labels"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

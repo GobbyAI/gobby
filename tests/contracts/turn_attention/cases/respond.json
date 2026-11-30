@@ -1,0 +1,2954 @@
+{
+  "cases": [
+    {
+      "id": "respond_option_claims_then_writes",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "pane": {
+        "captures": [
+          "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        ]
+      },
+      "steps": [
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "respond",
+            "result": {
+              "status": "accepted",
+              "entry_id": "session:@id-00@"
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:1@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "1",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "respond_text_answer_submits",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "pane": {
+        "captures": [
+          "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        ]
+      },
+      "steps": [
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "key": "enter"
+          }
+        },
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "text": "synthetic free answer\nsecond line"
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "respond",
+            "result": {
+              "status": "accepted",
+              "entry_id": "session:@id-00@"
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:1@",
+                    "origin": "attention",
+                    "kind": "key",
+                    "payload": "enter",
+                    "submit": false
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "respond",
+            "result": {
+              "status": "accepted",
+              "entry_id": "session:@id-00@"
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 4,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:2@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "synthetic free answer\nsecond line",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:2@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "respond_unknown_entry",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "pane": {
+        "captures": [
+          "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        ]
+      },
+      "steps": [
+        {
+          "op": "respond",
+          "entry": "synthetic-entry-missing",
+          "attention_id": "synthetic-attention",
+          "fingerprint": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "answer": {
+            "option": 1
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 404,
+              "detail": {
+                "code": "attention_not_found"
+              }
+            },
+            "calls": [],
+            "attention_row": null,
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "respond_stale_episode",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "pane": {
+        "captures": [
+          "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        ]
+      },
+      "steps": [
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "synthetic-attention-stale",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          }
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "answer": {
+            "option": 1
+          }
+        },
+        {
+          "op": "transition",
+          "entry": "session",
+          "state": null
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 409,
+              "detail": {
+                "code": "stale_episode",
+                "attention_id": "@uuid:1@",
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 409,
+              "detail": {
+                "code": "stale_episode",
+                "attention_id": "@uuid:1@",
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "transition",
+            "result": {
+              "applied": true,
+              "current": {
+                "entry_id": "session:@id-00@",
+                "run_id": null,
+                "session_id": "@id-00@",
+                "attention_id": "@uuid:1@",
+                "state": null,
+                "reason": null,
+                "kind": null,
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                "payload": {},
+                "since": null,
+                "seen_at": null,
+                "updated_at": "2026-11-23T12:00:00+00:00"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "rows": [
+              "session:@id-00@"
+            ],
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 409,
+              "detail": {
+                "code": "stale_episode",
+                "attention_id": "@uuid:1@",
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "respond_not_actionable",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "pane": {
+        "captures": [
+          "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        ]
+      },
+      "steps": [
+        {
+          "op": "seed_run",
+          "name": "synthetic-run",
+          "child": "session"
+        },
+        {
+          "op": "seed_row",
+          "entry": "session",
+          "state": "blocked",
+          "reason": "stall",
+          "kind": "non_actionable",
+          "fingerprint": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "payload": {
+            "excerpt": "synthetic stall"
+          }
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "key": "enter"
+          }
+        },
+        {
+          "op": "open_prompt",
+          "entry": "run:synthetic-run",
+          "run": "synthetic-run",
+          "reason": "composer_blocked",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "respond",
+          "entry": "run:synthetic-run",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 409,
+              "detail": {
+                "code": "not_actionable"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "stall",
+              "kind": "non_actionable",
+              "fingerprint": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "payload": {
+                "excerpt": "synthetic stall"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 409,
+              "detail": {
+                "code": "not_actionable"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "run:@id-01@",
+              "run_id": "@id-01@",
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:2@",
+              "state": "blocked",
+              "reason": "composer_blocked",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "respond_invalid_option",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "pane": {
+        "captures": [
+          "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        ]
+      },
+      "steps": [
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 9
+          }
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 2
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 422,
+              "detail": {
+                "code": "invalid_option",
+                "options": [
+                  1,
+                  2
+                ]
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "result": {
+              "status": "accepted",
+              "entry_id": "session:@id-00@"
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:1@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "2",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "respond_unresolved_pane_or_capture",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          },
+          "pane": null
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          },
+          "pane": {
+            "captures": [
+              null
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 502,
+              "detail": {
+                "code": "injection_failed",
+                "stage": "none"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 502,
+              "detail": {
+                "code": "injection_failed",
+                "stage": "none"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "respond_prompt_changed_moves_episode",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "pane": {
+        "captures": [
+          "Pick another synthetic path?\n❯ 1. Synthetic left\n  2. Synthetic right\n  3. Synthetic stop\n"
+        ]
+      },
+      "steps": [
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          }
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 3
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 409,
+              "detail": {
+                "code": "prompt_changed",
+                "attention_id": "@uuid:1@",
+                "fingerprint": "7cd5fada59fa817820e6f91a05f7a090731d8c0e3c26c39c59f544f6a6690ebd"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 3,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "7cd5fada59fa817820e6f91a05f7a090731d8c0e3c26c39c59f544f6a6690ebd",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick another synthetic path?\n❯ 1. Synthetic left\n  2. Synthetic right\n  3. Synthetic stop",
+                      "options": [
+                        {
+                          "label": "Synthetic left",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic right",
+                          "option": 2
+                        },
+                        {
+                          "label": "Synthetic stop",
+                          "option": 3
+                        }
+                      ],
+                      "fingerprint": "7cd5fada59fa817820e6f91a05f7a090731d8c0e3c26c39c59f544f6a6690ebd"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 3,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "7cd5fada59fa817820e6f91a05f7a090731d8c0e3c26c39c59f544f6a6690ebd",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick another synthetic path?\n❯ 1. Synthetic left\n  2. Synthetic right\n  3. Synthetic stop",
+                      "options": [
+                        {
+                          "label": "Synthetic left",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic right",
+                          "option": 2
+                        },
+                        {
+                          "label": "Synthetic stop",
+                          "option": 3
+                        }
+                      ],
+                      "fingerprint": "7cd5fada59fa817820e6f91a05f7a090731d8c0e3c26c39c59f544f6a6690ebd"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "7cd5fada59fa817820e6f91a05f7a090731d8c0e3c26c39c59f544f6a6690ebd",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick another synthetic path?\n❯ 1. Synthetic left\n  2. Synthetic right\n  3. Synthetic stop",
+                "options": [
+                  {
+                    "label": "Synthetic left",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic right",
+                    "option": 2
+                  },
+                  {
+                    "label": "Synthetic stop",
+                    "option": 3
+                  }
+                ],
+                "fingerprint": "7cd5fada59fa817820e6f91a05f7a090731d8c0e3c26c39c59f544f6a6690ebd"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "result": {
+              "status": "accepted",
+              "entry_id": "session:@id-00@"
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 4,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "7cd5fada59fa817820e6f91a05f7a090731d8c0e3c26c39c59f544f6a6690ebd",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:1@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "3",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "7cd5fada59fa817820e6f91a05f7a090731d8c0e3c26c39c59f544f6a6690ebd",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "respond_write_failure_stages",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "pane": {
+        "captures": [
+          "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        ]
+      },
+      "steps": [
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          },
+          "write": {
+            "stage": "none"
+          }
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          },
+          "write": "indeterminate"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          },
+          "write": {
+            "stage": "partial"
+          }
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          },
+          "write": "unknown_terminal"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          },
+          "write": "suppressed"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          },
+          "write": "delivered"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 502,
+              "detail": {
+                "code": "injection_failed",
+                "stage": "none"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:1@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "1",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 3,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 3,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:2@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 502,
+              "detail": {
+                "code": "injection_indeterminate",
+                "stage": "partial"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 4,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:2@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "1",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 5,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:3@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 5,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:3@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:3@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 502,
+              "detail": {
+                "code": "injection_indeterminate",
+                "stage": "partial"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 6,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:3@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:3@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "1",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 7,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:4@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 7,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:4@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:4@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 502,
+              "detail": {
+                "code": "injection_failed",
+                "stage": "none"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 8,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:4@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:4@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "1",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 9,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:5@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 9,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:5@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:5@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 502,
+              "detail": {
+                "code": "injection_failed",
+                "stage": "none"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 10,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:5@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:5@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "1",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 11,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:6@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_notifications",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 11,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:6@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:6@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "result": {
+              "status": "accepted",
+              "entry_id": "session:@id-00@"
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 12,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:6@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:6@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "1",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:6@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "respond_machine_not_owned",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "pane": {
+        "captures": [
+          "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        ]
+      },
+      "steps": [
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "bind_caller",
+          "user": "other"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          }
+        },
+        {
+          "op": "bind_caller",
+          "user": "none"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          }
+        },
+        {
+          "op": "bind_caller",
+          "user": "owner"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          },
+          "pane": {
+            "machine": "unknown",
+            "captures": [
+              "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+            ]
+          }
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "bind_caller"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 403,
+              "detail": {
+                "code": "machine_not_owned"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "bind_caller"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 403,
+              "detail": {
+                "code": "machine_not_owned"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "bind_caller"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 403,
+              "detail": {
+                "code": "machine_not_found"
+              }
+            },
+            "calls": [],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "result": {
+              "status": "accepted",
+              "entry_id": "session:@id-00@"
+            },
+            "calls": [
+              {
+                "collaborator": "pane_captures",
+                "method": "capture",
+                "args": [
+                  "synthetic-pane"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-pane",
+                    "action_key": "attention-respond:@uuid:1@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "1",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "respond_remote_through_node",
+      "kind": "respond",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "pane": {
+        "machine": "remote",
+        "target": "synthetic-remote-terminal"
+      },
+      "node": [
+        {
+          "code": "node_offline",
+          "stage": "none"
+        },
+        {
+          "code": "synthetic_reply_lost",
+          "stage": null
+        },
+        {
+          "result": {}
+        }
+      ],
+      "steps": [
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "bind_caller",
+          "user": "owner"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          }
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 1
+          }
+        },
+        {
+          "op": "open_prompt",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "respond",
+          "entry": "session",
+          "attention_id": "current",
+          "fingerprint": "current",
+          "answer": {
+            "option": 2
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "bind_caller"
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 503,
+              "detail": {
+                "code": "node_offline",
+                "stage": "none"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-remote-terminal",
+                    "action_key": "attention-respond:@uuid:1@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "1",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "node_frames",
+                "method": "send",
+                "args": [
+                  {
+                    "machine_id": "@remote-machine@",
+                    "command": "terminal.write",
+                    "payload": {
+                      "terminal_id": "synthetic-remote-terminal",
+                      "kind": "text",
+                      "data": "1",
+                      "submit": true
+                    },
+                    "timeout_ms": 30000
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": "blocked",
+              "reason": "question",
+              "kind": "actionable",
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {
+                "kind": "question",
+                "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                "options": [
+                  {
+                    "label": "Synthetic yes",
+                    "option": 1
+                  },
+                  {
+                    "label": "Synthetic no",
+                    "option": 2
+                  }
+                ],
+                "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+              },
+              "since": "2026-11-23T12:00:00+00:00",
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "respond",
+            "raised": {
+              "type": "HTTPException",
+              "status_code": 502,
+              "detail": {
+                "code": "injection_indeterminate",
+                "stage": "partial"
+              }
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-remote-terminal",
+                    "action_key": "attention-respond:@uuid:1@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "1",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "node_frames",
+                "method": "send",
+                "args": [
+                  {
+                    "machine_id": "@remote-machine@",
+                    "command": "terminal.write",
+                    "payload": {
+                      "terminal_id": "synthetic-remote-terminal",
+                      "kind": "text",
+                      "data": "1",
+                      "submit": true
+                    },
+                    "timeout_ms": 30000
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 2,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:1@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:1@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          },
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "respond",
+            "result": {
+              "status": "accepted",
+              "entry_id": "session:@id-00@"
+            },
+            "calls": [
+              {
+                "collaborator": "terminal_writes",
+                "method": "write",
+                "args": [
+                  {
+                    "terminal_id": "synthetic-remote-terminal",
+                    "action_key": "attention-respond:@uuid:2@",
+                    "origin": "attention",
+                    "kind": "text",
+                    "payload": "2",
+                    "submit": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "node_frames",
+                "method": "send",
+                "args": [
+                  {
+                    "machine_id": "@remote-machine@",
+                    "command": "terminal.write",
+                    "payload": {
+                      "terminal_id": "synthetic-remote-terminal",
+                      "kind": "text",
+                      "data": "2",
+                      "submit": true
+                    },
+                    "timeout_ms": 30000
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_events",
+                "method": "publish",
+                "args": [
+                  {
+                    "epoch": "synthetic-epoch",
+                    "seq": 4,
+                    "entry_id": "session:@id-00@",
+                    "run_id": null,
+                    "session_id": "@id-00@",
+                    "attention_id": "@uuid:2@",
+                    "state": null,
+                    "reason": null,
+                    "kind": null,
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {},
+                    "since": null,
+                    "seen_at": null
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "attention_row": {
+              "entry_id": "session:@id-00@",
+              "run_id": null,
+              "session_id": "@id-00@",
+              "attention_id": "@uuid:2@",
+              "state": null,
+              "reason": null,
+              "kind": null,
+              "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+              "payload": {},
+              "since": null,
+              "seen_at": null,
+              "updated_at": "2026-11-23T12:00:00+00:00"
+            },
+            "logs": []
+          }
+        ]
+      }
+    }
+  ]
+}

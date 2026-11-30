@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "code_index_invalidate_missing_project",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "grant",
+  "tags": [
+    "head:b75893981d02eb5e27cc93b8c656f112ea55a317"
+  ],
+  "ledger_key": "HTTP POST /api/code-index/invalidate",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/invalidate",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "missing",
+          "loc": [
+            "body",
+            "project_id"
+          ],
+          "msg": "Field required",
+          "input": {}
+        }
+      ]
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_release_composer_no_terminal",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/release-composer",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/3f193d76-7adf-51db-81c5-6dfa2257ed20/release-composer",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_release_composer_no_terminal.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

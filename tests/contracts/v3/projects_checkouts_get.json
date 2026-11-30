@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "projects_checkouts_get",
+  "kind": "http",
+  "family": "projects",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3f1fbfa7188dd1cd126d5231d056291a8bd53309"
+  ],
+  "ledger_key": "HTTP GET /api/projects/{project_id}/checkouts",
+  "request": {
+    "method": "GET",
+    "path": "/api/projects/212b3650-a1ef-5904-b9cb-d1686fcfdff0/checkouts",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "checkout": {
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "root_path": "@checkout@"
+      }
+    }
+  },
+  "mask": []
+}

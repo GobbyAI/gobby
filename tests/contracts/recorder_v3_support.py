@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
+import psutil
 
 from gobby.communications.models import ChannelConfig
 from gobby.runtime_grants.handshake import encode_grant_header
@@ -23,24 +26,43 @@ from gobby.storage.communications import LocalCommunicationsStore
 from gobby.storage.config_mutations import ConfigMutations, ConfigPatch
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
-from tests.contracts import http_corpus
+from tests.contracts import http_corpus, pilot_minted
 from tests.contracts.comms.fake_edge import DECODE_ERROR_KEY, PENDING_KEY
+from tests.contracts.pilot_minted import MintedValueEdge
 
 # The quiet period and the cap that bound every capture window. The recorder's other channels
 # drain with the same values.
 CAPTURE_QUIET_SECONDS = 0.5
 CAPTURE_CAP_SECONDS = 5.0
 REST_TOOL_PREFIX = "/api/mcp/"
+# What a seed may answer: a success, a create, or an accepted notification with no body.
+SEED_STATUSES = (200, 201, 202)
 # The machine and project the recording daemons are built for. The handshake issues a grant for
 # this pair, so the daemon's own machine is the one the grant names.
 E2E_MACHINE_ID = "21000000-0000-4000-8000-000000000002"
 E2E_PROJECT_ID = "00000000-0000-0000-0000-000000000e2e"
 HANDSHAKE_PATH = "/api/runtime/handshake"
 GRANT_HEADER = "X-Gobby-Runtime-Grant"
+AUTH_STATUS_PATH = "/api/auth/status"
+# The file in the run home where the daemon writes its own pid when it claims the home.
+PID_FILE_NAME = "gobby.pid"
 
 
 class RecorderError(RuntimeError):
     """A recording or replay could not run to a comparable result."""
+
+
+def seed_sql_path(name: object, *, seed_dir: Path) -> Path:
+    """The file a seed step's ``sql`` names: a relative ``.sql`` name whose resolved target,
+    symlinks followed, stays inside ``seed_dir``. Any other name is refused before a read."""
+    text = str(name)
+    relative = Path(text)
+    if not isinstance(name, str) or relative.is_absolute() or relative.suffix != ".sql":
+        raise RecorderError(f"seed sql {text!r} is not a relative .sql name")
+    resolved = (seed_dir / relative).resolve()
+    if not resolved.is_relative_to(seed_dir.resolve()):
+        raise RecorderError(f"seed sql {text!r} resolves outside the seed directory")
+    return resolved
 
 
 class ProviderEdgeLog(Protocol):
@@ -60,13 +82,15 @@ def apply_startup(
     database: PostgresHubDatabase,
     home: Path,
     machine_id: str,
+    signer_secrets: Mapping[str, str] | None = None,
 ) -> None:
     """Apply one family's startup block before its daemon starts: config, channels, then secrets.
 
     The config patch is one compare-and-swap at the current revision. Each channel row is written
     with its fixed id; the store overwrites its timestamps. Each secret gets a value generated at
-    run time, written under the daemon's home so the daemon decrypts it with the same key file.
-    No generated value is returned or recorded.
+    run time, written under the daemon's home so the daemon decrypts it with the same key file:
+    a secret a signed header declaration names gets the daemon's half of the run's signer key
+    from ``signer_secrets``, any other a random value. No generated value is returned or recorded.
     """
     config: dict[str, Any] = dict(entry.get("config", {}))
     if config:
@@ -92,25 +116,100 @@ def apply_startup(
             )
         )
     secrets = SecretStore(database, gobby_home=home)
+    signed = signer_secrets or {}
     for name in entry.get("secrets", []):
-        secrets.set(str(name), f"corpus-fake-{uuid.uuid4()}")
+        secrets.set(str(name), signed.get(str(name)) or f"corpus-fake-{uuid.uuid4()}")
 
 
-def mint_runtime_grant(client: httpx.Client, *, operator: Mapping[str, str]) -> str:
+@contextmanager
+def declared_step(client: httpx.Client, method: str, path: str, credential: str) -> Iterator[None]:
+    """Check the requests inside the block as one declared step of the client's bound case.
+
+    A client that does not send through the send policy (a unit test's mock) is used as it is.
+    """
+    from tests.contracts.pilot_send import PolicyTransport
+
+    transport = getattr(client, "_transport", None)
+    if not isinstance(transport, PolicyTransport):
+        yield
+        return
+    with transport.declaring({"method": method, "path": path}, credential=credential):
+        yield
+
+
+@dataclass(frozen=True)
+class HandshakeCaller:
+    """A principal's own handshake: its declared credential, its headers and the body's ids."""
+
+    credential: str
+    headers: Mapping[str, str]
+    machine_id: str
+    project_id: str
+
+
+def mint_runtime_grant(
+    client: httpx.Client,
+    *,
+    operator: Mapping[str, str],
+    caller: HandshakeCaller | None = None,
+) -> str:
     """Ask the daemon's handshake for a runtime grant and return its presentation header value.
 
-    The operator bearer authenticates the request. The daemon issues the grant for the recording
-    machine and project, and the header is the grant's canonical encoding.
+    The operator bearer authenticates the request, and the daemon issues the grant for the
+    recording machine and project. With ``caller`` the principal's own credential authenticates
+    it instead, naming its machine and project. The header is the grant's canonical encoding.
     """
-    response = client.post(
-        HANDSHAKE_PATH,
-        json={"machine_id": E2E_MACHINE_ID, "project_id": E2E_PROJECT_ID},
-        headers=dict(operator),
-    )
+    if caller is None:
+        caller = HandshakeCaller("operator", operator, E2E_MACHINE_ID, E2E_PROJECT_ID)
+    body = {"machine_id": caller.machine_id, "project_id": caller.project_id}
+    with declared_step(client, "POST", HANDSHAKE_PATH, caller.credential):
+        response = client.post(HANDSHAKE_PATH, json=body, headers=dict(caller.headers))
     if response.status_code != 200:
         raise RecorderError(f"the runtime handshake answered HTTP {response.status_code}")
     grant = GrantBundle.model_validate(response.json()["grant"])
     return encode_grant_header(grant)
+
+
+def _process_alive(pid: int) -> bool:
+    """Whether ``pid`` names a running process; an exited or zombie process is not alive."""
+    try:
+        return bool(psutil.Process(pid).status() != psutil.STATUS_ZOMBIE)
+    except psutil.Error:
+        return False
+
+
+def _named_daemon_pid(home: Path) -> int | None:
+    """The pid the run home's pid file names: the daemon writes its own pid there at start."""
+    try:
+        pid = int((home / PID_FILE_NAME).read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if pid > 0 else None
+
+
+def check_after_activation(method: str, path: str, client: httpx.Client, daemon: Any) -> None:
+    """After a case on an activation route, refuse a daemon that is not the live one started.
+
+    The run home's pid file must still name the pid recorded at start, that process must run,
+    and the daemon must answer its auth status with 200. A case on any other route is left alone.
+    """
+    from tests.contracts.pilot_policy import (
+        LivenessError,
+        check_activation_liveness,
+        is_activation_pair,
+    )
+
+    if not is_activation_pair(method, path):
+        return
+    with declared_step(client, "GET", AUTH_STATUS_PATH, "none"):
+        status = client.get(AUTH_STATUS_PATH).status_code
+    started = int(daemon.pid)
+    named = _named_daemon_pid(Path(daemon.home))
+    if named is None:
+        raise LivenessError("the run home names no daemon pid")
+    check_activation_liveness(
+        expected_pid=started, pid=named, alive=_process_alive(started), auth_status=status
+    )
 
 
 def recorder_credential_headers(
@@ -127,27 +226,196 @@ def recorder_credential_headers(
     return http_corpus.credential_headers(credential, operator=operator, grant={})
 
 
-def send_seed_http(
-    client: httpx.Client, step: Mapping[str, Any], *, operator: Mapping[str, str]
-) -> None:
-    """Send one seed step and refuse a failed answer.
+def _seed_expected_status(step: Mapping[str, Any]) -> int | None:
+    """The status a seed step declares it answers, or None when it declares none."""
+    if "expected_status" not in step:
+        return None
+    declared = step["expected_status"]
+    if isinstance(declared, bool) or not isinstance(declared, int) or not 100 <= declared <= 599:
+        raise RecorderError(f"seed {step['path']} declares status {declared!r}, not an HTTP status")
+    return int(declared)
 
-    Every seed answers HTTP 200. A seed on the REST tool route must also answer a JSON body whose
-    ``success`` is true, because that route answers a tool-level failure with HTTP 200 as well.
+
+def send_seed_http(
+    client: httpx.Client,
+    step: Mapping[str, Any],
+    *,
+    operator: Mapping[str, str],
+    context: Any = None,
+    registry: Any = None,
+    edge: MintedValueEdge | ProviderEdgeLog | None = None,
+) -> dict[str, str]:
+    """Send one seed step, refuse a failed answer and return the header values it captures.
+
+    Every seed answers HTTP 200, 201 for a create, or 202 for an accepted notification, unless it
+    declares the one status it must answer in ``expected_status``, as a seeded refusal does; a
+    declaration that is not an HTTP status integer is refused before anything is sent. A 200,
+    201 or 202 seed on the REST tool route must also answer a JSON body whose ``success`` is
+    true, because that route answers a tool-level failure with HTTP 200 as well. A REST tool
+    seed that declares ``expect: tool_failure`` must instead answer HTTP 200 with ``success``
+    false, and the key is refused on any other path. A step that declares another ``status`` (a
+    started background job's 202) must answer exactly that status, and its body is not read; its
+    header and edge captures are taken as for any other step. A step may declare ``status`` or
+    ``expected_status``, not both. With a recipe ``context`` the step's credential sends its
+    recipe's headers, then the step's own headers.
+
+    A step's ``capture_header`` maps response header names to placeholders. Each named header
+    must be in the answer; its value is registered in ``registry`` as a run-generated value and
+    returned under its placeholder, so the caller substitutes it where the case names the
+    placeholder and no case ever holds the value.
+
+    A step's ``capture_edge`` does the same for values the daemon sends ``edge`` while the step
+    runs (``pilot_minted``). Its pointers are declared to the edge before the step is sent, and a
+    step that declares it is refused, unsent, when the run's edge keeps no such values. The run's
+    edge may be any provider edge log; only one that is also a ``MintedValueEdge`` keeps them.
     """
-    headers = recorder_credential_headers(client, step["credential"], operator)
-    response = client.request(step["method"], step["path"], headers=headers, json=step.get("body"))
+    from tests.contracts.recorder_v3_case import case_headers
+
+    declared = step.get("status")
+    if declared is not None and (
+        isinstance(declared, bool) or not isinstance(declared, int) or declared in (200, 201)
+    ):
+        raise RecorderError(f"seed {step['path']} declares status {declared!r}, not another int")
     path = step["path"]
-    if response.status_code != 200:
+    expected = _seed_expected_status(step)
+    if declared is not None and expected is not None:
+        raise RecorderError(f"seed {path} declares both status and expected_status")
+    expects_failure = _expects_tool_failure(step)
+    capture: Mapping[str, str] = step.get("capture_header") or {}
+    edge_capture: Mapping[str, Any] | None = step.get("capture_edge")
+    if edge_capture is not None:
+        if not isinstance(edge, MintedValueEdge):
+            raise RecorderError(f"seed {path} declares capture_edge and the run's edge keeps none")
+        edge.declare_fields(str(edge_capture["host"]), list(edge_capture["fields"]))
+    with declared_step(client, step["method"], path, step["credential"]):
+        headers = case_headers(
+            str(step["credential"]),
+            context=context,
+            landed=lambda: recorder_credential_headers(client, step["credential"], operator),
+            request=step,
+        )
+        if context is not None:
+            headers.update(step.get("headers") or {})
+        response = client.request(
+            step["method"], path, headers=headers, params=step.get("query"), json=step.get("body")
+        )
+    if declared is not None:
+        if response.status_code != declared:
+            raise RecorderError(f"seed {path} answered {response.status_code}, not {declared}")
+    elif expects_failure and response.status_code != 200:
+        raise RecorderError(
+            f"seed {path} expected a tool failure and answered HTTP {response.status_code}"
+        )
+    if expected is not None and response.status_code != expected:
+        raise RecorderError(f"seed {path} answered {response.status_code}, not {expected}")
+    if declared is None and expected is None and response.status_code not in SEED_STATUSES:
         raise RecorderError(f"seed {path} answered {response.status_code}")
-    if not path.startswith(REST_TOOL_PREFIX):
-        return
+    captured = _captured_headers(response, capture, path=path, registry=registry)
+    if edge_capture is not None:
+        assert isinstance(edge, MintedValueEdge), "the step was refused above without an edge"
+        captured.update(_captured_edge_values(edge, edge_capture, path=path, registry=registry))
+    if (
+        declared is not None
+        or response.status_code not in SEED_STATUSES
+        or not path.startswith(REST_TOOL_PREFIX)
+    ):
+        return captured
     try:
         body = response.json()
     except ValueError as error:
         raise RecorderError(f"seed {path} answered no JSON body") from error
-    if not (isinstance(body, dict) and body.get("success") is True):
+    reported = body.get("success") if isinstance(body, dict) else None
+    if expects_failure and reported is not False:
+        raise RecorderError(f"seed {path} expected a tool failure and answered: {body!r}")
+    if not expects_failure and reported is not True:
         raise RecorderError(f"seed {path} did not report success: {body!r}")
+    return captured
+
+
+def _captured_headers(
+    response: httpx.Response, capture: Mapping[str, str], *, path: str, registry: Any
+) -> dict[str, str]:
+    """The values of the headers a seed step captures, each registered before it is returned."""
+    captured: dict[str, str] = {}
+    for name, placeholder in capture.items():
+        value = response.headers.get(name)
+        if not value:
+            raise RecorderError(f"seed {path} answered no {name} header to capture")
+        if registry is not None:
+            registry.register(value, "captured_header")
+        captured[str(placeholder)] = value
+    return captured
+
+
+def _captured_edge_values(
+    edge: MintedValueEdge, capture: Mapping[str, Any], *, path: str, registry: Any
+) -> dict[str, str]:
+    """The values ``edge`` kept at a step's declared pointers, each registered before return.
+
+    The step waits until the edge holds every pointer or the cap passes, and is then refused
+    naming the pointers still missing, never a value.
+    """
+    host = str(capture["host"])
+    fields: Mapping[str, str] = capture["fields"]
+    deadline = time.monotonic() + pilot_minted.MINTED_VALUE_CAP_SECONDS
+    kept = edge.field_values(host)
+    while set(fields) - set(kept) and time.monotonic() < deadline:
+        time.sleep(pilot_minted.MINTED_VALUE_POLL_SECONDS)
+        kept = edge.field_values(host)
+    missing = sorted(set(fields) - set(kept))
+    if missing:
+        raise RecorderError(f"seed {path}: the edge {host} received no value at {missing}")
+    captured: dict[str, str] = {}
+    for pointer, placeholder in fields.items():
+        if registry is not None:
+            registry.register(kept[pointer], "minted_value")
+        captured[str(placeholder)] = kept[pointer]
+    return captured
+
+
+def fill_captured(value: Any, captured: Mapping[str, str]) -> Any:
+    """``value`` with every captured placeholder inside its strings replaced by its value."""
+    if isinstance(value, str):
+        for placeholder, replacement in captured.items():
+            value = value.replace(placeholder, replacement)
+        return value
+    if isinstance(value, Mapping):
+        return {key: fill_captured(item, captured) for key, item in value.items()}
+    if isinstance(value, list):
+        return [fill_captured(item, captured) for item in value]
+    return value
+
+
+def with_captured_headers(case: Mapping[str, Any], captured: Mapping[str, str]) -> dict[str, Any]:
+    """A copy of ``case`` whose request headers carry the captured values for their placeholders."""
+    request = case.get("request")
+    if not captured or not isinstance(request, Mapping):
+        return dict(case)
+    headers = fill_captured(dict(request.get("headers") or {}), captured)
+    return {**case, "request": {**request, "headers": headers}}
+
+
+def with_captured_values(case: Mapping[str, Any], captured: Mapping[str, str]) -> dict[str, Any]:
+    """``with_captured_headers``, with the request body's placeholders filled as well."""
+    filled = with_captured_headers(case, captured)
+    request = filled.get("request")
+    if not captured or not isinstance(request, Mapping) or "body" not in request:
+        return filled
+    return {**filled, "request": {**request, "body": fill_captured(request["body"], captured)}}
+
+
+def _expects_tool_failure(step: Mapping[str, Any]) -> bool:
+    """Whether ``step`` declares an expected tool failure, refusing the key where it cannot apply.
+
+    The key is checked before the step is sent, so a refused declaration sends nothing.
+    """
+    if "expect" not in step:
+        return False
+    if step["expect"] != "tool_failure":
+        raise RecorderError(f"seed {step['path']}: expect must be 'tool_failure'")
+    if not str(step["path"]).startswith(REST_TOOL_PREFIX):
+        raise RecorderError(f"seed {step['path']}: expect applies only under {REST_TOOL_PREFIX}")
+    return True
 
 
 def send_mcp_rest(
@@ -155,16 +423,18 @@ def send_mcp_rest(
 ) -> Any:
     """Call one proxied tool through its REST route and return the JSON body the route answers.
 
-    The body is the recording. Only a non-200 answer is refused here; what a tool-level result
-    means is left to the case.
+    The body is the recording. Only an answer other than the invocation's ``expected_status``
+    (200 when it declares none) is refused here; what a tool-level result means is left to the
+    case.
     """
     server, tool = invocation["server"], invocation["tool"]
+    expected = invocation.get("expected_status", 200)
     response = client.post(
         f"{REST_TOOL_PREFIX}{server}/tools/{tool}",
         headers=dict(operator),
         json=invocation["arguments"],
     )
-    if response.status_code != 200:
+    if response.status_code != expected:
         raise RecorderError(f"REST tool {server}:{tool} answered {response.status_code}")
     try:
         return response.json()
@@ -188,6 +458,9 @@ def recorded_db_delta(value: Mapping[str, Any], case_name: str) -> dict[str, Any
     changed: list[dict[str, Any]] = []
     for item in value["changed"]:
         column = item["column"]
+        if item.get("change") == "changed" and "before" not in item and "after" not in item:
+            changed.append({**item, "key": http_corpus.redact_secrets(item["key"])})
+            continue
         if (
             column in http_corpus.SECRET_KEYS
             or _carries_secret(item["before"])
@@ -233,7 +506,7 @@ class ProviderEdgeCapture:
         """The log is left as the request left it, for ``drain`` to read."""
 
     def hits(self) -> list[dict[str, Any]]:
-        """A detached snapshot of the listed hosts' hits in the edge log, in the order they began."""
+        """A detached snapshot of the listed hosts' hits in the edge log, in start order."""
         return [
             {
                 "host": arrival["host"],

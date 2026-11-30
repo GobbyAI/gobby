@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_clone_delete_unknown",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP DELETE /api/source-control/clones/{clone_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/source-control/clones/5e55ea11-0000-4000-8000-00000000dead",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "mux_status_after_first_connect",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/mcp/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {"http": {"method": "POST", "path": "/api/mcp/tools/call", "credential": "operator", "body": {"server_name": "mux-stdio", "tool_name": "echo", "arguments": {"text": "first"}}}},
+    {"http": {"method": "POST", "path": "/api/mcp/tools/call", "credential": "operator", "body": {"server_name": "mux-http", "tool_name": "echo", "arguments": {"text": "first"}}}}
+  ],
+  "mask": []
+}

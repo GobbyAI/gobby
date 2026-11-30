@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_mcp_tools_search_agent_expired_case",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "invalid:agent_expired",
+  "tags": [
+    "head:10f0a67f78170ef063fa978edfb948038d6fe6a2"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/tools/search",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/search",
+    "query": {},
+    "headers": {},
+    "body": {
+      "query": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "capability_expired"
+    }
+  },
+  "mask": []
+}

@@ -7,7 +7,6 @@ import base64
 import email
 import logging
 import time
-import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from email.message import EmailMessage, Message
@@ -521,7 +520,7 @@ class EmailAdapter(BaseChannelAdapter):
                     content_type = "html"
 
             comms_message = CommsMessage(
-                id=msg_id or f"{datetime.now(UTC).timestamp()}-{uuid.uuid4().hex[:8]}",
+                id="",
                 channel_id="",
                 direction="inbound",
                 content=content,

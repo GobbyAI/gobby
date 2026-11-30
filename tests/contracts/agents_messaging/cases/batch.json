@@ -1,0 +1,1062 @@
+{
+  "cases": [
+    {
+      "id": "batch_wakes_native_recipients_in_one_call",
+      "kind": "batch",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session-a",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-b",
+          "source": "claude"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-c",
+          "source": "grok"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-a",
+          "session": "synthetic-session-a"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-b",
+          "session": "synthetic-session-b"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-c",
+          "session": "synthetic-session-c"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-a",
+          "state": "empty"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-b",
+          "state": "empty"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-c",
+          "state": "unknown"
+        },
+        {
+          "op": "set_foreground",
+          "terminal_id": "synthetic-terminal-c",
+          "foreground": "grok"
+        },
+        {
+          "op": "dispatch_live_wakes",
+          "sessions": [
+            "synthetic-session-a",
+            "synthetic-session-b",
+            "synthetic-session-c"
+          ]
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "set_foreground"
+          },
+          {
+            "op": "dispatch_live_wakes",
+            "result": [
+              {
+                "session_id": "@synthetic-session-a@",
+                "delivered": true,
+                "method": "terminal",
+                "submit_dispatched_at": "2026-11-23T12:00:00+00:00"
+              },
+              {
+                "session_id": "@synthetic-session-b@",
+                "delivered": true,
+                "method": "terminal",
+                "submit_dispatched_at": "2026-11-23T12:00:00+00:00"
+              },
+              {
+                "session_id": "@synthetic-session-c@",
+                "delivered": false,
+                "method": "terminal",
+                "skipped": "composer_unconfirmed",
+                "decline_reason": "composer_unconfirmed",
+                "ism_persisted": true
+              }
+            ],
+            "calls": [
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-a@",
+                  "@synthetic-terminal-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-b@",
+                  "@synthetic-terminal-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-c@",
+                  "@synthetic-terminal-c@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-c@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-c@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "native_batch_sender",
+                "method": "send",
+                "args": [
+                  [
+                    {
+                      "session_id": "@synthetic-session-a@",
+                      "terminal_id": "@synthetic-terminal-a@",
+                      "cli_source": "codex",
+                      "drain": false
+                    },
+                    {
+                      "session_id": "@synthetic-session-b@",
+                      "terminal_id": "@synthetic-terminal-b@",
+                      "cli_source": "claude",
+                      "drain": false
+                    }
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-session-c@"
+                ],
+                "kwargs": {
+                  "retry_pending": false
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-session-a@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:00+00:00"
+                  }
+                },
+                {
+                  "session_id": "@synthetic-session-b@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:00+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "batch_keeps_active_occupied_and_focused_out",
+      "kind": "batch",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session-a",
+        "source": "droid",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-b",
+          "source": "codex"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-c",
+          "source": "codex"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-d",
+          "source": "codex"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-a",
+          "session": "synthetic-session-a"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-b",
+          "session": "synthetic-session-b"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-c",
+          "session": "synthetic-session-c"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-d",
+          "session": "synthetic-session-d"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-a",
+          "state": "empty"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-b",
+          "state": "draft",
+          "line": "synthetic draft"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-c",
+          "state": "empty"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-d",
+          "state": "empty"
+        },
+        {
+          "op": "set_focus",
+          "terminal_id": "synthetic-terminal-c",
+          "focused": true
+        },
+        {
+          "op": "dispatch_live_wakes",
+          "sessions": [
+            "synthetic-session-a",
+            "synthetic-session-b",
+            "synthetic-session-c",
+            "synthetic-session-d"
+          ]
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "set_focus"
+          },
+          {
+            "op": "dispatch_live_wakes",
+            "result": [
+              {
+                "session_id": "@synthetic-session-a@",
+                "delivered": false,
+                "method": "next_call_context",
+                "skipped": "session_active",
+                "ism_persisted": true,
+                "decline_reason": "session_active"
+              },
+              {
+                "session_id": "@synthetic-session-b@",
+                "delivered": false,
+                "method": "terminal",
+                "skipped": "composer_occupied",
+                "decline_reason": "composer_occupied",
+                "ism_persisted": true
+              },
+              {
+                "session_id": "@synthetic-session-c@",
+                "delivered": false,
+                "method": "terminal",
+                "skipped": "pane_focused",
+                "decline_reason": "pane_focused",
+                "reason": "terminal pane focused; delivered when focus ends",
+                "ism_persisted": true
+              },
+              {
+                "session_id": "@synthetic-session-d@",
+                "delivered": true,
+                "method": "terminal",
+                "submit_dispatched_at": "2026-11-23T12:00:00+00:00"
+              }
+            ],
+            "calls": [
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-b@",
+                  "@synthetic-terminal-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-c@",
+                  "@synthetic-terminal-c@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-c@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-c@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-d@",
+                  "@synthetic-terminal-d@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-d@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-d@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "native_batch_sender",
+                "method": "send",
+                "args": [
+                  [
+                    {
+                      "session_id": "@synthetic-session-d@",
+                      "terminal_id": "@synthetic-terminal-d@",
+                      "cli_source": "codex",
+                      "drain": false
+                    }
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-session-b@"
+                ],
+                "kwargs": {
+                  "retry_pending": false
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "schedule_composer_retry",
+                "args": [
+                  "@synthetic-session-c@"
+                ],
+                "kwargs": {
+                  "retry_pending": false
+                },
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-session-d@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:00+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": [
+              [
+                "WARNING",
+                "wake for session @synthetic-session-b@ deferred: composer holds an operator draft"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "batch_missing_result_sender_failure_and_node_recipient",
+      "kind": "batch",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session-a",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-b",
+          "source": "codex"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-c",
+          "source": "codex"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-d",
+          "source": "codex"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-e",
+          "source": "codex"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-session-node",
+          "source": "codex"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-a",
+          "session": "synthetic-session-a"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-b",
+          "session": "synthetic-session-b"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-c",
+          "session": "synthetic-session-c"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-d",
+          "session": "synthetic-session-d"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-e",
+          "session": "synthetic-session-e"
+        },
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal-node",
+          "session": "synthetic-session-node",
+          "machine_id": "synthetic-node"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-a",
+          "state": "empty"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-b",
+          "state": "empty"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-c",
+          "state": "empty"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-d",
+          "state": "empty"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal-e",
+          "state": "empty"
+        },
+        {
+          "op": "report_pane",
+          "machine_id": "synthetic-node",
+          "terminal_id": "synthetic-terminal-node",
+          "composer": "empty"
+        },
+        {
+          "op": "dispatch_live_wakes",
+          "sessions": [
+            "synthetic-session-a",
+            "synthetic-session-b"
+          ],
+          "missing": [
+            "synthetic-session-b"
+          ]
+        },
+        {
+          "op": "dispatch_live_wakes",
+          "sessions": [
+            "synthetic-session-c",
+            "synthetic-session-d"
+          ],
+          "fail": {
+            "collaborator": "native_batch_sender",
+            "method": "send"
+          }
+        },
+        {
+          "op": "dispatch_live_wakes",
+          "sessions": [
+            "synthetic-session-e",
+            "synthetic-session-node"
+          ]
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "report_pane"
+          },
+          {
+            "op": "dispatch_live_wakes",
+            "result": [
+              {
+                "session_id": "@synthetic-session-a@",
+                "delivered": true,
+                "method": "terminal",
+                "submit_dispatched_at": "2026-11-23T12:00:00+00:00"
+              },
+              {
+                "session_id": "@synthetic-session-b@",
+                "delivered": false,
+                "method": "terminal",
+                "error": "native_wake_result_missing",
+                "error_code": "native_wake_result_missing",
+                "error_message": "Native wake batch returned no result for the recipient"
+              }
+            ],
+            "calls": [
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-a@",
+                  "@synthetic-terminal-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-a@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-b@",
+                  "@synthetic-terminal-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-b@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "native_batch_sender",
+                "method": "send",
+                "args": [
+                  [
+                    {
+                      "session_id": "@synthetic-session-a@",
+                      "terminal_id": "@synthetic-terminal-a@",
+                      "cli_source": "codex",
+                      "drain": false
+                    },
+                    {
+                      "session_id": "@synthetic-session-b@",
+                      "terminal_id": "@synthetic-terminal-b@",
+                      "cli_source": "codex",
+                      "drain": false
+                    }
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-session-a@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:00+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": []
+          },
+          {
+            "op": "dispatch_live_wakes",
+            "result": [
+              {
+                "session_id": "@synthetic-session-c@",
+                "delivered": false,
+                "method": "terminal",
+                "error": "native_wake_batch_failed",
+                "error_code": "native_wake_batch_failed",
+                "error_message": "injected native_batch_sender.send failure"
+              },
+              {
+                "session_id": "@synthetic-session-d@",
+                "delivered": false,
+                "method": "terminal",
+                "error": "native_wake_batch_failed",
+                "error_code": "native_wake_batch_failed",
+                "error_message": "injected native_batch_sender.send failure"
+              }
+            ],
+            "calls": [
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-c@",
+                  "@synthetic-terminal-c@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-c@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-c@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-d@",
+                  "@synthetic-terminal-d@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-d@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-d@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "native_batch_sender",
+                "method": "send",
+                "args": [
+                  [
+                    {
+                      "session_id": "@synthetic-session-c@",
+                      "terminal_id": "@synthetic-terminal-c@",
+                      "cli_source": "codex",
+                      "drain": false
+                    },
+                    {
+                      "session_id": "@synthetic-session-d@",
+                      "terminal_id": "@synthetic-terminal-d@",
+                      "cli_source": "codex",
+                      "drain": false
+                    }
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "failed"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "Native terminal wake batch failed"
+              ]
+            ]
+          },
+          {
+            "op": "dispatch_live_wakes",
+            "result": [
+              {
+                "session_id": "@synthetic-session-e@",
+                "delivered": true,
+                "method": "terminal",
+                "submit_dispatched_at": "2026-11-23T12:00:00+00:00"
+              },
+              {
+                "session_id": "@synthetic-session-node@",
+                "delivered": false,
+                "method": "terminal",
+                "skipped": "node_terminal_withheld",
+                "decline_reason": "node_terminal_withheld",
+                "ism_persisted": true
+              }
+            ],
+            "calls": [
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session-e@",
+                  "@synthetic-terminal-e@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session-e@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal-e@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "native_batch_sender",
+                "method": "send",
+                "args": [
+                  [
+                    {
+                      "session_id": "@synthetic-session-e@",
+                      "terminal_id": "@synthetic-terminal-e@",
+                      "cli_source": "codex",
+                      "drain": false
+                    }
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-session-e@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:00+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": []
+          }
+        ]
+      }
+    }
+  ]
+}

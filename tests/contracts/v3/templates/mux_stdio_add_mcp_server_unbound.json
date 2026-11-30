@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_stdio_add_mcp_server_unbound",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP stdio gobby:add_mcp_server",
+  "tags": ["known_bad_candidate:stdio-mcp-registry-tools-refused"],
+  "invocation": {
+    "transport": "stdio",
+    "server": "gobby",
+    "tool": "add_mcp_server",
+    "arguments": {"name": "mux-stdio-added", "transport": "stdio", "command": "mux-stdio", "scope": "global"}
+  },
+  "mask": []
+}

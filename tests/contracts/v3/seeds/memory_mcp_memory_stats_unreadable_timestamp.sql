@@ -1,0 +1,3 @@
+-- One memory of the case project whose created_at is the schema-valid 'infinity', which no
+-- Python datetime holds, so reading the project's memories for the statistics fails.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('39e5625a-dd4e-51ce-8d66-a2e8188f6982', 'dabfd543-dcae-557f-a469-e86dedc6628d', false, 'fact', 'Corpus memory for the memory_mcp_memory_stats_unreadable_timestamp case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', 'infinity', '2026-01-01 00:00:00+00', NULL, NULL);

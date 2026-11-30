@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_list_check_keys_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.mcp-list-check-keys.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-review-learning:list_check_keys",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "list_check_keys",
+    "arguments": {
+      "lesson_domain": "code",
+      "lesson_type": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_list_check_keys_internal_error.sql"
+    }
+  ],
+  "mask": [
+    "/response/fallback_suggestions"
+  ]
+}

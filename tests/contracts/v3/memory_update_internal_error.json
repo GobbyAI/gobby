@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "memory_update_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.http-update.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP PUT /api/memories/{memory_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/memories/e9c9fdaa-ab98-5634-8f6c-f87caaea62c0",
+    "query": {},
+    "headers": {},
+    "body": {
+      "content": "Corpus memory after the refused update."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_update_internal_error.sql"
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "corpus fault: corpus_refuse_update_write refuses the write\nCONTEXT:  PL/pgSQL function corpus_refuse_update_write() line 3 at RAISE"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_create_missing_fields",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/memories",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "mask": []
+}

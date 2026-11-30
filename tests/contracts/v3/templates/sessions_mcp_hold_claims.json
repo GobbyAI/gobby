@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_hold_claims",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-sessions:hold_session_claims",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "hold_session_claims",
+    "arguments": {
+      "session_id": "284b7dfc-8d0c-51e0-a9a2-405b320143a5",
+      "reason": "Synthetic parked seat."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    },
+    {
+      "sql": "sessions_mcp_hold_claims.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/result/held_at": "ts_rank",
+    "/response/result/actor_session_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/result/expires_at"
+  ]
+}

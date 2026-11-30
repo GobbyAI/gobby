@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_reset_tool_metrics_project_wide",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-metrics:reset_tool_metrics",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "reset_tool_metrics",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-metrics-caller"
+      }
+    },
+    {
+      "sql": "obs_mcp_metrics_reset_tool_metrics_project_wide.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "tool_metrics",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "server_name",
+        "tool_name",
+        "call_count"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

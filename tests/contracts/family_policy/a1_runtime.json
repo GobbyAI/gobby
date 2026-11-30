@@ -1,0 +1,23 @@
+{
+  "family": "a1_runtime",
+  "cannot_record": [
+    {
+      "item": "a1_runtime_handshake_maintenance_ok: a maintenance-principal handshake that succeeds",
+      "reason": "The handshake refuses every maintenance token. The token is live only while its execution holds a login-capable principal binding (src/gobby/servers/auth_service.py, _managed_capability_is_live), and issue_maintenance_principal refuses an execution that already has a binding (crates/gcore/assets/schema/baseline.sql). The route then answers 403 credential_issuance_failed (src/gobby/runner_init/servers.py). No case issues a gobby_mnt_ role.",
+      "owner": "Port session: the 403 a maintenance child receives is not recorded"
+    },
+    {
+      "item": "grant_error_response code signing_key_unavailable",
+      "grant_error_code": "signing_key_unavailable",
+      "reason": "The challenge route answers its own 503 when managed_signing_key() is None (src/gobby/servers/routes/runtime_handshake.py) before challenge_proof can raise the code, and read_managed_signing_key creates the key when it is absent (src/gobby/utils/local_token.py). The maintenance.py raise is in the maintenance launch factory, not on a route.",
+      "owner": "tests/runtime_grants/test_maintenance_launch.py"
+    },
+    {
+      "item": "grant_error_response code wrong_capability",
+      "grant_error_code": "wrong_capability",
+      "reason": "The only route that answers a GrantRejection, GET /api/runtime/config, calls present() with required=None (src/gobby/servers/routes/runtime_config.py), so the capability check never runs there.",
+      "owner": "tests/e2e/test_runtime_boundary.py::test_modality_identity_binding"
+    }
+  ],
+  "admits": []
+}

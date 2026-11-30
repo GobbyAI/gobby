@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_reindex_tasks_project",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:indexer",
+  "daemon": "own",
+  "tags": [
+    "head:22fe3577a3d11ecd42948ddda2c5f13bbf64865d"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:reindex_tasks",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "reindex_tasks",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "indexer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_ops_reindex_tasks_project.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "message": "Search index rebuilt with 0 tasks",
+      "stats": {
+        "backend_type": "pg_search_bm25",
+        "table": "tasks",
+        "document_count": 1,
+        "fitted": true
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_clear_missing_project",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "grant",
+  "ledger_key": "HTTP POST /api/code-index/graph/clear",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/graph/clear",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

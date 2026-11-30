@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from websockets.asyncio.client import connect as ws_connect
 from websockets.typing import Subprotocol
 
+from gobby.mcp_proxy.models import MCPError
 from gobby.mcp_proxy.transports.base import OwnerTaskTransportConnection
 
 if TYPE_CHECKING:
@@ -89,5 +90,5 @@ class WebSocketTransportConnection(OwnerTaskTransportConnection):
     async def _open_transport(self, stack: AsyncExitStack) -> Transport:
         """Build the socket transport; the owner task enters and exits it."""
         if self.config.url is None:
-            raise RuntimeError("URL is required for WebSocket transport")
+            raise MCPError("URL is required for WebSocket transport")
         return websocket_client(self.config.url, self.config.headers)

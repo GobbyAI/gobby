@@ -257,6 +257,62 @@ def test_parse_webhook_event_callback(adapter: SlackAdapter) -> None:
     assert messages[0].platform_thread_id == "thread.789"
 
 
+@pytest.mark.parametrize(
+    ("envelope", "expected_id"),
+    [
+        pytest.param({"event_id": "Ev1"}, "reaction-event:added:Ev1", id="first-add"),
+        pytest.param({"event_id": "Ev2"}, "reaction-event:added:Ev2", id="re-add"),
+        pytest.param({}, "reaction:added:C123:123.456:U123:thumbsup", id="fallback"),
+    ],
+)
+def test_parse_webhook_reaction_key(
+    adapter: SlackAdapter, envelope: dict[str, str], expected_id: str
+) -> None:
+    payload = {
+        **envelope,
+        "type": "event_callback",
+        "event": {
+            "type": "reaction_added",
+            "user": "U123",
+            "reaction": "thumbsup",
+            "item": {"type": "message", "channel": "C123", "ts": "123.456"},
+        },
+    }
+
+    (reaction,) = adapter.parse_webhook(payload, {})
+    (retry,) = adapter.parse_webhook(payload, {})
+
+    assert reaction.metadata_json["reaction_target_message_id"] == "123.456"
+    assert reaction.metadata_json["reaction_action"] == "added"
+    assert retry.platform_message_id == reaction.platform_message_id
+    assert reaction.platform_message_id == expected_id
+
+
+@pytest.mark.parametrize(
+    ("user_id", "expected_deliveries"),
+    [
+        pytest.param("U123", 0, id="own-user-id"),
+        pytest.param("U456", 1, id="another-user"),
+    ],
+)
+def test_parse_webhook_reaction_filters_own_user(
+    adapter: SlackAdapter, user_id: str, expected_deliveries: int
+) -> None:
+    adapter._bot_user_id = "U123"
+    payload = {
+        "type": "event_callback",
+        "event_id": "Ev1",
+        "event": {
+            "type": "reaction_added",
+            "user": user_id,
+            "reaction": "thumbsup",
+            "item": {"type": "message", "channel": "C123", "ts": "123.456"},
+        },
+    }
+
+    assert len(adapter.parse_webhook(payload, {})) == expected_deliveries
+
+
 def test_verify_webhook(adapter: SlackAdapter) -> None:
     secret = "test_secret"
     timestamp = str(int(time.time()))

@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_claim_worktree",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-worktrees",
+      "tool_name": "claim_worktree",
+      "project_id": "968e8128-ac75-598e-bae4-c5bf871f2136"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"claim_worktree\",\n    \"description\": \"Claim ownership of a worktree for an agent session. Accepts #N, N, UUID, or prefix for session_id.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"worktree_id\": {\n          \"type\": \"string\"\n        },\n        \"session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"worktree_id\",\n        \"session_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "claim_worktree",
+          "description": "Claim ownership of a worktree for an agent session. Accepts #N, N, UUID, or prefix for session_id.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "worktree_id": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "worktree_id",
+              "session_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

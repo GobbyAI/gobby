@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "workspace_gap_keys_stale",
+  "kind": "mcp",
+  "family": "workspace_gap",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:3c4e5feab6b509085b7af50ddf3e8888e8d05e6a"
+  ],
+  "ledger_key": "MCP gobby-workspaces:send_pane_keys",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workspaces",
+    "tool": "send_pane_keys",
+    "arguments": {
+      "pane": "33ec0566-ff12-5985-908d-ecdc779d699c",
+      "keys": "c-c",
+      "literal": false,
+      "idempotency_key": "synthetic-keys-1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "workspace_gap_keys_stale.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Unsupported named key for managed terminal: c-c",
+    "code": "invalid_op"
+  },
+  "mask": []
+}

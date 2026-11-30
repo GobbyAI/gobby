@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "name": "agents_mcp_schema_wait_for_coordination",
+  "kind": "mcp",
+  "family": "agents_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-agents",
+      "tool_name": "wait_for_coordination",
+      "project_id": "bcccf486-fa15-512b-bffb-5ca24693f99d"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"wait_for_coordination\",\n    \"description\": \"Register a durable wait on another owner session, then yield the turn. Provide exactly one condition: a unique coordination_key released by that owner's durable coordination_release message to you with metadata.coordination_key, a nonempty set of canonical session statuses, or reply=true for the next ordinary message that owner sends you after this call. Omit owner_session with reply=true to wait on the session that spawned you. Returns wait_id and waiting/terminal outcome. Default timeout 900 seconds, maximum 3600. While waiting, repeating the same owner and condition returns the original wait and expiry. After completion, repeating the same owner and condition creates a new wait. Use a fresh key for a separate keyed hold. Completion uses protected wake delivery. To yield while your own provider background task runs (a background shell, monitor or workflow that re-invokes you when it finishes), pass background_task_id=<the provider's task id> and omit owner_session: the wait holds your turn until your next prompt or the timeout.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"owner_session\": {\n          \"type\": \"string\"\n        },\n        \"coordination_key\": {\n          \"type\": \"string\"\n        },\n        \"statuses\": {\n          \"type\": \"array\"\n        },\n        \"reply\": {\n          \"type\": \"boolean\",\n          \"default\": false\n        },\n        \"background_task_id\": {\n          \"type\": \"string\"\n        },\n        \"timeout\": {\n          \"type\": \"number\",\n          \"default\": 900\n        },\n        \"brief\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "wait_for_coordination",
+          "description": "Register a durable wait on another owner session, then yield the turn. Provide exactly one condition: a unique coordination_key released by that owner's durable coordination_release message to you with metadata.coordination_key, a nonempty set of canonical session statuses, or reply=true for the next ordinary message that owner sends you after this call. Omit owner_session with reply=true to wait on the session that spawned you. Returns wait_id and waiting/terminal outcome. Default timeout 900 seconds, maximum 3600. While waiting, repeating the same owner and condition returns the original wait and expiry. After completion, repeating the same owner and condition creates a new wait. Use a fresh key for a separate keyed hold. Completion uses protected wake delivery. To yield while your own provider background task runs (a background shell, monitor or workflow that re-invokes you when it finishes), pass background_task_id=<the provider's task id> and omit owner_session: the wait holds your turn until your next prompt or the timeout.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "owner_session": {
+                "type": "string"
+              },
+              "coordination_key": {
+                "type": "string"
+              },
+              "statuses": {
+                "type": "array"
+              },
+              "reply": {
+                "type": "boolean",
+                "default": false
+              },
+              "background_task_id": {
+                "type": "string"
+              },
+              "timeout": {
+                "type": "number",
+                "default": 900
+              },
+              "brief": {
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}
