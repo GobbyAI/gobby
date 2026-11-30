@@ -21,16 +21,16 @@ pub use read::{
 };
 #[cfg(test)]
 pub(crate) use read::{MAX_GRAPH_LIMIT, collect_paged_graph_results};
-#[cfg(test)]
-pub(crate) use write::hold_observer;
+pub(crate) use write::{
+    BatchOutcome, LazySnapshotHold, SnapshotHold, cleanup_deleted_files, cleanup_orphans_gated,
+    clear_project, delete_content_version,
+};
 pub use write::{
     CodeGraph, GraphOrphanCleanup, cleanup_orphans, sync_file_graph, sync_no_fact_file,
     with_code_graph,
 };
-pub(crate) use write::{
-    LazySnapshotHold, SnapshotHold, cleanup_deleted_files, cleanup_orphans_gated, clear_project,
-    delete_content_version,
-};
+#[cfg(test)]
+pub(crate) use write::{Unsuspended, hold_observer};
 
 pub(crate) use lifecycle::extract_summary_text;
 #[cfg(test)]

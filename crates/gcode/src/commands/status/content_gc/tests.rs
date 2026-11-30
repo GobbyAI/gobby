@@ -474,7 +474,7 @@ mod serial_db {
             || false,
             |project_id| Ok(test_context(&database_url, project_id)),
             delete_candidate_projections,
-            code_graph::cleanup_orphans,
+            sweep_unsuspended,
         )
         .expect("prune content versions");
 
@@ -548,7 +548,7 @@ mod serial_db {
             delete_candidate_projections,
             |ctx: &Context| {
                 swept.borrow_mut().push(ctx.project_id.clone());
-                Ok(())
+                Ok(BatchOutcome::Done(0))
             },
         )
         .expect("prune isolates projection failures");
@@ -643,7 +643,7 @@ mod serial_db {
             || false,
             |project_id| Ok(test_context(&database_url, project_id)),
             delete_candidate_projections,
-            code_graph::cleanup_orphans,
+            sweep_unsuspended,
         )
         .expect("prune content versions");
 
@@ -712,7 +712,7 @@ mod serial_db {
                 Ok(test_context(&database_url, project_id))
             },
             delete_candidate_projections,
-            code_graph::cleanup_orphans,
+            sweep_unsuspended,
         )
         .expect("prune content versions");
 
@@ -827,7 +827,7 @@ mod serial_db {
             },
             |ctx: &Context| {
                 swept.borrow_mut().push(ctx.project_id.clone());
-                Ok(())
+                Ok(BatchOutcome::Done(0))
             },
         )
         .expect("prune content versions");
@@ -913,7 +913,7 @@ mod serial_db {
             || false,
             |project_id| Ok(test_context(&database_url, project_id)),
             delete_candidate_projections,
-            code_graph::cleanup_orphans,
+            sweep_unsuspended,
         )
         .expect("rerun finishes the backlog");
         assert_eq!(totals.deleted_versions, 1);
@@ -1020,7 +1020,7 @@ mod serial_db {
             || false,
             |project_id| Ok(test_context(&database_url, project_id)),
             delete_candidate_projections,
-            code_graph::cleanup_orphans,
+            sweep_unsuspended,
         )
         .expect("prune must skip a pinned version instead of aborting");
         assert_eq!(totals.deleted_versions, 0);
@@ -1040,7 +1040,7 @@ mod serial_db {
             || false,
             |project_id| Ok(test_context(&principal.database_url, project_id)),
             delete_candidate_projections,
-            code_graph::cleanup_orphans,
+            sweep_unsuspended,
         )
         .unwrap_or_else(|error| {
             panic!("scoped prune must skip a pinned version instead of aborting: {error:#}")
@@ -1067,7 +1067,7 @@ mod serial_db {
             || false,
             |project_id| Ok(test_context(&database_url, project_id)),
             delete_candidate_projections,
-            code_graph::cleanup_orphans,
+            sweep_unsuspended,
         )
         .expect("prune an unpinned version");
         assert_eq!(totals.deleted_versions, 1);
@@ -1239,7 +1239,7 @@ mod serial_db {
             || false,
             |project_id| Ok(test_context(&principal.database_url, project_id)),
             delete_candidate_projections,
-            code_graph::cleanup_orphans,
+            sweep_unsuspended,
         )
         .unwrap_or_else(|error| {
             panic!(
@@ -1810,7 +1810,7 @@ mod serial_db {
             || false,
             |project_id| Ok(qdrant_context(project_id)),
             delete_candidate_projections,
-            code_graph::cleanup_orphans,
+            sweep_unsuspended,
         )
         .expect("prune content versions");
         assert_eq!(
@@ -1839,6 +1839,193 @@ mod serial_db {
             "content GC must delete exactly the collected version's symbol points"
         );
         assert_eq!(content_row_count(&mut conn, &expired_id), 0);
+    }
+
+    /// The index-time orphan sweep, with no suspension and no deadline.
+    fn sweep_unsuspended(ctx: &Context) -> anyhow::Result<BatchOutcome> {
+        code_graph::cleanup_orphans_gated(ctx, &mut code_graph::Unsuspended, None)
+    }
+
+    /// A graph store on a refused loopback port: every graph delete fails at connect, and no
+    /// store is ever reached.
+    fn refused_graph_context(database_url: &str, project_id: &str) -> Context {
+        let mut ctx = test_context(database_url, project_id);
+        ctx.falkordb = Some(crate::config::FalkorConfig {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            password: None,
+            graph_name: "gcode_gc_hold_test".to_string(),
+        });
+        ctx
+    }
+
+    /// Two expired versions of one project; `with_graph_facts` seeds a symbol for each so it
+    /// carries graph facts. Symbol ids are cleared so no vector delete is attempted.
+    fn seed_two_candidates(
+        conn: &mut postgres::Client,
+        database_url: &str,
+        project_id: &str,
+        root: &Path,
+        with_graph_facts: bool,
+    ) -> Vec<ContentGcCandidate> {
+        seed_project(conn, project_id, root);
+        for content_hash in ["gc-hash-hold-a", "gc-hash-hold-b"] {
+            seed_content_version(conn, project_id, "src/lib.rs", content_hash, 60, true);
+            if with_graph_facts {
+                seed_symbol(conn, project_id, "src/lib.rs", content_hash);
+            }
+        }
+        let mut candidates = discover_content_gc(&test_context(database_url, project_id), 17)
+            .expect("discover GC candidates");
+        assert_eq!(candidates.len(), 2);
+        for candidate in &mut candidates {
+            assert_eq!(candidate.has_graph_facts, with_graph_facts);
+            candidate.symbol_ids.clear();
+        }
+        candidates
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn graph_deletes_take_one_lazy_snapshot_hold_for_the_run() {
+        use crate::graph::code_graph::hold_observer::{HoldEvent, observe_holds};
+
+        let (mut conn, database_url) = connect_test_db();
+        let project_id = unique_test_project_id("gcode-gc-hold");
+        cleanup_project(&mut conn, &project_id).expect("pre-clean project rows");
+        let _cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: project_id.clone(),
+        };
+        let root = git_init_root();
+        let candidates =
+            seed_two_candidates(&mut conn, &database_url, &project_id, root.path(), true);
+        let services = refused_graph_context(&database_url, &project_id);
+
+        let (totals, events) = observe_holds(|| {
+            prune_content_versions_holding(&services, &candidates, None, |project_id| {
+                Ok(refused_graph_context(&database_url, project_id))
+            })
+        });
+        let totals = totals.expect("prune isolates graph delete failures");
+
+        assert_eq!(
+            totals.failed_versions, 2,
+            "both graph deletes ran and failed against the refused store"
+        );
+        assert_eq!(
+            events,
+            vec![HoldEvent::Acquired, HoldEvent::Released],
+            "the first graph delete acquires one hold, the second re-asserts it, and it is \
+             released when the run ends"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn run_without_graph_deletes_takes_no_snapshot_hold() {
+        use crate::graph::code_graph::hold_observer::observe_holds;
+
+        let (mut conn, database_url) = connect_test_db();
+        let project_id = unique_test_project_id("gcode-gc-no-hold");
+        cleanup_project(&mut conn, &project_id).expect("pre-clean project rows");
+        let _cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: project_id.clone(),
+        };
+        let root = git_init_root();
+        let candidates =
+            seed_two_candidates(&mut conn, &database_url, &project_id, root.path(), false);
+        let services = refused_graph_context(&database_url, &project_id);
+
+        let (totals, events) = observe_holds(|| {
+            prune_content_versions_holding(&services, &candidates, None, |project_id| {
+                Ok(refused_graph_context(&database_url, project_id))
+            })
+        });
+        let totals = totals.expect("prune content versions");
+
+        assert_eq!(totals.deleted_versions, 2);
+        assert!(
+            events.is_empty(),
+            "versions with no graph facts delete nothing from the graph and suspend nothing: \
+             {events:?}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn orphan_sweep_past_the_time_budget_is_deferred_not_failed() {
+        let (mut conn, database_url) = connect_test_db();
+        let project_id = unique_test_project_id("gcode-gc-sweep-budget");
+        cleanup_project(&mut conn, &project_id).expect("pre-clean project rows");
+        let _cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: project_id.clone(),
+        };
+        let root = git_init_root();
+        let candidates =
+            seed_two_candidates(&mut conn, &database_url, &project_id, root.path(), true);
+        let services = refused_graph_context(&database_url, &project_id);
+        let resolve = |project_id: &str| Ok(refused_graph_context(&database_url, project_id));
+        let no_graph_delete = |_: &Context, _: &ContentGcCandidate| Ok(());
+
+        // The sweep reaches the deadline mid-run: it reports what it deleted and defers the rest.
+        let totals = prune_content_versions_with(
+            &services,
+            &candidates[..1],
+            || false,
+            resolve,
+            no_graph_delete,
+            |_: &Context| Ok(BatchOutcome::Deferred(5_000)),
+        )
+        .expect("prune content versions");
+        assert_eq!(
+            (
+                totals.deleted_versions,
+                totals.deferred_orphan_sweeps,
+                totals.orphan_sweep_failures
+            ),
+            (1, 1, 0),
+            "a sweep cut short by the budget is deferred, not a failure"
+        );
+
+        // The budget expires after the last delete: the sweep does not start at all.
+        let deadline_checks = std::cell::Cell::new(0);
+        let totals = prune_content_versions_with(
+            &services,
+            &candidates[1..],
+            || {
+                let checks = deadline_checks.get();
+                deadline_checks.set(checks + 1);
+                checks > 0
+            },
+            resolve,
+            no_graph_delete,
+            |_: &Context| panic!("no orphan sweep starts after the time budget expired"),
+        )
+        .expect("prune content versions");
+        assert_eq!(
+            (
+                totals.deleted_versions,
+                totals.deferred_orphan_sweeps,
+                totals.orphan_sweep_failures
+            ),
+            (1, 1, 0),
+            "a sweep the budget leaves no time for is deferred, not a failure"
+        );
     }
 
     fn cleanup_project(conn: &mut postgres::Client, project_id: &str) -> anyhow::Result<()> {

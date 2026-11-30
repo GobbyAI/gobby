@@ -22,7 +22,7 @@ mod sync_plan;
 
 #[cfg(test)]
 pub(crate) use bulk::hold_observer;
-pub(crate) use bulk::{BatchGate, LazySnapshotHold, SnapshotHold, Unsuspended};
+pub(crate) use bulk::{BatchGate, BatchOutcome, LazySnapshotHold, SnapshotHold, Unsuspended};
 #[cfg(test)]
 pub(crate) use deletion::{
     cleanup_orphans_queries, clear_all_code_index_query, clear_project_queries,
@@ -115,7 +115,8 @@ impl<'a> CodeGraph<'a> {
         // (potentially unbounded) symbol-id list is needed.
         self.delete_stale_file_graph(file_path, content_hash, &sync_token)?;
         if cleanup_orphans {
-            self.cleanup_orphans_in_batches(&mut Unsuspended, None)?;
+            self.cleanup_orphans_in_batches(&mut Unsuspended, None)?
+                .require_done()?;
         }
         Ok(relationship_count)
     }
@@ -335,7 +336,8 @@ impl<'a> CodeGraph<'a> {
             self.delete_file_node(file_path)?;
         }
 
-        self.cleanup_orphans_in_batches(gate, None)?;
+        self.cleanup_orphans_in_batches(gate, None)?
+            .require_done()?;
         Ok(GraphOrphanCleanup {
             stale_files_deleted: stale_file_paths.len(),
             graph_nodes_deleted,
@@ -435,16 +437,19 @@ pub(crate) fn delete_content_version(
 /// The project's orphan sweep in bounded batches, with no snapshot suspension: the sweep that
 /// follows an index run's graph sync.
 pub fn cleanup_orphans(ctx: &Context) -> anyhow::Result<()> {
-    cleanup_orphans_gated(ctx, &mut Unsuspended)
+    cleanup_orphans_gated(ctx, &mut Unsuspended, None)?.require_done()?;
+    Ok(())
 }
 
-/// The project's orphan sweep in bounded batches, `gate` re-asserted before each batch.
+/// The project's orphan sweep in bounded batches, `gate` re-asserted before each batch. A
+/// budgeted caller passes its `deadline` and gets [`BatchOutcome::Deferred`] once it passes.
 pub(crate) fn cleanup_orphans_gated(
     ctx: &Context,
     gate: &mut impl BatchGate,
-) -> anyhow::Result<()> {
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<BatchOutcome> {
     with_code_graph(ctx, |graph| {
-        graph.cleanup_orphans_in_batches(gate, None).map(drop)
+        graph.cleanup_orphans_in_batches(gate, deadline)
     })
 }
 
@@ -458,11 +463,13 @@ pub(crate) fn cleanup_deleted_files(
     })
 }
 
-/// Clear the project's namespace in bounded batches, `gate` re-asserted before each batch.
+/// Clear the project's namespace in bounded batches, `gate` re-asserted before each batch. It
+/// takes no deadline: a partial clear must never read as a finished one.
 pub(crate) fn clear_project(ctx: &Context, gate: &mut impl BatchGate) -> anyhow::Result<()> {
     with_required_core_graph(ctx, |client| {
         let result = CodeGraph::new(&ctx.project_id, client)
             .clear_project_in_batches(gate, None)
+            .and_then(BatchOutcome::require_done)
             .map(drop);
         invalidate_after_write(&ctx.project_id, result, |project| {
             invalidate_snapshots(client, project)

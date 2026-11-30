@@ -1,7 +1,10 @@
 use std::time::Instant;
 
 use super::super::deletion::{cleanup_orphans_queries, clear_project_queries};
-use super::{BatchExecutor, BatchGate, BatchOutcome, MIN_BATCH, REL_BATCH, execute_batched};
+use super::{
+    BatchExecutor, BatchGate, BatchOutcome, MIN_BATCH, REL_BATCH, execute_all_batched,
+    execute_batched,
+};
 use crate::graph::typed_query::TypedQuery;
 
 fn normalized(cypher: &str) -> String {
@@ -259,6 +262,75 @@ fn stops_at_deadline() {
         outcome.ok(),
         Some(BatchOutcome::Deferred(5_000)),
         "rows left at the deadline defer with the count deleted so far"
+    );
+}
+
+#[test]
+fn server_timeout_past_deadline_defers_instead_of_retrying() {
+    let mut executor = FakeExecutor::new(|_| anyhow::bail!("Query timed out"));
+    let outcome = execute_batched(
+        &mut executor,
+        &mut FakeGate::default(),
+        delete_query(),
+        REL_BATCH,
+        Some(Instant::now()),
+    );
+    assert_eq!(
+        executor.limits,
+        vec![REL_BATCH],
+        "past the deadline a rolled-back batch is not retried at a smaller limit"
+    );
+    assert_eq!(
+        outcome.ok(),
+        Some(BatchOutcome::Deferred(0)),
+        "the timed-out rows are left for a later run"
+    );
+}
+
+#[test]
+fn no_later_query_starts_past_deadline() {
+    // Every batch comes back short, so each query is done after one batch.
+    let mut executor = FakeExecutor::new(|_| Ok(7));
+    let queries = [
+        (delete_query(), REL_BATCH),
+        (delete_query(), REL_BATCH),
+        (delete_query(), REL_BATCH),
+    ];
+    let outcome = execute_all_batched(
+        &mut executor,
+        &mut FakeGate::default(),
+        queries.clone(),
+        Some(Instant::now()),
+    );
+    assert_eq!(
+        executor.limits,
+        vec![REL_BATCH],
+        "the first query runs its batch; the later ones wait for a run with budget left"
+    );
+    assert_eq!(outcome.ok(), Some(BatchOutcome::Deferred(7)));
+
+    let mut executor = FakeExecutor::new(|_| Ok(7));
+    let outcome = execute_all_batched(&mut executor, &mut FakeGate::default(), queries, None);
+    assert_eq!(
+        executor.limits.len(),
+        3,
+        "with no deadline every query runs"
+    );
+    assert_eq!(outcome.ok(), Some(BatchOutcome::Done(21)));
+}
+
+#[test]
+fn deferral_without_a_deadline_is_an_error() {
+    assert_eq!(BatchOutcome::Done(4).require_done().ok(), Some(4));
+    let message = BatchOutcome::Deferred(4)
+        .require_done()
+        .err()
+        .map(|error| format!("{error:#}"));
+    assert!(
+        message
+            .as_deref()
+            .is_some_and(|text| text.contains("rows left")),
+        "a partial delete never reads as a finished one, got {message:?}"
     );
 }
 

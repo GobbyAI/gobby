@@ -281,6 +281,10 @@ fn projection_status_text(report: &ProjectionSyncReport) -> String {
 }
 
 #[cfg(test)]
+#[path = "repair/hold_tests.rs"]
+mod hold_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::index::api::IndexOutcome;

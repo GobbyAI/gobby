@@ -2,7 +2,12 @@
 //!
 //! A project clear or orphan sweep runs as repeated `... LIMIT $limit ... RETURN count(*) AS
 //! deleted` batches, each behind a [`BatchGate`] (the snapshot suspension) so no batch overlaps a
-//! store `BGSAVE` fork, and stops at a deadline so a scheduled caller never outruns its budget.
+//! store `BGSAVE` fork. A caller with a time budget (content GC's orphan sweep, under the prune
+//! deadline) passes its deadline: once it has passed, no further batch, timeout retry or query
+//! starts, so the overrun is at most the one batch in flight, which the server query timeout
+//! bounds, and the rest is reported as [`BatchOutcome::Deferred`]. Callers without a budget
+//! (`graph clear`, `graph rebuild`, `graph cleanup-orphans`, the index-time sweep) pass `None` and
+//! run to completion.
 
 use std::time::Instant;
 
@@ -42,6 +47,21 @@ impl BatchOutcome {
             Self::Done(deleted) | Self::Deferred(deleted) => deleted,
         }
     }
+
+    /// The outcome of a caller that passed no deadline, which therefore never defers: a
+    /// [`Self::Deferred`] here is an error, so a partial delete is never reported as complete.
+    pub(crate) fn require_done(self) -> anyhow::Result<u64> {
+        match self {
+            Self::Done(deleted) => Ok(deleted),
+            Self::Deferred(deleted) => Err(anyhow::anyhow!(
+                "graph delete stopped after {deleted} row(s) with rows left, although it ran with no deadline"
+            )),
+        }
+    }
+}
+
+fn deadline_passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 /// Runs one delete batch and reports the query's `deleted` count.
@@ -77,8 +97,9 @@ impl BatchGate for Unsuspended {
 }
 
 /// Run `query` in batches of at most `limit` rows (bound to `$limit`) until a batch deletes fewer
-/// than its limit, halving the limit on a server `Query timed out` down to [`MIN_BATCH`], and
-/// returning [`BatchOutcome::Deferred`] once `deadline` passes after a full batch.
+/// than its limit, halving the limit on a server `Query timed out` down to [`MIN_BATCH`]. The
+/// first batch always runs; once `deadline` has passed, a full batch or a server timeout returns
+/// [`BatchOutcome::Deferred`] instead of starting another attempt.
 pub(crate) fn execute_batched(
     executor: &mut impl BatchExecutor,
     gate: &mut impl BatchGate,
@@ -95,6 +116,10 @@ pub(crate) fn execute_batched(
         let deleted = match executor.run_batch(&query) {
             Ok(deleted) => deleted,
             Err(error) if limit > MIN_BATCH && format!("{error:#}").contains(SERVER_TIMEOUT) => {
+                // The timed-out batch was rolled back; past the deadline it is left for later.
+                if deadline_passed(deadline) {
+                    return Ok(BatchOutcome::Deferred(total));
+                }
                 limit = (limit / 2).max(MIN_BATCH);
                 continue;
             }
@@ -104,22 +129,26 @@ pub(crate) fn execute_batched(
         if deleted < u64::try_from(limit)? {
             return Ok(BatchOutcome::Done(total));
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if deadline_passed(deadline) {
             return Ok(BatchOutcome::Deferred(total));
         }
     }
 }
 
-/// Run each query to completion in order, summing the deletes; stops at the first deferral.
+/// Run each query to completion in order, summing the deletes; stops at the first deferral, and
+/// starts no later query once `deadline` has passed.
 fn execute_all_batched(
-    client: &mut GraphClient,
+    executor: &mut impl BatchExecutor,
     gate: &mut impl BatchGate,
     queries: impl IntoIterator<Item = (TypedQuery, i64)>,
     deadline: Option<Instant>,
 ) -> anyhow::Result<BatchOutcome> {
     let mut total = 0_u64;
-    for (query, limit) in queries {
-        let outcome = execute_batched(client, gate, query, limit, deadline)?;
+    for (index, (query, limit)) in queries.into_iter().enumerate() {
+        if index > 0 && deadline_passed(deadline) {
+            return Ok(BatchOutcome::Deferred(total));
+        }
+        let outcome = execute_batched(executor, gate, query, limit, deadline)?;
         total += outcome.deleted();
         if let BatchOutcome::Deferred(_) = outcome {
             return Ok(BatchOutcome::Deferred(total));

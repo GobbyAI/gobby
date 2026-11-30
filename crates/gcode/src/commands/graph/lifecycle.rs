@@ -456,7 +456,8 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
     })?;
     if errors.is_empty()
         && files_synced > 0
-        && let Err(err) = code_graph::cleanup_orphans_gated(ctx, &mut hold)
+        && let Err(err) = code_graph::cleanup_orphans_gated(ctx, &mut hold, None)
+            .and_then(code_graph::BatchOutcome::require_done)
     {
         error_kind.get_or_insert_with(|| "sync_failed".to_string());
         errors.push(format!("cleanup_orphans: {err}"));
