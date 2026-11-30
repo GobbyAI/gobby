@@ -3,9 +3,9 @@
 //! The discovery meta-tools are served natively under the same interception conditions as
 //! `call_tool`, with the inner server (for `list_tools`) or server:tool (for
 //! `get_tool_schema`) taking the place of the call's inner tool, and with no policy pass,
-//! as in Python. A server whose every tool is Native is listed from the composed registry;
-//! a server with other entries is listed from Python's own list, fetched through the
-//! internal caller, with the Native entries overlaid. A Native schema is answered from the
+//! as in Python. A server the backend table declares wholly Native is listed from the
+//! composed registry; any other server with a Native entry is listed from Python's own
+//! list, fetched through the internal caller, with the Native entries overlaid. A Native schema is answered from the
 //! registry and records its lease for the resolved caller session. A request failing any
 //! condition is relayed whole, fetches nothing and records no lease, so Python answers it
 //! and Python writes whatever lease it grants.
@@ -56,8 +56,11 @@ use crate::mcp_intercept::{
 };
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
-/// A synthetic server whose every tool is Native.
+/// A synthetic server whose every tool is Native, declared wholly Native.
 const NATIVE: &str = "fixture-native";
+/// A synthetic server whose one registry tool is Native, which Python serves alongside a
+/// tool the registry does not hold.
+const PARTIAL: &str = "fixture-partial";
 /// A synthetic server with Native, Proxy and Compare tools.
 const MIXED: &str = "fixture-mixed";
 /// A synthetic server whose only tool is Proxy.
@@ -201,8 +204,8 @@ impl ScopedArguments {
 }
 
 /// The fixture registry: [`NATIVE`] with a tool that carries its own brief and one that
-/// does not, [`MIXED`] in an order that differs from Python's list of it, [`RELAYED`], and
-/// [`TYPED`].
+/// does not, [`MIXED`] in an order that differs from Python's list of it, [`RELAYED`],
+/// [`TYPED`], and [`PARTIAL`].
 fn registry(dispatched: &Shared<usize>) -> ToolRegistry {
     let family = |server, description, tools| -> Box<dyn ToolFamily> {
         Box::new(Family {
@@ -249,6 +252,11 @@ fn registry(dispatched: &Shared<usize>) -> ToolRegistry {
                 ("bounded", "Bounded. Detail.", None),
                 ("scoped", "Scoped. Detail.", None),
             ],
+        ),
+        family(
+            PARTIAL,
+            "Fixture partial server",
+            vec![("partial_native", "Partial native. Detail.", None)],
         ),
     ])
     .expect("the fixture families compose")
@@ -343,6 +351,8 @@ enum Listing {
     DiscoveryError,
     /// Python answers with a JSON-RPC error.
     Failed,
+    /// Python lists [`partial_list`].
+    Partial,
 }
 
 /// One request the gateway sent Python through the internal caller, other than a probe:
@@ -425,6 +435,7 @@ impl InternalCall for FakePython {
                     200,
                     &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}),
                 ),
+                Listing::Partial => python_answer(&id, &partial_list()),
             })
         })
     }
@@ -443,6 +454,19 @@ fn python_list() -> Value {
             {"name": "native_late", "brief": "Python late."},
         ],
         "tool_count": 5,
+    })
+}
+
+/// Python's own list of [`PARTIAL`]: a tool the registry does not hold, then the registry's
+/// Native tool with Python's own brief.
+fn partial_list() -> Value {
+    json!({
+        "success": true,
+        "tools": [
+            {"name": "python_served", "brief": "Python served."},
+            {"name": "partial_native", "brief": "Python partial."},
+        ],
+        "tool_count": 2,
     })
 }
 
@@ -533,7 +557,8 @@ impl Discovery {
             passes: Arc::clone(&passes),
         });
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
-            .expect("Native entries with a bound policy build");
+            .expect("Native entries with a bound policy build")
+            .declare_wholly_native(NATIVE);
         let leases = Arc::new(Leases::new(store));
         let hooked: Shared<usize> = Arc::default();
         let tools = NativeTools::new(registry(&dispatched), table, sessions)
@@ -683,6 +708,7 @@ fn relay_effects(probes: usize) -> Effects {
 const NATIVE_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"first_tool\",\n      \"brief\": \"First café.\"\n    },\n    {\n      \"name\": \"second_tool\",\n      \"brief\": \"Second.\"\n    }\n  ],\n  \"tool_count\": 2\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"first_tool","brief":"First café."},{"name":"second_tool","brief":"Second."}],"tool_count":2}}}"#;
 const MERGED_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"python_only\",\n      \"brief\": \"Python only.\"\n    },\n    {\n      \"name\": \"native_early\",\n      \"brief\": \"Native early.\"\n    },\n    {\n      \"name\": \"proxy_tool\",\n      \"brief\": \"Python proxy.\"\n    },\n    {\n      \"name\": \"compare_tool\",\n      \"brief\": \"Python compare.\"\n    },\n    {\n      \"name\": \"native_late\",\n      \"brief\": \"Native late.\"\n    },\n    {\n      \"name\": \"native_only\",\n      \"brief\": \"Native only.\"\n    }\n  ],\n  \"tool_count\": 6\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"python_only","brief":"Python only."},{"name":"native_early","brief":"Native early."},{"name":"proxy_tool","brief":"Python proxy."},{"name":"compare_tool","brief":"Python compare."},{"name":"native_late","brief":"Native late."},{"name":"native_only","brief":"Native only."}],"tool_count":6}}}"#;
 const NATIVE_ONLY_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"native_late\",\n      \"brief\": \"Native late.\"\n    },\n    {\n      \"name\": \"native_early\",\n      \"brief\": \"Native early.\"\n    },\n    {\n      \"name\": \"native_only\",\n      \"brief\": \"Native only.\"\n    }\n  ],\n  \"tool_count\": 3\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"native_late","brief":"Native late."},{"name":"native_early","brief":"Native early."},{"name":"native_only","brief":"Native only."}],"tool_count":3}}}"#;
+const PARTIAL_LIST_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tools\": [\n    {\n      \"name\": \"python_served\",\n      \"brief\": \"Python served.\"\n    },\n    {\n      \"name\": \"partial_native\",\n      \"brief\": \"Partial native.\"\n    }\n  ],\n  \"tool_count\": 2\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tools":[{"name":"python_served","brief":"Python served."},{"name":"partial_native","brief":"Partial native."}],"tool_count":2}}}"#;
 const FIRST_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"first_tool\",\n    \"description\": \"First café. More.\",\n    \"inputSchema\": {}\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"first_tool","description":"First café. More.","inputSchema":{}}}}}"#;
 const SECOND_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"second_tool\",\n    \"description\": \"Second. More text.\",\n    \"inputSchema\": {},\n    \"outputSchema\": {\n      \"type\": \"boolean\"\n    }\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"second_tool","description":"Second. More text.","inputSchema":{},"outputSchema":{"type":"boolean"}}}}}"#;
 const EARLY_SCHEMA_DATA: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"native_early\",\n    \"description\": \"Native early. Detail.\",\n    \"inputSchema\": {}\n  }\n}","type":"text"}],"isError":false,"structuredContent":{"success":true,"tool":{"name":"native_early","description":"Native early. Detail.","inputSchema":{}}}}}"#;
@@ -702,8 +728,8 @@ fn schema_pin(id: u64, tool: &str) -> String {
     pinned_sse(id, data)
 }
 
-/// `list_tools` of a server whose every tool is Native is answered from the composed
-/// registry in Python's wire shape, with Python's briefs and headers: one probe, no fetch
+/// `list_tools` of a server the backend table declares wholly Native is answered from the
+/// composed registry in Python's wire shape, with Python's briefs and headers: one probe, no fetch
 /// of Python's list, no policy pass, nothing dispatched or relayed, and no lease.
 #[tokio::test]
 async fn list_tools_for_an_all_native_server_answers_the_registry_in_pythons_shape() {
@@ -798,6 +824,51 @@ async fn list_tools_for_a_mixed_server_overlays_native_entries_on_pythons_list()
         wanted.push((listing, 200, body, effects, vec![fetch.clone()], Vec::new()));
     }
     assert_eq!(observed, wanted);
+}
+
+/// `list_tools` of a server whose every registry tool is Native, but which the backend table
+/// does not declare wholly Native, is answered from Python's own list: Python serves a tool
+/// the registry does not hold, so the registry alone is not the server's list. The list is
+/// fetched once through the internal caller, in the caller's session with the caller's
+/// arguments; Python's order and its entry for the tool the registry does not hold are
+/// kept, and the Native entry takes the registry's brief. No policy pass runs and no lease
+/// is recorded.
+#[tokio::test]
+async fn list_tools_for_a_server_python_serves_beyond_the_registry_overlays_pythons_list() {
+    let store = Arc::new(RecordingStore::default());
+    let gateway = Discovery::new(Arc::clone(&store) as Arc<dyn LeaseStore>).await;
+    let door = gateway.door("key-1");
+    let held = gateway.ensure_entry(api_key_owner("key-1"));
+    gateway.listing(Listing::Partial);
+    let answer = send(&door, &list(2, PARTIAL)).await;
+    let fetched = take(&gateway.python.fetched);
+    let mut seen = gateway.effects();
+    seen.fetches = fetched.len();
+    assert_eq!(
+        (
+            held,
+            answer.status,
+            answer.headers,
+            answer.body,
+            fetched,
+            seen,
+            take(&store.appends),
+        ),
+        (
+            true,
+            200,
+            native_headers(),
+            pinned_sse(2, PARTIAL_LIST_DATA),
+            vec![Fetched {
+                method: Method::POST,
+                path: "/mcp".into(),
+                session: Some(SESSION.into()),
+                params: json!({"name": "list_tools", "arguments": {"server_name": PARTIAL, "session_id": CALLER_REF}}),
+            }],
+            native_effects(1),
+            Vec::new(),
+        )
+    );
 }
 
 /// `get_tool_schema` of a Native tool is answered from the registry in Python's wire
