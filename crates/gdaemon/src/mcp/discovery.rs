@@ -2,13 +2,13 @@
 //! `get_tool_schema` for a server:tool, answered natively only for Native entries and only
 //! behind the caller-session gate `call_tool` uses.
 //!
-//! A server the backend table declares wholly Native, and whose every registry tool is
-//! Native, is listed from the composed registry. The registry alone never proves a server
-//! complete, since Python can serve tools it does not hold, so any other server with a
-//! Native entry is listed from Python's own list, fetched through the internal caller,
-//! with each Native entry overlaid by name in Python's order and the Native tools Python
-//! does not list appended in registry order. When Python answers that it does not
-//! know the server, the Native entries answer alone; any other answer to the fetch relays
+//! The registry alone never proves a server complete, since Python can serve tools it does
+//! not hold, so a server with a Native entry is listed from Python's own list, fetched
+//! through the internal caller, with each Native entry overlaid by name in Python's order
+//! and the Native tools Python does not list appended in registry order; Python records
+//! the server it lists. When Python answers that it does not know the server, the Native
+//! entries answer alone, and the server is recorded for the resolved caller session after
+//! the commit, as Python records a server it lists; any other answer to the fetch relays
 //! the request whole. A Native schema is answered from the registry, and its lease is
 //! recorded for the resolved caller session after the fence commit; a session that went
 //! stale before the write keeps the answer and records nothing. Neither runs a policy pass,
@@ -59,23 +59,18 @@ pub(super) async fn list_tools(
     if native.is_empty() {
         return None;
     }
-    let registry_only = call.tools.table().wholly_native(&server)
-        && native.len() == call.tools.registry().tools(&server).count();
     let context = caller(call, parameters).await?;
     let ProbeOutcome::Proceed(ticket) = call.table.probe(call.parts, call.session).await else {
         return None;
     };
     let _request = call.table.request(call.session);
-    let tools = if registry_only {
-        if let Some(leases) = call.tools.leases()
-            && let Ok(_effect) = call.table.commit(&ticket)
-        {
-            leases.observe_server(&context.session_id, &server).await;
-        }
-        native.iter().map(|tool| entry(tool)).collect()
-    } else {
-        overlay(&fetch(call, parameters).await?, &server, &native)?
-    };
+    let (tools, alone) = overlay(&fetch(call, parameters).await?, &server, &native)?;
+    if alone
+        && let Some(leases) = call.tools.leases()
+        && let Ok(_effect) = call.table.commit(&ticket)
+    {
+        leases.observe_server(&context.session_id, &server).await;
+    }
     let count = tools.len();
     Some(answer(
         id,
@@ -205,11 +200,17 @@ fn schema(tool: &RegisteredTool) -> Value {
 
 /// Python's list `payload` of `server` with the `native` tools overlaid: Python's entries in
 /// its order with each Native one taking the registry's entry, then the Native tools Python
-/// did not list. When Python does not know the server, the Native tools alone. `None`, so
-/// the call relays, for any other payload.
-fn overlay(payload: &Value, server: &str, native: &[&RegisteredTool]) -> Option<Vec<Value>> {
+/// did not list. When Python does not know the server, the Native tools alone. Paired with
+/// whether the Native tools answered alone. `None`, so the call relays, for any other
+/// payload.
+fn overlay(
+    payload: &Value,
+    server: &str,
+    native: &[&RegisteredTool],
+) -> Option<(Vec<Value>, bool)> {
     if payload.get("success") != Some(&Value::Bool(true)) {
-        return not_found(payload, server).then(|| native.iter().map(|tool| entry(tool)).collect());
+        return not_found(payload, server)
+            .then(|| (native.iter().map(|tool| entry(tool)).collect(), true));
     }
     let mut listed = HashSet::new();
     let mut tools: Vec<Value> = payload
@@ -233,7 +234,7 @@ fn overlay(payload: &Value, server: &str, native: &[&RegisteredTool]) -> Option<
             .filter(|tool| !listed.contains(tool.name()))
             .map(|tool| entry(tool)),
     );
-    Some(tools)
+    Some((tools, false))
 }
 
 /// Whether `payload` is Python's `list_tools` answer for a server it does not know:

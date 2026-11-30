@@ -6,9 +6,8 @@
 //!
 //! Entries are per tool, so a server's entries never prove that it has no
 //! other tools: a tool Python serves with no registry definition has no entry.
-//! A server is wholly Native only when the table is told so.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -72,13 +71,11 @@ impl fmt::Display for RoutingError {
 
 impl std::error::Error for RoutingError {}
 
-/// Each server:tool's compiled backend, with the policy Native entries use and
-/// the servers declared wholly Native.
+/// Each server:tool's compiled backend, with the policy Native entries use.
 /// The policy is present whenever any entry is Native; `new` enforces that.
 pub struct BackendTable {
     entries: BTreeMap<ToolKey, Backend>,
     policy: Option<Arc<dyn PreDispatch>>,
-    wholly_native: BTreeSet<String>,
 }
 
 impl BackendTable {
@@ -101,23 +98,7 @@ impl BackendTable {
                 tool: key.tool.clone(),
             });
         }
-        Ok(Self {
-            entries,
-            policy,
-            wholly_native: BTreeSet::new(),
-        })
-    }
-
-    /// Declares `server` wholly Native: every tool Python serves on it is a
-    /// registry tool with a Native entry.
-    pub fn declare_wholly_native(mut self, server: impl Into<String>) -> Self {
-        self.wholly_native.insert(server.into());
-        self
-    }
-
-    /// Whether `server` was declared wholly Native.
-    pub fn wholly_native(&self, server: &str) -> bool {
-        self.wholly_native.contains(server)
+        Ok(Self { entries, policy })
     }
 
     /// The compiled default: every tool `registry` composes, on Proxy, with no
@@ -134,7 +115,6 @@ impl BackendTable {
         Self {
             entries,
             policy: None,
-            wholly_native: BTreeSet::new(),
         }
     }
 
