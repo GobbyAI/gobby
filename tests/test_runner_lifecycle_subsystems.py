@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import threading
 import time
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -18,6 +19,7 @@ from gobby.runner_hook_replay import HookReplayBarrierOutcome
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.inter_session_messages import InterSessionMessageManager
 from gobby.storage.sessions import SessionManager
+from gobby.tasks import transcript_evidence_pool
 from tests._timing import drain_asyncio_tasks
 
 if TYPE_CHECKING:
@@ -180,6 +182,35 @@ async def test_ui_dev_server_start_reports_tracker_status(
     tracker.error.assert_called_once_with("UI development server", "launch failed")
     assert tracker.finish.call_count == 1
     assert "UI development server start failed: launch failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_startup_constructs_no_transcript_worker_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_init_dependencies(monkeypatch)
+    monkeypatch.setattr(lifecycle_subsystems, "_maybe_start_ui_dev_server", Mock())
+    constructed: list[dict[str, object]] = []
+
+    def refuse_pool(**kwargs: object) -> NoReturn:
+        constructed.append(kwargs)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    # A pool owns named semaphores and a resource tracker from its constructor on. A daemon
+    # that never derives transcript evidence must own neither, however it later exits.
+    monkeypatch.setattr(transcript_evidence_pool, "ProcessPoolExecutor", refuse_pool)
+    monkeypatch.setattr(transcript_evidence_pool, "_pool", None)
+
+    await lifecycle_subsystems.init_subsystems(
+        cast("GobbyRunner", _minimal_init_runner()),
+        AsyncMock(),
+        None,
+        reap_orphaned_srt_runners=AsyncMock(),
+        recover_agent_completion_subscribers=AsyncMock(return_value=0),
+    )
+
+    assert constructed == []
+    assert transcript_evidence_pool._pool is None
 
 
 @pytest.mark.asyncio

@@ -2,7 +2,8 @@
 
 The native front door signals its backend group itself and keeps the backend runner unreaped
 through its grace, so the stop signals the root only, waits for the runner to exit (gone or a
-zombie), and then hard-kills the root and any recorded descendant still alive. A process that
+zombie), and then hard-kills the root and any recorded descendant still alive. A resource
+tracker is held out of that kill until the others are reaped, so it can unlink. A process that
 the caller cannot enumerate (macOS sandboxing) is signalled, waited for, and its process group
 killed, since harness daemons start in their own session. A process still running after its
 kill fails the stop, so no caller mistakes a surviving daemon for a stopped one.
@@ -65,15 +66,40 @@ def stop_process_tree(root: psutil.Process, *, timeout: float = DEFAULT_TIMEOUT_
         if _exited(root) or (runners and all(_exited(runner) for runner in runners)):
             break
         time.sleep(POLL_SECONDS)
-    stragglers = [process for process in (root, *descendants) if not _gone(process)]
+    trackers = [process for process in descendants if is_resource_tracker(process)]
+    stragglers = [
+        process
+        for process in (root, *descendants)
+        if process not in trackers and not _gone(process)
+    ]
     for process in stragglers:
         try:
             process.kill()
         except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError):
             pass
-    _gone_now, alive = psutil.wait_procs(stragglers, timeout=REAP_SECONDS)
+    # A tracker sees EOF once the processes above are gone, unlinks and exits; one still
+    # running after the reap never will, so it is killed with the survivors.
+    _gone_now, alive = psutil.wait_procs([*stragglers, *trackers], timeout=REAP_SECONDS)
+    for process in alive:
+        if process in trackers:
+            try:
+                process.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError):
+                pass
     if survivors := _kill_survivors(alive):
         raise RuntimeError(f"processes {survivors} of daemon tree {root.pid} survived the kill")
+
+
+def is_resource_tracker(process: psutil.Process) -> bool:
+    """Whether ``process`` is a multiprocessing resource tracker.
+
+    A tracker ignores SIGTERM and unlinks its owner's named semaphores only at EOF, once every
+    holder of its pipe is gone, so a kill before then leaks them until the host table is full.
+    """
+    try:
+        return any("multiprocessing.resource_tracker" in part for part in process.cmdline())
+    except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError):
+        return False
 
 
 def _kill_survivors(processes: list[psutil.Process]) -> list[int]:

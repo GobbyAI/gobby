@@ -1,25 +1,12 @@
-"""Startup and shutdown of shared transcript-processing workers."""
+"""Shutdown of shared transcript-processing workers.
+
+Startup creates no workers: the pool starts on the first derivation, because a pool owns
+named semaphores that outlive a daemon killed before it can stop them.
+"""
 
 from __future__ import annotations
 
-import logging
 import sys
-
-from gobby.runner_lifecycle_startup import StartupTracker, timed_startup_phase
-
-logger = logging.getLogger("gobby.runner_lifecycle")
-
-
-async def start_background_services(tracker: StartupTracker | None) -> None:
-    """Prewarm workers after HTTP and WebSocket admission is available."""
-    from gobby.tasks.transcript_evidence_pool import prewarm_transcript_evidence_pool
-
-    try:
-        await timed_startup_phase("transcript_pool_prewarm", prewarm_transcript_evidence_pool())
-    except Exception as exc:
-        logger.exception("Transcript evidence pool prewarm failed during startup")
-        if tracker:
-            tracker.error("Transcript evidence pool", str(exc))
 
 
 def shutdown_background_services() -> None:

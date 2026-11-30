@@ -3673,13 +3673,6 @@
       "debt": null
     },
     {
-      "key": "thread|gobby.tasks.transcript_evidence_pool:prewarm_transcript_evidence_pool.<locals>.submit_probes|concurrent.futures.process:_ExecutorManagerThread.run",
-      "stop_owner": "gobby.runner_lifecycle_shutdown:_shutdown_child_processes",
-      "request_driven": false,
-      "timing_dependent": true,
-      "debt": null
-    },
-    {
       "key": "thread|gobby.utils.spawn:create_subprocess_exec|asyncio.unix_events:_ThreadedChildWatcher._do_waitpid",
       "stop_owner": "gobby.servers.provider_model_discovery:get_cli_version",
       "request_driven": false,

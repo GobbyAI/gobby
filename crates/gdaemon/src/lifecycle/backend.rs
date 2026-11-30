@@ -35,6 +35,7 @@ use tokio::{
     time::{Instant, interval_at, sleep_until, timeout},
 };
 
+mod group_exit;
 #[cfg(unix)]
 mod handshake;
 mod monitor;
@@ -482,12 +483,25 @@ impl BackendSupervisor {
             reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The first intent this backend announced, and when the supervisor first saw it.
             let mut announced: Option<(Intent, Instant)> = None;
+            // The leader's exit is observed without reaping it, so its group ID stays reserved
+            // while the rest of the group is ended.
+            let mut leader_exit = std::pin::pin!(group_exit::leader_exit(i32::try_from(pid)?));
             let (status, reaped): (ExitStatus, bool) = loop {
                 tokio::select! { biased;
                     _ = shutdown_signal(shutdown) => {
                         return self.drain_for_shutdown(&mut backend, &mut markers, pulse).await;
                     }
-                    status = backend.child.wait() => break (status?, false),
+                    exited = &mut leader_exit => {
+                        exited?;
+                        // The leader may exit while descendants retain sockets or stderr, exit 78
+                        // included. Members leaving on their own get a bounded wait before the kill.
+                        let end = group_exit::end_group_then_reap(
+                            &mut backend.child,
+                            &mut backend.group,
+                            group_exit::GROUP_EXIT_WAIT,
+                        );
+                        break (pulse.through(None, end).await?, false);
+                    }
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
@@ -526,9 +540,6 @@ impl BackendSupervisor {
                 driver.note_child_exited(&**shared());
             }
             if !reaped {
-                // The leader may exit while descendants retain sockets or stderr.
-                // Retain process-group ownership through reaping, including exit 78.
-                backend.kill_group()?;
                 pulse.through(None, backend.finish_stderr()).await;
             }
             if started_at.elapsed() >= Duration::from_secs(30) {
@@ -883,7 +894,11 @@ impl BackendChild {
 impl Drop for BackendChild {
     fn drop(&mut self) {
         self.stderr.abort();
-        if let Err(error) = self.kill_group() {
+        // A supervisor that leaves early (an error, a panic, a cancelled future) still owns the
+        // group here, so the group gets the same bounded wait as after a leader's own exit.
+        if let Some(group) = self.group.take()
+            && let Err(error) = group_exit::end_group_blocking(group, group_exit::GROUP_EXIT_WAIT)
+        {
             tracing::warn!(target: "gobby.lifecycle", "backend group cleanup: {error}");
         }
     }
@@ -964,3 +979,7 @@ async fn lock_reporting<'a, T>(
 #[cfg(test)]
 #[path = "backend/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "backend/group_exit_tests.rs"]
+mod group_exit_tests;
