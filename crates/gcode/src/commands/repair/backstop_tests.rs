@@ -14,6 +14,7 @@ mod serial_db {
     use crate::graph::code_graph::hold_observer::observe_holds;
     use crate::index::api;
     use crate::models::{ImportRelation, IndexedFile};
+    use crate::projection::sync::pinned;
     use crate::visibility::grant_fixture::{
         MaintenancePrincipal, RegisteredWorktree, path_overlay_id,
     };
@@ -449,6 +450,143 @@ mod serial_db {
             pin_flags(&mut fixture.conn, &overlay, "moved.rs")?,
             (false, true),
             "the pin whose copy the graph lacks is requeued with no attempt recorded"
+        );
+        Ok(())
+    }
+
+    /// Projects `overlay`'s pin of `path` into its namespace through the pinned graph worker's
+    /// own attempt, as the pending-pin sync does after a requeue.
+    fn project_pin(
+        conn: &mut postgres::Client,
+        client: &mut GraphClient,
+        overlay: &str,
+        path: &str,
+    ) -> anyhow::Result<()> {
+        let attempt = pinned::begin_graph_attempt(conn, overlay, path)?
+            .ok_or_else(|| anyhow::anyhow!("no pin of {path} to project"))?;
+        pinned::sync_graph_attempt(
+            &mut CodeGraph::new(overlay, client),
+            conn,
+            overlay,
+            path,
+            &attempt,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("the projection of the pin of {path} was superseded"))?;
+        Ok(())
+    }
+
+    /// A pinned version with no symbols and no imports writes no DEFINES or IMPORTS edge, so the
+    /// graph read never finds its copy. Repair under the overlay's claim must not requeue such a
+    /// pin on every run: after the first claimed repair and the pending-pin sync that follows
+    /// it, a second claimed repair leaves the pin projected and requeues nothing. A pin with
+    /// symbols whose copy the graph lacks is still requeued.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_does_not_requeue_an_edgeless_pin_on_every_claimed_run() -> anyhow::Result<()> {
+        let Some((config, mut live)) = live_graph("gcode_repair_edgeless_pin")? else {
+            return Ok(());
+        };
+        let worktree_path = format!(
+            "/tmp/gcode-repair-edgeless-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut fixture = PinFixture::with_overlay_id(path_overlay_id(&worktree_path))?;
+        let overlay = fixture.ctx.project_id.clone();
+        let parent = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        let empty = IndexedFile {
+            id: IndexedFile::make_id(&parent, "empty.rs", "hash-empty"),
+            project_id: parent.clone(),
+            file_path: "empty.rs".to_string(),
+            language: "rust".to_string(),
+            content_hash: "hash-empty".to_string(),
+            symbol_count: 0,
+            byte_size: 0,
+            indexed_at: String::new(),
+        };
+        api::upsert_file(&mut fixture.conn, &empty)?;
+        api::file_state::upsert_file_state(
+            &mut fixture.conn,
+            &machine_id,
+            &empty,
+            &fixture.ctx.project_root,
+            api::IndexWriteMode::Overlay,
+        )?;
+        fixture.pin(&parent, "empty.rs", "hash-empty")?;
+        project_pin(&mut fixture.conn, &mut live.0, &overlay, "empty.rs")?;
+        fixture.version(&parent, "missing.rs", "hash-missing", "fn_missing")?;
+        fixture.pin(&parent, "missing.rs", "hash-missing")?;
+        fixture.conn.execute(
+            "UPDATE code_overlay_pins SET graph_projected = true, graph_attempted_at = now()
+             WHERE overlay_project_id = $1 AND file_path = 'missing.rs'",
+            &[&db::id_param(&overlay)?],
+        )?;
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &overlay)?;
+        assert_eq!(
+            (
+                pin_flags(&mut fixture.conn, &overlay, "empty.rs")?,
+                graph_hashes(&mut live.0, &overlay, "empty.rs")?,
+            ),
+            ((true, false), BTreeSet::new()),
+            "the edge-less pin is projected and leaves no DEFINES or IMPORTS edge"
+        );
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let _worktree = RegisteredWorktree::register(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            &worktree_path,
+        )?;
+        let claimed = MaintenancePrincipal::issue(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            Some(&overlay),
+        )?;
+        let ctx = Context {
+            database_url: claimed.database_url.clone(),
+            falkordb: Some(config),
+            ..fixture.ctx.clone()
+        };
+
+        let first = run_locked(&ctx, Instant::now())
+            .map_err(|error| anyhow::anyhow!("first claimed repair failed: {error:#}"))?;
+        assert_eq!(
+            pin_flags(&mut fixture.conn, &overlay, "missing.rs")?,
+            (false, true),
+            "the first claimed repair requeues the pin with symbols whose copy the graph lacks"
+        );
+        project_pin(&mut fixture.conn, &mut live.0, &overlay, "empty.rs")?;
+        let second = run_locked(&ctx, Instant::now())
+            .map_err(|error| anyhow::anyhow!("second claimed repair failed: {error:#}"))?;
+
+        for output in [&first, &second] {
+            assert_eq!(
+                (
+                    output.mode,
+                    output.graph_reconcile.skipped_reason.clone(),
+                    output
+                        .graph_reconcile
+                        .backstop
+                        .as_ref()
+                        .map(|backstop| backstop.requeued_pins.is_some()),
+                ),
+                (RepairMode::Repair, None, Some(true)),
+                "each claimed repair reads the graph and runs the pin requeue: {output:?}"
+            );
+        }
+        assert_eq!(
+            (
+                pin_flags(&mut fixture.conn, &overlay, "empty.rs")?,
+                second
+                    .graph_reconcile
+                    .backstop
+                    .as_ref()
+                    .and_then(|backstop| backstop.requeued_pins),
+            ),
+            ((true, false), Some(0)),
+            "the second claimed repair leaves the edge-less pin projected and requeues nothing"
         );
         Ok(())
     }
