@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, Response};
+use axum::http::{Method, Request, Response, StatusCode};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
@@ -96,9 +96,15 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
             }
             let (parts, body) = request.into_parts();
             let caller = admission::admit(state, &ports, &parts, peer, body).await?;
-            Err(match parts.uri.path() {
+            let result = match parts.uri.path() {
                 RESTART_PATH => handlers::restart(state, &ports, &parts, &caller).await,
-                _ => bodies::not_implemented(),
+                SHUTDOWN_PATH => handlers::shutdown(state, &ports, &parts, &caller).await,
+                LEASE_HANDOFF_PATH => handlers::lease_handoff(state, &ports).await,
+                _ => return Err(bodies::not_implemented()),
+            };
+            Err(match result {
+                Ok(body) => bodies::response(StatusCode::OK, body),
+                Err(response) => response,
             })
         })
     }

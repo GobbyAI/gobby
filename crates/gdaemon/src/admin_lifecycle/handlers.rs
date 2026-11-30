@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use super::admission::{Caller, bool_value, query_arg};
 use super::bodies;
-use super::ports::{AdminLifecyclePorts, GuardRefusal};
+use super::ports::{AdminLifecyclePorts, GuardRefusal, HandoffGuard};
 use crate::front_door::FrontDoorState;
 use crate::lifecycle::shutdown_intent::MarkerIntent;
 use crate::lifecycle::stop::control::{BeginError, MarkerSpec, StopIntent, StopRequest};
@@ -41,18 +41,6 @@ pub(super) async fn restart(
     ports: &AdminLifecyclePorts,
     parts: &Parts,
     caller: &Caller,
-) -> Response<Body> {
-    match try_restart(state, ports, parts, caller).await {
-        Ok(body) => bodies::response(StatusCode::OK, body),
-        Err(response) => response,
-    }
-}
-
-async fn try_restart(
-    state: &FrontDoorState,
-    ports: &AdminLifecyclePorts,
-    parts: &Parts,
-    caller: &Caller,
 ) -> Result<Value, Response<Body>> {
     let entered = Instant::now();
     let [force, terminals] = query_flags(parts, ["force", "terminals"])
@@ -64,21 +52,13 @@ async fn try_restart(
         }));
     };
     if !force {
-        let active = ports
-            .protected_runs
-            .protected_runs(caller)
-            .await
-            .map_err(|_| bodies::unavailable(state))?;
-        if !active.is_empty() {
-            return Err(bodies::response(
-                StatusCode::CONFLICT,
-                json!({
-                    "status": "restart_protected",
-                    "message": "Restart blocked by active protected cron runs",
-                    "protected_runs": active
-                }),
-            ));
-        }
+        check_protected_runs(
+            state,
+            ports,
+            caller,
+            "Restart blocked by active protected cron runs",
+        )
+        .await?;
     }
     if let Some(message) = ports
         .start_proof
@@ -94,26 +74,7 @@ async fn try_restart(
             }),
         ));
     }
-    let _guard = if force {
-        None
-    } else {
-        Some(
-            ports
-                .handoff
-                .try_guard(&ports.machine_id)
-                .await
-                .map_err(|error| match error {
-                    GuardRefusal::Blocked(message) => bodies::response(
-                        StatusCode::CONFLICT,
-                        json!({
-                            "status": "handoff_pending",
-                            "message": message
-                        }),
-                    ),
-                    GuardRefusal::Unavailable => bodies::unavailable(state),
-                })?,
-        )
-    };
+    let _guard = handoff_guard(state, ports, force).await?;
     let reservation = ports
         .stop
         .begin(Instant::now())
@@ -145,6 +106,158 @@ async fn try_restart(
         "backend_pid": backend_pid,
         "response_time_ms": entered.elapsed().as_secs_f64() * 1000.0
     }))
+}
+
+pub(super) async fn shutdown(
+    state: &FrontDoorState,
+    ports: &AdminLifecyclePorts,
+    parts: &Parts,
+    caller: &Caller,
+) -> Result<Value, Response<Body>> {
+    let entered = Instant::now();
+    let [terminals, force, restart_supervisor] =
+        query_flags(parts, ["terminals", "force", "restart_supervisor"])
+            .map_err(|detail| bodies::response(StatusCode::UNPROCESSABLE_ENTITY, detail))?;
+    if !force {
+        check_protected_runs(
+            state,
+            ports,
+            caller,
+            "Shutdown blocked by active protected cron runs",
+        )
+        .await?;
+    }
+    let _guard = handoff_guard(state, ports, force).await?;
+
+    let mut details = Map::new();
+    if terminals {
+        details.insert("drain_terminals".into(), Value::Bool(true));
+    }
+    let marker_intent = if restart_supervisor {
+        details.insert("restart_scope".into(), Value::String("supervisor".into()));
+        MarkerIntent::Restart
+    } else {
+        MarkerIntent::Stop
+    };
+    commit_stop(
+        ports,
+        terminals,
+        MarkerSpec {
+            source: "http_shutdown",
+            intent: marker_intent,
+            details,
+        },
+    )
+    .map_err(|error| stop_refusal(state, error))?;
+    Ok(json!({
+        "status": "shutting_down",
+        "message": "Graceful shutdown initiated",
+        "response_time_ms": entered.elapsed().as_secs_f64() * 1000.0
+    }))
+}
+
+pub(super) async fn lease_handoff(
+    state: &FrontDoorState,
+    ports: &AdminLifecyclePorts,
+) -> Result<Value, Response<Body>> {
+    let counts = ports
+        .blockers
+        .counts(&ports.machine_id)
+        .await
+        .map_err(|_| bodies::unavailable(state))?;
+    let blockers: Map<String, Value> = [
+        ("active_agent_runs", counts.agent_runs),
+        ("active_cron_runs", counts.cron_runs),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(name, count)| (name.into(), Value::from(count)))
+    .collect();
+    if !blockers.is_empty() {
+        return Err(bodies::response(
+            StatusCode::CONFLICT,
+            json!({
+                "detail": {
+                    "message": "cooperative handoff requires local quiescence",
+                    "blockers": blockers
+                }
+            }),
+        ));
+    }
+    commit_stop(
+        ports,
+        false,
+        MarkerSpec {
+            source: "lease_handoff",
+            intent: MarkerIntent::Stop,
+            details: Map::new(),
+        },
+    )
+    .map_err(|error| stop_refusal(state, error))?;
+    Ok(json!({"handoff": "accepted"}))
+}
+
+async fn check_protected_runs(
+    state: &FrontDoorState,
+    ports: &AdminLifecyclePorts,
+    caller: &Caller,
+    message: &str,
+) -> Result<(), Response<Body>> {
+    let active = ports
+        .protected_runs
+        .protected_runs(caller)
+        .await
+        .map_err(|_| bodies::unavailable(state))?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    Err(bodies::response(
+        StatusCode::CONFLICT,
+        json!({
+            "status": "restart_protected",
+            "message": message,
+            "protected_runs": active
+        }),
+    ))
+}
+
+async fn handoff_guard(
+    state: &FrontDoorState,
+    ports: &AdminLifecyclePorts,
+    force: bool,
+) -> Result<Option<HandoffGuard>, Response<Body>> {
+    if force {
+        return Ok(None);
+    }
+    ports
+        .handoff
+        .try_guard(&ports.machine_id)
+        .await
+        .map(Some)
+        .map_err(|error| match error {
+            GuardRefusal::Blocked(message) => bodies::response(
+                StatusCode::CONFLICT,
+                json!({"status": "handoff_pending", "message": message}),
+            ),
+            GuardRefusal::Unavailable => bodies::unavailable(state),
+        })
+}
+
+fn commit_stop(
+    ports: &AdminLifecyclePorts,
+    drain_terminals: bool,
+    marker: MarkerSpec,
+) -> Result<(), BeginError> {
+    ports
+        .stop
+        .begin(Instant::now())?
+        .hand_off(StopRequest {
+            intent: StopIntent::Stop,
+            drain_terminals,
+            source: marker.source,
+            marker: Some(marker),
+        })
+        .map_err(|(error, _reservation)| error)
 }
 
 fn stop_refusal(state: &FrontDoorState, error: BeginError) -> Response<Body> {
