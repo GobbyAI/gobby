@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_stop_break_glass_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/a09f58a3-35a6-590f-adfa-166792ce69eb/stop",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "a09f58a3-35a6-590f-adfa-166792ce69eb"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_stop_break_glass_selector.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_mark_loop_complete_unknown",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:mark_loop_complete",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "mark_loop_complete",
+    "arguments": {
+      "session_id": "5e55ea11-0000-4000-8000-00000000dead"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_mark_loop_complete",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "mark_loop_complete",
+      "project_id": "39475798-9967-507b-94da-47dabe78d9f4"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"mark_loop_complete\",\n    \"description\": \"Mark the autonomous loop as complete, preventing session chaining. Accepts <project>#N, local #N/N, UUID, or prefix for session_id.\\n\\nArgs:\\n    session_id: (REQUIRED) Your session ID. Accepts <project>#N, local #N/N, UUID, or prefix. Get it from:\\n        1. Your injected context (look for 'Session Ref: #N' or 'session_id: xxx')\\n        2. Or call get_current_session(external_id, source) first\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"session_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "mark_loop_complete",
+          "description": "Mark the autonomous loop as complete, preventing session chaining. Accepts <project>#N, local #N/N, UUID, or prefix for session_id.\n\nArgs:\n    session_id: (REQUIRED) Your session ID. Accepts <project>#N, local #N/N, UUID, or prefix. Get it from:\n        1. Your injected context (look for 'Session Ref: #N' or 'session_id: xxx')\n        2. Or call get_current_session(external_id, source) first",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

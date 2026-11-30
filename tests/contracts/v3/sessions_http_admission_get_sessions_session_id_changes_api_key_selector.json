@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_changes_api_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/b9d09d7a-5020-5af5-8619-36c544105a33/changes",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "b9d09d7a-5020-5af5-8619-36c544105a33"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "README.md": "Synthetic base.\nSynthetic dirty line.\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_changes_api_key_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "mask": []
+}

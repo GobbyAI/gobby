@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_token_events_agent_token",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "agent_run:runner",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/token-events",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/5f4c1372-07ee-5acc-b966-757afbae5479/token-events",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-runner",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_token_events_agent_token.sql"
+    }
+  ],
+  "mask": []
+}

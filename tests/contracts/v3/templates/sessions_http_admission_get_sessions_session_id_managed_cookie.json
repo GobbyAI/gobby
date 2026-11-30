@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_managed_cookie",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/e016febe-0e65-5ff0-a63c-693f33227461",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_managed_cookie.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/response_time_ms"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_list_sessions",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:list_sessions",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "list_sessions",
+    "arguments": {
+      "project_id": "a561437a-2019-585c-806b-74ed68901691"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_mcp_list_sessions.sql"
+    }
+  ],
+  "mask": []
+}

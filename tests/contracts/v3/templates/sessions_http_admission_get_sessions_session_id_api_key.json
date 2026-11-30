@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_api_key",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/ef460bab-2685-5cdd-bbef-e95e57e9cc3b",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_api_key.sql"
+    }
+  ],
+  "mask": [
+    "/response/body/response_time_ms"
+  ]
+}

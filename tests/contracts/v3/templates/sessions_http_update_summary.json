@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_update_summary",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/update_summary",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/update_summary",
+    "query": {},
+    "headers": {},
+    "body": {
+      "session_id": "c1ede3b0-69d6-5f16-895c-ea578bfecd77",
+      "summary_path": "synthetic/summary.md"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_update_summary.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status",
+        "summary_path"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ]
+    }
+  ],
+  "mask": [
+    "/response/body/session/updated_at"
+  ]
+}

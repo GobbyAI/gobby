@@ -1,0 +1,29 @@
+[package]
+name = "gobby-projects"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Workspace-private gdaemon route family for /api/projects, /api/files and /api/chat/attachments"
+autotests = false
+
+[lib]
+name = "gobby_projects"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false }
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["postgres-pool", "route-family"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"

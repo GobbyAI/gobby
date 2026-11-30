@@ -23,6 +23,11 @@ daemon per group, described under Daemon groups.
 - `a1_config`: the runtime config routes. Shared. Startup keys: `sql`.
 - `a1_publisher`: the config publisher at daemon start. Not shared, so each case runs in a daemon of its own. The family has no startup key; each case's group carries that case's `sql` file.
 - `a1_runtime`: the runtime grant routes, with managed challenge, issuance and rotation, signed requests and renewal. Shared. Startup keys: `definitions`.
+- `sessions_http`: the session routes of the HTTP API and their admission matrix. Shared. Startup keys: `definitions`, `git_histories`.
+- `sessions_mcp`: the gobby-sessions tools, their schemas and the set_handoff gates. Shared. Startup keys: `definitions`, `git_histories`.
+- `agents_http`: the agent and attention routes of the HTTP API and their admission matrix. Shared. Startup keys: `definitions`.
+- `agents_mcp`: the gobby-agents messaging, attachment, wait and team tools and recipient admission. Shared. Startup keys: `definitions`.
+- `worktrees`: the worktree and clone tools and routes on temporary repositories, with their admission matrix. Shared. Startup keys: `definitions`, `git_histories`. Two replay targets read it: `worktrees` and `worktrees_http`.
 - `auth`: the sign-in routes (password login, sign-in links, logout and session status) and the API key routes (bootstrap, mint, list and revoke), with session cookies and browser sessions. Shared. No startup keys.
 - `obs`: the observability routes of the HTTP API: admin status, config, stats, usage and usage ledger, metrics, token timeseries, traces and unmodeled observations. Shared. No startup keys.
 - `obs_mcp`: the feedback review routes and tools, and the metrics tools (rule, tool, skill, session and usage metrics, retention and cleanup). Shared. Startup keys: `definitions`.
@@ -43,6 +48,16 @@ gives each case its group:
 
 - A case with `"daemon": "own"` gets a group of its own.
 - A case of a family that is not in `shared_families` gets a group of its own, named by the case.
+- A case whose seed names `terminal_context` (in an `sql` file or in an inline step) gets a group
+  of its own. The liveness monitor expires such a session row on its 30 s poll, so on a shared
+  daemon the expiry would land in a later case's `db_delta`. On its own daemon the case must
+  close before the monitor's first poll: the harness reads the monitor's logged start
+  (`SessionLivenessMonitor started` in the daemon's `logs/daemon.log`) and raises
+  `LivenessWindowError` when the case ends one poll interval or more after it, or when the log
+  holds no readable start.
+- A case that gets a group of its own by any rule above cannot also name a `"group"`; `group_key`
+  refuses it, because its startup is looked up by the case name and the named group would not
+  apply. Put that setup in a `groups` entry named by the case.
 - A case with `"group": "<name>"` in a shared family joins the family's group `<name>`.
 - Every other case of a shared family joins the family's main group.
 
@@ -65,6 +80,8 @@ The manifest declares these groups:
 - `traces`, under `obs`, has an empty entry, so it adds nothing to the family startup.
 - `small_limit`, under `files_hub`, sets the startup config keys `chat.attachment_max_file_bytes` to `16` and `chat.attachment_max_total_bytes_per_message` to `320`.
 - The `a1_publisher` groups are `a1_publisher_empty_store_ok`, `a1_publisher_removed_key_dropped`, `a1_publisher_restart_key_ok`, `a1_publisher_stored_revision_ok`, `a1_publisher_stored_template_ok` and `a1_publisher_stored_value_ok`. Each is the group of the case of the same name, and adds that case's `sql` file.
+- `machine_wide`, under `agents_http`, has an empty entry. Its cases are the machine-wide admission cells, which answer from a daemon with no seeded row.
+- `daemon_project`, under `worktrees`, adds `worktrees_group_daemon_project.sql`: one stale active clone in the daemon's own project.
 
 ## Recording a family
 
@@ -82,6 +99,11 @@ uv run python -m tests.contracts.recorder_v3 --family callers
 uv run python -m tests.contracts.recorder_v3 --family a1_config
 uv run python -m tests.contracts.recorder_v3 --family a1_publisher
 uv run python -m tests.contracts.recorder_v3 --family a1_runtime
+uv run python -m tests.contracts.recorder_v3 --family sessions_http
+uv run python -m tests.contracts.recorder_v3 --family sessions_mcp
+uv run python -m tests.contracts.recorder_v3 --family agents_http
+uv run python -m tests.contracts.recorder_v3 --family agents_mcp
+uv run python -m tests.contracts.recorder_v3 --family worktrees
 uv run python -m tests.contracts.recorder_v3 --family auth
 uv run python -m tests.contracts.recorder_v3 --family obs
 uv run python -m tests.contracts.recorder_v3 --family obs_mcp

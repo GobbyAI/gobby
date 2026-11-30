@@ -104,25 +104,6 @@ const MIDDLEWARE_REFUSALS: [&str; 3] = [
     "Browser project mismatch",
 ];
 
-/// Front-door recordings whose answer the replay compares with their backend twin instead.
-/// Each recording was made before the front door followed Python's bearer refusals, so it
-/// holds the answer the native door gave then. Python's own answer is in the twin, and the
-/// native answer must equal that twin.
-const TWIN_COMPARED: [(&str, &str); 3] = [
-    (
-        "callers_tasks_bearer_garbage",
-        "recorded before the front door answered a rejected bearer as Python does",
-    ),
-    (
-        "callers_tools_call_bearer_garbage",
-        "recorded before the front door answered a rejected bearer as Python does",
-    ),
-    (
-        "callers_tasks_bearer_empty",
-        "recorded before the front door answered an empty bearer as Python does",
-    ),
-];
-
 /// Python's signed-request routes, as `_SIGNED_ROUTES` in
 /// `src/gobby/runtime_grants/signed_request.py` lists them. The native door has no table for them
 /// yet, so the replay reads this copy from `tests/fixtures/signed_routes.json`, and
@@ -215,14 +196,6 @@ fn callers_cases() -> Vec<Case> {
 fn recording(name: &str) -> Value {
     let path = v3_dir().join(format!("{name}.json"));
     serde_json::from_slice(&std::fs::read(&path).expect("a recording file")).expect("json")
-}
-
-/// The backend twin of a front-door recording: the same request under the backend prefix.
-fn twin_name(name: &str) -> String {
-    format!(
-        "callers_backend_{}",
-        name.strip_prefix("callers_").unwrap_or(name)
-    )
 }
 
 /// Claims every path and answers an admitted request with its caller class, so the replay can
@@ -958,15 +931,6 @@ fn compare(case: &Case, credential: &str, observed: &Observed) -> Vec<String> {
     }
 }
 
-/// The mismatch lines for a listed front-door case against its backend twin's recorded answer.
-fn compare_twin(name: &str, observed: &Observed) -> Vec<String> {
-    let twin = recording(&twin_name(name));
-    let response = twin.get("response").expect("a twin response");
-    let status = response["status"].as_u64().expect("a twin status") as u16;
-    let body = response.get("body").cloned().unwrap_or(Value::Null);
-    compare_refusal(name, (status, &body), None, observed)
-}
-
 /// The run database the class A verifier reads, with the schema applied and the user and the
 /// cookie rows the callers recordings need. A logged-out cookie's row is removed again.
 fn hub_run_database() -> (RunDatabase, postgres::Client) {
@@ -1043,15 +1007,9 @@ async fn replay_cases(
             }
         };
         let observed = send(door, case, &headers).await;
-        if TWIN_COMPARED.iter().any(|(name, _)| *name == case.name) {
-            outcome
-                .mismatches
-                .extend(compare_twin(&case.name, &observed));
-        } else {
-            outcome
-                .mismatches
-                .extend(compare(case, &credential, &observed));
-        }
+        outcome
+            .mismatches
+            .extend(compare(case, &credential, &observed));
         outcome.replayed += 1;
     }
     outcome
@@ -1064,24 +1022,6 @@ fn recorded_callers_corpus_loads_through_the_pilot_loader() {
     let backend = cases.iter().filter(|case| case.target == "backend").count();
     assert_eq!(cases.len(), 313, "callers cases in the v3 manifest");
     assert_eq!(backend, 43, "callers cases with target backend");
-}
-
-#[test]
-fn recorded_callers_twins_differ_from_listed_recordings() {
-    for (name, reason) in TWIN_COMPARED {
-        assert!(!reason.is_empty(), "{name} names a reason");
-        let front = recording(name);
-        let twin = recording(&twin_name(name));
-        assert_eq!(
-            twin["target"], "backend",
-            "{name}: the twin is a backend answer"
-        );
-        assert_ne!(
-            (&front["response"]["status"], &front["response"]["body"]),
-            (&twin["response"]["status"], &twin["response"]["body"]),
-            "{name} still matches its backend twin, so it must leave the list"
-        );
-    }
 }
 
 /// `admission_local/units.rs` asserts the same for the runtime-grant routes, in

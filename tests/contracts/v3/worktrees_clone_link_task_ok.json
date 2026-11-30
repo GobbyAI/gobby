@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_clone_link_task_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-clones:link_task_to_clone",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-clones",
+    "tool": "link_task_to_clone",
+    "arguments": {
+      "clone_id": "dcbcea9e-fa9f-501f-8ad8-3e7a35c49a56",
+      "task_id": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_clone_link_task_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_clone_link_task_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {}
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "task_id",
+            "before": null,
+            "after": "f105d2a9-28c0-51b7-b9c5-ad947a321a62"
+          }
+        ]
+      }
+    }
+  ],
+  "mask": []
+}

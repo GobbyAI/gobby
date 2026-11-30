@@ -1,8 +1,8 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
 
 #[path = "build_zig.rs"]
 mod build_zig;
@@ -33,6 +33,27 @@ fn env_bool(name: &str) -> Option<bool> {
     }
 }
 
+/// Each local Zig package dir the vt-engine build could use, with the
+/// non-lazy pins it lacks, if any.
+fn missing_pins_report(vendored_dir: &Path) -> String {
+    let manifest = vendored_dir.join("build.zig.zon");
+    let global_cache = build_zig::zig_global_cache_dir(|name| env::var_os(name), cfg!(windows));
+    build_zig::package_dir_candidates(vendored_dir, global_cache.as_deref())
+        .iter()
+        .map(|candidate| {
+            let missing = build_zig::missing_pins(&manifest, candidate);
+            if candidate.is_dir() && missing.is_empty() {
+                format!("{} holds every non-lazy pin", candidate.display())
+            } else if candidate.is_dir() {
+                format!("{} lacks {}", candidate.display(), missing.join(", "))
+            } else {
+                format!("{} does not exist", candidate.display())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_zig.rs");
@@ -56,6 +77,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GTERM_BUILD_COMMIT");
     println!("cargo:rerun-if-env-changed=ZIG");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    for zig_cache_var in [
+        "ZIG_GLOBAL_CACHE_DIR",
+        "XDG_CACHE_HOME",
+        "HOME",
+        "LOCALAPPDATA",
+    ] {
+        println!("cargo:rerun-if-env-changed={zig_cache_var}");
+    }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let vendored_dir = manifest_dir.join("vendor/libghostty-vt");
@@ -83,39 +112,81 @@ fn main() {
         );
     }
     let zig = build_zig::machine_zig().unwrap_or_else(|message| panic!("{message}"));
-    let mut command = Command::new(&zig);
-    command
-        .arg("build")
-        .arg("-Demit-lib-vt")
-        .arg(format!("-Doptimize={optimize}"))
-        .arg(format!("-Dsimd={simd}"))
-        .arg(format!("-Dtarget={zig_target}"))
-        .arg(format!("-Dversion-string={version_string}"))
-        .arg("-Demit-xcframework=false")
-        .arg("--prefix")
-        .arg(&zig_prefix)
-        .arg("--cache-dir")
-        .arg(out_dir.join("zig-cache"))
-        .arg("--global-cache-dir")
-        .arg(out_dir.join("zig-global-cache"));
-    if let Ok(system_dir) = env::var("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR") {
-        command.arg("--system").arg(system_dir);
-    }
-
-    let status = match command.current_dir(&build_root).status() {
-        Ok(status) => status,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            panic!(
-                "zig not found (required Zig 0.16). Install Zig 0.16 and ensure `{}` is on PATH, or set ZIG to the zig binary.",
-                zig.to_string_lossy()
+    // The dir LIBGHOSTTY_VT_ZIG_SYSTEM_DIR names is used alone. Otherwise the
+    // build tries each vendored or machine package dir that holds every
+    // non-lazy pin, only reading it, and falls through to the next, then to
+    // fetching, when Zig refuses it: only Zig knows which lazy pins
+    // build.zig requests.
+    let explicit = env::var_os("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR").map(PathBuf::from);
+    let explicit_dir = explicit.clone();
+    let global_cache = build_zig::zig_global_cache_dir(|name| env::var_os(name), cfg!(windows));
+    let attempts = build_zig::system_dir_attempts(explicit, &vendored_dir, global_cache.as_deref());
+    let run_zig = |system_dir: Option<&Path>| -> Result<(), ExitStatus> {
+        let mut command = Command::new(&zig);
+        command
+            .arg("build")
+            .arg("-Demit-lib-vt")
+            .arg(format!("-Doptimize={optimize}"))
+            .arg(format!("-Dsimd={simd}"))
+            .arg(format!("-Dtarget={zig_target}"))
+            .arg(format!("-Dversion-string={version_string}"))
+            .arg("-Demit-xcframework=false")
+            .arg("--prefix")
+            .arg(&zig_prefix)
+            .arg("--cache-dir")
+            .arg(out_dir.join("zig-cache"))
+            .arg("--global-cache-dir")
+            .arg(out_dir.join("zig-global-cache"));
+        if let Some(system_dir) = system_dir {
+            command.arg("--system").arg(system_dir);
+        }
+        let status = match command.current_dir(&build_root).status() {
+            Ok(status) => status,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                panic!(
+                    "zig not found (required Zig 0.16). Install Zig 0.16 and ensure `{}` is on PATH, or set ZIG to the zig binary.",
+                    zig.to_string_lossy()
+                );
+            }
+            Err(err) => panic!("failed to execute zig build for vendored libghostty-vt: {err}"),
+        };
+        if status.success() {
+            return Ok(());
+        }
+        if let (Some(system_dir), None) = (system_dir, &explicit_dir) {
+            println!(
+                "cargo:warning=zig build --system {} failed: {status}; falling through to the \
+                 next Zig package dir or to fetching",
+                system_dir.display()
             );
         }
-        Err(err) => panic!("failed to execute zig build for vendored libghostty-vt: {err}"),
+        Err(status)
     };
-    assert!(
-        status.success(),
-        "zig build for vendored libghostty-vt failed: {status}"
-    );
+
+    if let Err(failures) = build_zig::first_success(&attempts, run_zig) {
+        let tried = failures
+            .iter()
+            .map(|(system_dir, status)| match system_dir {
+                Some(system_dir) => format!("--system {}: {status}", system_dir.display()),
+                None => format!("fetch: {status}"),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        match &explicit_dir {
+            Some(explicit_dir) => panic!(
+                "zig build for vendored libghostty-vt failed ({tried}). \
+                 LIBGHOSTTY_VT_ZIG_SYSTEM_DIR names {}, which is used alone.",
+                explicit_dir.display()
+            ),
+            None => panic!(
+                "zig build for vendored libghostty-vt failed ({tried}). Local Zig package \
+                 dirs: {}. The last attempt fetched; if the error above is a fetch failure, \
+                 run scripts/build_vendored_libghostty_vt.sh to fill one, or set \
+                 LIBGHOSTTY_VT_ZIG_SYSTEM_DIR to a complete Zig package dir.",
+                missing_pins_report(&vendored_dir)
+            ),
+        }
+    }
 
     // The installed archive is a Cargo-owned artifact, so cached build-script
     // output never names a source checkout that may be deleted.

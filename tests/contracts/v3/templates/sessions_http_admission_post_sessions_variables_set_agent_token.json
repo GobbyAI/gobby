@@ -1,0 +1,93 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_variables_set_agent_token",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "agent_run:runner",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/variables/set",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/c22352d7-2135-5c8f-88b6-f7602687919c/variables/set",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic_flag",
+      "value": true
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-runner",
+        "fixed_session": true
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_variables_set_agent_token.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

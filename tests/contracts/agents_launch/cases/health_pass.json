@@ -1,0 +1,55 @@
+{
+  "cases": [
+    {
+      "id": "health-pass-calls-remote-reconciler",
+      "kind": "health_pass",
+      "provenance": "synthetic",
+      "description": "One health pass over a machine with no local active runs still calls the remote run reconciler once.",
+      "input": {},
+      "expect": {
+        "result": {
+          "cleaned": 0
+        },
+        "frames": [],
+        "launches": [
+          {
+            "create_calls": 0,
+            "request": null,
+            "killed_host_ids": [],
+            "write_log": [],
+            "store": null
+          }
+        ],
+        "calls": [
+          {
+            "collaborator": "reconciler",
+            "method": "reconcile",
+            "args": [],
+            "kwargs": {
+              "cleaned": 0
+            },
+            "outcome": "ok"
+          }
+        ],
+        "rows": {
+          "agent_runs": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "machine_id": "@local-machine@",
+              "source": "claude",
+              "status": "active",
+              "agent_run_id": null,
+              "workflow_name": null,
+              "agent_depth": 0
+            }
+          ],
+          "terminals": [],
+          "tasks": [],
+          "task_dispatch_mutex": []
+        }
+      }
+    }
+  ]
+}

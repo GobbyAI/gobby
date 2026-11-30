@@ -1,0 +1,1457 @@
+{
+  "cases": [
+    {
+      "id": "wake_active_session_waits_for_next_call",
+      "kind": "wake",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "droid",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal",
+          "state": "empty"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "set_session_status",
+          "status": "paused"
+        },
+        {
+          "op": "dispatch_live_wake"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "next_call_context",
+              "skipped": "session_active",
+              "ism_persisted": true,
+              "decline_reason": "session_active"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "set_session_status"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": true,
+              "method": "terminal"
+            },
+            "calls": [
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_text",
+                "args": [
+                  "[Gobby] Check messages"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_key",
+                "args": [
+                  "enter"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-session@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:01+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "wake_protected_statuses_refused_without_write",
+      "kind": "wake",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal",
+          "state": "empty"
+        },
+        {
+          "op": "set_session_status",
+          "status": "interrupted"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "set_session_status",
+          "status": "awaiting_input"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "set_session_status",
+          "status": "awaiting_approval"
+        },
+        {
+          "op": "dispatch_live_wake"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "set_session_status"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "session_status": "interrupted",
+              "delivered": false,
+              "method": null,
+              "skipped": "session_interrupted",
+              "error_code": "session_interrupted",
+              "decline_reason": "session_interrupted"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "set_session_status"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "session_status": "awaiting_input",
+              "delivered": false,
+              "method": null,
+              "skipped": "session_awaiting_input",
+              "error_code": "session_awaiting_input",
+              "decline_reason": "session_awaiting_input"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "set_session_status"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "session_status": "awaiting_approval",
+              "delivered": false,
+              "method": null,
+              "skipped": "session_awaiting_approval",
+              "error_code": "session_awaiting_approval",
+              "decline_reason": "session_awaiting_approval"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "wake_awaiting_handoff_continuation",
+      "kind": "wake",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "awaiting_handoff"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal",
+          "state": "empty"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "dispatch_live_wake",
+          "bypass_debounce": true
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "session_status": "awaiting_handoff",
+              "delivered": false,
+              "method": null,
+              "skipped": "session_awaiting_handoff",
+              "error_code": "session_awaiting_handoff",
+              "decline_reason": "session_awaiting_handoff"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "session_status": "awaiting_handoff",
+              "delivered": false,
+              "method": null,
+              "skipped": "session_awaiting_handoff",
+              "error_code": "session_awaiting_handoff",
+              "decline_reason": "session_awaiting_handoff"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "wake_expired_not_live_and_missing_sessions",
+      "kind": "wake",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal",
+          "state": "empty"
+        },
+        {
+          "op": "set_session_status",
+          "status": "expired"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "set_session_status",
+          "status": "deleted"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "dispatch_live_wake",
+          "session": "synthetic-missing-session"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "set_session_status"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "session_status": "expired",
+              "delivered": false,
+              "method": null,
+              "skipped": "session_expired",
+              "error_code": "session_expired",
+              "decline_reason": "session_expired"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "set_session_status"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "session_status": "deleted",
+              "delivered": false,
+              "method": null,
+              "skipped": "session_not_live",
+              "error_code": "session_not_live",
+              "decline_reason": "session_not_live"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-missing-session@",
+              "delivered": false,
+              "method": null,
+              "error": "session_not_found",
+              "error_code": "session_not_found",
+              "error_message": "Session @synthetic-missing-session@ not found"
+            },
+            "calls": [],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "Cannot wake session @synthetic-missing-session@: not found"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "wake_mailbox_read_and_debounce_window",
+      "kind": "wake",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "waiting"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal",
+          "state": "empty"
+        },
+        {
+          "op": "seed_message",
+          "to": "synthetic-session",
+          "content": "synthetic first"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "seed_message",
+          "to": "synthetic-session",
+          "content": "synthetic second"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 31
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "mark_read",
+          "session": "synthetic-session"
+        },
+        {
+          "op": "dispatch_live_wake",
+          "require_unread": true
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "seed_message"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": true,
+              "method": "terminal"
+            },
+            "calls": [
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_text",
+                "args": [
+                  "[Gobby] Check messages"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_key",
+                "args": [
+                  "enter"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-session@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:01+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": []
+          },
+          {
+            "op": "seed_message"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "debounced",
+              "decline_reason": "debounced"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": true,
+              "method": "terminal"
+            },
+            "calls": [
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_text",
+                "args": [
+                  "[Gobby] Check messages"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_key",
+                "args": [
+                  "enter"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-session@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:33+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": []
+          },
+          {
+            "op": "mark_read"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "next_call_context",
+              "skipped": "mailbox_read",
+              "decline_reason": "mailbox_read"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "wake_without_terminal_sdk_resumer_or_no_channel",
+      "kind": "wake",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "seed_session",
+          "external_id": "synthetic-agent-session",
+          "source": "codex",
+          "status": "idle",
+          "agent_depth": 1,
+          "parent": "synthetic-session"
+        },
+        {
+          "op": "dispatch_live_wake",
+          "session": "synthetic-agent-session"
+        },
+        {
+          "op": "dispatch_live_wake",
+          "session": "synthetic-agent-session",
+          "bypass_debounce": true,
+          "fail": {
+            "collaborator": "sdk_resumer",
+            "method": "resume"
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": null,
+              "error": "no_live_wake_channel",
+              "error_code": "no_live_wake_channel",
+              "error_message": "Session has no live terminal binding for wake"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "seed_session"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-agent-session@",
+              "delivered": true,
+              "method": "sdk"
+            },
+            "calls": [
+              {
+                "collaborator": "sdk_resumer",
+                "method": "resume",
+                "args": [
+                  "synthetic-agent-session",
+                  "[Gobby] Check messages\n"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-agent-session@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:00+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": []
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-agent-session@",
+              "delivered": false,
+              "method": "sdk",
+              "error": "sdk_resume_failed",
+              "error_code": "sdk_resume_failed",
+              "error_message": "SDK resume failed"
+            },
+            "calls": [
+              {
+                "collaborator": "sdk_resumer",
+                "method": "resume",
+                "args": [
+                  "synthetic-agent-session",
+                  "[Gobby] Check messages\n"
+                ],
+                "kwargs": {},
+                "outcome": "failed"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "SDK resume failed for session @synthetic-agent-session@ (sdk=synthetic-agent-session)"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "wake_web_chat_registry_success_and_failures",
+      "kind": "wake",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "claude",
+        "status": "idle",
+        "session_type": "web_chat"
+      },
+      "steps": [
+        {
+          "op": "dispatch_live_wake",
+          "web_chat_registry": "absent"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "dispatch_live_wake",
+          "bypass_debounce": true,
+          "fail": {
+            "collaborator": "web_chat_registry",
+            "method": "wake_session"
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "web_chat",
+              "error": "no_live_web_chat_session",
+              "error_code": "no_live_web_chat_session",
+              "error_message": "No live web_chat session found for @synthetic-session@"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": true,
+              "method": "web_chat"
+            },
+            "calls": [
+              {
+                "collaborator": "web_chat_registry",
+                "method": "wake_session",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-session@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:00+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": []
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "web_chat",
+              "skipped": "debounced",
+              "decline_reason": "debounced"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "web_chat",
+              "error": "injected web_chat_registry.wake_session failure",
+              "error_code": "web_chat_wake_failed",
+              "error_message": "injected web_chat_registry.wake_session failure"
+            },
+            "calls": [
+              {
+                "collaborator": "web_chat_registry",
+                "method": "wake_session",
+                "args": [
+                  "@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "failed"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "web_chat wake failed for session @synthetic-session@: injected web_chat_registry.wake_session failure"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "wake_terminal_write_sequence_and_declines",
+      "kind": "wake",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal",
+          "state": "empty"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "dispatch_live_wake"
+        },
+        {
+          "op": "dispatch_live_wake",
+          "bypass_debounce": true,
+          "fail": {
+            "collaborator": "terminal_runtime",
+            "method": "write_text"
+          }
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": true,
+              "method": "terminal"
+            },
+            "calls": [
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_text",
+                "args": [
+                  "[Gobby] Check messages"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_key",
+                "args": [
+                  "enter"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-session@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:00:01+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": []
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "skipped": "debounced",
+              "decline_reason": "debounced"
+            },
+            "calls": [],
+            "db": {},
+            "logs": []
+          },
+          {
+            "op": "dispatch_live_wake",
+            "result": {
+              "session_id": "@synthetic-session@",
+              "delivered": false,
+              "method": "terminal",
+              "error": "terminal_wake_failed",
+              "error_code": "terminal_wake_failed",
+              "error_message": "injected terminal_runtime.write_text failure"
+            },
+            "calls": [
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_text",
+                "args": [
+                  "[Gobby] Check messages"
+                ],
+                "kwargs": {},
+                "outcome": "failed"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "terminal wake failed for session @synthetic-session@ (terminal=@synthetic-terminal@)"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "wake_composer_retry_backoff_to_cap",
+      "kind": "wake",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "idle"
+      },
+      "steps": [
+        {
+          "op": "seed_terminal",
+          "terminal_id": "synthetic-terminal"
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal",
+          "state": "draft",
+          "line": "synthetic draft"
+        },
+        {
+          "op": "seed_message",
+          "to": "synthetic-session"
+        },
+        {
+          "op": "run_composer_retry",
+          "waits": 6
+        },
+        {
+          "op": "report_composer",
+          "terminal_id": "synthetic-terminal",
+          "state": "empty"
+        },
+        {
+          "op": "run_composer_retry",
+          "waits": 1
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "seed_message"
+          },
+          {
+            "op": "run_composer_retry",
+            "result": {
+              "parked": "retry parked before a 240.0 s wait"
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  30.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  60.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  120.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  240.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  240.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  240.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {},
+            "logs": [
+              [
+                "WARNING",
+                "wake for session @synthetic-session@ deferred: composer holds an operator draft"
+              ],
+              [
+                "WARNING",
+                "wake for session @synthetic-session@ deferred: composer holds an operator draft"
+              ],
+              [
+                "WARNING",
+                "wake for session @synthetic-session@ deferred: composer holds an operator draft"
+              ],
+              [
+                "WARNING",
+                "wake for session @synthetic-session@ deferred: composer holds an operator draft"
+              ],
+              [
+                "WARNING",
+                "wake for session @synthetic-session@ deferred: composer holds an operator draft"
+              ],
+              [
+                "WARNING",
+                "wake for session @synthetic-session@ deferred: composer holds an operator draft"
+              ]
+            ]
+          },
+          {
+            "op": "report_composer"
+          },
+          {
+            "op": "run_composer_retry",
+            "result": {
+              "returned": true
+            },
+            "calls": [
+              {
+                "collaborator": "wake_dispatcher",
+                "method": "composer_retry_wait",
+                "args": [
+                  15.0
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "activity_probe",
+                "method": "probe",
+                "args": [
+                  "@synthetic-session@",
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "attention_store",
+                "method": "get",
+                "args": [
+                  "session:@synthetic-session@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "lease_registry",
+                "method": "focus_held",
+                "args": [
+                  "@synthetic-terminal@"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_text",
+                "args": [
+                  "[Gobby] Check messages"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "terminal_runtime",
+                "method": "write_key",
+                "args": [
+                  "enter"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "db": {
+              "session_variables": [
+                {
+                  "session_id": "@synthetic-session@",
+                  "variables": {
+                    "live_wake_sent_at": "2026-11-23T12:12:01+00:00"
+                  }
+                }
+              ]
+            },
+            "logs": []
+          }
+        ]
+      }
+    }
+  ]
+}

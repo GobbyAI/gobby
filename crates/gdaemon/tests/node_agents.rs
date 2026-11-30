@@ -153,7 +153,8 @@ async fn node_adopts_terminal_host() -> Result<()> {
         }
     })
     .await??;
-    // A bound socket alone precedes serve_doors polling shutdown_signal.
+    // A bound socket alone precedes serve_doors; health answers only once its accept loops
+    // run, and the SIGTERM handler is registered before they start.
     stream
         .write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await?;

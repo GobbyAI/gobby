@@ -98,3 +98,16 @@ def test_gate_runs_as_a_script_on_the_scratch_directory(tmp_path: Path) -> None:
         [sys.executable, "-I", str(GATE), str(tmp_path)], capture_output=True, text=True
     )
     assert failing.returncode == 1 and "pilot-a1.xml" in failing.stderr, failing.stderr
+
+
+def test_check_times_reads_only_the_second_set_files_it_is_given(tmp_path: Path) -> None:
+    second = pilot_time_gate.SESSIONS_AGENTS_TARGETS
+    assert second and not set(second) & set(TARGETS), second
+    # The pilot's six are far over the sum; the second set's files alone are read.
+    _write(tmp_path, {**_all(599.0), **dict.fromkeys(second, 100.0)})
+    files = pilot_time_gate.junit_files(tmp_path, second)
+    assert [path.name for path in files] == [f"pilot-{target}.xml" for target in second]
+    assert pilot_time_gate.check_times(files) == [], "the second set passes under both limits"
+    _write(tmp_path, {second[0]: 600.5})
+    problems = pilot_time_gate.check_times(pilot_time_gate.junit_files(tmp_path, second))
+    assert problems and f"pilot-{second[0]}.xml" in problems[0], problems

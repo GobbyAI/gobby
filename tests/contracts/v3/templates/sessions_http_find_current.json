@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_find_current",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/find_current",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/find_current",
+    "query": {},
+    "headers": {},
+    "body": {
+      "external_id": "sessions_http_find_current/subject",
+      "source": "claude",
+      "project_id": "2f84c786-7dbe-5b6e-bc1d-0a59d5af55ba"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_find_current.sql"
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,3 @@
+-- One active session whose terminal context names a synthetic parent pid.
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity, terminal_context)
+SELECT '6f38e4fc-5d8e-5b11-8ff1-4354b3962848', 'sessions_http_admission_post_sessions_find_by_terminal_context_cookie/subject', '21000000-0000-4000-8000-000000000002', 'claude', '33146c1a-1109-5fa1-8498-649efff35a5e', 'active', 1, TRUE, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '{"parent_pid": 424242, "tmux_pane": "%synthetic"}';

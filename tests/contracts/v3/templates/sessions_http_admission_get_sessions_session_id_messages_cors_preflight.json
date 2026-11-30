@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_messages_cors_preflight",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP OPTIONS /api/sessions/{session_id}/messages",
+  "request": {
+    "method": "OPTIONS",
+    "path": "/api/sessions/ac8321b5-b4fe-5073-aa90-c639d1651b08/messages",
+    "query": {},
+    "headers": {
+      "Origin": "http://localhost:5173",
+      "Access-Control-Request-Method": "GET",
+      "X-Gobby-Project-Id": "ba5ea255-9004-5956-8366-90c6245f542b"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "cors_headers": true,
+  "mask": []
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_changes_diff_outside_path",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes/diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/3d14256e-9514-5a32-ad8a-9ab51e2dd760/changes/diff",
+    "query": {
+      "path": "../outside.txt"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base"
+    },
+    {
+      "sql": "sessions_http_changes_diff_outside_path.sql"
+    }
+  ],
+  "mask": []
+}

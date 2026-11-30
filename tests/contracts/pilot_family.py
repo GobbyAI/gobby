@@ -91,8 +91,10 @@ def family_files(cases: Sequence[Mapping[str, Any]], families: Sequence[str]) ->
         if template.is_file():
             files.add(template)
         for step in case.get("seed", []) or []:
-            if isinstance(step, Mapping) and isinstance(step.get("sql"), str):
-                files.add(V3_DIR / "seeds" / step["sql"])
+            if isinstance(step, Mapping) and "sql" in step:
+                from tests.contracts.recorder_v3_support import seed_sql_path
+
+                files.add(seed_sql_path(step["sql"], seed_dir=V3_DIR / "seeds"))
         files.update(_referenced_yaml(case))
     document = manifest()
     for family in families:

@@ -1,0 +1,134 @@
+{
+  "cases": [
+    {
+      "id": "get-node-worktree-answers-from-the-row-without-a-frame",
+      "kind": "remote_get",
+      "provenance": "synthetic",
+      "description": "get_worktree of a worktree row the remote node owns answers the row with git_status null and sends no frame.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "get_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "worktree": {
+            "id": "@worktree:main@",
+            "project_id": "@project@",
+            "machine_id": "@remote-machine@",
+            "task_id": null,
+            "branch_name": "synthetic/main",
+            "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+            "base_branch": "main",
+            "agent_session_id": null,
+            "status": "active",
+            "created_at": "2026-01-02T03:04:05+00:00",
+            "updated_at": "2026-01-02T03:04:05+00:00",
+            "last_activity_at": null,
+            "merged_at": null,
+            "merge_state": null,
+            "cleanup_after": null,
+            "workspace_role": "task"
+          },
+          "git_status": null
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "get-node-clone-answers-from-the-row-without-a-frame",
+      "kind": "remote_get",
+      "provenance": "synthetic",
+      "description": "get_clone of a clone row the remote node owns answers the row with disk_exists null and sends no frame.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "get_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "clone": {
+            "id": "@clone:main@",
+            "project_id": "@project@",
+            "machine_id": "@remote-machine@",
+            "branch_name": "synthetic/main",
+            "clone_path": "/node-only/@remote-machine@/clones/main",
+            "base_branch": "main",
+            "task_id": null,
+            "agent_session_id": null,
+            "status": "active",
+            "remote_url": null,
+            "last_sync_at": null,
+            "cleanup_after": null,
+            "created_at": "2026-01-02T03:04:05+00:00",
+            "updated_at": "2026-01-02T03:04:05+00:00",
+            "workspace_role": "task",
+            "disk_exists": null
+          }
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

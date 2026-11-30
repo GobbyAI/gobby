@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_get_current_session_unknown",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-sessions:get_current_session",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_current_session",
+    "arguments": {
+      "external_id": "synthetic-missing",
+      "source": "claude"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default"
+      }
+    }
+  ],
+  "mask": []
+}

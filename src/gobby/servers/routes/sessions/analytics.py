@@ -224,7 +224,7 @@ def register_analytics_routes(
                 "reason": signal.reason,
                 "source": signal.source,
                 "signaled_at": signal.requested_at.isoformat(),
-                "acknowledged": signal.acknowledged,
+                "acknowledged": not signal.is_pending,
                 "acknowledged_at": (
                     signal.acknowledged_at.isoformat() if signal.acknowledged_at else None
                 ),

@@ -1,0 +1,96 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_admission_get_source_control_clones_local_operator",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/clones",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/clones",
+    "query": {
+      "project_id": "3fa0bf5d-6898-580c-9a2f-510a9174051a"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_admission_get_source_control_clones_local_operator/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_admission_get_source_control_clones_local_operator.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "clones": [
+        {
+          "id": "89d578e1-b746-5832-924c-e4c6b09baeaf",
+          "project_id": "3fa0bf5d-6898-580c-9a2f-510a9174051a",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "branch_name": "synthetic-candidate",
+          "clone_path": "@mask@",
+          "base_branch": "trunk",
+          "task_id": null,
+          "agent_session_id": null,
+          "status": "active",
+          "remote_url": null,
+          "last_sync_at": null,
+          "cleanup_after": null,
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "workspace_role": "task"
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/clones/0/clone_path"
+  ]
+}

@@ -1,0 +1,191 @@
+{
+  "family": "worktrees",
+  "cannot_record": [
+    {
+      "item": "delete_worktree worktree_removal_in_progress",
+      "reason": "The refusal answers only while another remover holds the worktree row (SELECT ... FOR UPDATE, src/gobby/storage/isolation_cleanup.py lock_isolation_for_removal) or the tree's removal flock (src/gobby/worktrees/removal_lock.py hold_tree_removal) during the call; a daemon case's seeds finish before its call and hold neither lock, so no daemon case can reach it",
+      "owner": "AG-4 native tests"
+    },
+    {
+      "item": "refusal GET /api/source-control/worktrees/stats",
+      "reason": "The route takes one optional string query parameter and answers {\"stats\": {}} with no project or storage; it holds no refusal of its own (src/gobby/servers/routes/source_control_worktrees.py:178-187), so its refusals are the admission cells only",
+      "owner": "AG-4 native tests"
+    },
+    {
+      "item": "success MCP gobby-clones:merge_clone",
+      "reason": "The clone tools bind to the daemon's own project and checkout, not the caller's (src/gobby/mcp_proxy/registries.py:424-428 passes the daemon's git manager and project id, which src/gobby/runner_init/services.py:790-806 takes from the daemon's working directory). The harness builds that checkout as the run root's e2e repository and commits it before .gobby/project.json is written (tests/e2e/conftest.py:1044-1054), so it tracks no .gobby/ path. A merge stashes the target's .gobby/ paths before it lands (src/gobby/mcp_proxy/tools/_clones_operations.py:464-475), and that stash refuses a checkout that tracks none ('pathspec did not match any file(s) known to git'), so no daemon case reaches a landing, and no case seed reaches the daemon's checkout",
+      "owner": "AG-4 native tests"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "http": [
+      {
+        "method": "GET",
+        "route": "/api/source-control/worktrees"
+      },
+      {
+        "method": "POST",
+        "route": "/api/source-control/worktrees"
+      },
+      {
+        "method": "GET",
+        "route": "/api/source-control/worktrees/stats"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/source-control/worktrees/{worktree_id}"
+      },
+      {
+        "method": "POST",
+        "route": "/api/source-control/worktrees/cleanup"
+      },
+      {
+        "method": "POST",
+        "route": "/api/source-control/worktrees/{worktree_id}/sync"
+      },
+      {
+        "method": "GET",
+        "route": "/api/source-control/clones"
+      },
+      {
+        "method": "DELETE",
+        "route": "/api/source-control/clones/{clone_id}"
+      },
+      {
+        "method": "POST",
+        "route": "/api/source-control/clones/{clone_id}/sync"
+      }
+    ]
+  },
+  "tools": {
+    "worktrees": [
+      {
+        "server": "gobby-worktrees",
+        "tool": "create_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "get_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "list_worktrees"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "get_worktree_stats"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "get_worktree_by_task"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "claim_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "release_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "delete_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "mark_worktree_merged"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "abandon_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "reactivate_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "link_task_to_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "set_worktree_note"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "sync_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "merge_worktree"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "push_branch"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "detect_stale_worktrees"
+      },
+      {
+        "server": "gobby-worktrees",
+        "tool": "cleanup_stale_worktrees"
+      }
+    ],
+    "clones": [
+      {
+        "server": "gobby-clones",
+        "tool": "create_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "get_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "list_clones"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "claim_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "release_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "get_clone_by_task"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "link_task_to_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "get_clone_stats"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "detect_stale_clones"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "cleanup_stale_clones"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "delete_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "sync_clone"
+      },
+      {
+        "server": "gobby-clones",
+        "tool": "merge_clone"
+      }
+    ]
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_restore_transcript_no_archive",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP gobby-sessions:restore_session_transcript",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "restore_session_transcript",
+    "arguments": {
+      "session_id": "952ca73e-1cda-5485-b224-7fddd1bccdb1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_mcp_restore_transcript_no_archive.sql"
+    }
+  ],
+  "response": {
+    "error": "No archive found or original file still exists",
+    "session_id": "952ca73e-1cda-5485-b224-7fddd1bccdb1",
+    "success": false
+  },
+  "mask": []
+}

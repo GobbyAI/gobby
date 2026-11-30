@@ -1,0 +1,3 @@
+-- One active clone row on the case's linked candidate tree; the checkout's
+-- origin remote is the repository itself, tracked by the candidate branch.
+INSERT INTO clones (id, project_id, machine_id, branch_name, clone_path, base_branch, status, created_at, updated_at) SELECT '6764db30-d3a3-5afb-ab78-37f11b14092b', c.project_id, c.machine_id, 'synthetic-candidate', regexp_replace(c.root_path, '/\.gobby-home/projects/[^/]+$', '') || '/.gobby-home/.gobby/clones/worktrees_admission_post_source_control_clones_clone_id_sync_machine_key_selector/synthetic-candidate', 'trunk', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z' FROM project_checkouts c WHERE c.project_id = 'd2212dfa-a05d-50d0-97b2-145038831ed4';
