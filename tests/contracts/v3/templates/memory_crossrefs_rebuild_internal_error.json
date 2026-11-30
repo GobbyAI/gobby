@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "memory_crossrefs_rebuild_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.http-crossrefs-rebuild.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP POST /api/memories/crossrefs/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/crossrefs/rebuild",
+    "query": {
+      "project_id": "d1c95ef3-1142-541a-a5f3-c920e1b547ba"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_crossrefs_rebuild_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

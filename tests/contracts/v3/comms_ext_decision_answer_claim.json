@@ -1,0 +1,365 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_decision_answer_claim",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:557fc23b469e1d10936a6f732b860a1f310ee9a7"
+  ],
+  "ledger_key": "HTTP POST /api/comms/webhooks/{channel_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/webhooks/corpus-telegram",
+    "query": {},
+    "headers": {},
+    "body": {
+      "update_id": 880002,
+      "callback_query": {
+        "id": "corpus-callback-0002",
+        "from": {
+          "id": 700001,
+          "is_bot": false,
+          "first_name": "corpus",
+          "username": "corpus_asker"
+        },
+        "message": {
+          "message_id": 5001,
+          "date": 1700000000,
+          "chat": {
+            "id": 700001,
+            "type": "private"
+          }
+        },
+        "chat_instance": "corpus-chat-instance",
+        "data": "@decision_token@"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "asker",
+        "agent": "synthetic-comms-seat",
+        "source": "comms",
+        "fixed_session": true
+      }
+    },
+    {
+      "sql": "comms_ext_decision_answer_claim.sql"
+    },
+    {
+      "http": {
+        "method": "PUT",
+        "path": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+        "credential": "operator",
+        "body": {
+          "config": {
+            "allow_from": [
+              "700001"
+            ],
+            "responder": {
+              "enabled": true,
+              "agent": "synthetic-comms-responder",
+              "provider": "claude"
+            }
+          }
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/mcp/gobby-communications/tools/send_message",
+        "credential": "session:asker",
+        "body": {
+          "channel": "corpus-telegram",
+          "content": "corpus decision: ship the release?",
+          "inline_keyboard": [
+            [
+              {
+                "text": "Ship",
+                "value": "ship"
+              },
+              {
+                "text": "Hold",
+                "value": "hold"
+              }
+            ]
+          ]
+        },
+        "capture_edge": {
+          "host": "api.telegram.org",
+          "fields": {
+            "/reply_markup/inline_keyboard/0/0/callback_data": "@decision_token@"
+          }
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "ok",
+      "messages": 1
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type",
+        "session_id",
+        "status",
+        "metadata_json"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+            "direction": "inbound",
+            "content": "ship",
+            "content_type": "callback",
+            "session_id": "7218584b-b54e-5774-b285-59dbc0573238",
+            "status": "sent",
+            "metadata_json": {
+              "chat_id": "700001",
+              "user_id": "700001",
+              "username": "corpus_asker",
+              "mentioned": true,
+              "answer_epoch": "@mask@",
+              "session_route": "callback",
+              "answer_attempt": 1,
+              "answer_outcome": "delivered",
+              "callback_value": "ship",
+              "answer_delivery": "responder",
+              "callback_status": "ok",
+              "external_user_id": "700001",
+              "conversation_type": "private",
+              "external_username": "corpus_asker",
+              "callback_source_id": "@mask@",
+              "telegram_update_id": 880002,
+              "callback_generation": 0,
+              "callback_project_id": "494dafcc-39d4-544e-8526-6277ce7c2947",
+              "callback_session_id": "7218584b-b54e-5774-b285-59dbc0573238",
+              "platform_channel_id": "700001",
+              "callback_decision_id": "@mask@",
+              "conversation_reference": {
+                "conversation_id": "700001"
+              },
+              "callback_source_message_id": "5001",
+              "telegram_callback_query_id": "corpus-callback-0002"
+            }
+          }
+        ],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:2@"
+            },
+            "column": "metadata_json",
+            "before": {
+              "inline_keyboard": [
+                [
+                  {
+                    "text": "Ship",
+                    "value": "ship"
+                  },
+                  {
+                    "text": "Hold",
+                    "value": "hold"
+                  }
+                ]
+              ],
+              "callback_project_id": "494dafcc-39d4-544e-8526-6277ce7c2947",
+              "callback_ttl_seconds": 300,
+              "platform_destination": "700001",
+              "platform_message_ids": [
+                "5001"
+              ],
+              "telegram_sender_label": "Responder (comms_ext_decision_answer_claim#1)",
+              "conversation_reference": {
+                "conversation_id": "700001"
+              }
+            },
+            "after": {
+              "callback_state": "answered",
+              "inline_keyboard": [
+                [
+                  {
+                    "text": "Ship",
+                    "value": "ship"
+                  },
+                  {
+                    "text": "Hold",
+                    "value": "hold"
+                  }
+                ]
+              ],
+              "callback_answer_id": "@mask@",
+              "callback_project_id": "494dafcc-39d4-544e-8526-6277ce7c2947",
+              "callback_ttl_seconds": 300,
+              "platform_destination": "700001",
+              "platform_message_ids": [
+                "5001"
+              ],
+              "telegram_sender_label": "Responder (comms_ext_decision_answer_claim#1)",
+              "conversation_reference": {
+                "conversation_id": "700001"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "from_session",
+        "to_session",
+        "content",
+        "message_type",
+        "metadata_json",
+        "delivered_at"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "delivered_at": "ts_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "from_session": "1b2e3c51-949f-577a-9ae7-b7e8e8bce4e2",
+            "to_session": "7218584b-b54e-5774-b285-59dbc0573238",
+            "content": "@mask@",
+            "message_type": "telegram_message",
+            "metadata_json": {
+              "sender": "700001",
+              "callback_data": "ship",
+              "wake_requested": false,
+              "comms_answer_id": "@mask@",
+              "sender_username": "corpus_asker",
+              "comms_channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+              "telegram_chat_id": "700001",
+              "comms_decision_id": "@mask@",
+              "comms_identity_id": "c0a1e2d3-0b5e-4c6d-8e7f-0c0a0c0a0601"
+            },
+            "delivered_at": "@ts:1@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "llm_edge",
+      "match": {
+        "script": "comms_ext_decision_answer_claim.json",
+        "settle": "comms_ext_decision_answer_claim_settled.sql"
+      },
+      "recorded": []
+    },
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "communications_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/message/id": "uuid_ordinal",
+        "/message/created_at": "ts_rank",
+        "/message/metadata_json/callback_decision_id": "uuid_ordinal",
+        "/message/metadata_json/callback_source_id": "uuid_ordinal"
+      },
+      "recorded": [
+        {
+          "type": "communications_event",
+          "event": "comms.message_received",
+          "timestamp": "@ts:2@",
+          "message": {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+            "direction": "inbound",
+            "content": "ship",
+            "created_at": "@ts:1@",
+            "identity_id": "c0a1e2d3-0b5e-4c6d-8e7f-0c0a0c0a0601",
+            "content_type": "callback",
+            "platform_message_id": "callback:corpus-callback-0002",
+            "platform_thread_id": null,
+            "session_id": "7218584b-b54e-5774-b285-59dbc0573238",
+            "status": "sent",
+            "error": null,
+            "metadata_json": {
+              "answer_attempt": 1,
+              "answer_delivery": "responder",
+              "answer_outcome": "pending",
+              "callback_decision_id": "@uuid:2@",
+              "callback_generation": 0,
+              "callback_project_id": "494dafcc-39d4-544e-8526-6277ce7c2947",
+              "callback_session_id": "7218584b-b54e-5774-b285-59dbc0573238",
+              "callback_source_id": "@uuid:2@",
+              "callback_source_message_id": "5001",
+              "callback_status": "ok",
+              "callback_value": "ship",
+              "chat_id": "700001",
+              "conversation_reference": {
+                "conversation_id": "700001"
+              },
+              "conversation_type": "private",
+              "external_user_id": "700001",
+              "external_username": "corpus_asker",
+              "mentioned": true,
+              "platform_channel_id": "700001",
+              "session_route": "callback",
+              "telegram_callback_query_id": "corpus-callback-0002",
+              "telegram_update_id": 880002,
+              "user_id": "700001",
+              "username": "corpus_asker"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {},
+  "mask": [
+    "/db_delta/0/recorded/added/0/metadata_json/answer_epoch",
+    "/db_delta/0/recorded/added/0/metadata_json/callback_source_id",
+    "/db_delta/0/recorded/added/0/metadata_json/callback_decision_id",
+    "/db_delta/0/recorded/changed/0/after/callback_answer_id",
+    "/db_delta/1/recorded/added/0/metadata_json/comms_answer_id",
+    "/db_delta/1/recorded/added/0/metadata_json/comms_decision_id",
+    "/db_delta/1/recorded/added/0/content"
+  ]
+}

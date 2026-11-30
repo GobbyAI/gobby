@@ -1,0 +1,16 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_import_mcp_server_no_source",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:import_mcp_server",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "import_mcp_server",
+    "arguments": {}
+  },
+  "mask": []
+}

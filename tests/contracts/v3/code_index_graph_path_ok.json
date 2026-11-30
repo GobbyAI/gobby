@@ -1,0 +1,74 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_path_ok",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b75893981d02eb5e27cc93b8c656f112ea55a317"
+  ],
+  "ledger_key": "HTTP GET /api/code-index/graph/path",
+  "request": {
+    "method": "GET",
+    "path": "/api/code-index/graph/path",
+    "query": {
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9",
+      "symbol_a": "main",
+      "symbol_b": "normalize"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9",
+      "found": true,
+      "from": {
+        "id": "15f89f8e-c2b8-5a2e-92a7-019763efa806",
+        "display_name": "main"
+      },
+      "to": {
+        "id": "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8",
+        "display_name": "normalize"
+      },
+      "max_depth": 6,
+      "hops": 3,
+      "path": [
+        {
+          "position": 0,
+          "id": "15f89f8e-c2b8-5a2e-92a7-019763efa806",
+          "name": "main",
+          "file_path": "main.py",
+          "line": 8
+        },
+        {
+          "position": 1,
+          "id": "167ee82f-f4ad-5eda-9168-c928ec4892a4",
+          "name": "count_words",
+          "file_path": "main.py",
+          "line": 4
+        },
+        {
+          "position": 2,
+          "id": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+          "name": "tokenize",
+          "file_path": "util.py",
+          "line": 5
+        },
+        {
+          "position": 3,
+          "id": "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8",
+          "name": "normalize",
+          "file_path": "util.py",
+          "line": 1
+        }
+      ]
+    }
+  },
+  "mask": []
+}

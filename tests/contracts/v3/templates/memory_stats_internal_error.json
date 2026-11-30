@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "memory_stats_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.http-stats.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP GET /api/memories/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/stats",
+    "query": {
+      "project_id": "98915941-3941-573b-9a0c-b403b2e8b665"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_stats_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

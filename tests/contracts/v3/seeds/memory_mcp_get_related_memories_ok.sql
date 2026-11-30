@@ -1,0 +1,2 @@
+-- One live memory of the case project with no cross-reference.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('4fd029ab-d719-5af7-b3ff-9b9f4b8d0cc4', 'c4e3a0fe-679e-5d3c-86e9-647ac37390a6', false, 'fact', 'Corpus memory for the memory_mcp_get_related_memories_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

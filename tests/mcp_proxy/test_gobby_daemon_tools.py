@@ -763,6 +763,48 @@ class TestGobbyDaemonToolsServerManagement:
         tools_handler.server_mgmt.import_server.assert_called_once()
         assert result["success"] is True
 
+    @pytest.mark.asyncio
+    async def test_import_mcp_server_passes_the_caller_project_context(
+        self, tools_handler: GobbyDaemonTools
+    ) -> None:
+        """import_mcp_server hands the caller's project to the service, as remove does."""
+        with (
+            patch(
+                "gobby.mcp_proxy.server.project_context_utils.get_project_context",
+                return_value={"id": "caller-project"},
+            ),
+            patch.object(
+                tools_handler.server_mgmt,
+                "import_server",
+                new=AsyncMock(return_value={"success": True, "imported": []}),
+            ) as import_server,
+        ):
+            await tools_handler.import_mcp_server(from_project="source-project")
+
+        assert import_server.call_count == 1
+        assert import_server.call_args.kwargs.get("project_id") == "caller-project"
+
+    @pytest.mark.asyncio
+    async def test_import_mcp_server_falls_back_to_the_manager_project(
+        self, tools_handler: GobbyDaemonTools
+    ) -> None:
+        """With no project context, import_mcp_server uses the manager's project."""
+        with (
+            patch(
+                "gobby.mcp_proxy.server.project_context_utils.get_project_context",
+                return_value=None,
+            ),
+            patch.object(
+                tools_handler.server_mgmt,
+                "import_server",
+                new=AsyncMock(return_value={"success": True, "imported": []}),
+            ) as import_server,
+        ):
+            await tools_handler.import_mcp_server(from_project="source-project")
+
+        assert import_server.call_count == 1
+        assert import_server.call_args.kwargs.get("project_id") == "test-project-id"
+
 
 class TestGobbyDaemonToolsRecommendation:
     """Tests for recommendation tools."""

@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_list_memories",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "list_memories",
+      "project_id": "4a24bed5-efbe-5bb1-a956-958893f08226"
+    }
+  },
+  "mask": []
+}

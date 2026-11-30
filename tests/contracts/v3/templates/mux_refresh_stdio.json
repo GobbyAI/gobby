@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_refresh_stdio",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/mcp/refresh",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/refresh",
+    "query": {},
+    "headers": {},
+    "body": {"server": "mux-stdio"}
+  },
+  "mask": []
+}

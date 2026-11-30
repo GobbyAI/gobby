@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_clear_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.http-graph-clear.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP POST /api/memories/graph/clear",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/clear",
+    "query": {
+      "project_id": "6481a62e-06e7-5024-8410-e2af5e09cb2e"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_graph_clear_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

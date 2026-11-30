@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_post_memory_dream_run_id_revert_cookie",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "cookie:caller",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "HTTP POST /memory/dream/{run_id}/revert",
+  "request": {
+    "method": "POST",
+    "path": "/memory/dream/00000000-0000-4000-8000-0000000000aa/revert",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Dream run not found: 00000000-0000-4000-8000-0000000000aa"
+    }
+  },
+  "mask": []
+}

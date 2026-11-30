@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_detach_conversation_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "session:seat",
+  "ledger_key": "MCP gobby-communications:detach_conversation",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "detach_conversation",
+    "arguments": {"channel": "corpus-telegram", "conversation_id": "dm:700001"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "seat", "agent": "synthetic-comms-seat"}},
+    {"http": {"method": "PUT", "path": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002", "credential": "operator", "body": {"config": {"allow_from": ["700001"], "operator_project_id": "d2c8fe3e-dfe3-51de-b8d9-d2aa047f472b"}}}},
+    {"http": {"method": "POST", "path": "/api/mcp/gobby-communications/tools/attach_conversation", "credential": "session:seat", "body": {"channel": "corpus-telegram", "conversation_id": "dm:700001"}}}
+  ],
+  "db_delta": [
+    {
+      "table": "comms_channels",
+      "key": ["id"],
+      "columns": ["id", "name", "config_json"],
+      "order": "set"
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

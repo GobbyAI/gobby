@@ -1,0 +1,55 @@
+{
+  "family": "mux",
+  "cannot_record": [
+    {
+      "item": "HTTP POST /api/mcp/servers/import and MCP gobby:import_mcp_server, a github_url import that succeeds",
+      "reason": "A success reads the repository README from a fixed public network host, a module constant with no seam, and asks the configured LLM for the server config; the recorder reaches no real network host or provider. The local refusals and the from_project import are recorded",
+      "owner": "MUX-2"
+    },
+    {
+      "item": "HTTP POST /api/mcp/servers/import and MCP gobby:import_mcp_server, a query import that succeeds",
+      "reason": "A success asks the configured LLM provider to search the web for the server; the recorder reaches no real provider. The local refusals and the from_project import are recorded",
+      "owner": "MUX-2"
+    }
+  ],
+  "admits": [],
+  "routes": {
+    "pool": [
+      {"method": "GET", "route": "/api/mcp/templates"},
+      {"method": "POST", "route": "/api/mcp/servers"},
+      {"method": "POST", "route": "/api/mcp/servers/import"},
+      {"method": "PUT", "route": "/api/mcp/servers/{name}"},
+      {"method": "PATCH", "route": "/api/mcp/servers/{name}"},
+      {"method": "DELETE", "route": "/api/mcp/servers/{name}"},
+      {"method": "POST", "route": "/api/mcp/refresh"}
+    ]
+  },
+  "tools": {
+    "registry": [
+      {"server": "gobby", "tool": "add_mcp_server"},
+      {"server": "gobby", "tool": "remove_mcp_server"},
+      {"server": "gobby", "tool": "import_mcp_server"}
+    ],
+    "fixtures": [
+      {"server": "mux-stdio", "tool": "echo"},
+      {"server": "mux-stdio", "tool": "fixed"},
+      {"server": "mux-stdio", "tool": "shaped"},
+      {"server": "mux-stdio", "tool": "broken"},
+      {"server": "mux-http", "tool": "echo"},
+      {"server": "mux-http", "tool": "fixed"},
+      {"server": "mux-http", "tool": "shaped"},
+      {"server": "mux-http", "tool": "broken"},
+      {"server": "mux-stdio-refusing", "tool": "echo"}
+    ],
+    "gated": [
+      {"server": "mux-gated-strict-drop", "tool": "get_item"},
+      {"server": "mux-gated-strict-empty", "tool": "get_item"},
+      {"server": "mux-gated-repair-drop", "tool": "get_item"},
+      {"server": "mux-gated-repair-drop", "tool": "get_loop"},
+      {"server": "mux-gated-repair-drop", "tool": "get_item_failure"},
+      {"server": "mux-gated-repair-empty", "tool": "get_item"},
+      {"server": "mux-gated-off-drop", "tool": "get_item"},
+      {"server": "mux-gated-off-empty", "tool": "get_item"}
+    ]
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_ask_user_response",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "WS message ask_user_response",
+  "invocation": {"frames": ["{\"type\": \"ask_user_response\", \"conversation_id\": \"chat-ws-idle\", \"tool_call_id\": \"chat-ws-tool-call\", \"answers\": {\"Which one?\": \"The first.\"}}"]},
+  "normalizers": {"/response/0/client_id": "uuid_ordinal"},
+  "mask": []
+}

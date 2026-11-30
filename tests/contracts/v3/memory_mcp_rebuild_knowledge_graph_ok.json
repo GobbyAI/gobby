@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_rebuild_knowledge_graph_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:rebuild_knowledge_graph",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "rebuild_knowledge_graph",
+    "arguments": {
+      "project_id": "e307c5a0-d763-5523-b9d2-b772e4d4fc10"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "memories_processed": 0,
+      "memories_marked_pending": 0,
+      "memories_marked_processed": 0,
+      "status_counts": {
+        "success": 0,
+        "noop_no_entities": 0,
+        "partial_failure": 0,
+        "retryable_failure": 0,
+        "deterministic_failure": 0
+      },
+      "memories_extracted": 0,
+      "noop_no_entities": 0,
+      "errors": 0,
+      "failed_memories": []
+    }
+  },
+  "mask": []
+}

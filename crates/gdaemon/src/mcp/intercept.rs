@@ -1,0 +1,612 @@
+//! Interception: which `/mcp` requests the gateway serves natively, and how it serves them.
+//!
+//! A request is served natively only when every one of these holds; any other request is
+//! relayed whole, so Python answers it exactly as it does without the gateway:
+//! - the front door admitted it with an API key or a class A cookie;
+//! - it is a POST whose `mcp-protocol-version` is absent or a handshake version;
+//! - its `mcp-session-id` names an Open entry of the session table owned by this request's
+//!   credential;
+//! - its body is within the size limit and passes every SDK check, ending in one JSON-RPC
+//!   request;
+//! - that request is `tools/call` of the `call_tool`, `list_tools` or `get_tool_schema`
+//!   meta-tool;
+//! - neither its body nor a JSON-object string the wrapper parses writes an integer
+//!   literal Python reads exactly and serde_json holds as a float (`-0`, or one beyond
+//!   64 bits);
+//! - the inner server:tool (for `list_tools`, the server) is compiled Native, and the
+//!   caller session the call names resolves;
+//! - the liveness probe of the session passes.
+//!
+//! The checks up to the caller session are reads; the probe is the first upstream effect.
+//! Discovery is then answered as [`super::discovery`] describes. A
+//! served call then runs Python's `/mcp` `call_tool` in order: the wrapper's refusal, the
+//! fence check, one policy pass under its deadline, the cancel admission (which, with no
+//! namespace on `/mcp`, admits every call), the fence commit (a session that died
+//! since the probe gets the SDK's 404 once), the dispatch under the client guard, the
+//! post-dispatch hook for a call past Python's argument check, the schema lease latch, and
+//! the answer in Python's shapes.
+//!
+//! The listener's [`NativeRuntime`] holds the [`NativeTools`] the gateway dispatches to,
+//! with the host policy and the session table, all built once at start.
+
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, Method, Request, Response};
+use futures_util::FutureExt;
+use gobby_core::admission::Admission;
+use gobby_core::mcp::{ToolContext, ToolError, ToolRegistry};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value, json};
+
+use super::argument_check;
+use super::call_tool::{self, ClientGuard};
+use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
+use super::discovery;
+use super::dispatch::{
+    CallContext, CanonicalCall, NoPostDispatch, PolicyError, PolicyOutcome, PostDispatch,
+    PreDispatch,
+};
+use super::error_code;
+use super::guards::{self, Era, HostPolicy, Verdict};
+use super::leases::Leases;
+use super::metrics::Recorder;
+use super::py_text;
+use super::routing::{BackendTable, Dispatch};
+use super::runtime::NativeRuntime;
+use super::session::{
+    EffectGuard, OwnerKey, ProbeOutcome, SESSION_HEADER, SessionTable, session_not_found,
+};
+use super::surface::{Read, read_capped, resend, too_large};
+
+/// Resolves the caller session a `call_tool` names, under Python's caller-session rules.
+pub trait CallerSessions: Send + Sync {
+    /// The context of the caller session `reference` names for the request `inbound`: the
+    /// session id and the session's project, or `project` when the call names one. `None`
+    /// when either reference does not resolve or cannot be read, so the call relays.
+    fn resolve<'a>(
+        &'a self,
+        inbound: &'a Parts,
+        reference: &'a str,
+        project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>>;
+}
+
+/// What the gateway dispatches to natively: the composed registry, each tool's compiled
+/// backend with the bound policy, the caller-session resolver, the post-dispatch hook and
+/// the lease writer of native schema lookups.
+pub struct NativeTools {
+    registry: ToolRegistry,
+    table: BackendTable,
+    sessions: Arc<dyn CallerSessions>,
+    post_dispatch: Arc<dyn PostDispatch>,
+    leases: Option<Arc<Leases>>,
+}
+
+impl NativeTools {
+    /// Native tools over `registry`, routed by `table`, with caller sessions resolved by
+    /// `sessions` and the post-dispatch hook that does nothing.
+    pub fn new(
+        registry: ToolRegistry,
+        table: BackendTable,
+        sessions: Arc<dyn CallerSessions>,
+    ) -> Self {
+        Self {
+            registry,
+            table,
+            sessions,
+            post_dispatch: Arc::new(NoPostDispatch),
+            leases: None,
+        }
+    }
+
+    /// These tools with `hook` called once after every native dispatch.
+    pub fn with_post_dispatch(mut self, hook: Arc<dyn PostDispatch>) -> Self {
+        self.post_dispatch = hook;
+        self
+    }
+
+    /// These tools with the leases of native schema lookups recorded by `leases`.
+    pub fn with_leases(mut self, leases: Arc<Leases>) -> Self {
+        self.leases = Some(leases);
+        self
+    }
+
+    /// The lease writer of native schema lookups, when one is bound.
+    pub fn leases(&self) -> Option<&Arc<Leases>> {
+        self.leases.as_ref()
+    }
+
+    /// The composed registry native dispatch calls into.
+    pub fn registry(&self) -> &ToolRegistry {
+        &self.registry
+    }
+
+    /// Each tool's compiled backend.
+    pub fn table(&self) -> &BackendTable {
+        &self.table
+    }
+
+    /// The caller-session resolver.
+    pub fn sessions(&self) -> &Arc<dyn CallerSessions> {
+        &self.sessions
+    }
+
+    /// The post-dispatch hook every native dispatch runs.
+    pub fn post_dispatch(&self) -> &Arc<dyn PostDispatch> {
+        &self.post_dispatch
+    }
+}
+
+/// What interception made of one `/mcp` request.
+pub enum Interception {
+    /// The gateway's own answer.
+    Native(Response<Body>),
+    /// The request, whole, for the relay.
+    Relay(Request<Body>),
+}
+
+/// Serves `request` natively when it meets every interception condition under `runtime`,
+/// or hands it back whole for the relay. Only a request that passes the header checks has
+/// its body read, and a relayed body is sent on as it arrived.
+pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Interception {
+    let (Some(tools), Some(table), Some(cancel)) =
+        (runtime.tools(), runtime.sessions(), runtime.cancel())
+    else {
+        return Interception::Relay(request);
+    };
+    let session = request
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let held = OwnerKey::of(request.extensions()).is_some_and(|owner| {
+        request.method() == Method::POST
+            && guards::era(request.headers()) == Era::Handshake
+            && session
+                .as_deref()
+                .is_some_and(|session| table.serves(session, &owner))
+    });
+    let (true, Some(session)) = (held, session) else {
+        return Interception::Relay(request);
+    };
+    let (parts, body) = request.into_parts();
+    let (bytes, trailers) = match read_capped(body).await {
+        Read::Whole { bytes, trailers } => (bytes, trailers),
+        Read::TooLarge => return Interception::Native(too_large()),
+        Read::Broken(body) => return Interception::Relay(Request::from_parts(parts, body)),
+    };
+    let call = Call {
+        cancel,
+        policy: runtime.host_policy(),
+        metrics_pool: runtime.metrics_pool.as_ref(),
+        tools,
+        table,
+        parts: &parts,
+        session: &session,
+    };
+    match call.serve(&bytes).await {
+        Some(response) => Interception::Native(response),
+        None => Interception::Relay(Request::from_parts(parts, resend(bytes, trailers))),
+    }
+}
+
+/// One `/mcp` request whose header checks passed.
+pub(super) struct Call<'a> {
+    cancel: &'a Arc<Registry>,
+    pub(super) policy: Option<&'a HostPolicy>,
+    metrics_pool: Option<&'a Arc<Pool>>,
+    pub(super) tools: &'a Arc<NativeTools>,
+    pub(super) table: &'a SessionTable,
+    pub(super) parts: &'a Parts,
+    pub(super) session: &'a str,
+}
+
+impl Call<'_> {
+    /// The native answer to the request with `body`, or `None` when it relays.
+    async fn serve(&self, body: &[u8]) -> Option<Response<Body>> {
+        if guards::legacy(self.policy, &self.parts.method, &self.parts.headers, body)
+            != Verdict::Pass
+        {
+            return None;
+        }
+        let message: Value = serde_json::from_slice(body).ok()?;
+        if message.get("method").and_then(Value::as_str) != Some("tools/call")
+            || py_text::writes_an_integer_held_as_float(body)
+        {
+            return None;
+        }
+        let id = message.get("id")?.clone();
+        let params = message.get("params")?.as_object()?;
+        let parameters = match params.get("arguments") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(parameters)) => parameters.clone(),
+            Some(_) => return None,
+        };
+        match params.get("name").and_then(Value::as_str)? {
+            "call_tool" => self.call_tool(&id, &parameters).await,
+            "list_tools" => discovery::list_tools(self, &id, &parameters).await,
+            "get_tool_schema" => discovery::get_tool_schema(self, &id, &parameters).await,
+            _ => None,
+        }
+    }
+
+    /// The native answer to `call_tool` request `id` with `parameters`, or `None` when it
+    /// relays.
+    async fn call_tool(
+        &self,
+        id: &Value,
+        parameters: &Map<String, Value>,
+    ) -> Option<Response<Body>> {
+        let read = call_tool::read_wrapper(parameters)?;
+        let Dispatch::Native(policy) = self.tools.table().dispatch(&read.server, &read.tool) else {
+            return None;
+        };
+        let reference = read.session_id.as_deref()?;
+        let context = self
+            .tools
+            .sessions()
+            .resolve(self.parts, reference, read.project_id.as_deref())
+            .await?;
+        let ProbeOutcome::Proceed(ticket) = self.table.probe(self.parts, self.session).await else {
+            return None;
+        };
+        let answer = |(content, is_error): (Vec<Value>, bool)| {
+            Some(sse(
+                id,
+                self.session,
+                json!({"content": content, "isError": is_error}),
+            ))
+        };
+        let failure = |error: String| answer(call_tool::shape(call_tool::failure(error), None));
+        let arguments = match read.arguments {
+            Ok(arguments) => arguments,
+            Err(refusal) => return failure(refusal),
+        };
+        let guard = ClientGuard::prepare(&read.tool, arguments);
+        let call = CanonicalCall {
+            server: read.server,
+            tool: read.tool,
+            arguments: guard.arguments.clone(),
+        };
+        self.table.check(&ticket).ok()?;
+        let call = match policy_pass(self.tools.table(), &*policy, &context, call).await {
+            Ok(call) => call,
+            Err(payload) => return answer(call_tool::shape(payload, None)),
+        };
+        if let Some(refusal) = &guard.refusal {
+            return failure(refusal.clone());
+        }
+        // The cancel step: no class admitted on `/mcp` carries a namespace, so this admits
+        // every call unregistered, ahead of the fence as on every other call entry.
+        let call_id = self
+            .parts
+            .headers
+            .get(CALL_ID_HEADER)
+            .and_then(|value| value.to_str().ok());
+        let scope = Scope::of(self.parts.extensions.get::<Admission>());
+        let running = match self.cancel.admit(scope.as_ref(), call_id) {
+            Ok(running) => running,
+            Err(refused) => {
+                return answer(call_tool::shape(
+                    refused.payload(&call.server, &call.tool),
+                    None,
+                ));
+            }
+        };
+        let Ok(effect) = self.table.fence(&ticket).await else {
+            return Some(session_not_found());
+        };
+        let result = match dispatch(
+            self.tools,
+            &context,
+            &call,
+            read.intent,
+            &guard,
+            (effect, running),
+            self.metrics_pool,
+        )
+        .await
+        {
+            Invoked::Dispatched(result) => {
+                self.tools
+                    .post_dispatch()
+                    .after(&context, &call, &result)
+                    .await;
+                result
+            }
+            Invoked::Refused(refusal) => refusal,
+        };
+        if let Some(leases) = self.tools.leases()
+            && latches_schema_lease(&result)
+        {
+            match self.table.fence(&ticket).await {
+                Ok(_effect) => {
+                    leases
+                        .record(&context.session_id, &call.server, &call.tool)
+                        .await
+                }
+                Err(_) => leases.skip(&call.server, &call.tool),
+            }
+        }
+        answer(call_tool::shape(result, guard.capped))
+    }
+}
+
+/// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch,
+/// or the payload that answers instead. A Rewrite resolves the route once more through
+/// `table` and is dispatched only when its target is Native; the policy is never asked
+/// again.
+pub(super) async fn policy_pass(
+    table: &BackendTable,
+    policy: &dyn PreDispatch,
+    context: &CallContext,
+    call: CanonicalCall,
+) -> Result<CanonicalCall, Value> {
+    let decided = tokio::time::timeout(policy.deadline(), policy.before(context, &call)).await;
+    match decided {
+        Ok(Ok(PolicyOutcome::Allow)) => Ok(call),
+        Ok(Ok(PolicyOutcome::Deny(payload))) => Err(payload),
+        Ok(Ok(PolicyOutcome::Rewrite {
+            server,
+            tool,
+            arguments,
+        })) => {
+            if !matches!(table.dispatch(&server, &tool), Dispatch::Native(_)) {
+                return Err(call_tool::failure(format!(
+                    "policy rewrote the call to {server}:{tool}, which is not served natively"
+                )));
+            }
+            let mut merged = call.arguments;
+            merged.extend(arguments);
+            Ok(CanonicalCall {
+                server,
+                tool,
+                arguments: merged,
+            })
+        }
+        Ok(Err(PolicyError::Refused)) => Err(call_tool::failure("policy evaluation refused")),
+        Ok(Err(PolicyError::Unavailable)) | Err(_) => {
+            Err(call_tool::failure("policy evaluation unavailable"))
+        }
+    }
+}
+
+/// What [`invoke`] made of one call.
+pub(super) enum Invoked {
+    /// The call reached the dispatch, and this is what it answered, success or not. The
+    /// post-dispatch hook runs for it.
+    Dispatched(Value),
+    /// Python's own argument check refused the call before the dispatch, so no metrics are
+    /// recorded and no post-dispatch hook runs (tool_execution.py:520-543, 570-626).
+    Refused(Value),
+}
+
+/// Whether `result` latches the tool's schema lease for the caller session: an
+/// `INVALID_ARGUMENTS` result carrying an object schema, whatever answered it
+/// (tool_execution.py:222-234).
+pub(super) fn latches_schema_lease(result: &Value) -> bool {
+    result.get("error_code").and_then(Value::as_str) == Some("INVALID_ARGUMENTS")
+        && result.get("schema").is_some_and(Value::is_object)
+}
+
+/// Dispatches `call` in `context`, holding the session `effect` and the cancel registration
+/// while the tool runs. A guarded call is awaited for its timeout plus the wrapper's grace,
+/// after which the wrapper's timeout payload answers and the call keeps running, still
+/// holding both; any other call is awaited in place.
+async fn dispatch(
+    tools: &Arc<NativeTools>,
+    context: &CallContext,
+    call: &CanonicalCall,
+    intent: Option<String>,
+    guard: &ClientGuard,
+    effect: (EffectGuard, Running),
+    metrics_pool: Option<&Arc<Pool>>,
+) -> Invoked {
+    let tool_context = ToolContext {
+        session_id: Some(context.session_id.clone()),
+        project_id: context.project_id.clone(),
+        intent,
+        ..ToolContext::default()
+    };
+    let arguments = Value::Object(call.arguments.clone());
+    let (Some(limit), Some(timeout)) = (guard.limit(), guard.timeout) else {
+        let _effect = effect;
+        return invoke(
+            tools.registry(),
+            &call.server,
+            &call.tool,
+            tool_context,
+            arguments,
+            metrics_pool.map(Arc::as_ref),
+        )
+        .await;
+    };
+    let running = {
+        let tools = Arc::clone(tools);
+        let (server, tool) = (call.server.clone(), call.tool.clone());
+        let metrics_pool = metrics_pool.cloned();
+        tokio::spawn(async move {
+            let _effect = effect;
+            invoke(
+                tools.registry(),
+                &server,
+                &tool,
+                tool_context,
+                arguments,
+                metrics_pool.as_deref(),
+            )
+            .await
+        })
+    };
+    match tokio::time::timeout(limit, running).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                "native call to {}:{} ended without a result: {error}",
+                call.server,
+                call.tool
+            );
+            Invoked::Dispatched(failed(
+                &call.server,
+                &call.tool,
+                "EXECUTION_ERROR",
+                "Tool call ended without a result".to_owned(),
+            ))
+        }
+        Err(_) => Invoked::Dispatched(call_tool::wrapper_timeout(&guard.tool, timeout)),
+    }
+}
+
+/// The tool's result, or Python's except-path payload for its error. Python checks the
+/// arguments with its own checker before the dispatch whose finally block records metrics,
+/// and answers a refusal from there (tool_execution.py:499-545, 691-723), so that refusal
+/// records nothing. A call past that check is dispatched, and every outcome from there on
+/// is recorded: the registry's schema check, which runs inside the call ahead of the
+/// handler and stands where Python's tool would refuse a bound only the schema states, and
+/// a handler's own refusal alike.
+pub(super) async fn invoke(
+    registry: &ToolRegistry,
+    server: &str,
+    tool: &str,
+    context: ToolContext,
+    mut arguments: Value,
+    metrics_pool: Option<&Pool>,
+) -> Invoked {
+    if let (Some(registered), Value::Object(map)) = (registry.tool(server, tool), &mut arguments)
+        && argument_check::applies(registered.input_schema())
+    {
+        let schema = registered.input_schema();
+        argument_check::inject(
+            map,
+            schema,
+            context.session_id.as_deref(),
+            context.project_id.as_deref(),
+        );
+        let errors = argument_check::check(map, schema);
+        if !errors.is_empty() {
+            return Invoked::Refused(argument_check::refusal(server, tool, errors, schema));
+        }
+    }
+    Invoked::Dispatched(dispatched(registry, server, tool, context, arguments, metrics_pool).await)
+}
+
+/// The result of the dispatch of a call past Python's check, recorded in `metrics_pool`.
+async fn dispatched(
+    registry: &ToolRegistry,
+    server: &str,
+    tool: &str,
+    context: ToolContext,
+    arguments: Value,
+    metrics_pool: Option<&Pool>,
+) -> Value {
+    let recorder = metrics_pool.and_then(|pool| Recorder::new(pool, &context));
+    let started = Instant::now();
+    let result = AssertUnwindSafe(registry.call(server, tool, context, arguments))
+        .catch_unwind()
+        .await;
+    if let Some(recorder) = recorder {
+        let success = result.as_ref().is_ok_and(Result::is_ok);
+        recorder
+            .record(server, tool, success, started.elapsed())
+            .await;
+    }
+    let result = match result {
+        Ok(result) => result,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .filter(|message| !message.is_empty())
+                .unwrap_or("RuntimeError");
+            tracing::warn!(server, tool, "native MCP tool panicked");
+            // Python's except path classifies the raised message and gives an argument
+            // error the schema guidance (tool_execution.py:743-783).
+            if error_code::is_argument_error(message) {
+                return invalid_arguments(registry, server, tool, message.to_owned());
+            }
+            return failed(
+                server,
+                tool,
+                error_code::classify(message),
+                message.to_owned(),
+            );
+        }
+    };
+    match result {
+        Ok(result) => result,
+        Err(ToolError::InvalidArguments(message)) => {
+            invalid_arguments(registry, server, tool, message)
+        }
+        Err(error @ ToolError::UnknownTool { .. }) => {
+            failed(server, tool, "TOOL_NOT_FOUND", error.to_string())
+        }
+        Err(ToolError::Failed { code, message }) => failed(server, tool, &code, message),
+    }
+}
+
+/// Python's schema guidance for an argument error (schema_guidance.py:68-96), with the
+/// tool's input schema when the registry holds the tool.
+fn invalid_arguments(registry: &ToolRegistry, server: &str, tool: &str, message: String) -> Value {
+    let schema = registry
+        .tool(server, tool)
+        .map(|registered| registered.input_schema().clone());
+    let mut payload = json!({
+        "success": false,
+        "error": message,
+        "error_code": "INVALID_ARGUMENTS",
+        "validation_errors": [message],
+        "server_name": server,
+        "tool_name": tool,
+        "hint": "Review the schema for the accepted arguments.",
+    });
+    if let (Some(schema), Value::Object(map)) = (schema, &mut payload) {
+        map.insert("schema".into(), schema);
+    }
+    if let Value::Object(map) = &mut payload {
+        map.insert("fallback_suggestions".into(), json!([]));
+    }
+    payload
+}
+
+/// Python's except-path payload for a tool call that raised.
+fn failed(server: &str, tool: &str, code: &str, error: String) -> Value {
+    json!({
+        "success": false,
+        "error": error,
+        "error_code": code,
+        "server_name": server,
+        "tool_name": tool,
+        "fallback_suggestions": [],
+    })
+}
+
+/// The SDK's answer to `tools/call` request `id` in `session`: one server-sent event
+/// carrying the call's `result`.
+pub(super) fn sse(id: &Value, session: &str, result: Value) -> Response<Body> {
+    let message = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    });
+    let mut response = Response::new(Body::from(format!(
+        "event: message\r\ndata: {message}\r\n\r\n"
+    )));
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    if let Ok(session) = HeaderValue::from_str(session) {
+        headers.insert(SESSION_HEADER, session);
+    }
+    response
+}

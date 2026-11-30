@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_send_operator_message_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "session:operator",
+  "ledger_key": "MCP gobby-communications:send_operator_message",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "send_operator_message",
+    "arguments": {"channel": "corpus-telegram", "content": "corpus operator note"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "operator", "agent": "synthetic-comms-operator"}},
+    {"sql": "comms_ext_mcp_send_operator_message_ok.sql"},
+    {"http": {"method": "PUT", "path": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002", "credential": "operator", "body": {"config": {"allow_from": ["700001"], "operator_project_id": "19ebc3ca-1573-5879-9e1f-b9caebe90d86"}}}}
+  ],
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": ["id"],
+      "columns": ["id", "channel_id", "direction", "content", "content_type", "status", "error", "session_id"],
+      "normalizers": {"id": "uuid_ordinal", "session_id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/result/message_id": "uuid_ordinal"
+  },
+  "mask": []
+}

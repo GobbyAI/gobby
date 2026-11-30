@@ -10,8 +10,9 @@ gateway policy, backend selection, transport, or node execution.
 1. Keep handlers beside the family's manager and REST service in its existing
    family crate. Depend inward on `gobby-core`, never on gdaemon.
 2. Implement `ToolFamily::server` to return one `ToolServer` with its public name,
-   description, and tools. Preserve existing public server and tool names. Names
-   must be nonempty and contain no whitespace, control characters, or `/`.
+   description, and the tools this family contributes to that server. Preserve
+   existing public server and tool names. Names must be nonempty and contain no
+   whitespace, control characters, or `/`.
 3. Define each request with `Deserialize` and `schemars::JsonSchema`. Bind it with
    `ToolDefinition::new(name, description, |context, request| async { ... })`.
    Return a JSON value or structured `ToolError`; do not implement gateway policy
@@ -20,10 +21,12 @@ gateway policy, backend selection, transport, or node execution.
 4. Supply brief text and a derived output schema where applicable. Mark a tool
    read-only only when running it cannot cause an externally visible mutation.
    The default is false. This flag controls safe comparison eligibility.
-5. Construct the registry once at startup. Duplicate server names, duplicate
-   tool names within a server, invalid names, caller-context schema exposure, and
+5. Construct the registry once at startup. Several families may contribute tools
+   to one server. A duplicate server:tool, contributors that name different
+   descriptions for one server, invalid names, caller-context schema exposure, and
    invalid input schemas fail construction. The registry consumes descriptors
-   and exposes shared references, stable discovery ordering, and cached identity.
+   and exposes shared references, stable discovery ordering (family order, then
+   each family's declared tool order), and cached identity.
 6. Prove discovery/schema equality, argument rejection before deserialization,
    result/error parity, and read-only classification with focused contract tests
    before requesting activation. Keep parity fixtures committed.

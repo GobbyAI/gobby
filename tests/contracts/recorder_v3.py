@@ -81,6 +81,7 @@ from tests.contracts.recorder_v3_isolation import (
     role_issuer_block,
     role_issuers_checked,
 )
+from tests.contracts.recorder_v3_llm import LLM_EDGE_CHANNEL, LlmEdgeCapture, prime_llm_edge, settle
 from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
     CAPTURE_CAP_SECONDS,
@@ -94,7 +95,7 @@ from tests.contracts.recorder_v3_support import (
     refuse_pending_captures,
     seed_sql_path,
     send_mcp_rest,
-    with_captured_headers,
+    with_captured_values,
 )
 from tests.contracts.recorder_v3_support import RecorderError as RecorderError
 from tests.contracts.recorder_v3_support import send_seed_http as send_seed_http
@@ -205,6 +206,8 @@ def apply_seed(
             if send_http is None:
                 raise RecorderError(f"seed step {index} is an http step with no sender")
             send_http(step["http"])
+            if "settle" in step["http"]:
+                settle(run.url, step["http"]["settle"], seed_dir=seed_dir)
         elif "git" in step or next(iter(step), "") in PER_CASE_SEED_KINDS:
             # Per-case seeds: applied before these steps, when the case is prepared.
             continue
@@ -221,6 +224,8 @@ MCP_PROTOCOL_HEADER = "mcp-protocol-version"
 MCP_REPLY_TIMEOUT_SECONDS = 60.0
 MCP_INITIALIZE_ID = 1
 MCP_CALL_ID = 2
+# How long a WS case with an ``until`` invocation waits for its awaited reply frame.
+WS_UNTIL_CAP_SECONDS = 60.0
 
 
 def _initialize_message() -> dict[str, Any]:
@@ -339,14 +344,23 @@ def _stdio_env(home: Path, daemon_url: str) -> dict[str, str]:
 
 
 def send_mcp_stdio(
-    invocation: Mapping[str, Any], *, home: Path, cwd: Path, scratch: Path, daemon_url: str
+    invocation: Mapping[str, Any],
+    *,
+    home: Path,
+    cwd: Path,
+    scratch: Path,
+    daemon_url: str,
+    project_id: str | None = None,
 ) -> dict[str, Any]:
     """Run one JSON-RPC tools/call through the stdio MCP wrapper, as its clients spawn it.
 
     The wrapper's environment comes from ``_stdio_env``: the per-run home and the per-run daemon
-    URL only. Its stderr goes to a scratch file for diagnosis.
+    URL only, plus ``GOBBY_PROJECT_ID`` when a bound session's project is given, so the wrapper
+    names that project as a CLI inside its checkout does. Its stderr goes to a scratch file.
     """
     env = _stdio_env(home, daemon_url)
+    if project_id:
+        env["GOBBY_PROJECT_ID"] = project_id
     with (scratch / "mcp-stdio-stderr.log").open("w") as stderr:
         process = subprocess.Popen(
             [sys.executable, "-m", "gobby.mcp_proxy.stdio"],
@@ -398,14 +412,39 @@ def _stdio_reply(lines: queue.Queue[str | None]) -> dict[int, dict[str, Any]]:
                 return {int(message["id"]): message}
 
 
-def send_ws(ws_url: str, frames: Sequence[str], *, operator: Mapping[str, str]) -> list[str]:
-    """Send the frames on one connection and collect the text replies until the stream is quiet."""
+def _await_ws_frame(socket_: Any, until: Any, replies: list[str]) -> None:
+    """Collect replies until one holds every field value of ``until``, within the until cap."""
+    if not isinstance(until, Mapping) or not until:
+        raise RecorderError("invocation.until must be a non-empty object of frame field values")
+    deadline = time.monotonic() + WS_UNTIL_CAP_SECONDS
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            text = str(socket_.recv(timeout=left))
+        except TimeoutError:
+            break
+        replies.append(text)
+        frame = _parse_frame(text)
+        if isinstance(frame, dict) and all(frame.get(key) == value for key, value in until.items()):
+            return
+    raise RecorderError(f"no WS reply matched {dict(until)} within {WS_UNTIL_CAP_SECONDS}s")
+
+
+def send_ws(
+    ws_url: str, frames: Sequence[str], *, operator: Mapping[str, str], until: Any = None
+) -> list[str]:
+    """Send the frames on one connection and collect the text replies until the stream is quiet.
+
+    With ``until`` (an invocation's object of frame field values) the quiet period starts only
+    after a reply holding all of them, so a reply that comes after a slow start is collected.
+    """
     replies: list[str] = []
     port = int(ws_url.rsplit(":", 1)[1].strip("/"))
     uri, options = pilot_send.ws_connect_arguments(port)
     with connect(uri, additional_headers=dict(operator), **options) as socket_:
         for frame in frames:
             socket_.send(frame)
+        if until is not None:
+            _await_ws_frame(socket_, until, replies)
         started = time.monotonic()
         while time.monotonic() - started < CAPTURE_CAP_SECONDS:
             try:
@@ -491,7 +530,9 @@ def _normalize_response(
     rules = case.get("normalizers", {})
     mask = case.get("mask", [])
     if corpus_v3.case_kind(case) == "ws":
-        frames = [_parse_frame(frame) for frame in raw]
+        # Parsed in canonical key order, as the Rust replay reads a frame, so two ordinal rules
+        # on one frame number its fields in the same order on both sides.
+        frames = [json.loads(_canonical_frame(_parse_frame(frame))) for frame in raw]
         response: Any = http_corpus.redact_secrets(frames)
         if rules:
             response = normalize_document({"response": response}, rules, window=window)["response"]
@@ -561,8 +602,8 @@ def _run_case(
     if case.get("target") == "backend":
         port += BACKEND_PORT_OFFSET
     origin = f"http://127.0.0.1:{port}"
-    pool = pilot_send.ClientPool(origin, run_root=daemon.home.parent)
     run_registry = registry if registry is not None else SecretRegistry()
+    pool = pilot_send.run_pool(daemon, origin, run_registry)
     window_start = datetime.now(UTC)
     # The attachment ids an upload minted, which its answer and its captures write as placeholders.
     minted: list[str] = []
@@ -575,23 +616,22 @@ def _run_case(
         captured: dict[str, str] = {}
 
         def seed_http(step: Mapping[str, Any]) -> None:
-            step = fill_captured(step, captured)
-            if context is None:
-                captured.update(
-                    send_seed_http(client, step, operator=operator, registry=run_registry)
-                )
-                return
-            resolved = resolve_step(step, prepared, str(case.get("name")))
+            step, target = fill_captured(step, captured), client
+            if context is not None:
+                step = resolve_step(step, prepared, str(case.get("name")))
+                target = pool.client({**case, "credential": step["credential"]})
             captured.update(
                 send_seed_http(
-                    pool.client({**case, "credential": resolved["credential"]}),
-                    resolved,
+                    target,
+                    step,
                     operator=operator,
                     context=context,
                     registry=run_registry,
+                    edge=edge,
                 )
             )
 
+        llm_edge = prime_llm_edge(case.get("side_effects", []))
         apply_seed(run, seed, send_http=seed_http)
         entries = list(case.get("db_delta", []))
         effects = list(case.get("side_effects", []))
@@ -632,6 +672,12 @@ def _run_case(
                     captures[index] = stack.enter_context(
                         ProviderEdgeCapture(edge, effect["match"]["hosts"])
                     )
+                elif channel == LLM_EDGE_CHANNEL and llm_edge is not None:
+                    captures[index] = stack.enter_context(
+                        LlmEdgeCapture(
+                            llm_edge, effect["match"], run_url=run.url, seed_dir=SEED_DIR
+                        )
+                    )
                 elif channel == "provider_loopback":
                     captures[index] = stack.enter_context(
                         daemon_cases.loopback_capture(daemon, effect)
@@ -654,10 +700,10 @@ def _run_case(
 
             def deliver(sent: Mapping[str, Any]) -> Any:
                 # With a recipe context the prepared send goes out; without one, ``context`` is
-                # _send's own default. Either way the seed-captured headers are filled in.
+                # _send's own default. Either way the seed-captured values are filled in.
                 answer = _send(
                     kind,
-                    with_captured_headers(sent if context is None else prepared.sent, captured),
+                    with_captured_values(sent if context is None else prepared.sent, captured),
                     client,
                     daemon,
                     operator=operator,
@@ -755,12 +801,14 @@ def _send(
     case runs in its family's sealed CLI home, bound to ``daemon`` and the run database ``run``,
     and arms its ``cli_files`` captures just before its child starts. A cli case's child goes
     through ``edge``, the run's provider edge, as the run's daemon does.
-    Each base64url-JSON and large-body placeholder is expanded here, just before the request
-    leaves.
+    Each base64url-JSON placeholder, large-body placeholder and fixture URL token is expanded
+    here, just before the request leaves.
     """
+    from tests.contracts.recorder_v3_case import LANDED_CREDENTIALS as LANDED
     from tests.contracts.recorder_v3_case import case_headers
+    from tests.contracts.recorder_v3_mcp_fixtures import bound_cli_session, caller_project, expand
 
-    case = pilot_large_body.expand(b64json_placeholder.expand(case))
+    case = expand(pilot_large_body.expand(b64json_placeholder.expand(case)), daemon=daemon)
 
     def credential() -> dict[str, str]:
         return case_headers(
@@ -789,17 +837,28 @@ def _send(
             rest = operator if context is None else credential()
             return send_mcp_rest(client, invocation, operator=rest)
         if invocation["transport"] == "stdio":
-            return send_mcp_stdio(
-                invocation,
-                home=daemon.home,
-                cwd=daemon.project_dir,
-                scratch=scratch,
-                daemon_url=daemon.http_url,
-            )
-        return send_mcp_http(client, invocation, operator=operator)
+            # A session recipe is bound to the wrapper, as its CLI's SessionStart binds it.
+            caller = None if context is None or case["credential"] in LANDED else credential()
+            with bound_cli_session(daemon.home, caller) as bound_project:
+                return send_mcp_stdio(
+                    invocation,
+                    home=daemon.home,
+                    cwd=daemon.project_dir,
+                    scratch=scratch,
+                    daemon_url=daemon.http_url,
+                    project_id=bound_project,
+                )
+        # /mcp admits the operator only; a case that seeds a project names it as the caller's.
+        project = {} if context is None or not context.project_id else caller_project(context)
+        return send_mcp_http(client, invocation, operator={**operator, **project})
     invocation = case["invocation"]
     if kind == "ws":
-        return send_ws(f"ws://127.0.0.1:{daemon.ws_port}/", invocation["frames"], operator=operator)
+        return send_ws(
+            f"ws://127.0.0.1:{daemon.ws_port}/",
+            invocation["frames"],
+            operator=operator,
+            until=invocation.get("until"),
+        )
     if kind == "cli":
         from tests.contracts.recorder_v3_cli import CliProviderEdge, send_cli_case
 

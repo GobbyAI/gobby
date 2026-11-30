@@ -31,6 +31,8 @@ TARGET_DIRS: tuple[Path, ...] = (
     CONTRACTS_DIR / "pilot_policy.json",
     CONTRACTS_DIR / "pilot_normalizer_vectors.json",
     CONTRACTS_DIR / "catalog",
+    CONTRACTS_DIR / "code_index" / "reconcile_vectors.json",
+    CONTRACTS_DIR / "comms" / "retention_vectors.json",
 )
 
 

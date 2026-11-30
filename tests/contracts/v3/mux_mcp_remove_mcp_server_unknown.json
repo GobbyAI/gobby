@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "mux_mcp_remove_mcp_server_unknown",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "MCP HTTP gobby:remove_mcp_server",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "remove_mcp_server",
+    "arguments": {
+      "name": "mux-unknown",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": false,\n  \"error\": \"Server 'mux-unknown' not found\"\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": false,
+        "error": "Server 'mux-unknown' not found"
+      }
+    }
+  },
+  "mask": []
+}

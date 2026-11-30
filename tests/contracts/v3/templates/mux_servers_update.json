@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_update",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/mcp/servers/{name}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/mcp/servers/mux-stdio",
+    "query": {},
+    "headers": {},
+    "body": {"description": "The scripted stdio fixture.", "scope": "global"}
+  },
+  "mask": []
+}

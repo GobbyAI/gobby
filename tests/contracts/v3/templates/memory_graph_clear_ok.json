@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_clear_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "graph_clear",
+  "ledger_key": "HTTP POST /api/memories/graph/clear",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/graph/clear",
+    "query": {
+      "project_id": "00000000-0000-0000-0000-000000000e2e"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "memory_graph_clear_ok.sql"
+    }
+  ],
+  "mask": []
+}

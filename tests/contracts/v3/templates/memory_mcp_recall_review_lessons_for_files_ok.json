@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_recall_review_lessons_for_files_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-review-learning:recall_review_lessons_for_files",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "recall_review_lessons_for_files",
+    "arguments": {
+      "file_paths": [
+        "src/synthetic.py"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "mask": []
+}

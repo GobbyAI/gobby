@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_update_memory_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:update_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "update_memory",
+    "arguments": {
+      "memory_id": "9ceda0ef-5564-5ad4-9ef2-92714e8bdbba",
+      "tags": [
+        "synthetic"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_update_memory_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "memory": {
+        "id": "9ceda0ef-5564-5ad4-9ef2-92714e8bdbba",
+        "updated_at": "@ts@",
+        "project_id": "022fb328-aa03-5dcd-87e3-92ad7b370828",
+        "is_global": false,
+        "type": "fact",
+        "rationale": "Recorded by the memory corpus."
+      }
+    }
+  },
+  "normalizers": {
+    "/response/result/memory/updated_at": "timestamp"
+  },
+  "mask": []
+}

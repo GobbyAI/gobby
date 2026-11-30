@@ -1,0 +1,117 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_send_operator_attachment_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "session:operator",
+  "tags": [
+    "head:17b8ea0e0734ae705da886d2110fb7e95084f342"
+  ],
+  "ledger_key": "MCP gobby-communications:send_operator_attachment",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "send_operator_attachment",
+    "arguments": {
+      "channel": "corpus-telegram",
+      "file_path": "@checkout@/.gobby/project.json",
+      "caption": "corpus project marker"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "operator",
+        "agent": "synthetic-comms-operator"
+      }
+    },
+    {
+      "sql": "comms_ext_mcp_send_operator_attachment_ok.sql"
+    },
+    {
+      "http": {
+        "method": "PUT",
+        "path": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+        "credential": "operator",
+        "body": {
+          "config": {
+            "allow_from": [
+              "700001"
+            ],
+            "operator_project_id": "f5a248a5-bed0-59a1-b89b-b0c231f51eac"
+          }
+        }
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "message": {
+        "id": "@uuid:1@",
+        "status": "sent",
+        "platform_message_id": "5001",
+        "content": "corpus project marker",
+        "error": null
+      },
+      "attachment": {
+        "id": "@uuid:2@",
+        "message_id": "@uuid:1@",
+        "filename": "project.json",
+        "content_type": "application/json",
+        "size_bytes": 99,
+        "platform_url": null
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type",
+        "status",
+        "error",
+        "session_id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "session_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "channel_id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+            "direction": "outbound",
+            "content": "corpus project marker",
+            "content_type": "attachment",
+            "status": "sent",
+            "error": null,
+            "session_id": "@uuid:2@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/message/id": "uuid_ordinal",
+    "/response/result/attachment/id": "uuid_ordinal",
+    "/response/result/attachment/message_id": "uuid_ordinal"
+  },
+  "mask": []
+}

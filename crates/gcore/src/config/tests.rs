@@ -1,55 +1,17 @@
 use super::*;
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, Once};
+use std::sync::MutexGuard;
 
-struct TestLogger {
-    records: Mutex<Vec<String>>,
-}
-
-static TEST_LOGGER: TestLogger = TestLogger {
-    records: Mutex::new(Vec::new()),
-};
-static TEST_LOGGER_INIT: Once = Once::new();
-
-impl TestLogger {
-    fn clear(&self) {
-        self.lock_records().clear();
-    }
-
-    fn records(&self) -> Vec<String> {
-        self.lock_records().clone()
-    }
-
-    fn lock_records(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
-        self.records
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
-impl log::Log for TestLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Warn
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            self.lock_records()
-                .push(format!("{}: {}", record.level(), record.args()));
-        }
-    }
-
-    fn flush(&self) {}
-}
-
+/// Runs `f` and returns what this thread logged at warn and above while it
+/// ran, as `LEVEL: message`.
 fn capture_warn_logs<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
-    TEST_LOGGER_INIT.call_once(|| {
-        log::set_logger(&TEST_LOGGER).expect("install test logger");
-        log::set_max_level(log::LevelFilter::Warn);
-    });
-    TEST_LOGGER.clear();
-    let result = f();
-    (result, TEST_LOGGER.records())
+    let (result, records) = crate::test_log::capture(f);
+    let lines = records
+        .iter()
+        .filter(|record| record.level <= log::Level::Warn)
+        .map(crate::test_log::Captured::line)
+        .collect();
+    (result, lines)
 }
 
 // All process-environment mutation in this module must happen through

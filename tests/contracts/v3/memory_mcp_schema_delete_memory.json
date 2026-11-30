@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_delete_memory",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "delete_memory",
+      "project_id": "83b131f3-339f-52d8-abca-6f5d21e5e9f3"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"delete_memory\",\n    \"description\": \"Delete a memory by ID.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"memory_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"memory_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "delete_memory",
+          "description": "Delete a memory by ID.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "memory_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "memory_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

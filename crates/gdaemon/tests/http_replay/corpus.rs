@@ -18,8 +18,8 @@ use serde_json::{Map, Value, json};
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
 use super::corpus_pilot::{check_git_delta, check_multipart, check_provider_loopback};
 use super::corpus_pilot::{
-    check_pilot_keys, check_seed_capture, check_seed_expect, is_known_credential, is_seed_step,
-    target_of,
+    check_pilot_keys, check_seed_capture, check_seed_capture_edge, check_seed_expect,
+    is_known_credential, is_seed_step, target_of,
 };
 use super::normalize::{PATTERN, parse_pattern, parse_unordered};
 
@@ -51,7 +51,7 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 8] = [
+const CHANNELS: [&str; 9] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
@@ -60,6 +60,7 @@ const CHANNELS: [&str; 8] = [
     "cli_files_write",
     "provider_loopback",
     "git_delta",
+    "llm_edge",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 /// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
@@ -334,6 +335,7 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         for step in steps {
             check_seed_expect(step).map_err(|detail| shape(case, detail))?;
             check_seed_capture(step, &mut bound).map_err(|detail| shape(case, detail))?;
+            check_seed_capture_edge(step, &mut bound).map_err(|detail| shape(case, detail))?;
         }
     }
     if let Some(normalizers) = value.get("normalizers") {
@@ -1961,6 +1963,29 @@ mod loader_rule_tests {
         assert!(
             refusal.is_none(),
             "the loader refused a provider_edge side effect: {refusal:?}"
+        );
+    }
+
+    #[test]
+    fn a_schema_3_case_may_name_the_llm_edge_channel() {
+        // A side effect names the llm_edge channel and the script its model pages come from.
+        let value = json!({
+            "schema_version": 3,
+            "name": "rule_probe",
+            "kind": "http",
+            "family": "health",
+            "backend": "up",
+            "credential": "none",
+            "ledger_key": "HTTP GET /api/health",
+            "request": {"method": "GET", "path": "/api/health", "query": {}, "headers": {}, "body": null},
+            "response": {"status": 200, "headers": {}, "body": null},
+            "side_effects": [{"channel": "llm_edge", "match": {"script": "probe.json"}}],
+            "mask": []
+        });
+        let refusal = parse_case(&value).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_none(),
+            "the loader refused an llm_edge side effect: {refusal:?}"
         );
     }
 

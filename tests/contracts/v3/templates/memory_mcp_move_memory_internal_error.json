@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_move_memory_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.mcp-move-memory.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:move_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "move_memory",
+    "arguments": {
+      "memory_id": "c77ff159-1827-51da-b26c-93617e43d83e",
+      "new_project_id": "1bfadf53-0c16-5e30-82ff-4919068ddc25"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_move_memory_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

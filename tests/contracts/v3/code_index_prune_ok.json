@@ -1,0 +1,36 @@
+{
+  "schema_version": 3,
+  "name": "code_index_prune_ok",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "tags": [
+    "head:9f6aea15015cc201802fa1ea5439af9efbb150e6"
+  ],
+  "ledger_key": "HTTP POST /api/code-index/prune",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/prune",
+    "query": {},
+    "headers": {},
+    "body": {
+      "force": true
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "completed": [
+        "1135b833-e617-5e4c-b41d-f1198e9046e9"
+      ],
+      "failed": [],
+      "skipped": []
+    }
+  },
+  "mask": []
+}

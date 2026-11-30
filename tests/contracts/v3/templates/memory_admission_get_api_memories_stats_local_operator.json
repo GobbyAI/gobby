@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_api_memories_stats_local_operator",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/memories/stats",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/stats",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

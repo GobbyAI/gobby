@@ -225,6 +225,22 @@ def test_replay_raw_token_yields_recorded_placeholder(tmp_path: Path) -> None:
     pilot_replay.replay_case(case, daemon=daemon, response_secret_fields=SIGN_IN_FIELDS)
 
 
+def test_replay_refusal_names_the_secret_kind_that_remains_and_never_its_value(
+    tmp_path: Path,
+) -> None:
+    registry = SecretRegistry()
+    short = "localpass1"
+    registry.confine(short, "falkordb_password")
+    body = {"note": f"graph auth {short}"}
+    raw = {"status": 200, "headers": {"content-type": "application/json"}, "body": body}
+    daemon = _FakeDaemon(run_home=tmp_path, registry=registry, answers=[raw, raw])
+    refusal = _replay_refusal(_http_case("synthetic_confined_echo", body), daemon) or ""
+    named, leaked = "falkordb_password" in refusal, short in refusal
+    assert (named, leaked) == (True, False), (
+        f"the replay refusal does not name the remaining secret kind by kind alone: {refusal!r}"
+    )
+
+
 def _replay_refusal(case: Mapping[str, Any], daemon: _FakeDaemon, **options: Any) -> str | None:
     try:
         pilot_replay.replay_case(case, daemon=daemon, **options)
