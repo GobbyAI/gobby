@@ -15,30 +15,59 @@ pub(super) const GROUP_EXIT_WAIT: Duration = Duration::from_millis(1500);
 const POLL: Duration = Duration::from_millis(20);
 
 /// Resolves once child `leader` has exited, leaving it unreaped: its PID, and with it the group
-/// ID it leads, stays reserved until the child is reaped. Resolves at once when it is already
-/// reaped. The wait starts when this is called.
-pub(super) fn leader_exit(leader: i32) -> impl Future<Output = io::Result<()>> + Send + 'static {
+/// ID it leads, stays reserved until the child is reaped. Resolves to whether it still is; false
+/// means the leader was already reaped and the group ID no longer belongs to it. The wait starts
+/// when this is called.
+pub(super) fn leader_exit(leader: i32) -> impl Future<Output = io::Result<bool>> + Send + 'static {
     let wait = tokio::task::spawn_blocking(move || wait_exited_unreaped(leader));
     async move { wait.await.map_err(io::Error::other)? }
 }
 
 /// Ends `child`, the leader of process group `group`, once it exits. The group gets up to
 /// `within` to empty on its own, a member still alive after that is killed with the group, and
-/// only then is the leader reaped, so the group ID names this backend's group throughout. Clears
-/// `group`, so no later cleanup signals it.
+/// only then is the leader reaped, so the group ID names this backend's group throughout. A
+/// leader already reaped no longer owns the ID, so its group is neither probed nor signalled.
+/// Clears `group`, so no later cleanup signals it.
 pub(super) async fn end_group_then_reap(
     child: &mut Child,
     group: &mut Option<i32>,
     within: Duration,
 ) -> io::Result<ExitStatus> {
     if let Some(id) = *group {
-        leader_exit(id).await?;
+        if !leader_exit(id).await? {
+            *group = None;
+            return child.wait().await;
+        }
         if !wait_for_group_exit(id, within).await? {
             kill_remaining(id)?;
         }
         *group = None;
     }
     child.wait().await
+}
+
+/// The same end for a leader that may still be running, on the calling thread, for `Drop`. A
+/// leader still this process's child, running or exited, is killed if it runs; its group gets up
+/// to `within` to empty and a live remainder is killed. The leader is left unreaped for its
+/// `Child` to collect. A leader already reaped no longer owns the ID, so nothing is signalled.
+pub(super) fn end_group_blocking(leader: i32, within: Duration) -> io::Result<()> {
+    if !leader_unreaped(leader)? {
+        return Ok(());
+    }
+    // SAFETY: the leader is this process's unreaped child, so its PID names it; SIGKILL to an
+    // exited, unreaped leader has no effect.
+    unsafe { libc::kill(leader, libc::SIGKILL) };
+    if !wait_exited_unreaped(leader)? {
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + within;
+    while !group_is_empty(leader)? {
+        if std::time::Instant::now() >= deadline {
+            return kill_remaining(leader);
+        }
+        std::thread::sleep(POLL);
+    }
+    Ok(())
 }
 
 /// Waits up to `within` for process group `group` to have no live member. Returns whether it
@@ -58,8 +87,9 @@ async fn wait_for_group_exit(group: i32, within: Duration) -> io::Result<bool> {
     }
 }
 
-/// Blocks until child `pid` has exited, without reaping it (`WNOWAIT`).
-fn wait_exited_unreaped(pid: i32) -> io::Result<()> {
+/// Blocks until child `pid` has exited, without reaping it (`WNOWAIT`). Returns false when it was
+/// already reaped.
+fn wait_exited_unreaped(pid: i32) -> io::Result<bool> {
     loop {
         // SAFETY: siginfo_t is a C POD struct; waitid writes only into it.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -73,13 +103,38 @@ fn wait_exited_unreaped(pid: i32) -> io::Result<()> {
             )
         };
         if waited == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::EINTR) => continue,
-            // Already reaped: there is no exit left to observe.
-            Some(libc::ECHILD) => return Ok(()),
+            Some(libc::ECHILD) => return Ok(false),
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Whether `pid` is still this process's child, running or exited but not yet reaped.
+fn leader_unreaped(pid: i32) -> io::Result<bool> {
+    loop {
+        // SAFETY: siginfo_t is a C POD struct; waitid writes only into it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: WNOHANG | WNOWAIT neither blocks nor reaps; waitid only reports the child.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &raw mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if waited == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ECHILD) => return Ok(false),
             _ => return Err(error),
         }
     }

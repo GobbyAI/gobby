@@ -894,7 +894,11 @@ impl BackendChild {
 impl Drop for BackendChild {
     fn drop(&mut self) {
         self.stderr.abort();
-        if let Err(error) = self.kill_group() {
+        // A supervisor that leaves early (an error, a panic, a cancelled future) still owns the
+        // group here, so the group gets the same bounded wait as after a leader's own exit.
+        if let Some(group) = self.group.take()
+            && let Err(error) = group_exit::end_group_blocking(group, group_exit::GROUP_EXIT_WAIT)
+        {
             tracing::warn!(target: "gobby.lifecycle", "backend group cleanup: {error}");
         }
     }

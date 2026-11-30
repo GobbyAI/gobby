@@ -885,7 +885,8 @@ def terminate_process_tree(pid: int, timeout: float = 5.0) -> None:
         gone, alive = psutil.wait_procs(children, timeout=timeout / 2)
 
         # Force kill remaining children
-        for p in alive:
+        killed = alive
+        for p in killed:
             try:
                 p.kill()
             except psutil.NoSuchProcess:
@@ -902,13 +903,17 @@ def terminate_process_tree(pid: int, timeout: float = 5.0) -> None:
                 parent.kill()
             except psutil.NoSuchProcess:
                 pass
-            # One reap window covers the killed parent and the trackers its exit releases.
-            _gone, alive = psutil.wait_procs(alive, timeout=1.0)
+        # One 1.0 s window ends every kill. A tracker gets its first half to exit after the
+        # parent, and everything killed must be gone by its end.
+        _gone, alive = psutil.wait_procs(alive, timeout=0.5)
         for p in alive:
             try:
                 p.kill()
             except psutil.NoSuchProcess:
                 pass
+        _gone, survivors = psutil.wait_procs([*killed, *alive], timeout=0.5)
+        if survivors:
+            raise RuntimeError(f"processes outlived SIGKILL: {[p.pid for p in survivors]}")
 
     except psutil.NoSuchProcess:
         pass
