@@ -9,11 +9,18 @@ from tests.contracts.catalog import corpus
 from tests.contracts.catalog.catalog_ai import llm_cases
 from tests.contracts.catalog.catalog_ai.replay import CASES, FAMILY, recorded_name
 
+CRASH_RECORDED = (
+    "crash_flip_before_alias",
+    "crash_flip_after_memory_alias",
+    "crash_flip_after_tool_alias",
+    "crash_complete_before_active",
+    "crash_gc_delete",
+)
 DEFERRED = {
     **{
         f"{FAMILY}_switch_start_{name}": llm_cases.CRASH_DEFERRED_REASON
         for name in llm_cases.CRASH_POINTS
-        if name != "crash_flip_before_alias"
+        if name not in CRASH_RECORDED
     },
     **{
         f"{FAMILY}_chat_{name}": "Session-bound grant seeding is credential work for a Claude seat."
@@ -53,7 +60,10 @@ EXPECTED = {
         for surface, names in llm_cases.BEHAVIOUR.items()
         for name in names
     },
-    f"{FAMILY}_switch_start_crash_flip_before_alias": llm_cases.SURFACES["switch_resume"],
+    **{
+        f"{FAMILY}_switch_start_{name}": llm_cases.SURFACES["switch_resume"]
+        for name in CRASH_RECORDED
+    },
 }
 RECORDED = {
     name: key
