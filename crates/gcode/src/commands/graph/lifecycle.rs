@@ -669,6 +669,10 @@ pub fn sync_file(
 #[path = "bulk_tests.rs"]
 mod bulk_tests;
 
+#[cfg(test)]
+#[path = "serial_db.rs"]
+mod serial_db;
+
 fn print_file_locks_busy(locks: &ProjectFileLockSet, format: Format) -> anyhow::Result<()> {
     let payload = file_lock_payload(
         json!({

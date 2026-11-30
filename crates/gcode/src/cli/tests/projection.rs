@@ -346,6 +346,25 @@ fn parse_projection_lifecycle_commands() {
 }
 
 #[test]
+fn graph_projects_parses() {
+    let matches = Cli::command().try_get_matches_from(["gcode", "graph", "projects"]);
+    let path = matches.as_ref().ok().and_then(|matches| {
+        let (group, graph) = matches.subcommand()?;
+        Some((group.to_owned(), graph.subcommand_name()?.to_owned()))
+    });
+    assert_eq!(
+        path,
+        Some(("graph".to_owned(), "projects".to_owned())),
+        "`gcode graph projects` is a graph subcommand that takes no arguments: {:?}",
+        matches.err().map(|error| error.kind())
+    );
+    assert!(
+        Cli::try_parse_from(["gcode", "--format", "json", "graph", "projects"]).is_ok(),
+        "`gcode graph projects` parses into a command with the global format flag"
+    );
+}
+
+#[test]
 fn parse_graph_report_global_format() {
     let cli = Cli::try_parse_from([
         "gcode", "graph", "report", "--top-n", "5", "--format", "text",

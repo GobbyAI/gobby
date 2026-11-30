@@ -1,5 +1,6 @@
 mod lifecycle;
 mod payload;
+mod projects;
 mod reads;
 mod view;
 

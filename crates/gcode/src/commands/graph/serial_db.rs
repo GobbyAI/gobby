@@ -1,0 +1,138 @@
+//! Graph lifecycle commands against the PostgreSQL test hub and the isolated graph store
+//! (`gobby_test_support::falkor_store`). The snapshot hold is observed, never taken, so the
+//! store's save schedule is not touched. Skipped when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+
+use std::path::PathBuf;
+
+use super::clear_project_graph;
+use crate::config::{Context, FalkorConfig, ProjectIndexScope};
+use crate::db;
+use crate::graph::code_graph::hold_observer::{HoldEvent, observe_holds};
+use crate::visibility::pin_fixture::PinFixture;
+use gobby_core::falkor::GraphClient;
+
+/// Drops the uniquely named graph when the test ends, assertion failures included.
+struct LiveGraph(GraphClient);
+
+impl Drop for LiveGraph {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.delete_graph() {
+            eprintln!("could not delete the live graph clear test graph: {error:#}");
+        }
+    }
+}
+
+/// An overlay with one pinned parent file (at the fixture checkout's root) whose pin records a
+/// graph projection.
+fn projected_pin_fixture() -> anyhow::Result<PinFixture> {
+    let mut fixture = PinFixture::new()?;
+    let parent = fixture.parent();
+    fixture.version(&parent, "pinned.rs", "pinned-hash", "pinned_fn")?;
+    fixture.pin(&parent, "pinned.rs", "pinned-hash")?;
+    let overlay = db::id_param(&fixture.ctx.project_id)?;
+    fixture.conn.execute(
+        "UPDATE code_overlay_pins SET graph_projected = true, graph_attempted_at = now()
+         WHERE overlay_project_id = $1",
+        &[&overlay],
+    )?;
+    Ok(fixture)
+}
+
+/// `(graph_projected, graph_attempted_at IS NULL)` of every pin of `overlay_project_id`.
+fn pin_projection_state(
+    conn: &mut postgres::Client,
+    overlay_project_id: &str,
+) -> anyhow::Result<Vec<(bool, bool)>> {
+    let overlay = db::id_param(overlay_project_id)?;
+    Ok(conn
+        .query(
+            "SELECT graph_projected, graph_attempted_at IS NULL FROM code_overlay_pins
+             WHERE overlay_project_id = $1 ORDER BY file_path",
+            &[&overlay],
+        )?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
+fn namespace_node_count(client: &mut GraphClient, project_id: &str) -> anyhow::Result<i64> {
+    let params =
+        std::collections::HashMap::from([("project".to_string(), format!("'{project_id}'"))]);
+    Ok(client
+        .query(
+            "MATCH (n {project: $project}) RETURN count(n) AS c",
+            Some(params),
+        )?
+        .first()
+        .and_then(|row| row.get("c"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(-1))
+}
+
+/// The daemon's orphan sweep clears a dead overlay with `gcode graph clear --project-id`, whose
+/// context has no checkout and a single-project scope. The clear empties the overlay's graph
+/// namespace, so every pin of that overlay on this machine must stop claiming a graph
+/// projection; another overlay's pins keep theirs.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn graph_clear_resets_overlay_pins() -> anyhow::Result<()> {
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
+        return Ok(());
+    };
+    let graph = FalkorConfig {
+        host: store.host,
+        port: store.port,
+        password: Some(store.password),
+        graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_clear_pins"),
+    };
+    let mut live = LiveGraph(GraphClient::from_config(
+        &graph.connection_config(),
+        &graph.graph_name,
+    )?);
+    let mut target = projected_pin_fixture()?;
+    let mut other = projected_pin_fixture()?;
+    let overlay = target.ctx.project_id.clone();
+    live.0.query(
+        &format!(
+            "CREATE (:CodeFile {{project: '{overlay}', path: 'pinned.rs'}})
+                    -[:DEFINES {{content_hash: 'pinned-hash'}}]->
+                    (:CodeSymbol {{project: '{overlay}', id: 'pinned-symbol'}})"
+        ),
+        None,
+    )?;
+    // The shape `Context::resolve_for_project_id_with_services` gives `--project-id`.
+    let ctx = Context {
+        project_root: PathBuf::new(),
+        falkordb: Some(graph.clone()),
+        index_scope: ProjectIndexScope::Single,
+        ..target.ctx.clone()
+    };
+
+    let (result, events) = observe_holds(|| clear_project_graph(&ctx));
+
+    let output = result?;
+    assert_eq!(
+        events,
+        vec![HoldEvent::Acquired, HoldEvent::Released],
+        "the clear takes one snapshot hold for its run"
+    );
+    assert_eq!(
+        namespace_node_count(&mut live.0, &overlay)?,
+        0,
+        "the clear empties the overlay's graph namespace: {output:?}"
+    );
+    let other_overlay = other.ctx.project_id.clone();
+    assert_eq!(
+        pin_projection_state(&mut other.conn, &other_overlay)?,
+        vec![(true, false)],
+        "another overlay's pin keeps its recorded graph projection"
+    );
+    assert_eq!(
+        pin_projection_state(&mut target.conn, &overlay)?,
+        vec![(false, true)],
+        "the cleared overlay's pin is reset to unprojected with no attempt recorded, so the \
+         pending-pin worker projects it again"
+    );
+    Ok(())
+}
