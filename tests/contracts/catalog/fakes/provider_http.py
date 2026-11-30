@@ -285,14 +285,22 @@ class LoopbackProvider:
         for _, hold in released:
             hold.release()
 
+    def drop_holds(self) -> None:
+        """Close each held request without writing a response."""
+        with self._lock:
+            for arrival, hold in sorted(self._held.items()):
+                self._events.append({"arrival": arrival, "event": "dropped"})
+                hold.drop()
+            self._held.clear()
+
     def _replied(self, arrival: int) -> None:
         with self._lock:
             self._events.append({"arrival": arrival, "event": "replied"})
 
     def _answer(
         self, method: str, target: str, content_type: str | None, raw: bytes
-    ) -> tuple[int, ScriptedReply | None]:
-        """Log one request; return its arrival and its reply, ``None`` when unscripted.
+    ) -> tuple[int, ScriptedReply | None, bool]:
+        """Log one request and return its arrival, optional reply and drop flag.
 
         A held reply returns once its hold is released. One kept past the hold limit leaves
         ``pending`` and is answered then.
@@ -315,7 +323,7 @@ class LoopbackProvider:
                 }
             )
             if not route:
-                return arrival, None
+                return arrival, None, False
             served = self._served.get(key, 0)
             self._served[key] = served + 1
             reply = route[min(served, len(route) - 1)]
@@ -326,7 +334,9 @@ class LoopbackProvider:
         if hold is not None and not hold.pin():
             with self._lock:
                 self._held.pop(arrival, None)
-        return arrival, reply
+                if hold.dropped:
+                    return arrival, reply, True
+        return arrival, reply, False
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         fake = self
@@ -335,9 +345,12 @@ class LoopbackProvider:
             def _serve(self) -> None:
                 length = int(self.headers.get("content-length") or 0)
                 raw = self.rfile.read(length) if length else b""
-                arrival, reply = fake._answer(
+                arrival, reply, dropped = fake._answer(
                     self.command, self.path, self.headers.get("content-type"), raw
                 )
+                if dropped:
+                    self.close_connection = True
+                    return
                 if reply is None:
                     status, body, headers = UNSCRIPTED_STATUS, UNSCRIPTED_BODY, {}
                 else:

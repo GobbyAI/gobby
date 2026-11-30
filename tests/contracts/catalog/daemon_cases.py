@@ -499,7 +499,7 @@ def _case_cleanup() -> Iterator[ExitStack]:
 
 
 @contextmanager
-def case_scope(daemon: Any) -> Iterator[None]:
+def case_scope(daemon: Any) -> Iterator[ExitStack]:
     """Clean up holds and triggers even when a case fails before capture starts."""
     with _case_cleanup() as cleanup:
         for fake in reversed(tuple(_fakes_of(daemon).values())):
@@ -507,7 +507,7 @@ def case_scope(daemon: Any) -> Iterator[None]:
             cleanup.callback(fake.release_held)
         if (proxy := qdrant_proxy_of(daemon)) is not None:
             cleanup.callback(proxy.drop_holds)
-        yield
+        yield cleanup
 
 
 def case_boundary(

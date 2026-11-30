@@ -340,6 +340,11 @@ class Hold:
         """Close the held request's connection without forwarding it."""
         self._decided.set()
 
+    @property
+    def dropped(self) -> bool:
+        """Whether the owner explicitly dropped the request."""
+        return self._decided.is_set() and not self._forward
+
     def pin(self) -> bool:
         """Park the arrived request until it is decided; whether it is forwarded."""
         self._arrived.set()
@@ -383,6 +388,14 @@ class HoldableProxy:
         with self._lock:
             self._holds.append(hold)
         return hold
+
+    def wait_held(self, timeout: float) -> bool:
+        """Wait for the case's one armed hold to reach its configured request ordinal."""
+        with self._lock:
+            holds = tuple(self._holds)
+        if len(holds) != 1:
+            raise RuntimeError("a Qdrant restart needs exactly one armed hold")
+        return holds[0].wait_arrived(timeout)
 
     def drop_holds(self) -> None:
         """Drop pending requests and discard all rules armed by the completed case."""

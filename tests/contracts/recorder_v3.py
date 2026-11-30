@@ -193,9 +193,12 @@ def apply_seed(
     send_http: Callable[[Mapping[str, Any]], None] | None = None,
     loopback_fakes: Mapping[str, LoopbackProvider] | None = None,
     qdrant_proxy: HoldableProxy | None = None,
+    dispatch_step: Callable[[Mapping[str, Any]], bool] | None = None,
 ) -> None:
     """Apply one case's seed steps in order; a failing step fails the run."""
     for index, step in enumerate(steps):
+        if dispatch_step is not None and dispatch_step(step):
+            continue
         if "sql" in step:
             text = (seed_dir / step["sql"]).read_text()
             try:
@@ -547,6 +550,7 @@ def _run_case(
     A pilot case's per-case seeds run first, inside the window, so the rows they write carry
     timestamps the window ranks; its request then resolves against what they produced.
     """
+    from tests.contracts.catalog.daemon_restart import CaseBinding, case_seed_step
     from tests.contracts.recorder_v3_case import prepare_case, resolve_step
     from tests.contracts.recorder_v3_minted import attachment_ids_as_placeholders as minted_as
     from tests.contracts.recorder_v3_minted import minted_attachment_ids
@@ -554,21 +558,32 @@ def _run_case(
 
     kind = corpus_v3.case_kind(case)
     seed = case.get("seed", [])
-    # The send policy pins the numeric loopback origin, so the daemon's port is addressed there.
-    # A backend case skips the front door and goes to the backend listener, 100 ports above it.
-    port = int(httpx.URL(daemon.http_url).port or 0)
-    if case.get("target") == "backend":
-        port += BACKEND_PORT_OFFSET
-    origin = f"http://127.0.0.1:{port}"
-    pool = pilot_send.ClientPool(origin, run_root=daemon.home.parent)
     run_registry = registry if registry is not None else SecretRegistry()
     window_start = datetime.now(UTC)
     # The attachment ids an upload minted, which its answer and its captures write as placeholders.
     minted: list[str] = []
-    with closing(pool), daemon_cases.case_scope(daemon):
-        client = pool.client(case)
+    with ExitStack() as clients, daemon_cases.case_scope(daemon) as cleanup:
+
+        def open_pool(current: Any) -> pilot_send.ClientPool:
+            # The send policy pins the numeric loopback origin, including for backend cases.
+            port = int(httpx.URL(current.http_url).port or 0)
+            if case.get("target") == "backend":
+                port += BACKEND_PORT_OFFSET
+            origin = f"http://127.0.0.1:{port}"
+            return clients.enter_context(
+                closing(pilot_send.ClientPool(origin, run_root=current.home.parent))
+            )
+
+        pool = open_pool(daemon)
+
+        def client_for(current: Any) -> httpx.Client:
+            nonlocal pool
+            pool = open_pool(current)
+            return pool.client(case)
+
+        binding = CaseBinding(daemon, pool.client(case))
         prepared = prepare_case(
-            run, daemon, case, client=client, registry=run_registry, operator=operator
+            run, daemon, case, client=binding.client, registry=run_registry, operator=operator
         )
         context = prepared.context
         captured: dict[str, str] = {}
@@ -577,7 +592,7 @@ def _run_case(
             step = fill_captured(step, captured)
             if context is None:
                 captured.update(
-                    send_seed_http(client, step, operator=operator, registry=run_registry)
+                    send_seed_http(binding.client, step, operator=operator, registry=run_registry)
                 )
                 return
             resolved = resolve_step(step, prepared, str(case.get("name")))
@@ -597,7 +612,9 @@ def _run_case(
             send_http=seed_http,
             loopback_fakes=daemon_cases._fakes_of(daemon),
             qdrant_proxy=daemon_cases.qdrant_proxy_of(daemon),
+            dispatch_step=lambda step: case_seed_step(step, binding, cleanup, client_for),
         )
+        daemon, client = binding.daemon, binding.client
         entries = list(case.get("db_delta", []))
         effects = list(case.get("side_effects", []))
         before = [snapshot_table(run, entry) for entry in entries]

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -14,11 +15,12 @@ import httpx
 import pytest
 
 from tests.contracts import corpus_v3, recorder_v3
-from tests.contracts.catalog import daemon_cases
+from tests.contracts.catalog import daemon_cases, daemon_restart
 from tests.contracts.catalog.daemon_cases import CatalogRecorderDaemon
-from tests.contracts.catalog.fakes.provider_http import LoopbackProvider
+from tests.contracts.catalog.fakes.provider_http import LoopbackProvider, ScriptedReply
 from tests.contracts.catalog.fakes.qdrant import Hold, HoldableProxy, QdrantContainer
 from tests.contracts.http_corpus import CorpusError
+from tests.contracts.recorder_v3_seeds import wait_held
 
 pytestmark = pytest.mark.unit
 
@@ -72,6 +74,7 @@ def test_loader_accepts_restart_at_a_held_request(tmp_path: Path, body: dict[str
         ({"restart_typo": PROVIDER}, "seed step"),
         ({RESTART: {**PROVIDER, "count": True}}, "count"),
         ({RESTART: {**QDRANT, "timeout_seconds": 0}}, "timeout_seconds"),
+        ({RESTART: {**QDRANT, "timeout_seconds": 10**100}}, "timeout_seconds"),
         ({RESTART: {**PROVIDER, "qdrant": True}}, RESTART),
         ({RESTART: {**PROVIDER, "pid": 4321}}, RESTART),
     ],
@@ -83,25 +86,17 @@ def test_loader_names_the_case_for_a_bad_restart_step(
         _load(tmp_path, step)
 
 
-@dataclass(frozen=True)
-class _Restartable(CatalogRecorderDaemon):
-    restart: Callable[[CatalogRecorderDaemon, Callable[[], None]], CatalogRecorderDaemon] | None = (
-        None
-    )
-
-
 @pytest.mark.parametrize("source", ["provider", "qdrant"])
 def test_case_waits_drops_then_rebinds_for_later_seeds_answer_and_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
     events: list[str] = []
-    fake = Mock(spec=LoopbackProvider)
+    fake = LoopbackProvider("embed", [])
     proxy = Mock(spec=HoldableProxy)
     container = Mock(spec=QdrantContainer)
     hold = Mock(spec=Hold)
     proxy.hold.return_value = hold
     run = recorder_v3.RunDatabase("synthetic", "unused", "unused")
-    new: _Restartable
 
     def pending() -> list[int]:
         assert events[-1] == "start seed"
@@ -118,18 +113,19 @@ def test_case_waits_drops_then_rebinds_for_later_seeds_answer_and_snapshot(
             return
         events.append("drop")
 
-    def restart(
-        daemon: CatalogRecorderDaemon, after_stop: Callable[[], None]
-    ) -> CatalogRecorderDaemon:
+    def kill(daemon: CatalogRecorderDaemon) -> None:
         assert daemon is old
         assert events[-1] == "held"
         events.append("kill")
-        after_stop()
+
+    @contextmanager
+    def relaunch(daemon: CatalogRecorderDaemon) -> Iterator[CatalogRecorderDaemon]:
+        assert daemon is old
         assert events[-1] == "drop"
         events.append("restart")
-        return new
+        yield new
 
-    old = _Restartable(
+    old = CatalogRecorderDaemon(
         "http://127.0.0.1:10001",
         10002,
         tmp_path / "home",
@@ -138,14 +134,15 @@ def test_case_waits_drops_then_rebinds_for_later_seeds_answer_and_snapshot(
         loopback_fakes={"embed": fake},
         qdrant_container=container,
         qdrant_proxy=proxy,
-        restart=restart,
     )
     new = replace(old, http_url="http://127.0.0.1:10003", ws_port=10004, pid=102)
-    fake.pending.side_effect = pending
+    monkeypatch.setattr(fake, "pending", pending)
     hold.wait_arrived.side_effect = wait_arrived
-    hold.drop.side_effect = drop
+    proxy.wait_held.side_effect = hold.wait_arrived
     proxy.drop_holds.side_effect = drop
-    monkeypatch.setattr(fake, "drop_holds", drop, raising=False)
+    monkeypatch.setattr(fake, "drop_holds", drop)
+    monkeypatch.setattr(daemon_restart, "_kill_launch", kill)
+    monkeypatch.setattr(daemon_restart, "_relaunch", relaunch)
 
     def send_seed(client: httpx.Client, step: dict[str, Any], **_kwargs: Any) -> dict[str, str]:
         if step["path"] == "/start":
@@ -210,23 +207,38 @@ def test_case_waits_drops_then_rebinds_for_later_seeds_answer_and_snapshot(
     ]
 
 
+def test_dropping_a_provider_hold_keeps_the_fake_running() -> None:
+    replies = [ScriptedReply("GET", "/work", hold=True), ScriptedReply("GET", "/work")]
+    with (
+        LoopbackProvider("embed", replies) as fake,
+        ThreadPoolExecutor(max_workers=1) as worker,
+        httpx.Client(base_url=fake.base_url, trust_env=False, timeout=5) as client,
+    ):
+        request = worker.submit(client.get, "/work")
+        try:
+            wait_held({**PROVIDER, "count": 1, "timeout_seconds": 5}, {"embed": fake})
+            assert not request.done()
+        finally:
+            fake.drop_holds()
+        with pytest.raises(httpx.RemoteProtocolError):
+            request.result(timeout=5)
+        assert fake.pending() == []
+        assert client.get("/work").status_code == 200
+
+
 def test_restart_refuses_a_pid_the_launch_did_not_start(tmp_path: Path) -> None:
     owned = CatalogRecorderDaemon("http://127.0.0.1:10001", 10002, tmp_path, tmp_path, 101)
     kill = Mock()
     drop = Mock()
+    start = Mock()
 
-    @contextmanager
-    def start() -> Iterator[CatalogRecorderDaemon]:
-        yield owned
-
-    restartable_daemon = getattr(daemon_cases, "restartable_daemon", None)
-    assert restartable_daemon is not None, "catalog must own the restart lifecycle"
-    with restartable_daemon(start, kill) as (daemon, restart):
-        foreign = replace(daemon, pid=102)
+    with daemon_restart.restartable_daemon(owned, start, kill) as restart:
+        foreign = replace(owned, pid=102)
         with pytest.raises(recorder_v3.RecorderError, match=r"102.*owned|owned.*102"):
             restart(foreign, drop)
     kill.assert_not_called()
     drop.assert_not_called()
+    start.assert_not_called()
 
 
 def test_failed_restart_unwinds_the_run_and_its_fixtures(tmp_path: Path) -> None:
@@ -253,8 +265,6 @@ def test_failed_restart_unwinds_the_run_and_its_fixtures(tmp_path: Path) -> None
     def close_fixture(name: str) -> None:
         fixtures.remove(name)
 
-    restartable_daemon = getattr(daemon_cases, "restartable_daemon", None)
-    assert restartable_daemon is not None, "catalog must own the restart lifecycle"
     kill = Mock()
     drop = Mock()
     with pytest.raises(RuntimeError, match="synthetic restart failure"), ExitStack() as stack:
@@ -262,7 +272,8 @@ def test_failed_restart_unwinds_the_run_and_its_fixtures(tmp_path: Path) -> None
         for name in ("database", "provider", "qdrant"):
             fixtures.append(name)
             stack.callback(close_fixture, name)
-        daemon, restart = stack.enter_context(restartable_daemon(start, kill))
+        daemon = stack.enter_context(start())
+        restart = stack.enter_context(daemon_restart.restartable_daemon(daemon, start, kill))
         restart(daemon, drop)
     assert launches == [1, 2]
     assert sorted(closed) == [1, 2]

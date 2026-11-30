@@ -14,6 +14,8 @@ Rust replay must create the declared Qdrant startup collections and aliases in t
 
 Rust replay must poll the disposable Qdrant in qdrant_state until the declared collection is absent, then capture state or fail the case at its declared deadline.
 
+Rust replay must honor restart_daemon by waiting for the declared held request, crashing only the run's own daemon, dropping the held request, and continuing on a fresh client with the same database, run root, and fakes.
+
 ## LM Studio embedding switch recordings
 
 | Case | Replay expectation |

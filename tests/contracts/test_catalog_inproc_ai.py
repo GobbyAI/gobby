@@ -102,3 +102,12 @@ def test_inproc_case(case_id: str) -> None:
     assert case_id in CASES, "the catalog_ai family has no recorded in-process case"
     case = CASES[case_id]
     assert corpus.replay_case(case) == case["expect"], f"{case_id} replays a different answer"
+
+
+def test_family_policy_records_restart_replay_debt() -> None:
+    policy = Path(__file__).parent / "catalog" / FAMILY / "family-policy.md"
+    assert (
+        "Rust replay must honor restart_daemon by waiting for the declared held request, "
+        "crashing only the run's own daemon, dropping the held request, and continuing on a "
+        "fresh client with the same database, run root, and fakes."
+    ) in policy.read_text(encoding="utf-8")

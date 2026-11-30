@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from tests.contracts.b64json_placeholder import ANSWERS_KEY, answers_problem
+from tests.contracts.catalog.daemon_restart import RESTART_KEY, restart_problem
 from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     harness_startup_problem,
@@ -412,6 +413,8 @@ def _check_optional(case: Mapping[str, Any], name: str, file_name: str) -> None:
                 problem = qdrant_hold_problem(step[HOLD_QDRANT_SEED])
                 if problem is not None:
                     raise CorpusError(f"{file_name}: {HOLD_QDRANT_SEED} {problem}")
+            if RESTART_KEY in step and (problem := restart_problem(step[RESTART_KEY])) is not None:
+                raise CorpusError(f"{file_name}: {RESTART_KEY} {problem}")
     elif not isinstance(value, list):
         raise CorpusError(f"{file_name}: {name} must be a list")
 
@@ -421,7 +424,7 @@ def _is_seed_step(step: Any) -> bool:
         return False
     if "git" in step:
         return set(step) <= GIT_STEP_KEYS
-    return len(step) == 1 and next(iter(step)) in SEED_KINDS
+    return len(step) == 1 and next(iter(step)) in SEED_KINDS | {RESTART_KEY}
 
 
 def _check_seed_expect(step: Mapping[str, Any], file_name: str) -> None:
