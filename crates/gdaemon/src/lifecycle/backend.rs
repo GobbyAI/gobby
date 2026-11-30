@@ -509,6 +509,8 @@ impl BackendSupervisor {
             // The leader's exit is observed without reaping it, so its group ID stays reserved
             // while the rest of the group is ended.
             let mut leader_exit = std::pin::pin!(group_exit::leader_exit(i32::try_from(pid)?));
+            // Whether the exited worker's admission and generation were already ended.
+            let mut fenced = false;
             let (status, reaped): (ExitStatus, bool) = loop {
                 tokio::select! { biased;
                     _ = shutdown_signal(shutdown) => {
@@ -516,13 +518,8 @@ impl BackendSupervisor {
                     }
                     exited = &mut leader_exit => {
                         exited?;
-                        // The leader may exit while descendants retain sockets or stderr, exit 78
-                        // included. Members leaving on their own get a bounded wait before the kill.
-                        let end = group_exit::end_group_then_reap(
-                            &mut backend.child,
-                            &mut backend.group,
-                            group_exit::GROUP_EXIT_WAIT,
-                        );
+                        fenced = true;
+                        let end = self.end_exited_worker(&mut backend);
                         break (pulse.through(None, end).await?, false);
                     }
                     beaten = pulse.next() => {
@@ -573,12 +570,9 @@ impl BackendSupervisor {
             };
             // The child is reaped, so it no longer holds the supervisor's wait.
             self.wait.send_replace(None);
-            // The row never reports a dead worker's readiness, through any backoff.
-            if let Some(driver) = self.recovery_driver() {
-                driver.note_child_exited(&**shared());
+            if !fenced {
+                self.fence_exited_worker();
             }
-            // No caller reaches the dead worker's generation through any backoff.
-            self.end_generation();
             if !reaped {
                 pulse.through(None, backend.finish_stderr()).await;
             }
@@ -630,6 +624,29 @@ impl BackendSupervisor {
         if let Some(driver) = self.recovery_driver() {
             driver.reset_admission();
         }
+    }
+
+    /// Ends an exited worker's admission and generation: the row never reports a dead worker's
+    /// readiness, and no caller reaches its generation, through any backoff.
+    fn fence_exited_worker(&self) {
+        if let Some(driver) = self.recovery_driver() {
+            driver.note_child_exited(&**shared());
+        }
+        self.end_generation();
+    }
+
+    /// Ends a worker whose leader exited on its own. The leader may leave descendants that retain
+    /// sockets or stderr, exit 78 included; members leaving on their own get a bounded wait before
+    /// the kill, and the leader is reaped last.
+    async fn end_exited_worker(&self, backend: &mut BackendChild) -> std::io::Result<ExitStatus> {
+        let status = group_exit::end_group_then_reap(
+            &mut backend.child,
+            &mut backend.group,
+            group_exit::GROUP_EXIT_WAIT,
+        )
+        .await;
+        self.fence_exited_worker();
+        status
     }
 
     /// Call only after an exit status was read for the round's child.

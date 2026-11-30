@@ -677,6 +677,115 @@ async fn a_rust_mode_drain_kills_the_descendant_its_worker_left_at_the_worker_s_
     Ok(())
 }
 
+/// A Rust-mode drain whose worker leaves inside the grace gives a group member that is leaving on
+/// its own the bounded group wait, as after a worker's own exit, before any group kill.
+#[tokio::test]
+async fn a_rust_mode_drain_lets_a_leaving_member_finish_before_the_group_kill() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (mut backend, descendant) = spawn_with_descendant(
+        &home,
+        r#"["/bin/sh","-c","sh -c 'trap \"\" TERM; echo $$ > \"$GOBBY_HOME/descendant\"; sleep 1; : > \"$GOBBY_HOME/finished\"' & trap 'exit 0' TERM; while :; do sleep 0.1; done"]"#,
+        Some(&GenerationSource::default()),
+    )
+    .await?;
+    let grace = Duration::from_secs(20);
+    let started = std::time::Instant::now();
+    let drained = timeout(Duration::from_secs(10), backend.drain(grace)).await??;
+    assert!(
+        started.elapsed() < grace / 2,
+        "the drain waited {:?} after its worker exited",
+        started.elapsed()
+    );
+    assert!(!drained.leader_killed);
+    let gone = gone_within_five_seconds(descendant).await;
+    if !gone {
+        // SAFETY: the descendant is this test's own process; the kill only cleans up after a failure.
+        unsafe { libc::kill(descendant, libc::SIGKILL) };
+    }
+    assert!(gone, "the leaving member outlived the drain");
+    assert!(
+        home.path().join("finished").exists(),
+        "the group was killed before a member leaving on its own could finish"
+    );
+    Ok(())
+}
+
+/// A worker that exits on its own closes admission at its exit, though a descendant it left keeps
+/// the group alive through the bounded group wait that follows.
+#[tokio::test]
+async fn a_worker_s_own_exit_closes_admission_before_the_group_wait() -> Result<()> {
+    use crate::front_door::worker_admission::{AdmissionState, AdmissionWriter};
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::FamilyContext;
+    use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
+
+    let home = tempfile::tempdir()?;
+    let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
+        .context("claim the test PID file")?;
+    let config = BackendConfig::from_command_json(home.path(), Some(r#"["/bin/true"]"#))?;
+    let (writer, admission) = AdmissionWriter::new();
+    let driver = Arc::new(
+        RecoveryDriver::new(
+            &[],
+            Vec::new(),
+            Vec::new(),
+            FamilyContext::unconfigured(),
+            RecoveryProgress::new(),
+            RunMode::Standalone,
+            0,
+        )
+        .with_admission(writer.clone()),
+    );
+    let supervisor = BackendSupervisor::with_runner(None, claim, config, RunnerMode::Rust)
+        .with_recovery(Arc::clone(&driver));
+    let round = driver.begin_round(&**crate::startup::progress::shared()).n;
+    writer.reset(round);
+    writer.bound(round);
+    writer.carry_set(round, true, None);
+    assert!(writer.slot_ok(round, RecoverySlot::DeadHandoffResume));
+    assert_eq!(admission.snapshot().state, AdmissionState::Open);
+    let (mut backend, descendant) = spawn_with_descendant(
+        &home,
+        r#"["/bin/sh","-c","(trap '' TERM; exec sleep 60) & echo $! > \"$GOBBY_HOME/descendant\"; exit 0"]"#,
+        Some(&GenerationSource::default()),
+    )
+    .await?;
+    // The wait loop ends a worker only once its leader's exit was observed.
+    let leader = i32::try_from(backend.child.id().context("the leader is unreaped")?)?;
+    assert!(
+        timeout(
+            Duration::from_secs(10),
+            super::group_exit::leader_exit(leader)
+        )
+        .await??
+    );
+    let observed = std::time::Instant::now();
+    let closed = async {
+        while admission.snapshot().state == AdmissionState::Open {
+            // test-quality: allow SLEEP_IN_TEST -- a poll interval inside the test's deadline; the admission handle offers no change wait, and paused time would skip the real group wait
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        observed.elapsed()
+    };
+    let (status, open_after_exit) = timeout(Duration::from_secs(10), async {
+        tokio::join!(supervisor.end_exited_worker(&mut backend), closed)
+    })
+    .await?;
+    let status = status?;
+    let gone = gone_within_five_seconds(descendant).await;
+    if !gone {
+        // SAFETY: the descendant is this test's own process; the kill only cleans up after a failure.
+        unsafe { libc::kill(descendant, libc::SIGKILL) };
+    }
+    assert!(status.success(), "the worker exited with {status}");
+    assert!(
+        open_after_exit < super::group_exit::GROUP_EXIT_WAIT,
+        "admission stayed Open {open_after_exit:?} after the worker exited, through the group wait"
+    );
+    assert!(gone, "the descendant outlived the group wait");
+    Ok(())
+}
+
 /// Opens a generation for `command`'s worker, stops the supervisor, and watches admission until
 /// it closes. The worker never answers its handshake, so only the stop drain ends it.
 async fn observe_stop_drain(command: &str, drain_timeout: Duration) -> Result<ObservedDrain> {
