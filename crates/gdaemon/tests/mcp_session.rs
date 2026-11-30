@@ -1314,7 +1314,7 @@ async fn a_settlement_for_an_old_incarnation_leaves_a_newer_entry_unchanged() {
     let owner = api_key_owner("key-1");
     let first = open(&fx.table, SESSION, owner.clone());
     let token = fx.table.begin_delete(SESSION, &owner);
-    fx.table.relayed_not_found(SESSION);
+    fx.table.relayed_not_found(SESSION, first);
     let gone = fx.table.entry(SESSION).is_none();
     let second = open(&fx.table, SESSION, owner);
     let before = state_of(&fx.table, SESSION);
@@ -1858,7 +1858,8 @@ async fn only_an_api_key_initialize_creates_an_entry_through_the_native_mount() 
         let (status, _) = send(&door, request(Method::POST, &pairs, Some(&initialize()))).await;
         let owner = sessions.entry(SESSION).map(|entry| entry.owner);
         observed.push((label, status, doors.take_received(), owner));
-        sessions.relayed_not_found(SESSION);
+        let incarnation = sessions.entry(SESSION).map(|entry| entry.incarnation);
+        sessions.relayed_not_found(SESSION, incarnation);
     }
     assert_eq!(
         observed,
@@ -1898,7 +1899,8 @@ async fn an_initialize_answer_carrying_an_error_member_creates_no_entry_through_
             1,
             (!error).then(|| api_key_owner("key-1")),
         ));
-        sessions.relayed_not_found(SESSION);
+        let incarnation = sessions.entry(SESSION).map(|entry| entry.incarnation);
+        sessions.relayed_not_found(SESSION, incarnation);
     }
     assert_eq!(observed, expected);
 }
@@ -1941,7 +1943,8 @@ fn a_class_a_initialize_creates_an_entry_only_through_the_native_mount() {
             let (status, _) = send(&door, request(Method::POST, &pairs, Some(&initialize()))).await;
             let owner = sessions.entry(SESSION).map(|entry| entry.owner);
             observed.push((label, status, doors.take_received(), owner));
-            sessions.relayed_not_found(SESSION);
+            let incarnation = sessions.entry(SESSION).map(|entry| entry.incarnation);
+            sessions.relayed_not_found(SESSION, incarnation);
         }
         let class_a = OwnerKey::Browser {
             user_id: CLASS_A_USER.into(),

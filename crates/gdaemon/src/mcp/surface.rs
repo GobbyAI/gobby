@@ -48,7 +48,8 @@ use super::cancel::{Registry, Scope};
 use super::intercept::{Interception, intercept};
 use super::runtime::NativeRuntime;
 use super::session::{
-    DeleteAnswer, DeleteToken, OwnerKey, PendingInitialize, SESSION_HEADER, SessionTable,
+    DeleteAnswer, DeleteToken, OwnerKey, PendingInitialize, RequestGuard, SESSION_HEADER,
+    SessionTable, StreamGuard,
 };
 use crate::front_door::{FrontDoorState, proxy, request_path, ws};
 
@@ -274,7 +275,8 @@ fn json_answer(status: StatusCode, body: String) -> Response<Body> {
 /// - the owner's DELETE is tracked and settled on Python's answer;
 /// - a GET stream, or any other request in a session, is counted on its entry while its
 ///   answer is open;
-/// - a 404 for a session drops its entry.
+/// - a 404 for a session drops its entry, only while the entry is still the one the
+///   request was counted on.
 ///
 /// Every answer reaches the client unchanged.
 async fn relay(
@@ -289,25 +291,33 @@ async fn relay(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let method = request.method().clone();
-    let response = match (method, session.as_deref(), owner) {
-        (Method::POST, None, Some(owner)) => initialize(state, table, owner, request).await,
+    let (response, incarnation) = match (method, session.as_deref(), owner) {
+        (Method::POST, None, Some(owner)) => (initialize(state, table, owner, request).await, None),
         (Method::DELETE, Some(session), Some(owner)) => {
             delete(state, table, session, &owner, request).await
         }
         (Method::GET, Some(session), _) => {
             let guard = table.stream(session);
-            hold(proxy::forward(state, request).await, guard)
+            let incarnation = guard.as_ref().map(StreamGuard::incarnation);
+            (
+                hold(proxy::forward(state, request).await, guard),
+                incarnation,
+            )
         }
         (_, Some(session), _) => {
             let guard = table.request(session);
-            hold(proxy::forward(state, request).await, guard)
+            let incarnation = guard.as_ref().map(RequestGuard::incarnation);
+            (
+                hold(proxy::forward(state, request).await, guard),
+                incarnation,
+            )
         }
-        _ => proxy::forward(state, request).await,
+        _ => (proxy::forward(state, request).await, None),
     };
     if let Some(session) = &session
         && response.status() == StatusCode::NOT_FOUND
     {
-        table.relayed_not_found(session);
+        table.relayed_not_found(session, incarnation);
     }
     response
 }
@@ -346,23 +356,28 @@ async fn initialize(
 }
 
 /// Relays a DELETE in `session` from `owner`, tracked when `owner` opened the session.
+/// Returns the answer and the incarnation of the entry the DELETE was counted on.
 async fn delete(
     state: &FrontDoorState,
     table: &Arc<SessionTable>,
     session: &str,
     owner: &OwnerKey,
     request: Request<Body>,
-) -> Response<Body> {
+) -> (Response<Body>, Option<u64>) {
     // Tracked or not, the DELETE counts in flight until its answer is dropped.
     let guard = table.request(session);
+    let incarnation = guard.as_ref().map(RequestGuard::incarnation);
     let Some(token) = table.begin_delete(session, owner) else {
-        return hold(proxy::forward(state, request).await, guard);
+        return (
+            hold(proxy::forward(state, request).await, guard),
+            incarnation,
+        );
     };
     let pending = PendingDelete {
         table: Arc::clone(table),
         token: Some(token),
     };
-    match proxy::try_forward(state, request).await {
+    let response = match proxy::try_forward(state, request).await {
         Ok(response) => {
             pending.settle(DeleteAnswer::Status(response.status()));
             hold(response, guard)
@@ -371,7 +386,8 @@ async fn delete(
             pending.settle(DeleteAnswer::Failed);
             error.into_response(state)
         }
-    }
+    };
+    (response, incarnation)
 }
 
 /// A tracked DELETE not yet settled. Dropped unsettled, as when the client goes away

@@ -1618,7 +1618,8 @@ async fn a_session_dying_after_the_policy_pass_answers_one_404_and_dispatches_no
             },
         ));
         if let Some(sessions) = gateway.sessions() {
-            sessions.relayed_not_found(SESSION);
+            let incarnation = sessions.entry(SESSION).map(|entry| entry.incarnation);
+            sessions.relayed_not_found(SESSION, incarnation);
         }
     }
     assert_eq!(observed, wanted);

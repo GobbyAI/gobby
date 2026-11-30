@@ -245,13 +245,27 @@ pub struct EffectGuard {
 /// the entry's last request time.
 #[derive(Debug)]
 pub struct RequestGuard {
-    _held: Held,
+    held: Held,
+}
+
+impl RequestGuard {
+    /// The incarnation of the entry the request was counted on.
+    pub fn incarnation(&self) -> u64 {
+        self.held.incarnation
+    }
 }
 
 /// Holds one open relayed GET stream on its entry until dropped.
 #[derive(Debug)]
 pub struct StreamGuard {
-    _held: Held,
+    held: Held,
+}
+
+impl StreamGuard {
+    /// The incarnation of the entry the stream was counted on.
+    pub fn incarnation(&self) -> u64 {
+        self.held.incarnation
+    }
 }
 
 /// A tracked DELETE: the entry it closed and the token it closed it with.
@@ -588,22 +602,26 @@ impl SessionTable {
         }
     }
 
-    /// Drops the entry for `session_id` after a relayed 404 for it.
-    pub fn relayed_not_found(&self, session_id: &str) {
-        lock(&self.shared).entries.remove(session_id);
+    /// Drops the entry for `session_id` after a relayed 404 for it, only while the entry is
+    /// still the `incarnation` the relayed request was sent under. A request sent with no
+    /// entry drops nothing.
+    pub fn relayed_not_found(&self, session_id: &str, incarnation: Option<u64>) {
+        if let Some(incarnation) = incarnation {
+            self.remove(session_id, incarnation);
+        }
     }
 
     /// Counts a relayed request, or a native one with no effect to fence, on `session_id`'s
     /// entry until the guard drops.
     pub fn request(&self, session_id: &str) -> Option<RequestGuard> {
         let held = self.count(session_id, Count::InFlight)?;
-        Some(RequestGuard { _held: held })
+        Some(RequestGuard { held })
     }
 
     /// Counts an open relayed GET stream on `session_id`'s entry until the guard drops.
     pub fn stream(&self, session_id: &str) -> Option<StreamGuard> {
         let held = self.count(session_id, Count::Stream)?;
-        Some(StreamGuard { _held: held })
+        Some(StreamGuard { held })
     }
 
     /// Removes every entry whose backend changed and every idle one. Returns how many it
