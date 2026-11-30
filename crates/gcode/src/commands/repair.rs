@@ -153,14 +153,19 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
     let promotion_owners = promotion_owners(&calls, &inheritance);
     let hub_files = api::graph_synced_files(&mut conn, &machine_id, &ctx.project_id)?;
     let (drift, graph_versions, mut graph_reconcile) = match read_project_file_hashes(ctx)? {
-        GraphFileHashRead::Available(graph_files) => (
-            graph_drift(&hub_files, &graph_files.defines),
-            Some(graph_files.versions()),
-            GraphReconcileSummary {
-                checked: hub_files.len(),
-                ..GraphReconcileSummary::default()
-            },
-        ),
+        GraphFileHashRead::Available(graph_files) => {
+            // Every version the graph holds, whichever edge carries it: hub files include
+            // import-only versions, whose only copy is their IMPORTS edges.
+            let versions = graph_files.versions();
+            (
+                graph_drift(&hub_files, &versions),
+                Some(versions),
+                GraphReconcileSummary {
+                    checked: hub_files.len(),
+                    ..GraphReconcileSummary::default()
+                },
+            )
+        }
         GraphFileHashRead::Skipped { reason } => (
             Vec::new(),
             None,

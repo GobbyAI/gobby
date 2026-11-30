@@ -11,6 +11,8 @@ use serde::Serialize;
 use crate::config::Context;
 use crate::db;
 use crate::graph::code_graph::{self, GraphFileHashes};
+use crate::index::api;
+use crate::index::import_resolution::UNPARSED_IMPORT_PREFIX;
 use crate::projection::retire;
 
 /// The most graph versions one repair run retires; the rest wait for the next run.
@@ -215,10 +217,10 @@ fn referenced_versions(
         .collect())
 }
 
-/// The pins of `overlay` on `machine` that record a graph projection of a source version with
-/// symbols or imports, in path order. Only those write the DEFINES or IMPORTS edges the graph read
-/// finds; a version with neither leaves no such edge, so requeueing its pin would repeat on every
-/// run.
+/// The pins of `overlay` on `machine` that record a graph projection of a source version the
+/// graph writer gives a DEFINES or an IMPORTS edge (symbols, or an import it keeps), in path
+/// order. Only those leave an edge the graph read finds; a version with neither leaves none, so
+/// requeueing its pin would repeat on every run.
 fn read_projected_pins(
     conn: &mut impl GenericClient,
     machine: &uuid::Uuid,
@@ -226,23 +228,20 @@ fn read_projected_pins(
 ) -> anyhow::Result<Vec<ProjectedPin>> {
     Ok(conn
         .query(
-            "SELECT p.file_path, p.content_hash FROM code_overlay_pins p
-             WHERE p.machine_id = $1 AND p.overlay_project_id = $2 AND p.graph_projected
-               AND EXISTS (
-                   SELECT 1 FROM code_indexed_files f
-                   WHERE f.project_id = p.source_project_id
-                     AND f.file_path = p.file_path
-                     AND f.content_hash = p.content_hash
-                     AND (f.symbol_count > 0
-                          OR EXISTS (
-                              SELECT 1 FROM code_imports i
-                              WHERE i.project_id = f.project_id
-                                AND i.source_file = f.file_path
-                                AND i.content_hash = f.content_hash
-                          ))
-               )
-             ORDER BY p.file_path",
-            &[machine, overlay],
+            &format!(
+                "SELECT p.file_path, p.content_hash FROM code_overlay_pins p
+                 WHERE p.machine_id = $1 AND p.overlay_project_id = $2 AND p.graph_projected
+                   AND EXISTS (
+                       SELECT 1 FROM code_indexed_files f
+                       WHERE f.project_id = p.source_project_id
+                         AND f.file_path = p.file_path
+                         AND f.content_hash = p.content_hash
+                         AND {}
+                   )
+                 ORDER BY p.file_path",
+                api::writes_graph_edge_condition(3)
+            ),
+            &[machine, overlay, &UNPARSED_IMPORT_PREFIX],
         )
         .context("read the overlay's projected pins")?
         .iter()

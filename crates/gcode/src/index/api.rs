@@ -13,6 +13,7 @@ pub use crate::index::indexer::{
 };
 
 use super::checkout_fence;
+use super::import_resolution::UNPARSED_IMPORT_PREFIX;
 use crate::db::{id_param, id_params, opt_id_param};
 use crate::models::{
     CallRelation, ContentChunk, ImportRelation, IndexedFile, IndexedProject, InheritanceRelation,
@@ -491,22 +492,49 @@ pub fn project_indexer_version(
         .flatten())
 }
 
+/// The SQL condition that the `code_indexed_files` row aliased `f` names a version the graph
+/// writer gives a DEFINES or an IMPORTS edge: it has symbols, or an import row whose module name
+/// the IMPORTS writer keeps (not empty and not an unparsed import). The caller binds
+/// [`UNPARSED_IMPORT_PREFIX`] to placeholder `$prefix_param`.
+pub(crate) fn writes_graph_edge_condition(prefix_param: usize) -> String {
+    format!(
+        "(f.symbol_count > 0
+          OR EXISTS (
+              SELECT 1 FROM code_imports i
+              WHERE i.project_id = f.project_id
+                AND i.source_file = f.file_path
+                AND i.content_hash = f.content_hash
+                AND i.target_module <> ''
+                AND NOT starts_with(i.target_module, ${prefix_param})
+          ))"
+    )
+}
+
+/// The files of `project_id` selected on `machine_id` whose selected version is graph-synced and
+/// writes a DEFINES or an IMPORTS edge, in path order: the versions repair expects in the graph.
 pub fn graph_synced_files(
     conn: &mut impl GenericClient,
     machine_id: &str,
     project_id: &str,
 ) -> anyhow::Result<Vec<GraphSyncedFile>> {
     let rows = conn.query(
-        "SELECT f.file_path, f.content_hash
-         FROM code_indexed_file_states s
-         JOIN code_indexed_files f
-           ON f.project_id = s.project_id
-          AND f.file_path = s.file_path
-          AND f.content_hash = s.content_hash
-         WHERE s.machine_id = $1 AND s.project_id = $2
-           AND f.graph_synced AND f.symbol_count > 0
-         ORDER BY f.file_path",
-        &[&id_param(machine_id)?, &id_param(project_id)?],
+        &format!(
+            "SELECT f.file_path, f.content_hash
+             FROM code_indexed_file_states s
+             JOIN code_indexed_files f
+               ON f.project_id = s.project_id
+              AND f.file_path = s.file_path
+              AND f.content_hash = s.content_hash
+             WHERE s.machine_id = $1 AND s.project_id = $2
+               AND f.graph_synced AND {}
+             ORDER BY f.file_path",
+            writes_graph_edge_condition(3)
+        ),
+        &[
+            &id_param(machine_id)?,
+            &id_param(project_id)?,
+            &UNPARSED_IMPORT_PREFIX,
+        ],
     )?;
     rows.into_iter()
         .map(|row| {
