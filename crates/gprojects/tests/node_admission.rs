@@ -120,6 +120,7 @@ struct Inbound {
     headers: HeaderMap,
     query: Option<String>,
     body: Option<Value>,
+    unparsed: bool,
 }
 
 impl Inbound {
@@ -139,14 +140,25 @@ impl Inbound {
         self
     }
 
+    /// A non-empty body that is not JSON.
+    fn unparsed_body(mut self) -> Self {
+        self.unparsed = true;
+        self
+    }
+
     fn view(&self) -> NodeInbound<'_> {
+        let body = if self.unparsed {
+            NodeBody::Unparsed
+        } else {
+            match &self.body {
+                Some(body) => NodeBody::Json(body),
+                None => NodeBody::Absent,
+            }
+        };
         NodeInbound {
             headers: &self.headers,
             query: self.query.as_deref(),
-            body: match &self.body {
-                Some(body) => NodeBody::Json(body),
-                None => NodeBody::Absent,
-            },
+            body,
         }
     }
 }
@@ -722,6 +734,31 @@ async fn unbound_admission_does_not_read_session_selectors() {
         .body(json!({"sessionId": "s-2"}));
     let result = decide(&transport, NodeCredentialKind::ApiKey, &inbound, &home).await;
     assert_served(result, &home);
+}
+
+#[tokio::test]
+async fn unparsed_body_is_refused_for_every_admitted_result() {
+    // The project check reads the body for every admitted result, so a body that is not
+    // JSON cannot be shown to name no other project, bound to a session or not.
+    let results = [
+        (NodeCredentialKind::ApiKey, "operator", None),
+        (NodeCredentialKind::SessionCookie, "browser", None),
+        (
+            NodeCredentialKind::BrowserTestingCookie,
+            "browser_testing",
+            Some(SESSION),
+        ),
+    ];
+    for (kind, class, session) in results {
+        let transport = Scripted::one(reply(200, &admitted(class, session)));
+        let home = FilesHome::default();
+        let mut inbound = Inbound::default().unparsed_body();
+        if let Some(session) = session {
+            inbound = inbound.header("x-gobby-session-id", session);
+        }
+        let result = decide(&transport, kind, &inbound, &home).await;
+        assert_refused(result, 403, Some("node_admission_mismatch"), &home);
+    }
 }
 
 #[tokio::test]
