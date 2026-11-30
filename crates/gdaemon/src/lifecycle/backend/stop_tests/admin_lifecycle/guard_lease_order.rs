@@ -98,7 +98,7 @@ async fn plain_stop_guard_order(fail_lease_release: bool) -> Result<()> {
     };
     let active = Arc::new(NamedLock::new(active));
     let AdminRun {
-        home: _home,
+        home,
         mut supervisor,
         admission,
         door,
@@ -126,12 +126,9 @@ async fn plain_stop_guard_order(fail_lease_release: bool) -> Result<()> {
     let lifetime = supervisor.run_ending(life.shutdown.subscribe(), &mut scoped);
     let observer = async {
         let result = async {
-            ensure!(
-                serving_generation(&life, &status, &admission, &ops, None)
-                    .await
-                    .is_some(),
-                "generation 1 did not open"
-            );
+            serving_generation(&life, home.path(), 1, &status, &admission, &ops, None)
+                .await
+                .map_err(|state| anyhow::anyhow!("generation 1 did not open {state}"))?;
             let reply = send(&door, SHUTDOWN_PATH).await;
             ensure!(
                 reply.status() == axum::http::StatusCode::OK,

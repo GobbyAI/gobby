@@ -139,11 +139,10 @@ async fn signal_race(signal_first: bool) {
     let http_t0 = std::sync::OnceLock::new();
     let (exit, observed) = life
         .run(&mut supervisor, async {
-            if serving_generation(&life, &status, &admission, &ops, None)
-                .await
-                .is_none()
+            if let Err(state) =
+                serving_generation(&life, home.path(), 1, &status, &admission, &ops, None).await
             {
-                return Err("generation 1 did not open".to_owned());
+                return Err(format!("generation 1 did not open {state}"));
             }
             let mut http = Box::pin(send(&door, RESTART_PATH));
             if futures_util::poll!(http.as_mut()).is_ready() {
@@ -353,10 +352,10 @@ async fn race_http(first: HttpStopCase, second: HttpStopCase) {
     let since = std::time::Instant::now();
     let (exit, observed) = life
         .run(&mut supervisor, async {
-            let Some((pid, _)) = serving_generation(&life, &status, &admission, &ops, None).await
-            else {
-                return Err("generation 1 did not open".to_owned());
-            };
+            let (pid, _) =
+                serving_generation(&life, home.path(), 1, &status, &admission, &ops, None)
+                    .await
+                    .map_err(|state| format!("generation 1 did not open {state}"))?;
             let mut a = Box::pin(send(&door, first.path));
             let mut b = Box::pin(send(&door, second.path));
             if let Poll::Ready(response) = futures_util::poll!(a.as_mut()) {
@@ -402,11 +401,11 @@ async fn race_http(first: HttpStopCase, second: HttpStopCase) {
             }
             parked.check(home.path(), &winner.marker).await?;
             if winner.exit.is_none() {
-                if serving_generation(&life, &status, &admission, &ops, Some(pid))
-                    .await
-                    .is_none()
+                if let Err(state) =
+                    serving_generation(&life, home.path(), 2, &status, &admission, &ops, Some(pid))
+                        .await
                 {
-                    return Err("restart winner did not open a successor".to_owned());
+                    return Err(format!("restart winner did not open a successor {state}"));
                 }
             } else if !life.wait(SPAWN_WAIT, || life.exited()).await {
                 return Err("stop winner did not end the lifetime".to_owned());
@@ -491,11 +490,10 @@ async fn stopping_http_case(
     let status = supervisor.subscribe();
     let (exit, observed) = life
         .run(&mut supervisor, async {
-            if serving_generation(&life, &status, &admission, &ops, None)
-                .await
-                .is_none()
+            if let Err(state) =
+                serving_generation(&life, home.path(), 1, &status, &admission, &ops, None).await
             {
-                return Err("generation 1 did not open".to_owned());
+                return Err(format!("generation 1 did not open {state}"));
             }
             before(home.path());
             let response = send(&door, path).await;
@@ -577,11 +575,10 @@ async fn cli_write_then_signal_during_http_stop_is_last_writer() {
     let status = supervisor.subscribe();
     let (exit, observed) = life
         .run(&mut supervisor, async {
-            if serving_generation(&life, &status, &admission, &ops, None)
-                .await
-                .is_none()
+            if let Err(state) =
+                serving_generation(&life, home.path(), 1, &status, &admission, &ops, None).await
             {
-                return Err("generation 1 did not open".to_owned());
+                return Err(format!("generation 1 did not open {state}"));
             }
             let response = send(&door, SHUTDOWN_PATH).await;
             if response.status() != StatusCode::OK {

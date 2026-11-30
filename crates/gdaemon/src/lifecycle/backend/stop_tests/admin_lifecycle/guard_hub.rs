@@ -350,12 +350,9 @@ async fn stop_that_never_starts_rolls_back_and_staging_works() -> Result<()> {
     let ops = supervisor.worker_ops();
     let (exit, observed) = life
         .run(&mut supervisor, async {
-            ensure!(
-                serving_generation(&life, &status, &admission, &ops, None)
-                    .await
-                    .is_some(),
-                "generation 1 did not open"
-            );
+            serving_generation(&life, home.path(), 1, &status, &admission, &ops, None)
+                .await
+                .map_err(|state| anyhow::anyhow!("generation 1 did not open {state}"))?;
             let reply = send(&door, crate::admin_lifecycle::SHUTDOWN_PATH).await;
             ensure!(
                 reply.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -489,9 +486,9 @@ async fn restart_with_guard(kill_connection: bool) -> Result<()> {
     let (exit, observed) = life
         .run(&mut supervisor, async {
             let result = async {
-                let (old_pid, _) = serving_generation(&life, &status, &admission, &ops, None)
+                let (old_pid, _) = serving_generation(&life, home.path(), 1, &status, &admission, &ops, None)
                     .await
-                    .ok_or_else(|| anyhow::anyhow!("generation 1 did not open"))?;
+                    .map_err(|state| anyhow::anyhow!("generation 1 did not open {state}"))?;
                 let response = send(&door, crate::admin_lifecycle::RESTART_PATH).await;
                 let observed_guard = guard.outcome.lock().unwrap().clone()
                     .ok_or_else(|| anyhow::anyhow!("restart did not reach the PostgreSQL guard port"))?;
@@ -519,12 +516,9 @@ async fn restart_with_guard(kill_connection: bool) -> Result<()> {
                     "W4 must release the guard before W5"
                 );
                 held.send_replace(false);
-                ensure!(
-                    serving_generation(&life, &status, &admission, &ops, Some(old_pid))
-                        .await
-                        .is_some(),
-                    "successor did not open"
-                );
+                serving_generation(&life, home.path(), 2, &status, &admission, &ops, Some(old_pid))
+                    .await
+                    .map_err(|state| anyhow::anyhow!("successor did not open {state}"))?;
                 Ok::<_, anyhow::Error>(())
             }
             .await;

@@ -15,32 +15,53 @@ use crate::admin_lifecycle::tests::support::{
 
 mod supervisor_races;
 
+/// Waits for spawn `spawn` to boot and run its readiness op within the boot ceiling, then for its
+/// generation to open with its op client published within the admission bound (the two bounds
+/// at periodic_tests.rs `SPAWN_WAIT` and `ADMIT_WAIT`). The error carries the state at the bound.
 async fn serving_generation(
     life: &Lifetime,
+    home: &Path,
+    spawn: u64,
     status: &watch::Receiver<BackendStatus>,
     admission: &AdmissionHandle,
     ops: &WorkerOps,
     predecessor: Option<u32>,
-) -> Option<(u32, WorkerOpClient)> {
+) -> Result<(u32, WorkerOpClient), String> {
     let mut ready = None;
-    let found = life
-        .wait(ADMIT_WAIT, || {
-            let BackendStatus::Starting { pid } = *status.borrow() else {
-                return false;
-            };
-            let snapshot = admission.snapshot();
-            ready = ops
-                .current()
-                .filter(|client| {
-                    Some(pid) != predecessor
-                        && snapshot.state == AdmissionState::Open
-                        && snapshot.generation == client.generation()
-                })
-                .map(|client| (pid, client));
-            ready.is_some()
-        })
+    let since = Instant::now();
+    let booted = life
+        .wait(SPAWN_WAIT, || op_call(home, spawn, READY).is_some())
         .await;
-    found.then_some(ready).flatten()
+    let found = booted
+        && life
+            .wait(ADMIT_WAIT, || {
+                let BackendStatus::Starting { pid } = *status.borrow() else {
+                    return false;
+                };
+                let snapshot = admission.snapshot();
+                ready = ops
+                    .current()
+                    .filter(|client| {
+                        Some(pid) != predecessor
+                            && snapshot.state == AdmissionState::Open
+                            && snapshot.generation == client.generation()
+                    })
+                    .map(|client| (pid, client));
+                ready.is_some()
+            })
+            .await;
+    // A stuck generation and a slow one fail alike; the state at the bound tells them apart.
+    found.then_some(ready).flatten().ok_or_else(|| {
+        format!(
+            "after {:?}: spawn {spawn} readiness op ran={booted}, status={:?}, admission={:?}, \
+             ops generation={:?}, lifetime ended={}",
+            since.elapsed(),
+            *status.borrow(),
+            admission.snapshot(),
+            ops.current().map(|client| client.generation()),
+            life.exited(),
+        )
+    })
 }
 
 /// Spawn `spawn`'s DAEMON BACK notices. The supervisor sends `NOTICE` as decimal text; the
@@ -104,14 +125,12 @@ async fn two_http_restarts_in_one_process() {
     };
     let life = Lifetime::new();
     let (exit, observed) = life.run(&mut supervisor, async {
-        let Some((pid1, old)) = serving_generation(&life, &status, &admission, &ops, None).await else {
-            return Err(format!(
-                "first worker did not open: status={:?}, admission={:?}, ops={:?}, last fixture record={:?}",
-                *status.borrow(),
-                admission.snapshot(),
-                ops.current().map(|client| client.generation()),
+        let (pid1, old) = match serving_generation(&life, home.path(), 1, &status, &admission, &ops, None).await {
+            Ok(serving) => serving,
+            Err(state) => return Err(format!(
+                "first worker did not open {state}; last fixture record={:?}",
                 records(home.path()).last(),
-            ));
+            )),
         };
         // Plan 5.3: each restart follows its generation's BACK.
         if !life.wait(ADMIT_WAIT, || backs(home.path(), 1) == 1).await {
@@ -125,14 +144,12 @@ async fn two_http_restarts_in_one_process() {
         if body["status"] != "restarting" || body["backend_pid"] != pid1 {
             return Err(format!("first HTTP restart body was {body}"));
         }
-        let Some((pid2, fresh)) = serving_generation(&life, &status, &admission, &ops, Some(pid1)).await else {
-            return Err(format!(
-                "successor did not open after worker {pid1}: status={:?}, admission={:?}, ops={:?}, last fixture record={:?}",
-                *status.borrow(),
-                admission.snapshot(),
-                ops.current().map(|client| client.generation()),
+        let (pid2, fresh) = match serving_generation(&life, home.path(), 2, &status, &admission, &ops, Some(pid1)).await {
+            Ok(serving) => serving,
+            Err(state) => return Err(format!(
+                "successor did not open after worker {pid1} {state}; last fixture record={:?}",
                 records(home.path()).last(),
-            ));
+            )),
         };
         let signed_request = json!({
             "method": "POST", "raw_path": RESTART_PATH, "query_string": "", "body": "",

@@ -44,7 +44,7 @@ impl HandoffGuardPort for ReleaseSpy {
 async fn stop_with_guard_spy(stalls: bool) {
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let AdminRun {
-        home: _home,
+        home,
         mut supervisor,
         admission,
         door,
@@ -60,11 +60,10 @@ async fn stop_with_guard_spy(stalls: bool) {
     let ops = supervisor.worker_ops();
     let (exit, observed) = life
         .run(&mut supervisor, async {
-            if serving_generation(&life, &status, &admission, &ops, None)
-                .await
-                .is_none()
+            if let Err(state) =
+                serving_generation(&life, home.path(), 1, &status, &admission, &ops, None).await
             {
-                return Err("generation 1 did not open".to_owned());
+                return Err(format!("generation 1 did not open {state}"));
             }
             let response = send(&door, SHUTDOWN_PATH).await;
             if response.status() != StatusCode::OK {
