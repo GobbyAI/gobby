@@ -188,15 +188,16 @@ pub(crate) fn retire_overlay_paths(
         })
     });
     result.map_err(|error| RetireFailure {
-        file_path: current.to_string(),
+        file_path: Some(current.to_string()),
         message: format!("{error:#}"),
     })
 }
 
-/// The path whose retirement failed and why.
+/// A retirement pass that failed and why, with the path it failed on when the failure is one
+/// path's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RetireFailure {
-    pub(crate) file_path: String,
+    pub(crate) file_path: Option<String>,
     pub(crate) message: String,
 }
 

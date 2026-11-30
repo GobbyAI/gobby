@@ -359,7 +359,7 @@ fn retire_replaced_versions(
     {
         anyhow::bail!(
             "retire the graph versions {} no longer selects: {}",
-            failure.file_path,
+            failure.file_path.as_deref().unwrap_or_default(),
             failure.message
         );
     }

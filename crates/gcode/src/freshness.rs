@@ -320,13 +320,17 @@ fn refresh_files(ctx: &Context, explicit_files: Vec<PathBuf>) -> anyhow::Result<
         &outcome.deselected_paths,
         db::connect_freshness_readwrite,
     )
-    .map_err(|failure| {
-        anyhow::anyhow!(
-            "retire the graph versions of deselected {}: {}",
-            failure.file_path,
-            failure.message
-        )
-    })
+    .map_err(retire_failure_detail)
+}
+
+/// The degraded detail a read reports for a failed retirement of the paths its refresh
+/// deselected.
+fn retire_failure_detail(failure: retire::RetireFailure) -> anyhow::Error {
+    anyhow::anyhow!(
+        "retire the graph versions of deselected {}: {}",
+        failure.file_path.as_deref().unwrap_or_default(),
+        failure.message
+    )
 }
 
 fn freshness_from_lock(result: IndexLockResult<Result<(), String>>) -> FreshnessStatus {

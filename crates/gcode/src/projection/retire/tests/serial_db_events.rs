@@ -277,6 +277,104 @@ fn freshness_refresh_retires_deleted_overlay_file_versions() -> anyhow::Result<(
     Ok(())
 }
 
+/// The number of this overlay's selectors of `path`, on any machine.
+fn selector_count(conn: &mut postgres::Client, project: &str, path: &str) -> anyhow::Result<i64> {
+    Ok(conn
+        .query_one(
+            "SELECT count(*) FROM code_indexed_file_states
+             WHERE project_id = $1 AND file_path = $2",
+            &[&db::id_param(project)?, &path],
+        )?
+        .get(0))
+}
+
+/// A retirement that fails inside a read's freshness refresh degrades the read and never drops
+/// it: the read is answered with a degraded status naming the retirement, the refresh's index
+/// pass still deselects the deleted file, and the versions the failed retirement could not reach
+/// stay in the graph still claimed, in an explicit-file and a whole-project read alike.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn freshness_refresh_degrades_on_a_retire_failure() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_freshness_degraded")? else {
+        return Ok(());
+    };
+    let tree = Worktree::new(config.clone())?;
+    let mut conn = tree.conn()?;
+    let first_hash = hasher::content_hash(FIRST);
+    let second_hash = hasher::content_hash(SECOND);
+
+    let overlay = &tree.overlay.project_id;
+    std::fs::write(tree.overlay_root.join(PATH), FIRST)?;
+    write_and_sync(&tree.overlay, &tree.overlay_root, OTHER_PATH, SECOND)?;
+    assert!(
+        graph_hashes(&mut live.0, overlay, PATH)?.contains(&first_hash)
+            && graph_hashes(&mut live.0, overlay, OTHER_PATH)?.contains(&second_hash),
+        "both overlay files are projected before they are deleted"
+    );
+    std::fs::remove_file(tree.overlay_root.join(PATH))?;
+    std::fs::remove_file(tree.overlay_root.join(OTHER_PATH))?;
+    // The same overlay with a graph store that refuses its credentials: the refresh's index pass
+    // touches only the hub, so the retirement is the first step that fails.
+    let refused = Context {
+        falkordb: Some(FalkorConfig {
+            password: Some("not-the-store-password".to_string()),
+            ..config
+        }),
+        ..tree.overlay.clone()
+    };
+
+    let status =
+        freshness::ensure_fresh(&refused, FreshnessScope::Files(vec![PathBuf::from(PATH)]))?;
+    let FreshnessStatus::Degraded(detail) = status else {
+        panic!("a failed retirement degrades the explicit-file read, got {status:?}");
+    };
+    assert!(
+        detail.starts_with("retire the graph versions of"),
+        "the explicit-file read's degraded detail names the retirement: {detail}"
+    );
+    assert_eq!(
+        selector_count(&mut conn, overlay, PATH)?,
+        0,
+        "the explicit-file refresh still deselected the deleted file"
+    );
+    assert!(
+        graph_hashes(&mut live.0, overlay, PATH)?.contains(&first_hash)
+            && sync_flags(&mut conn, overlay, PATH, &first_hash)?.0,
+        "the failed retirement left the version in the graph and still claimed"
+    );
+
+    let read = freshness::ensure_read_fresh(&refused, FreshnessScope::ProjectRead)?;
+    let FreshnessStatus::Degraded(detail) = &read.status else {
+        panic!(
+            "a failed retirement degrades the whole-project read, got {:?}",
+            read.status
+        );
+    };
+    assert!(
+        detail.starts_with("retire the graph versions of"),
+        "the whole-project read's degraded detail names the retirement: {detail}"
+    );
+    assert!(
+        read.stale
+            .as_ref()
+            .is_some_and(|stale| stale.iter().any(|path| path == OTHER_PATH)),
+        "the degraded whole-project read keeps the deleted file in its stale set: {:?}",
+        read.stale
+    );
+    assert_eq!(
+        selector_count(&mut conn, overlay, OTHER_PATH)?,
+        0,
+        "the whole-project refresh still deselected the deleted file"
+    );
+    assert!(
+        graph_hashes(&mut live.0, overlay, OTHER_PATH)?.contains(&second_hash)
+            && sync_flags(&mut conn, overlay, OTHER_PATH, &second_hash)?.0,
+        "the failed retirement left the version in the graph and still claimed"
+    );
+    Ok(())
+}
+
 /// A registry project's edit and deletion leave every version in its namespace. An overlay file
 /// deleted from the worktree has its versions deleted from the overlay's namespace by the index
 /// run that deselects it, and their rows no longer claim a graph copy.
