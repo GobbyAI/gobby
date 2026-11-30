@@ -74,11 +74,14 @@ pub(super) async fn restart(
             }),
         ));
     }
-    let _guard = handoff_guard(state, ports, force).await?;
-    let reservation = ports
+    let guard = handoff_guard(state, ports, force).await?;
+    let mut reservation = ports
         .stop
         .begin(Instant::now())
         .map_err(|error| stop_refusal(state, error))?;
+    if let Some(guard) = guard {
+        reservation = reservation.with_guard(guard);
+    }
     let backend_pid = match state.context.backend_status() {
         Some(BackendStatus::Starting { pid }) if state.client.forwards() => Some(pid),
         _ => None,
@@ -127,7 +130,7 @@ pub(super) async fn shutdown(
         )
         .await?;
     }
-    let _guard = handoff_guard(state, ports, force).await?;
+    let guard = handoff_guard(state, ports, force).await?;
 
     let mut details = Map::new();
     if terminals {
@@ -147,6 +150,7 @@ pub(super) async fn shutdown(
             intent: marker_intent,
             details,
         },
+        guard,
     )
     .map_err(|error| stop_refusal(state, error))?;
     Ok(json!({
@@ -192,6 +196,7 @@ pub(super) async fn lease_handoff(
             intent: MarkerIntent::Stop,
             details: Map::new(),
         },
+        None,
     )
     .map_err(|error| stop_refusal(state, error))?;
     Ok(json!({"handoff": "accepted"}))
@@ -247,10 +252,13 @@ fn commit_stop(
     ports: &AdminLifecyclePorts,
     drain_terminals: bool,
     marker: MarkerSpec,
+    guard: Option<HandoffGuard>,
 ) -> Result<(), BeginError> {
-    ports
-        .stop
-        .begin(Instant::now())?
+    let mut reservation = ports.stop.begin(Instant::now())?;
+    if let Some(guard) = guard {
+        reservation = reservation.with_guard(guard);
+    }
+    reservation
         .hand_off(StopRequest {
             intent: StopIntent::Stop,
             drain_terminals,

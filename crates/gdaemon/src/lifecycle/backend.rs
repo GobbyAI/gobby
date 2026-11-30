@@ -455,6 +455,7 @@ impl BackendSupervisor {
             },
             None => Ok(()),
         };
+        self.release_parked_handoff_guard().await;
         match result {
             Err(error) => {
                 if let Err(release_error) = release {

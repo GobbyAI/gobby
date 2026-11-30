@@ -117,6 +117,7 @@ async fn seed_pending(
     run: &RunDatabase,
     machine: Uuid,
     seq: i32,
+    status: &'static str,
     marker: serde_json::Value,
 ) -> Result<()> {
     let url = run.url().to_owned();
@@ -125,9 +126,9 @@ async fn seed_pending(
         let mut transaction = client.transaction()?;
         let session = Uuid::new_v4();
         transaction.execute(
-            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num) \
-             VALUES ($1, $2, $3, 'codex', $4, $5)",
-            &[&session, &session.to_string(), &machine, &PROJECT, &seq],
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status) \
+             VALUES ($1, $2, $3, 'codex', $4, $5, $6)",
+            &[&session, &session.to_string(), &machine, &PROJECT, &seq, &status],
         )?;
         transaction.execute(
             "INSERT INTO session_variables (session_id, variables) VALUES ($1, $2::text::jsonb)",
@@ -185,10 +186,27 @@ async fn staging_in_flight_makes_guard_refuse() -> Result<()> {
         &run,
         MACHINE,
         7,
+        "active",
         json!({"clear_session":false, "attempt_id":"attempt-a", "created_at":"invalid timestamp"}),
     )
     .await?;
-    let expected = "Unresolved set_handoff in session(s) Handoff fixture#7 (attempt-a). Wait for delivery and get_handoff acknowledgment before stopping the daemon.";
+    seed_pending(
+        &run,
+        MACHINE,
+        4,
+        "active",
+        json!({"clear_session":false, "attempt_id":"attempt-b"}),
+    )
+    .await?;
+    seed_pending(
+        &run,
+        MACHINE,
+        6,
+        "expired",
+        json!({"clear_session":false, "attempt_id":"expired-attempt"}),
+    )
+    .await?;
+    let expected = "Unresolved set_handoff in session(s) Handoff fixture#4 (attempt-b), Handoff fixture#7 (attempt-a). Wait for delivery and get_handoff acknowledgment before stopping the daemon.";
     assert_eq!(
         guards.try_guard(&MACHINE.to_string()).await.unwrap_err(),
         GuardRefusal::Blocked(expected.into())
@@ -209,6 +227,7 @@ async fn stale_marker_older_than_30_minutes_is_skipped() -> Result<()> {
         &run,
         MACHINE,
         1,
+        "active",
         json!({"clear_session":false, "created_at": old}),
     )
     .await?;
@@ -216,6 +235,7 @@ async fn stale_marker_older_than_30_minutes_is_skipped() -> Result<()> {
         &run,
         OTHER_MACHINE,
         2,
+        "active",
         json!({"clear_session":false, "created_at": now}),
     )
     .await?;
@@ -230,6 +250,7 @@ async fn stale_marker_older_than_30_minutes_is_skipped() -> Result<()> {
         &run,
         MACHINE,
         3,
+        "active",
         json!({"clear_session":false, "created_at":old, "dispatch_started_at":now}),
     )
     .await?;
@@ -336,6 +357,19 @@ async fn stop_that_never_starts_rolls_back_and_staging_works() -> Result<()> {
             ensure!(
                 guards.acquired.load(Ordering::SeqCst),
                 "guard acquisition must succeed before the HTTP StopUnavailable refusal"
+            );
+            let body = axum::body::to_bytes(reply.into_body(), 64 * 1024).await?;
+            let body: Value = serde_json::from_slice(&body)?;
+            ensure!(
+                body == json!({
+                    "status": "unavailable",
+                    "backend": {
+                        "state": "down",
+                        "target": super::peer().to_string(),
+                        "admission": admission.snapshot().report(),
+                    },
+                }),
+                "unexpected StopUnavailable body: {body}"
             );
             ensure!(
                 !unavailable.in_progress() && unavailable.exit_intent().borrow().is_none(),
