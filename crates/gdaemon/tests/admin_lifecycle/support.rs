@@ -32,6 +32,7 @@ pub(crate) enum Failure {
 }
 
 pub(crate) struct Script {
+    pub(crate) blockers: Result<Blockers, Failure>,
     pub managed: Result<ManagedVerdict, Failure>,
     pub cookie: Result<bool, Failure>,
     pub protected: Result<Vec<Value>, Failure>,
@@ -49,6 +50,7 @@ pub(crate) struct Script {
 impl Default for Script {
     fn default() -> Self {
         Self {
+            blockers: Ok(Blockers::default()),
             managed: Ok(ManagedVerdict::Admitted),
             cookie: Ok(true),
             protected: Ok(Vec::new()),
@@ -124,7 +126,7 @@ impl NoticePort for Script {
 
 impl BlockerCounts for Script {
     fn counts(&self, _machine_id: &str) -> BoxFuture<'_, Result<Blockers, PortUnavailable>> {
-        Box::pin(async { Ok(Blockers::default()) })
+        Box::pin(answer(self.blockers))
     }
 }
 

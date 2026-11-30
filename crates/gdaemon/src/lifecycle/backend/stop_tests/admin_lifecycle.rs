@@ -12,6 +12,8 @@ use crate::admin_lifecycle::tests::support::{
     Script, context_with_backend, key, native_door, peer, ports, request, state,
 };
 
+mod supervisor_races;
+
 async fn serving_generation(
     life: &Lifetime,
     status: &watch::Receiver<BackendStatus>,

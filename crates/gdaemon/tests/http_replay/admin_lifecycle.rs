@@ -18,6 +18,7 @@ use crate::admin_lifecycle::support::{Script, context, key, native_door, peer, p
 use crate::admin_lifecycle::{AGENT, browser_cookie, read_break_glass, response_json};
 
 mod restart;
+mod shutdown;
 
 fn replay_request(case: &corpus::Case, recipe: &str, home: &std::path::Path) -> Request<Body> {
     let request = case.request.as_ref().unwrap();

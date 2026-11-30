@@ -16,6 +16,8 @@ use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
 
 // The integration suite also uses these fixtures for admission and contract replay.
+#[path = "../../tests/admin_lifecycle/marker_oracle.rs"]
+pub(crate) mod marker_oracle;
 #[allow(dead_code)]
 #[path = "../../tests/admin_lifecycle/support.rs"]
 pub(crate) mod support;

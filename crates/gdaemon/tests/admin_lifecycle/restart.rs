@@ -7,7 +7,7 @@ use axum::http::{Request, StatusCode};
 use gobby_daemon::front_door::FrontDoor;
 use gobby_daemon::front_door::proxy::client_for;
 use gobby_daemon::front_door::registry::FAMILIES;
-use gobby_daemon::lifecycle::stop::control::{StopControl, StopIntent, StopRequests};
+use gobby_daemon::lifecycle::stop::control::{StopControl, StopIntent, StopRequest, StopRequests};
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::startup::StartForm;
 use serde_json::{Value, json};
@@ -20,15 +20,15 @@ use super::{RESTART_PATH, response_json, signed};
 const FORCE: &str = "/api/admin/restart?force=true";
 const MARKERS: [&str; 2] = ["shutdown_source.json", "shutdown_intent_active.json"];
 
-struct Restart {
-    home: tempfile::TempDir,
-    stop: StopControl,
-    door: FrontDoor,
+pub(super) struct Restart {
+    pub(super) home: tempfile::TempDir,
+    pub(super) stop: StopControl,
+    pub(super) door: FrontDoor,
     script: Arc<Script>,
 }
 
 impl Restart {
-    fn new(script: Script) -> (Self, StopRequests) {
+    pub(super) fn new(script: Script) -> (Self, StopRequests) {
         Self::with_ports(script, |_| {})
     }
 
@@ -58,11 +58,11 @@ impl Restart {
         )
     }
 
-    async fn send(&self, path: &str, status: StatusCode) -> Value {
+    pub(super) async fn send(&self, path: &str, status: StatusCode) -> Value {
         self.check(key_request(path), status).await
     }
 
-    async fn check(&self, request: Request<Body>, status: StatusCode) -> Value {
+    pub(super) async fn check(&self, request: Request<Body>, status: StatusCode) -> Value {
         let response = self.door.handle(request, peer(), false).await;
         assert_eq!(response.status(), status);
         if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -71,7 +71,7 @@ impl Restart {
         response_json(response).await
     }
 
-    fn assert_preflight_calls(&self, counts: [usize; 3]) {
+    pub(super) fn assert_preflight_calls(&self, counts: [usize; 3]) {
         assert_eq!(
             [
                 self.script.protected_calls.load(Ordering::Relaxed),
@@ -92,7 +92,7 @@ impl Restart {
         assert!(requests.try_recv().is_some(), "follow-up restart committed");
     }
 
-    fn assert_no_stop(&self, requests: &mut StopRequests) {
+    pub(super) fn assert_no_stop(&self, requests: &mut StopRequests) {
         assert!(!self.stop.in_progress());
         assert!(requests.try_recv().is_none());
         self.assert_no_marker();
@@ -105,14 +105,14 @@ impl Restart {
     }
 }
 
-fn key_request(path: &str) -> Request<Body> {
+pub(super) fn key_request(path: &str) -> Request<Body> {
     request(path)
         .header(AUTHORIZATION, format!("Bearer {}", key()))
         .body(Body::empty())
         .unwrap()
 }
 
-fn typed_unavailable() -> Value {
+pub(super) fn typed_unavailable() -> Value {
     json!({"status":"unavailable","backend":{"state":"down","target":peer().to_string()}})
 }
 
@@ -445,4 +445,61 @@ async fn handoff_unavailable_answers_typed_503_and_releases_the_restart_gate() {
         ..Script::default()
     })
     .await;
+}
+
+#[tokio::test]
+async fn stop_busy_after_preflight_releases_the_restart_gate() {
+    let proof = Arc::new(PausedProof::default());
+    let (fixture, mut requests) = Restart::with_ports(Script::default(), |ports| {
+        ports.start_proof = proof.clone();
+    });
+    let mut first = Box::pin(fixture.door.handle(key_request(FORCE), peer(), false));
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    let reservation = fixture.stop.begin(tokio::time::Instant::now()).unwrap();
+    assert!(
+        reservation
+            .hand_off(StopRequest {
+                intent: StopIntent::Stop,
+                drain_terminals: false,
+                source: "signal",
+                marker: None,
+            })
+            .is_ok()
+    );
+
+    proof.0.notify_one();
+    let refusal = first.await;
+    assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response_json(refusal).await["code"], "shutdown_in_progress");
+    let winner = requests.try_recv().expect("signal stop committed");
+    assert_eq!(winner.request.source, "signal");
+    assert!(requests.try_recv().is_none());
+    fixture.assert_no_marker();
+
+    requests.finish_generation();
+    proof.0.notify_one();
+    assert_eq!(
+        fixture.send(FORCE, StatusCode::OK).await["status"],
+        "restarting"
+    );
+    assert!(requests.try_recv().is_some());
+}
+
+#[tokio::test]
+async fn dropped_restart_during_preflight_releases_the_restart_gate() {
+    let proof = Arc::new(PausedProof::default());
+    let (fixture, mut requests) = Restart::with_ports(Script::default(), |ports| {
+        ports.start_proof = proof.clone();
+    });
+    let mut first = Box::pin(fixture.door.handle(key_request(FORCE), peer(), false));
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    drop(first);
+    fixture.assert_no_stop(&mut requests);
+
+    proof.0.notify_one();
+    assert_eq!(
+        fixture.send(FORCE, StatusCode::OK).await["status"],
+        "restarting"
+    );
+    assert!(requests.try_recv().is_some());
 }

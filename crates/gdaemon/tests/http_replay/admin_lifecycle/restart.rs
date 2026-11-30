@@ -53,6 +53,70 @@ fn restart_script(case: &corpus::Case) -> Script {
     script
 }
 
+pub(super) async fn observe_lifecycle_case(
+    case: &corpus::Case,
+    raw: &Value,
+    script: Script,
+    hold_ticket: bool,
+) -> Value {
+    let recipe = raw["credential"].as_str().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let request = replay_request(case, recipe, home.path());
+    let (stop, mut requests) = StopControl::new();
+    let bindings = ports(Arc::new(script), stop.clone());
+    let _held_ticket = hold_ticket.then(|| bindings.restart_gate.try_take().unwrap());
+    let mut state = state(
+        peer(),
+        context(home.path(), RunnerMode::Rust, Some(bindings)),
+    );
+    state.client = client_for(StartForm::NoWorker);
+    let response = native_door(state, FAMILIES)
+        .handle(request, peer(), false)
+        .await;
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|header| header.to_str().ok())
+        .map(str::to_owned);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|err| panic!("{} returned invalid JSON: {err}", case.name))
+    };
+    let marker_path = home.path().join("shutdown_source.json");
+    for path in [
+        &marker_path,
+        &home.path().join("shutdown_intent_active.json"),
+    ] {
+        assert!(
+            !path.exists(),
+            "{} wrote {} before W1",
+            case.name,
+            path.display()
+        );
+    }
+    let recorded = if let Some(committed) = requests.try_recv() {
+        write_w1_marker(home.path(), &stop, committed).await;
+        vec![read_value(&marker_path)]
+    } else {
+        assert!(!stop.in_progress(), "{}", case.name);
+        Vec::new()
+    };
+    let mut observed = json!({
+        "response": {"status": status, "headers": {"content-type": content_type}, "body": body},
+        "side_effects": [{
+            "channel": "shutdown_marker",
+            "match": {"file": "shutdown_source.json"},
+            "recorded": recorded
+        }]
+    });
+    apply_masks(&mut observed, &case.mask);
+    observed
+}
+
 #[tokio::test]
 async fn native_restart_recordings_match_python_response_and_w1() {
     let manifest = v3_manifest();
@@ -69,52 +133,13 @@ async fn native_restart_recordings_match_python_response_and_w1() {
             continue;
         }
         let raw = read_value(&dir.join(format!("{}.json", case.name)));
-        let recipe = raw["credential"].as_str().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let request = replay_request(&case, recipe, home.path());
-        let (stop, mut requests) = StopControl::new();
-        let bindings = ports(Arc::new(restart_script(&case)), stop.clone());
-        let _held_ticket = (case.name == "admin_restart_already_restarting")
-            .then(|| bindings.restart_gate.try_take().unwrap());
-        let mut state = state(
-            peer(),
-            context(home.path(), RunnerMode::Rust, Some(bindings)),
-        );
-        state.client = client_for(StartForm::NoWorker);
-        let response = native_door(state, FAMILIES)
-            .handle(request, peer(), false)
-            .await;
-        let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|header| header.to_str().ok())
-            .map(str::to_owned);
-        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes)
-                .unwrap_or_else(|err| panic!("{} returned invalid JSON: {err}", case.name))
-        };
-        let marker_path = home.path().join("shutdown_source.json");
-        assert!(!marker_path.exists(), "{} wrote before W1", case.name);
-        let recorded = if let Some(committed) = requests.try_recv() {
-            write_w1_marker(home.path(), &stop, committed).await;
-            vec![read_value(&marker_path)]
-        } else {
-            assert!(!stop.in_progress(), "{}", case.name);
-            Vec::new()
-        };
-        let mut observed = json!({
-            "response": {"status": status, "headers": {"content-type": content_type}, "body": body},
-            "side_effects": [{
-                "channel": "shutdown_marker",
-                "match": {"file": "shutdown_source.json"},
-                "recorded": recorded
-            }]
-        });
-        apply_masks(&mut observed, &case.mask);
+        let observed = observe_lifecycle_case(
+            &case,
+            &raw,
+            restart_script(&case),
+            case.name == "admin_restart_already_restarting",
+        )
+        .await;
         let expected = json!({
             "response": raw["response"],
             "side_effects": raw["side_effects"]

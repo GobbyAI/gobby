@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 
 use gobby_daemon as daemon;
 mod admission_fixes;
+mod marker_oracle;
 mod restart;
+mod shutdown;
 pub(crate) mod support;
 use support::{Failure, Script, context, key, peer, ports, request, state};
 
