@@ -1,5 +1,5 @@
 ---
-source: crates/gcode/src/commands/index.rs
+source: crates/gcode/src/commands/index/tests.rs
 expression: redacted
 ---
 {

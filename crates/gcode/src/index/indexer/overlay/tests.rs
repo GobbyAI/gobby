@@ -1,7 +1,7 @@
-use super::{
-    DEFAULT_GIT_STATUS_TIMEOUT_SECS, git_status_timeout, route_candidates,
-    valid_porcelain_status_byte,
+use super::git::{
+    DEFAULT_GIT_STATUS_TIMEOUT_SECS, git_status_timeout, valid_porcelain_status_byte,
 };
+use super::route_candidates;
 use crate::index::walker::op_counts;
 use std::time::Duration;
 

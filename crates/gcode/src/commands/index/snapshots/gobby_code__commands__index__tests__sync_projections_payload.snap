@@ -1,6 +1,5 @@
 ---
-source: crates/gcode/src/commands/index.rs
-assertion_line: 304
+source: crates/gcode/src/commands/index/tests.rs
 expression: payload
 ---
 {
