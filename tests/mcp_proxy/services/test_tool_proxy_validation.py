@@ -394,7 +394,7 @@ class TestCallToolPreValidation:
         )
 
         # Mock get_tool_schema on the service
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -433,7 +433,7 @@ class TestCallToolPreValidation:
     ):
         """Verify missing required parameters return error with schema."""
 
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -467,7 +467,7 @@ class TestCallToolPreValidation:
     async def test_valid_arguments_pass_through(self, tool_proxy, mock_mcp_manager):
         """Verify valid arguments pass through to execution."""
 
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -572,7 +572,7 @@ class TestCallToolPreValidation:
     async def test_schema_fetch_failure_allows_execution(self, tool_proxy, mock_mcp_manager):
         """Verify tool execution proceeds when schema fetch fails."""
 
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             raise MCPError("Schema temporarily unavailable")
 
         tool_proxy.get_tool_schema = mock_get_schema
@@ -607,7 +607,7 @@ class TestCallToolInternalServer:
         mock_internal_manager.get_registry.return_value = mock_registry
 
         # Setup schema
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -682,7 +682,7 @@ class TestCallToolInternalServer:
         )
         mock_internal_manager.get_registry.return_value = mock_registry
 
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -721,7 +721,7 @@ class TestCallToolInternalServer:
         mock_registry.call = AsyncMock(return_value={"success": True, "run_id": "run-123"})
         mock_internal_manager.get_registry.return_value = mock_registry
 
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -814,7 +814,7 @@ class TestExecutionErrorSchemaEnrichment:
             side_effect=Exception("Missing required parameter 'session_id'")
         )
 
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -851,7 +851,7 @@ class TestExecutionErrorSchemaEnrichment:
             side_effect=Exception("Invalid argument: 'count' must be an integer")
         )
 
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -885,7 +885,7 @@ class TestExecutionErrorSchemaEnrichment:
         )
 
         # Mock get_tool_schema for pre-validation to pass
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -918,7 +918,7 @@ class TestExecutionErrorSchemaEnrichment:
         )
 
         # Mock get_tool_schema for pre-validation to pass
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -948,7 +948,7 @@ class TestExecutionErrorSchemaEnrichment:
             side_effect=Exception("Missing required parameter 'name'")
         )
 
-        async def mock_get_schema_failure(server, tool):
+        async def mock_get_schema_failure(server, tool, **_scope):
             raise Exception("Schema fetch failed")
 
         tool_proxy.get_tool_schema = mock_get_schema_failure
@@ -971,7 +971,7 @@ class TestExecutionErrorSchemaEnrichment:
         """Verify schema is not included when get_tool_schema returns unsuccessful."""
         mock_mcp_manager.call_tool = AsyncMock(side_effect=Exception("Invalid argument 'foo'"))
 
-        async def mock_get_schema_not_found(server, tool):
+        async def mock_get_schema_not_found(server, tool, **_scope):
             return {"success": False, "error": "Tool not found"}
 
         tool_proxy.get_tool_schema = mock_get_schema_not_found
@@ -1690,7 +1690,7 @@ class TestStripUnknownParameters:
     async def test_strip_unknown_removes_extra_params(self, tool_proxy, mock_mcp_manager):
         """Verify strip_unknown=True silently removes unknown parameters."""
 
-        async def mock_get_schema(server, tool):
+        async def mock_get_schema(server, tool, **_scope):
             return {
                 "success": True,
                 "tool": {
@@ -1729,7 +1729,7 @@ class TestStripUnknownParameters:
     ) -> None:
         """Verify strip_unknown=True still rejects missing required parameters."""
 
-        async def mock_get_schema(_server: str, tool: str) -> dict[str, object]:
+        async def mock_get_schema(_server: str, tool: str, **_scope: object) -> dict[str, object]:
             return {
                 "success": True,
                 "tool": {
@@ -1799,7 +1799,7 @@ class TestStripUnknownParameters:
     ) -> None:
         """Verify strip_unknown=False (default) still rejects unknown parameters."""
 
-        async def mock_get_schema(server: str, tool: str) -> dict[str, object]:
+        async def mock_get_schema(server: str, tool: str, **_scope: object) -> dict[str, object]:
             return {
                 "success": True,
                 "tool": {

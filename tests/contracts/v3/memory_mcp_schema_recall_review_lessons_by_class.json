@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_recall_review_lessons_by_class",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-review-learning",
+      "tool_name": "recall_review_lessons_by_class",
+      "project_id": "16844b72-a26f-549e-9078-9ab5a707b2e4"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"recall_review_lessons_by_class\",\n    \"description\": \"Recall confirmed review lessons for a domain-qualified lesson class.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"lesson_domain\": {\n          \"type\": \"string\"\n        },\n        \"lesson_types\": {\n          \"type\": \"array\"\n        },\n        \"source_kinds\": {\n          \"type\": \"array\"\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 3\n        }\n      },\n      \"required\": [\n        \"lesson_domain\",\n        \"lesson_types\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "recall_review_lessons_by_class",
+          "description": "Recall confirmed review lessons for a domain-qualified lesson class.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "lesson_domain": {
+                "type": "string"
+              },
+              "lesson_types": {
+                "type": "array"
+              },
+              "source_kinds": {
+                "type": "array"
+              },
+              "limit": {
+                "type": "integer",
+                "default": 3
+              }
+            },
+            "required": [
+              "lesson_domain",
+              "lesson_types"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

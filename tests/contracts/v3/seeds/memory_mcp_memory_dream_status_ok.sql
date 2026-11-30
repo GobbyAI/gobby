@@ -1,0 +1,2 @@
+-- One completed dream run of the case project, whose status the case reads.
+INSERT INTO memory_dream_runs (id, project_id, status, dry_run, options, started_at, completed_at, created_at, updated_at) VALUES ('c4abfebe-323e-5dbb-b317-a68efaa672ff', 'de9a3d1f-d264-5261-9743-b909e1545ee2', 'completed', false, '{}'::jsonb, '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00');

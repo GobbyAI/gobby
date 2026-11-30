@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_retire_review_lesson",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-review-learning",
+      "tool_name": "retire_review_lesson",
+      "project_id": "3e4a372c-2e48-53c1-94f6-00b3678c13d2"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"retire_review_lesson\",\n    \"description\": \"Retire an obsolete review lesson and report its open guardrail tasks.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"pattern_id\": {\n          \"type\": \"string\"\n        },\n        \"evidence\": {\n          \"type\": \"object\"\n        },\n        \"session_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"pattern_id\",\n        \"evidence\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "retire_review_lesson",
+          "description": "Retire an obsolete review lesson and report its open guardrail tasks.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "pattern_id": {
+                "type": "string"
+              },
+              "evidence": {
+                "type": "object"
+              },
+              "session_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern_id",
+              "evidence"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

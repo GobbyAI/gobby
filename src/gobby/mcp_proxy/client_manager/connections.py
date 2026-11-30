@@ -12,6 +12,7 @@ from mcp import ClientSession
 
 from gobby.mcp_proxy.connection_cleanup import (
     clear_connection_state,
+    describe_connect_failure,
     disconnect_connection,
     finalize_disconnect_all,
 )
@@ -19,6 +20,7 @@ from gobby.mcp_proxy.lazy import CircuitBreakerOpen
 from gobby.mcp_proxy.models import (
     ConnectionState,
     MCPAuthorizationRequired,
+    MCPConnectFailed,
     MCPConnectionHealth,
     MCPError,
     MCPServerConfig,
@@ -84,7 +86,7 @@ async def _connect_with_retries(
     config: MCPServerConfig,
 ) -> ClientSession:
     retry_config = manager._lazy_connector.retry_config
-    last_error: Exception | None = None
+    last_reason = ""
     label = config.name
     deadline = time.monotonic() + config.connect_timeout
     attempts = 0
@@ -111,15 +113,17 @@ async def _connect_with_retries(
         except MCPError as exc:
             if exc.missing_secrets or isinstance(exc, MCPAuthorizationRequired):
                 raise
-            last_error = exc
-            manager._lazy_connector.mark_failed(server_id, str(exc))
+            last_reason = describe_connect_failure(exc)
+            manager._lazy_connector.mark_failed(server_id, last_reason)
         except TimeoutError:
-            last_error = MCPError(f"Connection timeout after {config.connect_timeout}s")
-            manager._lazy_connector.mark_failed(server_id, str(last_error))
+            last_reason = f"Connection timeout after {config.connect_timeout}s"
+            manager._lazy_connector.mark_failed(server_id, last_reason)
             break
         except Exception as exc:
-            last_error = exc
-            manager._lazy_connector.mark_failed(server_id, str(exc))
+            # A third-party failure's text can carry the URL's credentials; the log and
+            # the connector state keep only its type and status.
+            last_reason = describe_connect_failure(exc)
+            manager._lazy_connector.mark_failed(server_id, last_reason)
 
         if attempt < retry_config.max_retries:
             delay = retry_config.get_delay(attempt)
@@ -131,13 +135,14 @@ async def _connect_with_retries(
                 attempt + 1,
                 retry_config.max_retries + 1,
                 delay,
-                last_error,
+                last_reason,
             )
             await asyncio.sleep(delay)
 
-    raise MCPError(
-        f"Failed to connect to '{label}' after {attempts} attempts: {last_error}"
-    ) from last_error
+    # Each attempt's error was logged by mark_failed above. The typed failure leaves
+    # it off both its message and its chain, because a formatted traceback (a span's
+    # recorded exception) prints every chained cause.
+    raise MCPConnectFailed(label, attempts) from None
 
 
 async def connect_all(manager: Any, configs: list[MCPServerConfig] | None) -> dict[str, bool]:
@@ -211,7 +216,7 @@ async def connect_all(manager: Any, configs: list[MCPServerConfig] | None) -> di
             logging.getLogger("gobby.mcp.manager").error(
                 "Failed to connect to %s: %s",
                 config.name,
-                result,
+                describe_connect_failure(result),
             )
             results[config.id] = False
         else:
@@ -270,11 +275,11 @@ async def connect_server(
             manager._connections.pop(config.id, None)
         else:
             manager.health[config.id].state = ConnectionState.FAILED
-            manager.health[config.id].record_failure(str(exc))
+            manager.health[config.id].record_failure(describe_connect_failure(exc))
         raise
     except Exception as exc:
         manager.health[config.id].state = ConnectionState.FAILED
-        manager.health[config.id].record_failure(str(exc))
+        manager.health[config.id].record_failure(describe_connect_failure(exc))
         raise
 
 

@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_surface_memories_turn_six_words",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:surface_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "surface_memories",
+    "arguments": {
+      "text": "Explain the synthetic corpus memory floor",
+      "trigger": "turn",
+      "session_id": "@session_id:caller@"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "trigger": "turn",
+      "count": 0,
+      "memories": [],
+      "reshow_after_injections": 5
+    }
+  },
+  "mask": []
+}

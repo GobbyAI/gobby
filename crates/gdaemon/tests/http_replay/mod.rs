@@ -20,6 +20,8 @@ mod db_delta;
 mod differential;
 #[cfg(test)]
 mod driver_tests;
+#[cfg(test)]
+mod edge_capture_tests;
 mod large_body;
 pub(crate) mod mcp_session;
 #[cfg(test)]
@@ -32,6 +34,7 @@ mod secret_places;
 #[cfg(test)]
 mod secret_places_tests;
 mod side_effects;
+mod signed_headers;
 mod soak;
 mod summary;
 

@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "mux_gated_off_drop_item",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:d653bc0b943040237c7dcc312d79eac3218b46f5"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/{server_name}/tools/{tool_name}",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/mux-gated-off-drop/tools/get_item",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "result": {
+        "_meta": null,
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"id\": 1, \"label\": null}",
+            "annotations": null,
+            "_meta": null
+          }
+        ],
+        "structuredContent": {
+          "id": 1,
+          "label": null
+        },
+        "isError": false,
+        "resultType": "complete"
+      }
+    }
+  },
+  "mask": []
+}

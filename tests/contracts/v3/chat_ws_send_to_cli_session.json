@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_send_to_cli_session",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:fb1076401280d0d6256fb5f1fcb3d777eef98b78"
+  ],
+  "ledger_key": "WS message send_to_cli_session",
+  "invocation": {
+    "frames": [
+      "{\"type\": \"send_to_cli_session\", \"session_id\": \"@session_id:observed@\", \"content\": \"Synthetic web message.\", \"client_message_id\": \"chat-ws-client-message\"}"
+    ],
+    "until": {
+      "type": "send_to_cli_session_result"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "observed",
+        "agent": "synthetic-observed"
+      }
+    }
+  ],
+  "response": [
+    "{\"client_id\":\"@uuid:1@\",\"conversation_ids\":[],\"latency\":0.0,\"type\":\"connection_established\",\"user_id\":\"20000000-0000-4000-8000-000000000001\"}",
+    "{\"client_message_id\":\"chat-ws-client-message\",\"delivered\":false,\"delivery_method\":\"hook_piggyback\",\"message_id\":\"@uuid:2@\",\"session_id\":\"@uuid:3@\",\"status\":\"queued\",\"type\":\"send_to_cli_session_result\"}"
+  ],
+  "db_delta": [
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "from_session",
+        "to_session",
+        "content",
+        "message_type",
+        "delivered_at"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "from_session": "uuid_ordinal",
+        "to_session": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "from_session": "@uuid:2@",
+            "to_session": "@uuid:2@",
+            "content": "Synthetic web message.",
+            "message_type": "web_chat",
+            "delivered_at": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal",
+    "/response/1/message_id": "uuid_ordinal",
+    "/response/1/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

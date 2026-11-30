@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_rebuild_knowledge_graph_graph_off",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "no_graph",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:rebuild_knowledge_graph",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "rebuild_knowledge_graph",
+    "arguments": {
+      "project_id": "ab363564-e891-5048-91a9-e3b2914c2451"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "KnowledgeGraphService not initialized"
+  },
+  "mask": []
+}

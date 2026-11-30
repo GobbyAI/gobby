@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_list_memories",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "list_memories",
+      "project_id": "4a24bed5-efbe-5bb1-a956-958893f08226"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"list_memories\",\n    \"description\": \"List all memories with optional filtering. Supports tag-based filtering.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"memory_type\": {\n          \"type\": \"string\"\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 50\n        },\n        \"tags_all\": {\n          \"type\": \"array\"\n        },\n        \"tags_any\": {\n          \"type\": \"array\"\n        },\n        \"tags_none\": {\n          \"type\": \"array\"\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "list_memories",
+          "description": "List all memories with optional filtering. Supports tag-based filtering.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "memory_type": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "default": 50
+              },
+              "tags_all": {
+                "type": "array"
+              },
+              "tags_any": {
+                "type": "array"
+              },
+              "tags_none": {
+                "type": "array"
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

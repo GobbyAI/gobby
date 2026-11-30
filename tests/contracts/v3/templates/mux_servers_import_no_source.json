@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_import_no_source",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/mcp/servers/import",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/servers/import",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "mask": []
+}

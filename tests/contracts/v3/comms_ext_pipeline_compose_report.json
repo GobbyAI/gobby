@@ -1,0 +1,258 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_pipeline_compose_report",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:46480117f4163ffcd76dc50d4f962a233a6c2218"
+  ],
+  "ledger_key": "HTTP POST /api/pipelines/run",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/run",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-compose-report",
+      "project_id": "3f22abfa-8a53-5a30-baf2-379984f7ef85",
+      "background": false
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "comms_ext_pipeline_compose_report.sql"
+    },
+    {
+      "http": {
+        "method": "PUT",
+        "path": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+        "credential": "operator",
+        "body": {
+          "config": {
+            "allow_from": [
+              "700001"
+            ],
+            "operator_project_id": "3f22abfa-8a53-5a30-baf2-379984f7ef85"
+          }
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "completed",
+      "execution_id": "@uuid:1@",
+      "pipeline_name": "synthetic-compose-report"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "pipeline_executions",
+      "key": [
+        "id"
+      ],
+      "columns": "all",
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "session_id": "uuid_ordinal",
+        "created_at": "ts_rank",
+        "updated_at": "ts_rank",
+        "completed_at": "ts_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "pipeline_name": "synthetic-compose-report",
+            "project_id": "3f22abfa-8a53-5a30-baf2-379984f7ef85",
+            "status": "completed",
+            "inputs_json": {},
+            "outputs_json": {},
+            "created_at": "@ts:1@",
+            "updated_at": "@ts:2@",
+            "completed_at": "@ts:2@",
+            "resume_token": "@denied@",
+            "session_id": "@uuid:2@",
+            "parent_execution_id": null,
+            "continuation_prompt": null,
+            "definition_json": {
+              "name": "synthetic-compose-report",
+              "tags": [
+                "synthetic"
+              ],
+              "type": "pipeline",
+              "steps": [
+                {
+                  "id": "compose",
+                  "mcp": {
+                    "tool": "compose_status_report",
+                    "server": "gobby-communications",
+                    "arguments": {
+                      "channel": "corpus-telegram",
+                      "load_threshold": 1000000.0,
+                      "operator_timezone": "UTC",
+                      "integration_branch": "main"
+                    },
+                    "on_refused": "fail"
+                  },
+                  "exec": null,
+                  "wait": null,
+                  "input": null,
+                  "tools": [],
+                  "prompt": null,
+                  "approval": null,
+                  "condition": null,
+                  "invoke_pipeline": null,
+                  "timeout_seconds": null
+                }
+              ],
+              "inputs": {},
+              "enabled": true,
+              "outputs": {},
+              "version": "1.0",
+              "priority": 100,
+              "webhooks": null,
+              "claim_flow": {},
+              "deprecated": false,
+              "description": null,
+              "strict_inputs": false,
+              "expose_as_tool": false,
+              "deprecated_reason": null,
+              "resume_on_restart": false,
+              "operator_messaging": true
+            },
+            "review_json": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "step_executions",
+      "key": [
+        "id"
+      ],
+      "columns": "all",
+      "normalizers": {
+        "execution_id": "uuid_ordinal",
+        "started_at": "ts_rank",
+        "completed_at": "ts_rank",
+        "input_json/session_id": "uuid_ordinal",
+        "input_json/inputs/session_id": "uuid_ordinal",
+        "input_json/invocation_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": 1,
+            "execution_id": "@uuid:1@",
+            "step_id": "compose",
+            "status": "completed",
+            "started_at": "@ts:1@",
+            "completed_at": "@ts:2@",
+            "input_json": {
+              "steps": {},
+              "inputs": {
+                "session_id": "@uuid:2@",
+                "parent_session_id": "1b2e3c51-949f-577a-9ae7-b7e8e8bce4e2"
+              },
+              "project_id": "3f22abfa-8a53-5a30-baf2-379984f7ef85",
+              "session_id": "@uuid:2@",
+              "project_path": "@mask@",
+              "invocation_id": "@uuid:3@",
+              "current_branch": "main",
+              "parent_session_id": "1b2e3c51-949f-577a-9ae7-b7e8e8bce4e2"
+            },
+            "output_json": {
+              "mode": "full",
+              "run_id": 1,
+              "nominal": true,
+              "file_path": "@mask@"
+            },
+            "error": null,
+            "approval_token": "@denied@",
+            "approved_by": null,
+            "approved_at": null,
+            "approval_timeout_seconds": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "status_report_runs",
+      "key": [
+        "id"
+      ],
+      "columns": "all",
+      "normalizers": {
+        "created_at": "ts_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": 1,
+            "project_id": "3f22abfa-8a53-5a30-baf2-379984f7ef85",
+            "machine_id": "21000000-0000-4000-8000-000000000002",
+            "destination_key": "[\"corpus-telegram\", \"700001\"]",
+            "mode": "full",
+            "created_at": "@ts:1@",
+            "snapshot": {
+              "gaps": {},
+              "load": {},
+              "closed": {},
+              "stalled": {},
+              "landings": {},
+              "attention": {},
+              "decisions": {},
+              "escalated": {},
+              "in_flight": {},
+              "worktrees": {},
+              "idle_holders": {}
+            },
+            "file_path": "@mask@",
+            "artifact_digest": "@mask@",
+            "delivered_at": null,
+            "message_id": null
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "api.telegram.org"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "normalizers": {
+    "/response/body/execution_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/db_delta/1/recorded/added/0/input_json/project_path",
+    "/db_delta/1/recorded/added/0/output_json/file_path",
+    "/db_delta/2/recorded/added/0/file_path",
+    "/db_delta/2/recorded/added/0/artifact_digest"
+  ]
+}

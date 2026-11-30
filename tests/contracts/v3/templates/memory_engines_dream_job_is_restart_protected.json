@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_dream_job_is_restart_protected",
+  "kind": "http",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/cron/jobs",
+  "request": {
+    "method": "GET",
+    "path": "/api/cron/jobs",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "normalizers": {
+    "/response/body/jobs/1/id": "uuid_ordinal",
+    "/response/body/jobs/2/id": "uuid_ordinal",
+    "/response/body/jobs/3/id": "uuid_ordinal"
+  },
+  "mask": [
+    "/response/body/jobs/0",
+    "/response/body/jobs/1/created_at", "/response/body/jobs/1/updated_at", "/response/body/jobs/1/next_run_at", "/response/body/jobs/1/timezone",
+    "/response/body/jobs/2/description",
+    "/response/body/jobs/2/created_at", "/response/body/jobs/2/updated_at", "/response/body/jobs/2/next_run_at", "/response/body/jobs/2/timezone",
+    "/response/body/jobs/3/created_at", "/response/body/jobs/3/updated_at", "/response/body/jobs/3/next_run_at", "/response/body/jobs/3/timezone"
+  ]
+}

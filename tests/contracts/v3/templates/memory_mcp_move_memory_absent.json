@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_move_memory_absent",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:move_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "move_memory",
+    "arguments": {
+      "memory_id": "00000000-0000-4000-8000-00000000dead",
+      "new_project_id": "6f0661b9-3fb3-5401-b9e2-9a3f4e3ca007"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "mask": []
+}

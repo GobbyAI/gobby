@@ -1,0 +1,10 @@
+{
+  "family": "memory_engines",
+  "cannot_record": [],
+  "admits": [],
+  "routes": {
+    "http": [
+      {"method": "GET", "route": "/api/cron/jobs"}
+    ]
+  }
+}

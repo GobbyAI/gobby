@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_clear_ok",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "grant",
+  "daemon": "own",
+  "tags": [
+    "head:b75893981d02eb5e27cc93b8c656f112ea55a317"
+  ],
+  "ledger_key": "HTTP POST /api/code-index/graph/clear",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/graph/clear",
+    "query": {
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9",
+      "status": "ok",
+      "synced_files": 0,
+      "synced_symbols": 0,
+      "skipped_files": 0,
+      "failed_files": 0,
+      "degraded": false,
+      "error": null,
+      "files_marked_pending": 2,
+      "summary": "marked 2 files pending and cleared graph projection"
+    }
+  },
+  "mask": []
+}

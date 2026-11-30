@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "memory_get_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.http-get.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP GET /api/memories/{memory_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/c3ddc54b-42fc-5b61-b190-9fcff6e33639",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_get_internal_error.sql"
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "timestamp too large (after year 10K): 'infinity'"
+    }
+  },
+  "mask": []
+}

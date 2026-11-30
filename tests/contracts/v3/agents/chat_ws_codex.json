@@ -1,0 +1,69 @@
+{
+  "session": "chat_ws_codex",
+  "client": "codex",
+  "argv": ["codex", "app-server"],
+  "env": {},
+  "lines": [
+    {"dir": "stdin", "json": {"method": "initialize"}},
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": "@stdin[0].id@",
+        "result": {"userAgent": "chat-ws-fake/1.0"}
+      }
+    },
+    {"dir": "stdin", "json": {"method": "initialized"}},
+    {"dir": "stdin", "json": {"method": "thread/start"}},
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": "@stdin[2].id@",
+        "result": {
+          "thread": {
+            "id": "thread-1",
+            "preview": "",
+            "modelProvider": "openai",
+            "createdAt": 0
+          }
+        }
+      }
+    },
+    {"dir": "stdin", "json": {"method": "turn/start"}},
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "id": "@stdin[3].id@",
+        "result": {"turn": {"id": "turn-1", "status": "inProgress", "items": []}}
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "item/agentMessage/delta",
+        "params": {
+          "threadId": "thread-1",
+          "turnId": "turn-1",
+          "itemId": "item-1",
+          "delta": "hello from the fake codex agent"
+        }
+      }
+    },
+    {
+      "dir": "stdout",
+      "json": {
+        "jsonrpc": "2.0",
+        "method": "turn/completed",
+        "params": {
+          "threadId": "thread-1",
+          "turn": {"id": "turn-1", "status": "completed", "items": []}
+        }
+      }
+    },
+    {"dir": "stdin", "json": {"wait": "until the daemon closes stdin"}}
+  ],
+  "exit": 0
+}

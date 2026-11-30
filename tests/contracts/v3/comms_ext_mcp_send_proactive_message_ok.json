@@ -1,0 +1,177 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_send_proactive_message_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:69cc4a1f9e2302df92cc351f0576f1e491295740"
+  ],
+  "ledger_key": "MCP gobby-communications:send_proactive_message",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "send_proactive_message",
+    "arguments": {
+      "channel": "corpus-teams",
+      "conversation_id": "corpus-teams-conversation",
+      "content": "corpus proactive message"
+    }
+  },
+  "seed": [
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/channels",
+        "credential": "operator",
+        "body": {
+          "channel_type": "teams",
+          "name": "corpus-teams",
+          "config": {},
+          "secrets": {
+            "app_id": "corpus-teams-app-id",
+            "app_password": "@secret_value@"
+          }
+        }
+      }
+    },
+    {
+      "http": {
+        "method": "POST",
+        "path": "/api/comms/webhooks/corpus-teams",
+        "credential": "issued:comms_ext_teams_webhook",
+        "body": {
+          "type": "message",
+          "id": "corpus-teams-activity-0001",
+          "serviceUrl": "https://api.botframework.com/corpus/",
+          "from": {
+            "id": "29:corpus-teams-user",
+            "name": "Corpus Teams User"
+          },
+          "conversation": {
+            "id": "corpus-teams-conversation",
+            "tenantId": "corpus-teams-tenant"
+          },
+          "recipient": {
+            "id": "28:corpus-teams-bot"
+          },
+          "text": "corpus teams inbound message"
+        }
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "message_id": "@uuid:1@",
+      "platform_message_id": null,
+      "status": "sent",
+      "error": null
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_id",
+        "direction",
+        "content",
+        "content_type",
+        "platform_message_id",
+        "status"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "channel_id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "channel_id": "@uuid:2@",
+            "direction": "outbound",
+            "content": "corpus proactive message",
+            "content_type": "text",
+            "platform_message_id": null,
+            "status": "sent"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "api.botframework.com",
+          "login.botframework.com",
+          "login.microsoftonline.com"
+        ]
+      },
+      "recorded": [
+        {
+          "host": "api.botframework.com",
+          "method": "POST",
+          "path": "/corpus/v3/conversations/corpus-teams-conversation/activities",
+          "semantic": {
+            "destination": "corpus-teams-conversation",
+            "text": "corpus proactive message",
+            "filename": "",
+            "payload_sha256": ""
+          }
+        }
+      ]
+    },
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "communications_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/message/id": "uuid_ordinal",
+        "/message/channel_id": "uuid_ordinal",
+        "/message/created_at": "ts_rank"
+      },
+      "recorded": [
+        {
+          "type": "communications_event",
+          "event": "comms.message_sent",
+          "timestamp": "@ts:2@",
+          "message": {
+            "id": "@uuid:1@",
+            "channel_id": "@uuid:2@",
+            "direction": "outbound",
+            "content": "corpus proactive message",
+            "created_at": "@ts:1@",
+            "identity_id": null,
+            "content_type": "text",
+            "platform_message_id": null,
+            "platform_thread_id": null,
+            "session_id": null,
+            "status": "sent",
+            "error": null,
+            "metadata_json": {
+              "platform_destination": "corpus-teams-conversation"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/result/message_id": "uuid_ordinal"
+  },
+  "mask": []
+}

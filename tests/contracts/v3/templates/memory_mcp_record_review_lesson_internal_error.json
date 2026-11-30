@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_record_review_lesson_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.mcp-record-review-lesson.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-review-learning:record_review_lesson",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "record_review_lesson",
+    "arguments": {
+      "source_kind": "review_comment",
+      "source": "corpus",
+      "source_review": "corpus-lesson-1",
+      "decision": "confirmed",
+      "finding": {
+        "title": "Synthetic corpus finding",
+        "principle": "Synthetic corpus principle",
+        "pattern_id": "synthetic-corpus-pattern"
+      },
+      "evidence": {
+        "note": "synthetic corpus evidence"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_record_review_lesson_internal_error.sql"
+    }
+  ],
+  "mask": [
+    "/response/fallback_suggestions"
+  ]
+}

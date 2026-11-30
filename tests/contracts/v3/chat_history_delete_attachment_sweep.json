@@ -1,0 +1,122 @@
+{
+  "schema_version": 3,
+  "name": "chat_history_delete_attachment_sweep",
+  "kind": "http",
+  "family": "chat_history",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:cb19879fc1cf47a7819efacdba01b167d1a356eb"
+  ],
+  "ledger_key": "HTTP DELETE /api/chat/{conversation_id}/messages",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/chat/corpus-chat-sweep/messages",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "chat_history_delete_attachment_sweep.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "deleted": 1
+    }
+  },
+  "db_delta": [
+    {
+      "table": "chat_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "conversation_id",
+        "role",
+        "content",
+        "seq"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a1301",
+            "conversation_id": "corpus-chat-sweep",
+            "role": "user",
+            "content": "corpus sweep line",
+            "seq": 1
+          }
+        ],
+        "changed": []
+      }
+    },
+    {
+      "table": "chat_attachments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "conversation_id",
+        "message_id",
+        "filename",
+        "local_path"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2001",
+            "project_id": "6b7d25ba-e974-5682-8351-d09742fdb091",
+            "conversation_id": "corpus-chat-sweep",
+            "message_id": null,
+            "filename": "corpus-note.txt",
+            "local_path": "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2001/corpus-note.txt"
+          },
+          {
+            "id": "c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2002",
+            "project_id": "6b7d25ba-e974-5682-8351-d09742fdb091",
+            "conversation_id": null,
+            "message_id": "c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a1301",
+            "filename": "corpus-bound.txt",
+            "local_path": "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2002/corpus-bound.txt"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "files_home_write",
+      "match": {
+        "root": "files",
+        "glob": "_personal/attachments/**/*"
+      },
+      "recorded": [
+        {
+          "change": "removed",
+          "path": "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2001/corpus-note.txt"
+        },
+        {
+          "change": "removed",
+          "path": "_personal/attachments/6b7d25ba-e974-5682-8351-d09742fdb091/c4/c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a2002/corpus-bound.txt"
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

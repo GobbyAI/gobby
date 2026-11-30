@@ -1,0 +1,31 @@
+{
+  "schema_version": 3,
+  "name": "memory_list_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.http-list.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP GET /api/memories",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories",
+    "query": {
+      "project_id": "fe0b9b76-b80d-58ec-85eb-7591b69a5da0"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_list_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

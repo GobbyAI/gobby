@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_record_review_lesson_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "head:ddecb245b4185292883d99e265d714ba9348ca91",
+    "debt:memory.mcp-record-review-lesson.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-review-learning:record_review_lesson",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "record_review_lesson",
+    "arguments": {
+      "source_kind": "review_comment",
+      "source": "corpus",
+      "source_review": "corpus-lesson-1",
+      "decision": "confirmed",
+      "finding": {
+        "title": "Synthetic corpus finding",
+        "principle": "Synthetic corpus principle",
+        "pattern_id": "synthetic-corpus-pattern"
+      },
+      "evidence": {
+        "note": "synthetic corpus evidence"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_record_review_lesson_internal_error.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "corpus fault: corpus_refuse_mcp_record_review_lesson_write refuses the write\nCONTEXT:  PL/pgSQL function corpus_refuse_mcp_record_review_lesson_write() line 3 at RAISE",
+    "error_code": "EXECUTION_ERROR",
+    "server_name": "gobby-review-learning",
+    "tool_name": "record_review_lesson",
+    "fallback_suggestions": "@mask@"
+  },
+  "mask": [
+    "/response/fallback_suggestions"
+  ]
+}

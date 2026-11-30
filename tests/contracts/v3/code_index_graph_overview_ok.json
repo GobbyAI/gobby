@@ -1,0 +1,266 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_overview_ok",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b75893981d02eb5e27cc93b8c656f112ea55a317"
+  ],
+  "ledger_key": "HTTP GET /api/code-index/graph",
+  "request": {
+    "method": "GET",
+    "path": "/api/code-index/graph",
+    "query": {
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "nodes": [
+        {
+          "id": "main.py",
+          "name": "main.py",
+          "type": "file",
+          "file_path": "main.py",
+          "symbol_count": 2
+        },
+        {
+          "id": "util.py",
+          "name": "util.py",
+          "type": "file",
+          "file_path": "util.py",
+          "symbol_count": 2
+        },
+        {
+          "id": "util",
+          "name": "util",
+          "type": "module"
+        },
+        {
+          "id": "167ee82f-f4ad-5eda-9168-c928ec4892a4",
+          "name": "count_words",
+          "type": "function",
+          "kind": "function",
+          "file_path": "main.py",
+          "line_start": 4
+        },
+        {
+          "id": "15f89f8e-c2b8-5a2e-92a7-019763efa806",
+          "name": "main",
+          "type": "function",
+          "kind": "function",
+          "file_path": "main.py",
+          "line_start": 8
+        },
+        {
+          "id": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+          "name": "tokenize",
+          "type": "function",
+          "kind": "function",
+          "file_path": "util.py",
+          "line_start": 5
+        },
+        {
+          "id": "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8",
+          "name": "normalize",
+          "type": "function",
+          "kind": "function",
+          "file_path": "util.py",
+          "line_start": 1
+        },
+        {
+          "id": "c723f6b3-5e06-54ea-86f6-5a94943b704e",
+          "name": "len",
+          "type": "unresolved"
+        },
+        {
+          "id": "94e3ed02-bf84-5ff1-9118-5395bdd4ea7f",
+          "name": "split",
+          "type": "unresolved"
+        },
+        {
+          "id": "c0b4b0e0-82b8-5554-9c81-b6894f265d76",
+          "name": "lower",
+          "type": "unresolved"
+        },
+        {
+          "id": "75a0c3a1-d924-58b5-83f6-a89d088b047d",
+          "name": "strip",
+          "type": "unresolved"
+        }
+      ],
+      "links": [
+        {
+          "source": "main.py",
+          "target": "util",
+          "type": "IMPORTS",
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "main.py"
+          }
+        },
+        {
+          "source": "main.py",
+          "target": "167ee82f-f4ad-5eda-9168-c928ec4892a4",
+          "type": "DEFINES",
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "main.py",
+            "source_line": 4,
+            "source_symbol_id": "167ee82f-f4ad-5eda-9168-c928ec4892a4"
+          }
+        },
+        {
+          "source": "main.py",
+          "target": "15f89f8e-c2b8-5a2e-92a7-019763efa806",
+          "type": "DEFINES",
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "main.py",
+            "source_line": 8,
+            "source_symbol_id": "15f89f8e-c2b8-5a2e-92a7-019763efa806"
+          }
+        },
+        {
+          "source": "util.py",
+          "target": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+          "type": "DEFINES",
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "util.py",
+            "source_line": 5,
+            "source_symbol_id": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6"
+          }
+        },
+        {
+          "source": "util.py",
+          "target": "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8",
+          "type": "DEFINES",
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "util.py",
+            "source_line": 1,
+            "source_symbol_id": "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8"
+          }
+        },
+        {
+          "source": "167ee82f-f4ad-5eda-9168-c928ec4892a4",
+          "target": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+          "type": "CALLS",
+          "line": 5,
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "main.py",
+            "source_line": 5,
+            "source_symbol_id": "167ee82f-f4ad-5eda-9168-c928ec4892a4"
+          }
+        },
+        {
+          "source": "167ee82f-f4ad-5eda-9168-c928ec4892a4",
+          "target": "c723f6b3-5e06-54ea-86f6-5a94943b704e",
+          "type": "CALLS",
+          "line": 5,
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "main.py",
+            "source_line": 5,
+            "source_symbol_id": "167ee82f-f4ad-5eda-9168-c928ec4892a4"
+          }
+        },
+        {
+          "source": "15f89f8e-c2b8-5a2e-92a7-019763efa806",
+          "target": "167ee82f-f4ad-5eda-9168-c928ec4892a4",
+          "type": "CALLS",
+          "line": 9,
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "main.py",
+            "source_line": 9,
+            "source_symbol_id": "15f89f8e-c2b8-5a2e-92a7-019763efa806"
+          }
+        },
+        {
+          "source": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+          "target": "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8",
+          "type": "CALLS",
+          "line": 6,
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "util.py",
+            "source_line": 6,
+            "source_symbol_id": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6"
+          }
+        },
+        {
+          "source": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6",
+          "target": "94e3ed02-bf84-5ff1-9118-5395bdd4ea7f",
+          "type": "CALLS",
+          "line": 6,
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "util.py",
+            "source_line": 6,
+            "source_symbol_id": "7f3eff5b-d41f-51ce-a84e-8b3bb3a420c6"
+          }
+        },
+        {
+          "source": "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8",
+          "target": "c0b4b0e0-82b8-5554-9c81-b6894f265d76",
+          "type": "CALLS",
+          "line": 2,
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "util.py",
+            "source_line": 2,
+            "source_symbol_id": "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8"
+          }
+        },
+        {
+          "source": "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8",
+          "target": "75a0c3a1-d924-58b5-83f6-a89d088b047d",
+          "type": "CALLS",
+          "line": 2,
+          "metadata": {
+            "provenance": "EXTRACTED",
+            "confidence": 1.0,
+            "source_system": "gcode",
+            "source_file_path": "util.py",
+            "source_line": 2,
+            "source_symbol_id": "57b2ad1d-6d79-593b-8f09-fa87a01bb9a8"
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

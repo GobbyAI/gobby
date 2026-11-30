@@ -75,6 +75,8 @@ assert_cmd = "2"
 tempfile = "3"
 tokio-postgres = "0.7.18"
 tokio = { version = "1", features = ["test-util"] }
+# Ed25519 for the replay's send-time signed header vectors; already locked through rustls.
+ring = "0.17"
 gobby-test-support = { path = "../gtest-support" }
 [[test]]
 name = "suite"

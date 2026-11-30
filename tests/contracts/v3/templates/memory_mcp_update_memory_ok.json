@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_update_memory_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:update_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "update_memory",
+    "arguments": {
+      "memory_id": "9ceda0ef-5564-5ad4-9ef2-92714e8bdbba",
+      "tags": [
+        "synthetic"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_update_memory_ok.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/result/memory/updated_at": "timestamp"
+  },
+  "mask": []
+}

@@ -1,0 +1,29 @@
+{
+  "schema_version": 3,
+  "name": "memory_promote_internal_error",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.http-promote.internal-error-redaction"
+  ],
+  "ledger_key": "HTTP POST /api/memories/{memory_id}/promote",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/1da57d49-039a-556a-b540-b5d355a94ede/promote",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "memory_promote_internal_error.sql"
+    }
+  ],
+  "mask": []
+}
