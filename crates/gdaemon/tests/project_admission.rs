@@ -1375,6 +1375,70 @@ fn node_question_outages_answer_their_own_code() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn refused_or_standby_backend_answers_before_any_lookup() {
+    use gobby_core::bootstrap::RunMode;
+    use gobby_core::family::{BackendStatus, LeaseState};
+    use gobby_daemon::state::RuntimeState;
+    use tokio::sync::watch;
+
+    let rt = runtime();
+    rt.block_on(async {
+        let node_key = api_key_format::generate();
+        let keys = Keys::arc(&[(&node_key, NODE)], false);
+        let question = ask("api_key", &"ab".repeat(32), "files.read", PROJECT);
+        let cases = [
+            (
+                BackendStatus::Refused {
+                    reason: "fixture refusal".to_owned(),
+                },
+                LeaseState::Active,
+                "backend_refused",
+            ),
+            (BackendStatus::Standby, LeaseState::Standby, "standby"),
+        ];
+        for (backend, lease, error) in cases {
+            // The senders stay bound for the case, so each receiver keeps its value.
+            let (_backend_tx, backend_rx) = watch::channel(backend);
+            let (_lease_tx, lease_rx) = watch::channel(lease);
+            let (counting, authority) = Counting::arc(false);
+            let door = build_door(
+                "127.0.0.1:1".parse().expect("an address"),
+                keys.clone(),
+                Some(authority),
+                true,
+                move |mut state| {
+                    state.runtime = Some(Arc::new(RuntimeState {
+                        mode: RunMode::Hub,
+                        lease: None,
+                        lease_state: Some(lease_rx),
+                        backend: backend_rx,
+                        backend_wait: watch::channel(None).1,
+                        write_token: Default::default(),
+                        terminal_route: Default::default(),
+                    }));
+                    state
+                },
+            )
+            .await;
+            let answer = send(&door, post(Some(&node_key), &[], question.clone())).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{}",
+                answer.body
+            );
+            assert_eq!(answer.body["error"], json!(error), "{}", answer.body);
+            assert_eq!(
+                counting.lookups(),
+                0,
+                "a refused or standby backend looks nothing up"
+            );
+        }
+    });
+}
+
 /// Calls the Projects family's claim on `request`, as the front door does for a claimed route.
 async fn answer_of(family: &'static ProjectsFamily, request: Request<Body>) -> Answer {
     match <ProjectsFamily as RouteFamily<()>>::serve_claim(family, &(), peer(), request).await {
