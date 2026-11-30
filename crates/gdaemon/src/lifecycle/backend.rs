@@ -35,6 +35,7 @@ use tokio::{
     time::{Instant, interval_at, sleep_until, timeout},
 };
 
+mod group_exit;
 #[cfg(unix)]
 mod handshake;
 mod monitor;
@@ -528,6 +529,11 @@ impl BackendSupervisor {
             if !reaped {
                 // The leader may exit while descendants retain sockets or stderr.
                 // Retain process-group ownership through reaping, including exit 78.
+                // Members leaving on their own get a bounded wait before the kill.
+                if let Some(group) = backend.group {
+                    let wait = group_exit::wait_for_group_exit(group, group_exit::GROUP_EXIT_WAIT);
+                    pulse.through(None, wait).await?;
+                }
                 backend.kill_group()?;
                 pulse.through(None, backend.finish_stderr()).await;
             }
