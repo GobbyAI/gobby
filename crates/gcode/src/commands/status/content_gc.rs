@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::Context as _;
+use gobby_core::falkor::suspension::SnapshotWaitDeferred;
 use postgres::Client;
 
 use crate::config::{Context, ServiceConfigSelection};
@@ -342,6 +343,18 @@ fn prune_content_versions_with(
         }
 
         if let Err(error) = delete_projections(ctx, candidate) {
+            if SnapshotWaitDeferred::is_in(&error) {
+                // The snapshot hold met a BGSAVE still running at the deadline, so the budget is
+                // spent: this version and the rest wait for a later run with their rows intact.
+                log::info!(
+                    "content GC deferred at {}:{}@{}: {error:#}",
+                    candidate.project_id,
+                    candidate.file_path,
+                    candidate.content_hash,
+                );
+                totals.deferred_versions = candidates.len() - index;
+                break;
+            }
             // Keep the authoritative pending-cleanup flags until every store
             // succeeds. Deletes are idempotent, so a later retry can safely
             // repeat a deletion that already completed in another store.
@@ -382,6 +395,12 @@ fn prune_content_versions_with(
             Ok(BatchOutcome::Deferred(deleted)) => {
                 log::info!(
                     "graph orphan sweep for project {project_id} deferred at the content GC time budget after deleting {deleted} orphan(s)"
+                );
+                totals.deferred_orphan_sweeps += 1;
+            }
+            Err(error) if SnapshotWaitDeferred::is_in(&error) => {
+                log::info!(
+                    "graph orphan sweep for project {project_id} deferred at the content GC time budget: {error:#}"
                 );
                 totals.deferred_orphan_sweeps += 1;
             }

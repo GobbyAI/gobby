@@ -1,4 +1,4 @@
-//! Repair holds the snapshot suspension in its FullReindex branch only (rulings G1, G3).
+//! Repair holds the snapshot suspension in its FullReindex branch only.
 
 mod serial_db {
     use std::path::PathBuf;

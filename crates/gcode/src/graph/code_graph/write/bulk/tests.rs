@@ -561,6 +561,8 @@ mod falkor_store {
 
         let mut gate = TimingGate::default();
         let outcome = CodeGraph::new("p-hub", client).clear_project_in_batches(&mut gate, None)?;
+        // The clear's return ends its final batch, which no later gate call would time.
+        gate.at.push(Instant::now());
 
         assert_eq!(
             nodes(client, "p-hub")?,
@@ -574,9 +576,9 @@ mod falkor_store {
             "the outcome counts every deleted relationship and node"
         );
         assert!(
-            gate.at.len() >= 12,
+            gate.at.len() > 12,
             "the 20,000 hub CALLS take at least four batches, then one per other query: {} batches",
-            gate.at.len()
+            gate.at.len() - 1
         );
         let slowest = gate
             .at
@@ -586,7 +588,8 @@ mod falkor_store {
             .unwrap_or_default();
         assert!(
             slowest < Duration::from_secs(10),
-            "a 5,000-row batch finishes well inside the 29 s client timeout, slowest {slowest:?}"
+            "every 5,000-row batch, the final one included, finishes well inside the 29 s client \
+             timeout, slowest {slowest:?}"
         );
         assert_eq!(
             [

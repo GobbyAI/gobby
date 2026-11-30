@@ -5,7 +5,8 @@
 //! store `BGSAVE` fork. A caller with a time budget (content GC's orphan sweep, under the prune
 //! deadline) passes its deadline: once it has passed, no further batch, timeout retry or query
 //! starts, so the overrun is at most the one batch in flight, which the server query timeout
-//! bounds, and the rest is reported as [`BatchOutcome::Deferred`]. Callers without a budget
+//! bounds, and the rest is reported as [`BatchOutcome::Deferred`]. A `BGSAVE` wait that reaches
+//! the deadline defers the same way, before its batch starts. Callers without a budget
 //! (`graph clear`, `graph rebuild`, `graph cleanup-orphans`, the index-time sweep) pass `None` and
 //! run to completion.
 
@@ -13,7 +14,7 @@ use std::time::Instant;
 
 use anyhow::Context as _;
 use gobby_core::falkor::GraphClient;
-use gobby_core::falkor::suspension::SnapshotSuspension;
+use gobby_core::falkor::suspension::{SnapshotSuspension, SnapshotWaitDeferred};
 use serde_json::Value;
 
 use super::CodeGraph;
@@ -98,8 +99,9 @@ impl BatchGate for Unsuspended {
 
 /// Run `query` in batches of at most `limit` rows (bound to `$limit`) until a batch deletes fewer
 /// than its limit, halving the limit on a server `Query timed out` down to [`MIN_BATCH`]. The
-/// first batch always runs; once `deadline` has passed, a full batch or a server timeout returns
-/// [`BatchOutcome::Deferred`] instead of starting another attempt.
+/// first batch runs unless the gate's `BGSAVE` wait reaches `deadline`; once `deadline` has
+/// passed, a full batch or a server timeout returns [`BatchOutcome::Deferred`] instead of
+/// starting another attempt. A gate that reports [`SnapshotWaitDeferred`] also defers.
 pub(crate) fn execute_batched(
     executor: &mut impl BatchExecutor,
     gate: &mut impl BatchGate,
@@ -111,7 +113,14 @@ pub(crate) fn execute_batched(
     let mut query = query;
     let mut total = 0_u64;
     loop {
-        gate.ensure(deadline)?;
+        match gate.ensure(deadline) {
+            Ok(()) => {}
+            // The fork was still running at the deadline; nothing was written under it.
+            Err(error) if SnapshotWaitDeferred::is_in(&error) => {
+                return Ok(BatchOutcome::Deferred(total));
+            }
+            Err(error) => return Err(error),
+        }
         query.insert_param("limit", TypedValue::Integer(limit))?;
         let deleted = match executor.run_batch(&query) {
             Ok(deleted) => deleted,
@@ -257,8 +266,9 @@ pub(crate) struct LazySnapshotHold {
 
 impl LazySnapshotHold {
     /// The hold on `ctx`'s store, acquired now if this run holds none for it yet, otherwise
-    /// re-asserted (saves off, no `BGSAVE` running, waiting no later than `deadline`) before the
-    /// caller's next graph delete. A failed re-assert keeps the hold for the next attempt.
+    /// re-asserted (saves off, no `BGSAVE` running), in either case waiting no later than
+    /// `deadline`, before the caller's next graph delete. A failed re-assert keeps the hold for
+    /// the next attempt.
     pub(crate) fn ensure(
         &mut self,
         ctx: &Context,
@@ -269,7 +279,7 @@ impl LazySnapshotHold {
             slot => {
                 // Another store's hold (or none): release it before suspending this one.
                 *slot = None;
-                *slot = Some(SnapshotHold::acquire(ctx, None)?);
+                *slot = Some(SnapshotHold::acquire(ctx, deadline)?);
             }
         }
         self.hold

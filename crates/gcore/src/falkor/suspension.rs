@@ -168,6 +168,13 @@ impl std::fmt::Display for SnapshotWaitDeferred {
 
 impl std::error::Error for SnapshotWaitDeferred {}
 
+impl SnapshotWaitDeferred {
+    /// Whether `error`, or any error it wraps, is a [`SnapshotWaitDeferred`].
+    pub fn is_in(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| cause.is::<Self>())
+    }
+}
+
 /// Timing of a suspension: the holder TTL, the heartbeat that refreshes it, and the `BGSAVE` wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SuspensionTiming {
@@ -293,7 +300,7 @@ impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
         store: S,
         heartbeat_store: S,
         timing: SuspensionTiming,
-        _deadline: Option<Instant>,
+        deadline: Option<Instant>,
     ) -> anyhow::Result<Self> {
         let holder = format!("{HOLDER_KEY_PREFIX}{}", uuid::Uuid::new_v4());
         let mut store = store;
@@ -310,7 +317,7 @@ impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
             suspension.holder.clone(),
             timing,
         )?);
-        suspension.ensure(None)?;
+        suspension.ensure(deadline)?;
         Ok(suspension)
     }
 
@@ -320,7 +327,9 @@ impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
     }
 
     /// Re-assert the suspension before a batch: turn `save` off again if it came back, and wait
-    /// out an in-progress `BGSAVE` until `deadline` (or the timing's maximum wait).
+    /// out an in-progress `BGSAVE` until `deadline` (or the timing's maximum wait). A wait that
+    /// reaches `deadline` returns [`SnapshotWaitDeferred`]; one that exhausts the maximum wait
+    /// with no deadline is a plain error.
     pub fn ensure(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
         if let Some(failure) = self.heartbeat.as_ref().and_then(Heartbeat::failure) {
             anyhow::bail!("snapshot suspension heartbeat failed: {failure}");
@@ -338,9 +347,13 @@ impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
         while self.store.bgsave_in_progress()? {
             let now = Instant::now();
             if now >= give_up_at {
+                let waited = now.duration_since(started);
+                if deadline.is_some() {
+                    return Err(SnapshotWaitDeferred { waited }.into());
+                }
                 anyhow::bail!(
                     "a FalkorDB BGSAVE was still in progress after {:?}; refusing to write during the fork",
-                    now.duration_since(started)
+                    waited
                 );
             }
             thread::sleep(self.timing.bgsave_poll.min(give_up_at - now));
