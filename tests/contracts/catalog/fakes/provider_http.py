@@ -62,6 +62,8 @@ class ScriptedReply:
 
     A ``hold`` reply is kept back from its request until the case boundary releases it
     (``release_held``) or the fake stops; the request itself is logged when it arrives.
+    A ``before_case`` reply is served only before the first ``clear()``: the restarted
+    sequence after the case boundary skips it.
     """
 
     method: str
@@ -70,6 +72,7 @@ class ScriptedReply:
     body: Any = None
     headers: Mapping[str, str] = field(default_factory=dict)
     hold: bool = False
+    before_case: bool = False
 
 
 class _Server(ThreadingHTTPServer):
@@ -123,6 +126,8 @@ class LoopbackProvider:
         self._lock = threading.Lock()
         self._log: list[dict[str, Any]] = []
         self._served: dict[tuple[str, str], int] = {}
+        # Set by the first clear(): the case boundary, after which before_case replies are skipped.
+        self._cleared = False
         self._held: dict[int, Hold] = {}
         self._events: list[dict[str, Any]] = []
         self._stopping = False
@@ -250,7 +255,8 @@ class LoopbackProvider:
         return copied
 
     def clear(self) -> None:
-        """Drop the request log and restart every route's reply sequence.
+        """Drop the request log and restart every route's reply sequence without its
+        ``before_case`` replies.
 
         A held request stays held and the reply events are kept, so a hold taken before the
         case boundary is still released, and seen released, when the case ends.
@@ -258,6 +264,7 @@ class LoopbackProvider:
         with self._lock:
             self._log.clear()
             self._served.clear()
+            self._cleared = True
 
     def pending(self) -> list[int]:
         """The arrival numbers of the held requests whose replies are not yet released.
@@ -307,9 +314,13 @@ class LoopbackProvider:
         """
         parts = urlsplit(target)
         key = (method, parts.path)
-        route = [reply for reply in self._replies if (reply.method, reply.path) == key]
         hold: Hold | None = None
         with self._lock:
+            route = [
+                reply
+                for reply in self._replies
+                if (reply.method, reply.path) == key and not (self._cleared and reply.before_case)
+            ]
             with _ARRIVAL_LOCK:
                 arrival = next(_ARRIVALS)
             self._log.append(

@@ -259,7 +259,9 @@ HOLD_STARTUP: dict[str, Any] = {
     },
     "loopback_fakes": {
         VECTORS: VECTOR_STORE_START,
-        HELD_FAKE: {"replies": [{**HELD_REPLY, "hold": True}]},
+        # The seed's unheld call sets up the daemon's model client before the case; clear() at
+        # the boundary skips that reply, so the case's own call is held.
+        HELD_FAKE: {"replies": [{**HELD_REPLY, "before_case": True}, {**HELD_REPLY, "hold": True}]},
     },
 }
 
@@ -372,21 +374,32 @@ def _templates() -> list[dict[str, Any]]:
         seed=[{"project": {}}],
         mask=["/response/body/id", "/response/body/created_at", "/response/body/updated_at"],
     )
+    held_prompt = {
+        "prompt": "Synthetic held prompt.",
+        "provider": f"endpoint:{HELD_ENDPOINT}",
+        "model": "probe-llm",
+    }
     held = _http(
         HELD_CASE,
         "POST",
         "/api/llm/generate",
-        body={
-            "prompt": "Synthetic held prompt.",
-            "provider": f"endpoint:{HELD_ENDPOINT}",
-            "model": "probe-llm",
-            # The budget covers the client's first-call setup as well as the held call: under
-            # host load that setup alone has outlasted 2 s, so the call never reached the fake.
-            "total_timeout_seconds": 10,
-        },
+        body={**held_prompt, "total_timeout_seconds": 2},
         group=HOLD_GROUP,
         # The route takes a runtime grant; the bearer alone is refused with missing_grant.
         credential="grant",
+        # The model client's first-call setup runs in this unheld seed call, at the configured
+        # budget, so the case's 2 s budget covers only the held call itself.
+        seed=[
+            {
+                "http": {
+                    "method": "POST",
+                    "path": "/api/llm/generate",
+                    "credential": "grant",
+                    "query": {},
+                    "body": held_prompt,
+                }
+            }
+        ],
         side_effects=[{"channel": "provider_loopback", "match": {"fakes": [HELD_FAKE]}}],
         mask=[],
     )

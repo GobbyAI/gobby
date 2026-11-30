@@ -449,9 +449,51 @@ def test_the_boundary_opens_a_case_that_lists_its_held_fake(tmp_path: Path) -> N
     assert refusal is None, f"a case listing its held fake is refused: {refusal}"
 
 
-def _fake_entry(hold: Any) -> dict[str, Any]:
-    reply = {"method": "POST", "path": CHAT, "hold": hold}
+def _statuses_around_clear(replies: tuple[ScriptedReply, ...]) -> tuple[list[int], list[int]]:
+    with LoopbackProvider("synthetic_boundary", replies) as fake, _client() as client:
+        before = [client.post(f"{fake.base_url}{CHAT}", json={}).status_code for _ in range(2)]
+        fake.clear()
+        after = [client.post(f"{fake.base_url}{CHAT}", json={}).status_code for _ in range(2)]
+    return before, after
+
+
+def test_a_before_case_reply_is_served_until_the_boundary_and_skipped_after_it() -> None:
+    replies = (
+        ScriptedReply("POST", CHAT, status=201, before_case=True),
+        ScriptedReply("POST", CHAT, status=200),
+    )
+    before, after = _statuses_around_clear(replies)
+    assert before == [201, 200], f"the sequence before the boundary: {before}"
+    assert after == [200, 200], f"clear() replayed the before-case reply: {after}"
+
+
+def test_an_unflagged_sequence_restarts_at_the_boundary() -> None:
+    replies = (
+        ScriptedReply("POST", CHAT, status=201),
+        ScriptedReply("POST", CHAT, status=200),
+    )
+    before, after = _statuses_around_clear(replies)
+    assert before == [201, 200], f"the sequence before the boundary: {before}"
+    assert after == [201, 200], f"the sequence after the boundary: {after}"
+
+
+def _fake_entry(hold: Any, key: str = "hold") -> dict[str, Any]:
+    reply = {"method": "POST", "path": CHAT, key: hold}
     return {"loopback_fakes": {"synthetic_llm": {"replies": [reply]}}}
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_the_startup_shape_accepts_a_boolean_before_case(flag: bool) -> None:
+    problem = harness_startup_problem(_fake_entry(flag, "before_case"))
+    assert problem is None, f"a before_case of {flag} is refused: {problem}"
+
+
+@pytest.mark.parametrize("flag", ["yes", 1, None], ids=["text", "integer", "null"])
+def test_the_startup_shape_refuses_a_non_boolean_before_case(flag: Any) -> None:
+    problem = harness_startup_problem(_fake_entry(flag, "before_case"))
+    assert problem is not None and "before_case is a boolean" in problem, (
+        f"a before_case of {flag!r} is not refused as a non-boolean: {problem}"
+    )
 
 
 @pytest.mark.parametrize("hold", [True, False])

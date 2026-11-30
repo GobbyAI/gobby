@@ -7,10 +7,12 @@ applier's input.
   the run's own ``path-bin``, which leads the daemon's PATH. ``argv`` is a list of strings, or
   ``null`` to answer any call.
 - ``loopback_fakes``: ``{<name>: {port?, replies: [{method, path, status?, body?, headers?,
-  hold?}]}}``. Each fake is started on loopback, and ``@loopback:<name>@`` in a startup
-  ``config`` value is replaced by that fake's base URL. A ``port`` binds that fixed port;
+  hold?, before_case?}]}}``. Each fake is started on loopback, and ``@loopback:<name>@`` in a
+  startup ``config`` value is replaced by that fake's base URL. A ``port`` binds that fixed port;
   omitted, the port is ephemeral. A ``hold`` of ``true`` keeps that reply back until the case
-  ends, so a case on the daemon lists the fake in a ``provider_loopback`` side effect.
+  ends, so a case on the daemon lists the fake in a ``provider_loopback`` side effect. A
+  ``before_case`` of ``true`` serves that reply only to seed calls: the case boundary restarts
+  the route's sequence without it.
 - ``qdrant``: ``{collections?, aliases?}``. The harness seeds a disposable Qdrant before
   starting the daemon behind a holdable proxy. Collections map names to vector dimensions,
   and aliases map names to declared collections. The container is removed when the daemon's
@@ -37,7 +39,7 @@ _FAKE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _QDRANT_NAME = re.compile(r"[A-Za-z0-9_-]+(?:@[A-Za-z0-9_-]+)?")
 _STUB_REPLY_KEYS = frozenset({"argv", "stdout", "stderr", "exit_code"})
 _FAKE_KEYS = frozenset({"port", "replies", "down_until_stub"})
-_FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers", "hold"})
+_FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers", "hold", "before_case"})
 
 
 def _is_int(value: Any) -> bool:
@@ -153,6 +155,8 @@ def _fake_reply_problem(reply: Any) -> str | None:
         return "a fake reply status is an integer"
     if not isinstance(reply.get("hold", False), bool):
         return "a fake reply hold is a boolean"
+    if not isinstance(reply.get("before_case", False), bool):
+        return "a fake reply before_case is a boolean"
     headers = reply.get("headers", {})
     if not isinstance(headers, dict) or not all(
         isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
