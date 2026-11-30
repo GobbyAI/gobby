@@ -139,13 +139,24 @@ def seeds_terminal_context(case: Mapping[str, Any], *, seed_dir: Path | None = N
 def group_key(
     case: Mapping[str, Any], manifest: Mapping[str, Any], *, seed_dir: Path | None = None
 ) -> str:
-    """The daemon group a case runs in: its family, a named group, or its own daemon."""
+    """The daemon group a case runs in: its family, a named group, or its own daemon.
+
+    A case on its own daemon cannot also name a group: its startup is looked up by case name,
+    so the named group's setup would be dropped without a word.
+    """
     family = str(case.get("family", ""))
     if (
         case.get("daemon") == "own"
         or family not in manifest.get("shared_families", [])
         or seeds_terminal_context(case, seed_dir=seed_dir)
     ):
+        if "group" in case:
+            from tests.contracts.recorder_v3_startup import StartupError
+
+            raise StartupError(
+                f"{case['name']} runs on its own daemon, so its group {case['group']!r} would "
+                "not apply; move that group's setup into a groups entry named by the case"
+            )
         return f"{OWN_PREFIX}{case['name']}"
     if "group" in case:
         return f"{family}/{case['group']}"

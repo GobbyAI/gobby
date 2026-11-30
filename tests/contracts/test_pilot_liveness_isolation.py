@@ -70,7 +70,12 @@ def test_a_seed_naming_a_terminal_context_puts_its_case_on_its_own_daemon(
             "group": "configured",
             "seed": [{"http": {"body": {"terminal_context": {}}}}],
         },
-        {"family": FAMILY, "name": "pilot_probe_grouped_own", "group": "configured", "daemon": "own"},
+        {
+            "family": FAMILY,
+            "name": "pilot_probe_grouped_own",
+            "group": "configured",
+            "daemon": "own",
+        },
     ],
 )
 def test_a_case_on_its_own_daemon_that_names_a_group_is_refused(case: dict[str, Any]) -> None:

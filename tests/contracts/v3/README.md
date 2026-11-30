@@ -54,6 +54,9 @@ gives each case its group:
   (`SessionLivenessMonitor started` in the daemon's `logs/daemon.log`) and raises
   `LivenessWindowError` when the case ends one poll interval or more after it, or when the log
   holds no readable start.
+- A case that gets a group of its own by any rule above cannot also name a `"group"`; `group_key`
+  refuses it, because its startup is looked up by the case name and the named group would not
+  apply. Put that setup in a `groups` entry named by the case.
 - A case with `"group": "<name>"` in a shared family joins the family's group `<name>`.
 - Every other case of a shared family joins the family's main group.
 
