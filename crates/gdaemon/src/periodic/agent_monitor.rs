@@ -1,14 +1,55 @@
 use std::sync::Arc;
 
-use crate::lifecycle::recovery::driver::RecoveryDriver;
-use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError};
+use serde_json::Value;
+
+use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry, WorkerPort};
+use crate::lifecycle::recovery::driver::{RecoveryDriver, reclassify_fenced_runs};
+use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request, lend};
 use crate::lifecycle::worker_handshake::WorkerChannel;
 
-async fn reclassify<C: WorkerChannel + Send + 'static>(
-    _client: &ExchangeClient<C>,
-    _recovery: Arc<RecoveryDriver>,
-) -> Result<(), ExchangeError> {
+pub(crate) const GROUP: &str = "agent-monitor";
+const STEP: &str = "reconciliation-pending-reclassify";
+
+pub(crate) fn bind(registry: &Registry, recovery: &Arc<RecoveryDriver>) -> anyhow::Result<()> {
+    if registry.groups().iter().any(|group| group.group == GROUP) {
+        registry
+            .bind_native(STEP, Arc::new(Reclassify(Arc::clone(recovery))))
+            .map_err(|error| anyhow::anyhow!("cannot bind {STEP}: {error:?}"))?;
+    }
     Ok(())
+}
+
+struct Reclassify(Arc<RecoveryDriver>);
+
+impl NativeStep for Reclassify {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        Box::pin(async {
+            NativeOutcome {
+                ok: false,
+                error: Some("agent reclassification requires a worker exchange".to_owned()),
+            }
+        })
+    }
+
+    fn run_for_worker(&self, _stop: NativeStop, worker: &dyn WorkerPort) -> NativeFuture {
+        worker.reclassify_fenced_runs(Arc::clone(&self.0))
+    }
+}
+
+pub(crate) async fn reclassify<C: WorkerChannel + Send + 'static>(
+    client: &ExchangeClient<C>,
+    recovery: Arc<RecoveryDriver>,
+) -> Result<(), ExchangeError> {
+    client
+        .try_request(Request::Lend(lend(move |channel, session| {
+            Box::pin(async move {
+                reclassify_fenced_runs(&recovery, channel, session)
+                    .await
+                    .map(Value::from)
+            })
+        })))?
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]

@@ -839,7 +839,13 @@ async fn a_failed_drain_reaches_readiness_with_the_failure_and_replaces_the_work
         "spawn 1 skips the classification and withholds the wake and completion steps after \
          the failed drain, and still reaches readiness"
     );
-    assert_eq!(failed_steps(&home, 1), Some(json!(["hook_inbox_drain"])));
+    assert_eq!(
+        failed_steps(&home, 1),
+        Some(json!([
+            "hook_inbox_drain",
+            "periodic_monitor_not_admittable"
+        ]))
+    );
     let first = spawn_pid(&home, 1).expect("spawn 1 recorded its pid");
     let second = spawn_pid(&home, 2).expect("a replacement worker ran");
     assert_ne!(first, second, "the replacement is a new pid");
@@ -900,8 +906,11 @@ async fn an_incomplete_barrier_replaces_the_worker_and_the_replacement_reaches_r
     assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
     assert_eq!(
         failed_steps(&home, 1),
-        Some(json!(["hook_barrier_classification"])),
-        "spawn 1's readiness names the classification"
+        Some(json!([
+            "hook_barrier_classification",
+            "periodic_monitor_not_admittable"
+        ])),
+        "spawn 1's readiness names the classification and the monitor gate"
     );
     assert_eq!(
         in_backoff,
@@ -1784,7 +1793,10 @@ async fn an_incomplete_first_order_then_a_complete_one_sends_recovery_complete_o
     assert!(three, "three attempts completed");
     assert_eq!(
         failed_steps(&home, 1),
-        Some(json!(["hook_barrier_classification"])),
+        Some(json!([
+            "hook_barrier_classification",
+            "periodic_monitor_not_admittable"
+        ])),
         "spawn 1's barrier is incomplete"
     );
     let first = spawn_pid(&home, 1).expect("spawn 1 recorded its pid");

@@ -4,12 +4,12 @@ use gobby_core::bootstrap::RunMode;
 use gobby_core::family::FamilyContext;
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::*;
 use crate::lifecycle::worker_exchange::ExchangeDriver;
 use crate::lifecycle::worker_handshake::{ChannelError, WorkerSession};
-use crate::periodic::{AdmissionDeps, Registry, admission::admit_generation, steps};
+use crate::periodic::{AdmissionDeps, admission::admit_generation, steps};
 
 const FENCED: &str = "recovery.fenced_run_ids";
 const DRAIN: &str = "recovery.hook_inbox_drain";
@@ -92,8 +92,16 @@ async fn a_lend_reclassifies_only_on_its_own_settled_result() {
         RunMode::Node,
         1_500,
     ));
-    reclassify(&client, Arc::clone(&recovery)).await.unwrap();
-    reclassify(&client, Arc::clone(&recovery)).await.unwrap();
+    let registry = Registry::new(steps::groups());
+    bind(&registry, &recovery).unwrap();
+    let native = registry.native(STEP).unwrap();
+    let (_stop, stop) = watch::channel(false);
+    for _ in 0..2 {
+        let outcome = native
+            .run_for_worker(NativeStop(stop.clone()), &client)
+            .await;
+        assert!(outcome.ok, "{outcome:?}");
+    }
     assert!(recovery.held().is_empty());
     assert!(retirements.try_recv().is_err());
     {

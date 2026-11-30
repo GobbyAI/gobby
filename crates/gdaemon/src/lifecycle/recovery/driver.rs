@@ -74,6 +74,7 @@ pub struct RecoveryDriver {
     lifetimes_released: AtomicU64,
     /// The runs a slot's step held instead of settling, by slot, with the spawn that held them.
     held: Mutex<(u64, BTreeMap<RecoverySlot, Vec<String>>)>,
+    pub(crate) monitor_readiness: crate::periodic::readiness::MonitorReadiness,
 }
 
 /// One spawn's number, kind and restart horizon, captured before the spawn.
@@ -365,6 +366,7 @@ impl RecoveryDriver {
             current_horizon: AtomicI64::new(start_horizon_ms),
             lifetimes_released: AtomicU64::new(0),
             held: Mutex::new((0, BTreeMap::new())),
+            monitor_readiness: Default::default(),
         }
     }
 
@@ -853,8 +855,9 @@ impl RecoveryDriver {
         row: &dyn RecoveryRow,
     ) -> Result<(), WorkerStartError> {
         let slot = entry.slot;
-        let failed_steps: Vec<&'static str> =
-            order.failed.iter().map(|failed| failed.name()).collect();
+        let failed_steps =
+            self.monitor_readiness
+                .failed_steps(&order.failed, self.succeeded(), self.mode);
         let params = json!({ "failed_steps": failed_steps });
         match self
             .run_slot(entry, channel, session, order.input(), params)
@@ -864,7 +867,7 @@ impl RecoveryDriver {
                 let op = entry.python_op.unwrap_or(slot.name());
                 let marked =
                     decode_ready(&value).map_err(|violation| undecodable(op, violation))?;
-                if marked && order.failed.is_empty() {
+                if marked && failed_steps.is_empty() {
                     row.ready();
                     self.progress.succeed(order.n, slot);
                     self.complete_recovery(slot).await?;

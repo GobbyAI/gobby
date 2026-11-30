@@ -94,6 +94,11 @@ pub type NativeFuture = Pin<Box<dyn Future<Output = NativeOutcome> + Send>>;
 /// A Rust step the driver runs as its own task, timed by the driver.
 pub trait NativeStep: Send + Sync {
     fn run(&self, stop: NativeStop) -> NativeFuture;
+
+    /// Run within a worker attempt using the exchange that owns that generation.
+    fn run_for_worker(&self, stop: NativeStop, _worker: &dyn super::WorkerPort) -> NativeFuture {
+        self.run(stop)
+    }
 }
 
 /// Why `bind_native` refused a binding.

@@ -22,10 +22,6 @@ const ORDER: [RecoverySlot; 8] = [
     RecoverySlot::RecoveryReady,
 ];
 
-impl RecoveryDriver {
-    fn set_periodic_registry(&self, _registry: Arc<PeriodicRegistry>) {}
-}
-
 struct ReadyPeer {
     inner: Observed,
     ready: bool,
@@ -70,7 +66,7 @@ async fn attempt_with_registry(
         .collect();
     let order = order_of(&slots);
     let fixture = Fixture::new(order, &[], mode);
-    fixture.driver.set_periodic_registry(registry);
+    fixture.driver.monitor_readiness.set_registry(&registry);
     let answers = order
         .iter()
         .filter(|entry| !(entry.hub_only && mode == RunMode::Node))

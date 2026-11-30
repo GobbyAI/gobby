@@ -17,9 +17,12 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 
+use crate::lifecycle::recovery::driver::RecoveryDriver;
 use crate::periodic::AdmissionDeps;
 use crate::periodic::admission::{Admission, AdmittedGroup, PlanSegment, admit_generation};
-use crate::periodic::registry::{GroupSpec, LastResult, NativeStop, Registry, SegmentSpec};
+use crate::periodic::registry::{
+    GroupSpec, LastResult, NativeFuture, NativeOutcome, NativeStop, Registry, SegmentSpec,
+};
 
 /// The first busy retry and the first poll wait after a start.
 const BACKOFF_FIRST: Duration = Duration::from_millis(100);
@@ -89,6 +92,16 @@ pub type PortFuture = Pin<Box<dyn Future<Output = Result<Delivered, PortError>> 
 /// The driver's view of one generation's worker exchange.
 pub trait WorkerPort: Send + Sync {
     fn request(&self, request: PeriodicRequest) -> PortFuture;
+
+    /// Lend this generation's exchange to the scoped recovery sequence.
+    fn reclassify_fenced_runs(&self, _recovery: Arc<RecoveryDriver>) -> NativeFuture {
+        Box::pin(async {
+            NativeOutcome {
+                ok: false,
+                error: Some("worker port does not support scoped reclassification".to_owned()),
+            }
+        })
+    }
 }
 
 /// One generation handed to the driver at the supervisor's `Ready` arm.
@@ -655,9 +668,10 @@ impl GroupTask {
                         step,
                         skip_rest_on_error,
                     },
-                    _,
+                    attempt,
                 ) => {
-                    self.native_segment(step, *skip_rest_on_error, deadline)
+                    let worker = attempt.map(|attempt| attempt.worker.port.as_ref());
+                    self.native_segment(step, *skip_rest_on_error, deadline, worker)
                         .await?
                 }
             };
@@ -783,6 +797,7 @@ impl GroupTask {
         step: &str,
         skip_rest_on_error: bool,
         deadline: Option<Instant>,
+        worker: Option<&dyn WorkerPort>,
     ) -> Result<SegmentEnd, Halt> {
         let Some(native) = self.registry.native(step) else {
             return Ok(SegmentEnd::failed(
@@ -798,7 +813,11 @@ impl GroupTask {
         if self.stopped() {
             return Err(Halt::Exit);
         }
-        let mut run = native.run(NativeStop(self.native_stop.clone()));
+        let stop = NativeStop(self.native_stop.clone());
+        let mut run = match worker {
+            Some(worker) => native.run_for_worker(stop, worker),
+            None => native.run(stop),
+        };
         let expiry = async move {
             match deadline {
                 Some(deadline) => sleep_until(deadline).await,

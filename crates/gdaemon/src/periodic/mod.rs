@@ -5,14 +5,13 @@
 //! own tasks. Nothing here starts unless the runner mode is [`RunnerMode::Rust`].
 
 mod admission;
+pub(crate) mod agent_monitor;
 pub mod driver;
 pub mod natives;
+pub(crate) mod readiness;
 pub mod registry;
 pub mod steps;
 pub mod sweep;
-
-#[cfg(test)]
-mod agent_monitor;
 
 use std::sync::Arc;
 
