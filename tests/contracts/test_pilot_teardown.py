@@ -12,6 +12,10 @@ a settle in wall time; the drained-host case stands in a recorder for the host a
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
+import errno
+import json
 import os
 import signal
 import subprocess
@@ -86,6 +90,28 @@ import signal, sys, time
 from pathlib import Path
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 Path(sys.argv[1]).write_text("ready")
+while True:
+    time.sleep(1)
+"""
+
+
+POOL_OWNER = """
+import json, multiprocessing, os, sys, time
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import resource_tracker
+from pathlib import Path
+pool = ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn"))
+pool.submit(pow, 2, 5).result()
+calls, results = pool._call_queue, pool._result_queue
+locks = [calls._rlock, calls._wlock, calls._sem, results._rlock, results._wlock]
+report = {
+    "names": [lock._semlock.name for lock in locks],
+    "tracker": resource_tracker._resource_tracker._pid,
+    "workers": list(pool._processes),
+}
+ready = Path(sys.argv[1])
+ready.with_suffix(".partial").write_text(json.dumps(report))
+os.replace(ready.with_suffix(".partial"), ready)
 while True:
     time.sleep(1)
 """
@@ -541,3 +567,67 @@ def test_the_group_of_a_replaced_root_is_not_killed(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(os, "killpg", killpg)
     pilot_teardown.stop_daemon_tree(UNREAL_PID, timeout=0.1)
     assert killed == [], f"the stop killed the group of a replaced root: {killed}"
+
+
+def _semaphore_present(name: str) -> bool:
+    """Whether the named POSIX semaphore still exists; only ENOENT means it was unlinked."""
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc.sem_open.restype = ctypes.c_void_p
+    libc.sem_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.sem_close.argtypes = [ctypes.c_void_p]
+    handle = libc.sem_open(name.encode(), 0)
+    if handle not in (None, ctypes.c_void_p(-1).value):
+        libc.sem_close(handle)
+        return True
+    return ctypes.get_errno() != errno.ENOENT
+
+
+def _unlink_semaphore(name: str) -> None:
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc.sem_unlink.argtypes = [ctypes.c_char_p]
+    libc.sem_unlink(name.encode())
+
+
+def _stop_with_terminate_process_tree(pid: int) -> None:
+    e2e.terminate_process_tree(pid)
+
+
+def _stop_with_stop_daemon_tree(pid: int) -> None:
+    pilot_teardown.stop_daemon_tree(pid)
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [_stop_with_terminate_process_tree, _stop_with_stop_daemon_tree],
+    ids=["terminate_process_tree", "stop_daemon_tree"],
+)
+def test_a_torn_down_pool_owner_leaves_its_semaphore_names_unlinked(
+    tmp_path: Path, started: list[psutil.Process], stop: Callable[[int], None]
+) -> None:
+    """The resource tracker outlives the first wave, so it sees EOF and unlinks the names.
+
+    A tracker killed before every holder of its pipe is gone never unlinks, and each such stop
+    leaks the pool's named semaphores until the host table is full.
+    """
+    try:
+        os.sysconf("SC_SEM_NSEMS_MAX")
+    except OSError as exc:
+        pytest.skip(f"nested-SRT sandbox denies process-pool semaphore probe: {exc}")
+    ready = tmp_path / "owner.ready"
+    owner = _spawn(POOL_OWNER, str(ready))
+    started.append(psutil.Process(owner.pid))
+    report = json.loads(_wait_ready(ready))
+    names: list[str] = report["names"]
+    tracker = psutil.Process(report["tracker"])
+    started.extend([tracker, *(psutil.Process(pid) for pid in report["workers"])])
+    try:
+        assert len(names) == 5
+        assert all(_semaphore_present(name) for name in names)
+        stop(owner.pid)
+        owner.wait(timeout=SETTLE_SECONDS)
+        leaked = [name for name in names if _semaphore_present(name)]
+        assert leaked == [], "the stop killed the resource tracker before it could unlink"
+        assert _survivors(started) == [], "a process of the tree survived the stop"
+    finally:
+        for name in names:
+            _unlink_semaphore(name)
