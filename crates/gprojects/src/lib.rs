@@ -1,12 +1,14 @@
 //! The Projects route family: `/api/projects`, `/api/files` and `/api/chat/attachments`.
 
 pub mod inventory;
+mod scope;
 pub mod services;
 
 use std::sync::OnceLock;
 
 use axum::Router;
 use axum::http::request::Parts;
+use gobby_core::admission::BrowserScope;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::route_family::{BoxFut, RouteFamily};
@@ -20,7 +22,9 @@ const PREFIXES: &[&str] = &["/api/projects", "/api/files", "/api/chat/attachment
 /// The Projects family and the service state its start hook builds.
 ///
 /// It implements no route yet: it claims nothing, so every request under its prefixes is
-/// proxied unchanged whatever its backend, and its default backend is Proxy.
+/// proxied unchanged whatever its backend, and its default backend is Proxy. Its browser
+/// scope is declared, but nothing is claimed, so the scope changes no traffic until a
+/// handler claims a route: dispatch answers a scope refusal only for a claimed request.
 pub struct ProjectsFamily {
     services: OnceLock<ProjectServices>,
 }
@@ -52,6 +56,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ProjectsFamily {
 
     fn claims(&self, _parts: &Parts) -> bool {
         false
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&scope::ProjectsScope)
     }
 
     /// Builds the service state from the context. The hook runs only for a Native or
