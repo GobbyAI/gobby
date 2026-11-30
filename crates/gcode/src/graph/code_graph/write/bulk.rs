@@ -202,19 +202,20 @@ pub(crate) struct SnapshotHold {
 }
 
 impl SnapshotHold {
-    /// Suspend snapshots on the graph store `ctx` names; refuses when none is configured or the
-    /// store refuses the suspension.
-    pub(crate) fn acquire(ctx: &Context) -> anyhow::Result<Self> {
+    /// Suspend snapshots on the graph store `ctx` names, waiting for an in-progress `BGSAVE` no
+    /// later than `deadline`; refuses when none is configured or the store refuses the
+    /// suspension.
+    pub(crate) fn acquire(ctx: &Context, deadline: Option<Instant>) -> anyhow::Result<Self> {
         let config = ctx.falkordb.as_ref().ok_or(GraphReadError::NotConfigured)?;
         let store = (config.host.clone(), config.port);
         #[cfg(test)]
-        if hold_observer::record(hold_observer::HoldEvent::Acquired) {
+        if hold_observer::record_acquire(deadline) {
             return Ok(Self {
                 suspension: None,
                 store,
             });
         }
-        let suspension = SnapshotSuspension::acquire(&config.connection_config())
+        let suspension = SnapshotSuspension::acquire(&config.connection_config(), deadline)
             .context("suspend FalkorDB snapshots for a bulk graph delete")?;
         Ok(Self {
             suspension: Some(suspension),
@@ -268,7 +269,7 @@ impl LazySnapshotHold {
             slot => {
                 // Another store's hold (or none): release it before suspending this one.
                 *slot = None;
-                *slot = Some(SnapshotHold::acquire(ctx)?);
+                *slot = Some(SnapshotHold::acquire(ctx, None)?);
             }
         }
         self.hold
@@ -282,6 +283,7 @@ impl LazySnapshotHold {
 #[cfg(test)]
 pub(crate) mod hold_observer {
     use std::cell::RefCell;
+    use std::time::Instant;
 
     /// One snapshot-hold transition seen by [`observe_holds`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,6 +294,26 @@ pub(crate) mod hold_observer {
 
     thread_local! {
         static EVENTS: RefCell<Option<Vec<HoldEvent>>> = const { RefCell::new(None) };
+        static ACQUIRE_DEADLINES: RefCell<Vec<Option<Instant>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Run `f` under [`observe_holds`], returning its value and the deadline each acquired hold
+    /// was given, in order.
+    pub(crate) fn observe_acquire_deadlines<T>(f: impl FnOnce() -> T) -> (T, Vec<Option<Instant>>) {
+        let previous = ACQUIRE_DEADLINES.with(RefCell::take);
+        let (value, _) = observe_holds(f);
+        let deadlines = ACQUIRE_DEADLINES.with(|deadlines| deadlines.replace(previous));
+        (value, deadlines)
+    }
+
+    /// Record an acquire given `deadline` when an observer runs on this thread; `false` when none
+    /// does.
+    pub(super) fn record_acquire(deadline: Option<Instant>) -> bool {
+        let observed = record(HoldEvent::Acquired);
+        if observed {
+            ACQUIRE_DEADLINES.with(|deadlines| deadlines.borrow_mut().push(deadline));
+        }
+        observed
     }
 
     /// Run `f` with holds observed on this thread, returning its value and the holds' events.

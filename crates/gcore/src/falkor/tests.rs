@@ -486,7 +486,8 @@ mod falkor_store {
         };
         config_set_save(&mut restore.conn, SCHEDULE).expect("CONFIG SET save");
 
-        let suspension = SnapshotSuspension::acquire(&config).expect("acquire on the live store");
+        let suspension =
+            SnapshotSuspension::acquire(&config, None).expect("acquire on the live store");
         let holder = suspension.holder_key().to_string();
 
         assert_eq!(

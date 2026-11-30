@@ -110,7 +110,7 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
         let _hold = ctx
             .falkordb
             .is_some()
-            .then(|| SnapshotHold::acquire(ctx))
+            .then(|| SnapshotHold::acquire(ctx, None))
             .transpose()?;
         let full_reindex = match index::run_index_locked(
             ctx,

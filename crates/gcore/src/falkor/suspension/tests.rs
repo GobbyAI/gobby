@@ -15,6 +15,8 @@ struct FakeState {
     keys: HashMap<String, (String, Option<u64>)>,
     bgsave_polls_left: usize,
     bgsave_forever: bool,
+    /// Every `INFO persistence` poll answered.
+    bgsave_polls: usize,
     holder_refreshes: usize,
     failed_commands: usize,
 }
@@ -154,6 +156,7 @@ impl SuspensionStore for FakeStore {
 
     fn bgsave_in_progress(&mut self) -> anyhow::Result<bool> {
         let mut state = self.check()?;
+        state.bgsave_polls += 1;
         if state.bgsave_forever {
             return Ok(true);
         }
@@ -176,7 +179,7 @@ fn timing() -> SuspensionTiming {
 }
 
 fn acquire(store: &FakeStore, timing: SuspensionTiming) -> SnapshotSuspension<FakeStore> {
-    SnapshotSuspension::acquire_with(store.handle(), store.handle(), timing)
+    SnapshotSuspension::acquire_with(store.handle(), store.handle(), timing, None)
         .expect("acquire against the fake store")
 }
 
@@ -371,6 +374,74 @@ fn ensure_wait_respects_deadline() {
 }
 
 #[test]
+fn acquire_honours_its_deadline() {
+    let store = FakeStore::with_save(SCHEDULE);
+    store.lock().bgsave_forever = true;
+    let long_wait = SuspensionTiming {
+        bgsave_max_wait: Duration::from_secs(2),
+        ..timing()
+    };
+
+    let result = SnapshotSuspension::acquire_with(
+        store.handle(),
+        store.handle(),
+        long_wait,
+        Some(Instant::now()),
+    );
+
+    assert_eq!(
+        store.lock().bgsave_polls,
+        1,
+        "a deadline that has already passed ends the first BGSAVE wait after one poll, not after \
+         the maximum wait"
+    );
+    let deferred = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<SnapshotWaitDeferred>());
+    assert!(
+        deferred.is_some(),
+        "an acquire whose first wait reaches the deadline reports a deferral"
+    );
+    assert!(
+        store.holders().is_empty(),
+        "a deferred acquire releases its holder key"
+    );
+}
+
+#[test]
+fn bgsave_wait_reaching_the_deadline_is_a_deferral() {
+    let store = FakeStore::with_save(SCHEDULE);
+    let mut suspension = acquire(&store, timing());
+    store.lock().bgsave_forever = true;
+
+    let at_deadline = suspension.ensure(Some(Instant::now()));
+    let deferred = at_deadline
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<SnapshotWaitDeferred>());
+    assert!(
+        deferred.is_some(),
+        "a BGSAVE wait that reaches the caller's deadline is a deferral, got {at_deadline:?}"
+    );
+
+    let short_wait = SuspensionTiming {
+        bgsave_max_wait: Duration::from_millis(20),
+        ..timing()
+    };
+    store.lock().bgsave_forever = false;
+    let mut bounded = acquire(&store, short_wait);
+    store.lock().bgsave_forever = true;
+    let without_deadline = bounded.ensure(None);
+    assert!(
+        without_deadline
+            .as_ref()
+            .is_err_and(|error| error.downcast_ref::<SnapshotWaitDeferred>().is_none()),
+        "a wait that exhausts the maximum with no deadline stays a failure, got {without_deadline:?}"
+    );
+}
+
+#[test]
 fn heartbeat_keeps_holder_alive_without_batches() {
     let store = FakeStore::with_save(SCHEDULE);
     let suspension = acquire(&store, timing());
@@ -422,8 +493,9 @@ fn heartbeat_failure_surfaces_on_next_ensure() {
     let store = FakeStore::with_save(SCHEDULE);
     let heartbeat = store.handle();
     let heartbeat_fail = Arc::clone(&heartbeat.fail);
-    let mut suspension = SnapshotSuspension::acquire_with(store.handle(), heartbeat, timing())
-        .expect("acquire against the fake store");
+    let mut suspension =
+        SnapshotSuspension::acquire_with(store.handle(), heartbeat, timing(), None)
+            .expect("acquire against the fake store");
 
     heartbeat_fail.store(true, Ordering::SeqCst);
     let failed = wait_until(&store, |state| state.failed_commands > 0);

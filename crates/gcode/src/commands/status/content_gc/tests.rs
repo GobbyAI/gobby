@@ -2028,6 +2028,305 @@ mod serial_db {
         );
     }
 
+    /// What a snapshot hold returns when its `BGSAVE` wait reached the prune deadline.
+    fn bgsave_deferral() -> anyhow::Error {
+        anyhow::Error::new(gobby_core::falkor::suspension::SnapshotWaitDeferred {
+            waited: Duration::from_millis(20),
+        })
+        .context("suspend FalkorDB snapshots for a bulk graph delete")
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn first_snapshot_hold_takes_the_prune_deadline() {
+        use crate::graph::code_graph::hold_observer::observe_acquire_deadlines;
+
+        let (mut conn, database_url) = connect_test_db();
+        let project_id = unique_test_project_id("gcode-gc-hold-deadline");
+        cleanup_project(&mut conn, &project_id).expect("pre-clean project rows");
+        let _cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: project_id.clone(),
+        };
+        let root = git_init_root();
+        let candidates =
+            seed_two_candidates(&mut conn, &database_url, &project_id, root.path(), true);
+        let services = refused_graph_context(&database_url, &project_id);
+        let deadline = Instant::now() + Duration::from_secs(600);
+
+        let (totals, deadlines) = observe_acquire_deadlines(|| {
+            prune_content_versions_holding(&services, &candidates, Some(deadline), |project_id| {
+                Ok(refused_graph_context(&database_url, project_id))
+            })
+        });
+        totals.expect("prune isolates graph delete failures");
+
+        assert_eq!(
+            deadlines,
+            vec![Some(deadline)],
+            "the run's one snapshot hold is acquired with the prune deadline, so its first BGSAVE \
+             wait ends inside the prune budget"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn bgsave_wait_at_the_deadline_defers_versions_not_fails() {
+        let (mut conn, database_url) = connect_test_db();
+        let project_id = unique_test_project_id("gcode-gc-bgsave-defer");
+        cleanup_project(&mut conn, &project_id).expect("pre-clean project rows");
+        let _cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: project_id.clone(),
+        };
+        let root = git_init_root();
+        let candidates =
+            seed_two_candidates(&mut conn, &database_url, &project_id, root.path(), true);
+        let services = refused_graph_context(&database_url, &project_id);
+        let deletes = std::cell::Cell::new(0);
+
+        let totals = prune_content_versions_with(
+            &services,
+            &candidates,
+            || false,
+            |project_id| Ok(refused_graph_context(&database_url, project_id)),
+            |_: &Context, _: &ContentGcCandidate| {
+                deletes.set(deletes.get() + 1);
+                Err(bgsave_deferral())
+            },
+            |_: &Context| panic!("no orphan sweep runs when no graph delete happened"),
+        )
+        .expect("prune content versions");
+
+        assert_eq!(
+            (
+                totals.deleted_versions,
+                totals.failed_versions,
+                totals.deferred_versions,
+            ),
+            (0, 0, 2),
+            "versions whose snapshot hold met a BGSAVE at the deadline are deferred (time \
+             budget), not failed: {totals:?}"
+        );
+        assert_eq!(
+            deletes.get(),
+            1,
+            "the deadline has passed, so no later version starts a graph delete"
+        );
+        for candidate in &candidates {
+            assert_eq!(
+                content_row_count(&mut conn, &candidate.id),
+                1,
+                "a deferred version keeps its SQL row for a later run"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn bgsave_wait_at_the_deadline_defers_the_orphan_sweep() {
+        let (mut conn, database_url) = connect_test_db();
+        let project_id = unique_test_project_id("gcode-gc-bgsave-sweep");
+        cleanup_project(&mut conn, &project_id).expect("pre-clean project rows");
+        let _cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: project_id.clone(),
+        };
+        let root = git_init_root();
+        let candidates =
+            seed_two_candidates(&mut conn, &database_url, &project_id, root.path(), true);
+        let services = refused_graph_context(&database_url, &project_id);
+
+        let totals = prune_content_versions_with(
+            &services,
+            &candidates[..1],
+            || false,
+            |project_id| Ok(refused_graph_context(&database_url, project_id)),
+            |_: &Context, _: &ContentGcCandidate| Ok(()),
+            |_: &Context| Err(bgsave_deferral()),
+        )
+        .expect("prune content versions");
+
+        assert_eq!(
+            (
+                totals.deleted_versions,
+                totals.deferred_orphan_sweeps,
+                totals.orphan_sweep_failures,
+            ),
+            (1, 1, 0),
+            "an orphan sweep whose snapshot hold met a BGSAVE at the deadline is deferred, not a \
+             failure: {totals:?}"
+        );
+    }
+
+    /// Drops the uniquely named live graph when the test ends, assertion failures included.
+    struct LiveGraph(gobby_core::falkor::GraphClient);
+
+    impl Drop for LiveGraph {
+        fn drop(&mut self) {
+            if let Err(error) = self.0.delete_graph() {
+                eprintln!("could not delete the live content GC test graph: {error:#}");
+            }
+        }
+    }
+
+    fn live_count(
+        client: &mut gobby_core::falkor::GraphClient,
+        cypher: &str,
+        project_id: &str,
+    ) -> i64 {
+        let params =
+            std::collections::HashMap::from([("project".to_string(), format!("'{project_id}'"))]);
+        client
+            .query(cypher, Some(params))
+            .expect("count live graph rows")
+            .first()
+            .and_then(|row| row.get("c"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1)
+    }
+
+    /// The production delete and sweep closures of `prune_content_versions_holding` run against
+    /// the isolated graph store: the expired version's graph copy is deleted under a real
+    /// snapshot hold, the orphan its deletion leaves is swept, and the live version keeps its
+    /// symbol and callee. Skips when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn production_sweep_closure_runs_end_to_end_on_the_isolated_store() {
+        let Some(store) =
+            gobby_test_support::falkor_store::isolated_falkor().expect("isolated graph store")
+        else {
+            return;
+        };
+        let graph = crate::config::FalkorConfig {
+            host: store.host,
+            port: store.port,
+            password: Some(store.password),
+            graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_content_gc"),
+        };
+        let mut live = LiveGraph(
+            gobby_core::falkor::GraphClient::from_config(
+                &graph.connection_config(),
+                &graph.graph_name,
+            )
+            .expect("connect to the isolated graph store"),
+        );
+        let (mut conn, database_url) = connect_test_db();
+        let project_id = unique_test_project_id("gcode-gc-live-sweep");
+        cleanup_project(&mut conn, &project_id).expect("pre-clean project rows");
+        let _cleanup = ProjectCleanup {
+            database_url: database_url.clone(),
+            project_id: project_id.clone(),
+        };
+        let root = git_init_root();
+        seed_project(&mut conn, &project_id, root.path());
+        let expired_id = seed_content_version(
+            &mut conn,
+            &project_id,
+            "src/lib.rs",
+            "gc-hash-live-old",
+            60,
+            true,
+        );
+        seed_symbol(&mut conn, &project_id, "src/lib.rs", "gc-hash-live-old");
+        let mut candidates = discover_content_gc(&test_context(&database_url, &project_id), 17)
+            .expect("discover GC candidates");
+        assert_eq!(candidates.len(), 1, "one expired version is collectable");
+        assert!(candidates[0].has_graph_facts, "the version has graph facts");
+        candidates[0].symbol_ids.clear();
+
+        // The expired version's symbol calls a callee only it calls; the current version's symbol
+        // calls another callee, which must survive the sweep.
+        live.0
+            .query(
+                &format!(
+                    "CREATE (f:CodeFile {{project: '{project_id}', path: 'src/lib.rs'}}),
+                            (old:CodeSymbol {{project: '{project_id}', id: 'sym-old',
+                                file_path: 'src/lib.rs', file_content_hash: 'gc-hash-live-old'}}),
+                            (cur:CodeSymbol {{project: '{project_id}', id: 'sym-cur',
+                                file_path: 'src/lib.rs', file_content_hash: 'gc-hash-live-cur'}}),
+                            (gone:UnresolvedCallee {{project: '{project_id}', id: 'callee-old'}}),
+                            (kept:UnresolvedCallee {{project: '{project_id}', id: 'callee-cur'}}),
+                            (f)-[:DEFINES {{content_hash: 'gc-hash-live-old'}}]->(old),
+                            (f)-[:DEFINES {{content_hash: 'gc-hash-live-cur'}}]->(cur),
+                            (old)-[:CALLS {{line: 1, content_hash: 'gc-hash-live-old'}}]->(gone),
+                            (cur)-[:CALLS {{line: 1, content_hash: 'gc-hash-live-cur'}}]->(kept)"
+                ),
+                None,
+            )
+            .expect("seed the live graph");
+
+        let live_context = |project_id: &str| {
+            let mut ctx = test_context(&database_url, project_id);
+            ctx.falkordb = Some(graph.clone());
+            ctx
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let totals = prune_content_versions_holding(
+            &live_context(&project_id),
+            &candidates,
+            Some(deadline),
+            |project_id| Ok(live_context(project_id)),
+        )
+        .expect("prune content versions on the isolated store");
+
+        assert_eq!(
+            (
+                totals.deleted_versions,
+                totals.failed_versions,
+                totals.deferred_versions,
+                totals.orphan_sweep_failures,
+                totals.deferred_orphan_sweeps,
+            ),
+            (1, 0, 0, 0, 0),
+            "the version is deleted and its orphan sweep completes: {totals:?}"
+        );
+        assert_eq!(content_row_count(&mut conn, &expired_id), 0);
+        assert_eq!(
+            live_count(
+                &mut live.0,
+                "MATCH (s:CodeSymbol {project: $project, id: 'sym-old'}) RETURN count(s) AS c",
+                &project_id,
+            ),
+            0,
+            "the expired version's symbol is deleted from the graph"
+        );
+        assert_eq!(
+            live_count(
+                &mut live.0,
+                "MATCH (n:UnresolvedCallee {project: $project, id: 'callee-old'}) RETURN count(n) AS c",
+                &project_id,
+            ),
+            0,
+            "the production sweep closure deletes the callee the deleted version left orphaned"
+        );
+        assert_eq!(
+            live_count(
+                &mut live.0,
+                "MATCH (:CodeSymbol {project: $project, id: 'sym-cur'})-[:CALLS]->(:UnresolvedCallee {id: 'callee-cur'}) RETURN count(*) AS c",
+                &project_id,
+            ),
+            1,
+            "the current version keeps its symbol and its call"
+        );
+    }
+
     fn cleanup_project(conn: &mut postgres::Client, project_id: &str) -> anyhow::Result<()> {
         let project_id = db::id_param(project_id)?;
         for statement in [

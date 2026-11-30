@@ -148,6 +148,26 @@ impl SuspensionStore for GraphClient {
     }
 }
 
+/// A `BGSAVE` was still running when the caller's deadline arrived. Nothing was written under
+/// the fork: the caller defers the rest of its work to a later run instead of failing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotWaitDeferred {
+    /// How long the wait ran before the deadline arrived.
+    pub waited: Duration,
+}
+
+impl std::fmt::Display for SnapshotWaitDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a FalkorDB BGSAVE was still in progress at the caller's deadline after {:?}; the write is deferred",
+            self.waited
+        )
+    }
+}
+
+impl std::error::Error for SnapshotWaitDeferred {}
+
 /// Timing of a suspension: the holder TTL, the heartbeat that refreshes it, and the `BGSAVE` wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SuspensionTiming {
@@ -251,21 +271,29 @@ fn duration_ms(duration: Duration) -> u64 {
 
 impl SnapshotSuspension<GraphClient> {
     /// Suspend snapshots on the store `config` names, over two connections of its own: one for
-    /// the hold and one for the heartbeat.
-    pub fn acquire(config: &FalkorConfig) -> anyhow::Result<Self> {
+    /// the hold and one for the heartbeat. The first wait for an in-progress `BGSAVE` ends no
+    /// later than `deadline`.
+    pub fn acquire(config: &FalkorConfig, deadline: Option<Instant>) -> anyhow::Result<Self> {
         let store = GraphClient::from_config(config, "")?;
         let heartbeat_store = GraphClient::from_config(config, "")?;
-        Self::acquire_with(store, heartbeat_store, SuspensionTiming::default())
+        Self::acquire_with(
+            store,
+            heartbeat_store,
+            SuspensionTiming::default(),
+            deadline,
+        )
     }
 }
 
 impl<S: SuspensionStore + Send + 'static> SnapshotSuspension<S> {
     /// Suspend snapshots through `store`, refreshing the holder key through `heartbeat_store` on
-    /// a thread of its own.
+    /// a thread of its own. The first wait for an in-progress `BGSAVE` ends no later than
+    /// `deadline`.
     pub fn acquire_with(
         store: S,
         heartbeat_store: S,
         timing: SuspensionTiming,
+        _deadline: Option<Instant>,
     ) -> anyhow::Result<Self> {
         let holder = format!("{HOLDER_KEY_PREFIX}{}", uuid::Uuid::new_v4());
         let mut store = store;

@@ -1,4 +1,6 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use gobby_core::falkor::suspension::SnapshotWaitDeferred;
 
 use super::super::deletion::{cleanup_orphans_queries, clear_project_queries};
 use super::{
@@ -38,16 +40,26 @@ impl<F: FnMut(i64) -> anyhow::Result<u64>> BatchExecutor for FakeExecutor<F> {
     }
 }
 
-/// Records the deadline of every `ensure`; fails every call with `failure` when set.
+/// Records the deadline of every `ensure`; fails every call with `failure` when set, and from
+/// call number `defer_from` (counting from 1) on reports a `BGSAVE` wait that reached the deadline.
 #[derive(Default)]
 struct FakeGate {
     deadlines: Vec<Option<Instant>>,
     failure: Option<&'static str>,
+    defer_from: Option<usize>,
 }
 
 impl BatchGate for FakeGate {
     fn ensure(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
         self.deadlines.push(deadline);
+        if self
+            .defer_from
+            .is_some_and(|from| self.deadlines.len() >= from)
+        {
+            return Err(anyhow::Error::new(SnapshotWaitDeferred {
+                waited: Duration::from_millis(20),
+            }));
+        }
         match self.failure {
             Some(message) => anyhow::bail!(message),
             None => Ok(()),
@@ -381,6 +393,34 @@ fn gate_failure_stops_before_the_batch() {
             .as_deref()
             .is_some_and(|text| text.contains("BGSAVE was still in progress")),
         "the gate's error is returned, got {message:?}"
+    );
+}
+
+#[test]
+fn bgsave_wait_at_the_deadline_defers_the_batches() {
+    let mut executor = FakeExecutor::new(|limit| Ok(u64::try_from(limit)?));
+    let mut gate = FakeGate {
+        defer_from: Some(2),
+        ..FakeGate::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let outcome = execute_batched(
+        &mut executor,
+        &mut gate,
+        delete_query(),
+        REL_BATCH,
+        Some(deadline),
+    );
+    assert_eq!(
+        executor.limits,
+        vec![REL_BATCH],
+        "no batch runs once the gate's BGSAVE wait reached the deadline"
+    );
+    assert_eq!(
+        outcome.as_ref().ok(),
+        Some(&BatchOutcome::Deferred(5_000)),
+        "a BGSAVE wait that reaches the deadline defers with the count deleted so far, got \
+         {outcome:?}"
     );
 }
 
