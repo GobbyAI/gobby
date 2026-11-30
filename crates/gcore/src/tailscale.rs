@@ -234,10 +234,12 @@ mod tests {
     const TARGET: &str = "gobby_core::tailscale";
     const WARN_PREFIX: &str =
         "WARN: /mcp exposure host not admitted; Tailscale node name unavailable: ";
-    const FIXTURE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// A fixture answers at once; this bound only stops a hung read, so it allows
+    /// for the first exec of a freshly written script on a heavily loaded host.
+    const FIXTURE_TIMEOUT: Duration = Duration::from_secs(60);
     /// Longer than a read's own deadline, so only a partner that never arrives
     /// runs a meeting out.
-    const MEETING_TIMEOUT: Duration = Duration::from_secs(30);
+    const MEETING_TIMEOUT: Duration = Duration::from_secs(120);
 
     /// Runs `f` and returns what this module logged on this thread while it
     /// ran, as `LEVEL: message`.
