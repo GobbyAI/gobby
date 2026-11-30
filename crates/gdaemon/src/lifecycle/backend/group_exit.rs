@@ -177,21 +177,13 @@ fn group_is_empty(group: i32) -> io::Result<bool> {
         else {
             continue;
         };
-        // A process that exits during the scan has no stat file left to read.
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        // A process that exits during the scan has no stat file left to read. The command name
+        // may hold any non-NUL bytes, so the line is read as bytes.
+        let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        match member_state(&stat, group) {
-            None => {}
-            // A process whose main thread has exited reads as a zombie while its other threads
-            // still run; its task directory then lists more than that main thread.
-            Some("Z") => {
-                let threads = std::fs::read_dir(format!("/proc/{pid}/task")).map(Iterator::count);
-                if threads.is_ok_and(|count| count > 1) {
-                    return Ok(false);
-                }
-            }
-            Some(_) => return Ok(false),
+        if live_member(&stat, group) {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -213,32 +205,68 @@ fn group_is_empty(group: i32) -> io::Result<bool> {
     }
 }
 
-/// The state of the process a `/proc/<pid>/stat` line describes, when it is in `group`. Per
-/// proc(5), the fields after the parenthesised command name, which may itself contain spaces and
-/// parentheses, are state, ppid and pgrp.
+/// Whether a `/proc/<pid>/stat` line describes a live process in `group`. Per proc_pid_stat(5),
+/// the fields after the parenthesised command name, which may itself hold spaces, parentheses
+/// and bytes that are not UTF-8, start with state (field 3), ppid (4) and pgrp (5); num_threads
+/// is field 20. A process whose main thread has exited reads as a zombie while its other threads
+/// still run, so a zombie with more than one thread is live.
 #[cfg(any(target_os = "linux", test))]
-fn member_state(stat: &str, group: i32) -> Option<&str> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_whitespace();
-    let (state, _ppid, pgrp) = (fields.next()?, fields.next()?, fields.next()?);
-    (pgrp.parse::<i32>() == Ok(group)).then_some(state)
+fn live_member(stat: &[u8], group: i32) -> bool {
+    let Some(close) = stat.iter().rposition(|&byte| byte == b')') else {
+        return false;
+    };
+    let Ok(tail) = std::str::from_utf8(&stat[close + 1..]) else {
+        return false;
+    };
+    let fields: Vec<&str> = tail.split_whitespace().collect();
+    let (Some(&state), Some(pgrp), Some(threads)) = (fields.first(), fields.get(2), fields.get(17))
+    else {
+        return false;
+    };
+    if pgrp.parse::<i32>() != Ok(group) {
+        return false;
+    }
+    state != "Z" || threads.parse::<u32>().is_ok_and(|count| count > 1)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::member_state;
+    use super::live_member;
+
+    /// A stat line for pid 42 with the given command name bytes, state, pgrp and thread count.
+    fn line(comm: &[u8], state: &str, pgrp: i32, threads: u32) -> Vec<u8> {
+        let mut line = b"42 (".to_vec();
+        line.extend_from_slice(comm);
+        let tail =
+            format!(") {state} 1 {pgrp} 42 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 1\n");
+        line.extend_from_slice(tail.as_bytes());
+        line
+    }
 
     #[test]
-    fn a_stat_line_gives_the_state_of_a_process_in_the_group() {
-        let line = |state: &str, pgrp: i32| format!("42 (a (b) c) {state} 1 {pgrp} 42 0 -1");
-        assert_eq!(member_state(&line("S", 7), 7), Some("S"));
-        assert_eq!(member_state(&line("R", 7), 7), Some("R"));
-        assert_eq!(member_state(&line("Z", 7), 7), Some("Z"));
-        assert_eq!(
-            member_state(&line("S", 8), 7),
-            None,
+    fn a_stat_line_counts_only_a_live_process_in_the_group() {
+        assert!(live_member(&line(b"a (b) c", "S", 7, 1), 7));
+        assert!(live_member(&line(b"a (b) c", "R", 7, 1), 7));
+        assert!(
+            !live_member(&line(b"a (b) c", "Z", 7, 1), 7),
+            "a zombie is not a live member"
+        );
+        assert!(
+            live_member(&line(b"a (b) c", "Z", 7, 3), 7),
+            "a zombie main thread with live threads is a live member"
+        );
+        assert!(
+            live_member(&line(b"py\xff\xfe) x", "S", 7, 1), 7),
+            "a command name that is not UTF-8"
+        );
+        assert!(
+            !live_member(&line(b"a", "S", 8, 1), 7),
             "another group's process"
         );
-        assert_eq!(member_state("42 (truncated", 7), None);
+        assert!(!live_member(b"42 (truncated", 7));
+        assert!(
+            !live_member(b"42 (a) S 1 7", 7),
+            "a line cut before num_threads"
+        );
     }
 }
