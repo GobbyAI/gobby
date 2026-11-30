@@ -55,6 +55,7 @@ where
     tokio::spawn(connection.with_upgrades());
 
     let (mut parts, body) = request.into_parts();
+    super::request_path::restore(&mut parts.uri, &mut parts.extensions);
     if let Some(path_and_query) = parts.uri.path_and_query() {
         parts.uri = Uri::from(path_and_query.clone());
     }

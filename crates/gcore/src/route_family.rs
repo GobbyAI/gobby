@@ -13,6 +13,7 @@ use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{Method, Request, Response, StatusCode};
 
+use crate::admission::BrowserScope;
 use crate::bootstrap::RouteBackend;
 use crate::family::FamilyContext;
 use crate::family::lifecycle::{Activation, HookError, SpawnKind, StopFailure, StopMode};
@@ -90,7 +91,8 @@ pub struct RouteClaim {
 }
 
 impl RouteClaim {
-    /// Whether this row claims a request with the given method, raw path and upgrade flag.
+    /// Whether this row claims a request with the given method, path and upgrade flag. The
+    /// front door passes the path percent-decoded, as Python's router reads it.
     pub fn matches(&self, method: &Method, path: &str, upgrade: bool) -> bool {
         let method_matches = self.method.as_ref().is_none_or(|claimed| claimed == method);
         let path_matches = match self.path {
@@ -140,6 +142,18 @@ pub trait RouteFamily<S>: Send + Sync {
         _response: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = ProxiedCheck> + Send + 'a>> {
         Box::pin(async { ProxiedCheck::Skipped })
+    }
+    /// Whether the front door answers a CORS preflight for `method` on `path` itself. A
+    /// route-table family's `claims` may depend on the caller, which a preflight does not
+    /// carry, so the family declares preflight ownership here without reference to any
+    /// caller. False sends the preflight on its usual path.
+    fn preflight_owned(&self, _method: &Method, _path: &str) -> bool {
+        false
+    }
+    /// What the family's routes serve to a caller confined to one project by a class B
+    /// cookie. `None` refuses that caller on every route of the family.
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        None
     }
     /// The rows of the family's claim table. A family with none is reached through its
     /// prefixes alone.
