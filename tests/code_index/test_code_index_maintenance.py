@@ -1235,6 +1235,116 @@ async def test_adopts_unknown_graph_id_with_only_a_rootless_listing_target(
     assert not _hub_row_exists(code_storage, unknown_id)
 
 
+def _soft_deleted_listing_target(storage: CodeIndexStorage, project_id: str) -> str:
+    storage.db.execute(
+        "INSERT INTO projects (id, name, created_at, deleted_at) VALUES (%s, %s, NOW(), NOW())",
+        (project_id, f"registry-{project_id}"),
+    )
+    return project_id
+
+
+class _RecordingListingLaunchFactory(DummyLaunchFactory):
+    def __init__(self, errors: dict[str, Exception] | None = None) -> None:
+        self.errors = errors or {}
+        self.calls: list[tuple[str, float]] = []
+
+    def open(
+        self,
+        project_id: str,
+        *,
+        timeout_seconds: float,
+        code_overlay_project_id: str | None = None,
+    ) -> AbstractContextManager[ManagedLaunch]:
+        self.calls.append((project_id, timeout_seconds))
+        if project_id in self.errors:
+            raise self.errors[project_id]
+        return super().open(
+            project_id,
+            timeout_seconds=timeout_seconds,
+            code_overlay_project_id=code_overlay_project_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_rootless_listing_excludes_the_active_project_after_reindex_error(
+    code_storage: CodeIndexStorage, tmp_path: Path
+) -> None:
+    root = tmp_path / "repo"
+    active_id = _active_registry_project(code_storage, root)
+    target_id = _soft_deleted_listing_target(code_storage, str(uuid.UUID(int=2**128 - 1)))
+    gateway = RecordingGcodeGateway(maintenance_exception=RuntimeError("reindex did not start"))
+    factory = _RecordingListingLaunchFactory()
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.launch_factory = factory
+
+    await _run_maintenance(context)
+
+    assert factory.calls == [(active_id, 900), (target_id, 60)]
+    assert gateway.rootless_graph_projects_calls == [(target_id, _LAUNCH_ENV)]
+
+
+@pytest.mark.asyncio
+async def test_rootless_listing_tries_the_next_target_when_the_first_launch_fails(
+    code_storage: CodeIndexStorage,
+) -> None:
+    refused, admitted = sorted(str(uuid.uuid4()) for _ in range(2))
+    for project_id in (refused, admitted):
+        _soft_deleted_listing_target(code_storage, project_id)
+    gateway = RecordingGcodeGateway()
+    factory = _RecordingListingLaunchFactory({refused: RuntimeError("candidate grant refused")})
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.launch_factory = factory
+
+    await _run_maintenance(context)
+
+    assert factory.calls == [(refused, 60), (admitted, 60)]
+    assert gateway.rootless_graph_projects_calls == [(admitted, _LAUNCH_ENV)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "expected_backoff"),
+    [("blocked", 10.0), ("success", 0.0), ("unavailable", 20.0), ("inconclusive", 10.0)],
+)
+async def test_rootless_listing_honors_and_resolves_the_breaker_probe(
+    code_storage: CodeIndexStorage, outcome: str, expected_backoff: float
+) -> None:
+    target_id = _soft_deleted_listing_target(code_storage, str(uuid.uuid4()))
+    errors: dict[str, Exception] = {}
+    if outcome == "unavailable":
+        errors[target_id] = GcodeDaemonConfigUnavailableError(
+            ("gcode", "graph", "projects"), 1, DAEMON_CONFIG_STDERR
+        )
+    elif outcome == "inconclusive":
+        errors[target_id] = RuntimeError("candidate grant refused")
+    gateway = RecordingGcodeGateway()
+    factory = _RecordingListingLaunchFactory(errors)
+    context = _orphan_sweep_context(code_storage, gateway)
+    now = 0.0
+    breaker = SyncCircuitBreaker(
+        name="test",
+        probe_target="daemon config",
+        operation="maintenance",
+        failure_threshold=1,
+        base_backoff_seconds=10.0,
+        monotonic=lambda: now,
+    )
+    breaker.record_failure()
+    if outcome != "blocked":
+        now = 10.0
+    context.launch_factory = factory
+    context.daemon_config_breaker = breaker
+
+    await _run_maintenance(context)
+
+    assert factory.calls == ([] if outcome == "blocked" else [(target_id, 60)])
+    assert breaker.state is (BreakerState.CLOSED if outcome == "success" else BreakerState.OPEN)
+    assert breaker.retry_after_seconds() == expected_backoff
+    assert gateway.rootless_graph_projects_calls == (
+        [(target_id, _LAUNCH_ENV)] if outcome == "success" else []
+    )
+
+
 @pytest.mark.asyncio
 async def test_graph_discovery_without_an_admitted_target_warns_once(
     code_storage: CodeIndexStorage, caplog: pytest.LogCaptureFixture
