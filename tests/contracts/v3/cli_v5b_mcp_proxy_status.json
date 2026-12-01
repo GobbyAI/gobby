@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400"
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
   ],
   "ledger_key": "CLI gobby mcp-proxy status",
   "invocation": {
@@ -18,7 +18,7 @@
   },
   "response": {
     "exit": 0,
-    "stdout": "MCP Proxy Status:\n  Servers: 24\n  Connected: 22\n  Tools cached: 343\n\nServer Health:\n  ● gobby-decisions: connected (healthy)\n  ● gobby-tasks: connected (healthy)\n  ● gobby-tasks-ops: connected (healthy)\n  ● gobby-plans: connected (healthy)\n  ● gobby-feedback: connected (healthy)\n  ● gobby-results: connected (healthy)\n  ● gobby-sessions: connected (healthy)\n  ● gobby-memory: connected (healthy)\n  ● gobby-review-learning: connected (healthy)\n  ● gobby-workflows: connected (healthy)\n  ● gobby-metrics: connected (healthy)\n  ● gobby-agents: connected (healthy)\n  ● gobby-worktrees: connected (healthy)\n  ● gobby-workspaces: connected (healthy)\n  ● gobby-clones: connected (healthy)\n  ● gobby-merge: connected (healthy)\n  ● gobby-hub: connected (healthy)\n  ● gobby-config: connected (healthy)\n  ● gobby-voice: connected (healthy)\n  ● gobby-skills: connected (healthy)\n  ● gobby-cron: connected (healthy)\n  ● gobby-communications: connected (healthy)\n  ○ cli-v5b-fixture: unknown (unknown)\n  ○ cli-v5b-retired-server: unknown (unknown)\n",
+    "stdout": "MCP Proxy Status:\n  Servers: 24\n  Connected: 22\n  Tools cached: 343\n\nServer Health:\n  ● gobby-decisions: connected (healthy)\n  ● gobby-tasks: connected (healthy)\n  ● gobby-tasks-ops: connected (healthy)\n  ● gobby-plans: connected (healthy)\n  ● gobby-feedback: connected (healthy)\n  ● gobby-results: connected (healthy)\n  ● gobby-sessions: connected (healthy)\n  ● gobby-memory: connected (healthy)\n  ● gobby-review-learning: connected (healthy)\n  ● gobby-workflows: connected (healthy)\n  ● gobby-metrics: connected (healthy)\n  ● gobby-agents: connected (healthy)\n  ● gobby-worktrees: connected (healthy)\n  ● gobby-workspaces: connected (healthy)\n  ● gobby-clones: connected (healthy)\n  ● gobby-merge: connected (healthy)\n  ● gobby-hub: connected (healthy)\n  ● gobby-config: connected (healthy)\n  ● gobby-voice: connected (healthy)\n  ● gobby-skills: connected (healthy)\n  ● gobby-cron: connected (healthy)\n  ● gobby-communications: connected (healthy)\n  ○ cli-v5b-fixture: pending (unknown)\n  ○ cli-v5b-retired-server: disabled (unknown)\n",
     "stderr": ""
   },
   "mask": []

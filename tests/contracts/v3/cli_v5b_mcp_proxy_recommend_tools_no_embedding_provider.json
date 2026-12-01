@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:d4c0efb6e062bcf86444522fa584a3b4b4026400",
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f",
     "known_bad_candidate:cli-recommend-tools-hides-a-daemon-error"
   ],
   "ledger_key": "CLI gobby mcp-proxy recommend-tools",

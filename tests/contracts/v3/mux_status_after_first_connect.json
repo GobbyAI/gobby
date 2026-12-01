@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+    "head:ed605cc2362ad080e7de8fcc7311350a8c13151f"
   ],
   "ledger_key": "HTTP GET /api/mcp/status",
   "request": {
@@ -164,32 +164,32 @@
         },
         "mux-gated-off-drop": {
           "state": "pending",
-          "health": "healthy",
+          "health": "unknown",
           "failures": 0
         },
         "mux-gated-off-empty": {
           "state": "pending",
-          "health": "healthy",
+          "health": "unknown",
           "failures": 0
         },
         "mux-gated-repair-drop": {
           "state": "pending",
-          "health": "healthy",
+          "health": "unknown",
           "failures": 0
         },
         "mux-gated-repair-empty": {
           "state": "pending",
-          "health": "healthy",
+          "health": "unknown",
           "failures": 0
         },
         "mux-gated-strict-drop": {
           "state": "pending",
-          "health": "healthy",
+          "health": "unknown",
           "failures": 0
         },
         "mux-gated-strict-empty": {
           "state": "pending",
-          "health": "healthy",
+          "health": "unknown",
           "failures": 0
         },
         "mux-http": {
@@ -204,7 +204,7 @@
         },
         "mux-stdio-refusing": {
           "state": "pending",
-          "health": "healthy",
+          "health": "unknown",
           "failures": 0
         }
       }
