@@ -9,7 +9,7 @@ use postgres::GenericClient;
 
 use crate::config::{Context, ProjectIndexScope};
 use crate::db;
-use crate::graph::code_graph::{self, CodeGraph};
+use crate::graph::code_graph::{self, BatchGate, CodeGraph, SnapshotHold, SnapshotHoldFailure};
 
 #[cfg(test)]
 #[path = "retire/tests.rs"]
@@ -175,6 +175,29 @@ pub(crate) fn retire_overlay_paths(
     paths: &[String],
     connect: fn(&str) -> anyhow::Result<postgres::Client>,
 ) -> Result<(), RetireFailure> {
+    retire_overlay_paths_inner(ctx, paths, connect, None).map_err(RetireFailure::from)
+}
+
+/// Full reindex checks its hold before retiring each path. A lost hold stops the reindex;
+/// other cleanup failures keep the usual degraded report with path attribution.
+pub(crate) fn retire_overlay_paths_with_hold(
+    ctx: &Context,
+    paths: &[String],
+    hold: Option<&mut SnapshotHold>,
+) -> anyhow::Result<Option<RetireFailure>> {
+    match retire_overlay_paths_inner(ctx, paths, db::connect_readwrite, hold) {
+        Ok(()) => Ok(None),
+        Err((_, error)) if error.is::<SnapshotHoldFailure>() => Err(error),
+        Err(failure) => Ok(Some(RetireFailure::from(failure))),
+    }
+}
+
+fn retire_overlay_paths_inner(
+    ctx: &Context,
+    paths: &[String],
+    connect: fn(&str) -> anyhow::Result<postgres::Client>,
+    mut hold: Option<&mut SnapshotHold>,
+) -> Result<(), (Option<String>, anyhow::Error)> {
     if paths.is_empty() || !retires_on_events(ctx) || ctx.falkordb.is_none() {
         return Ok(());
     }
@@ -185,15 +208,15 @@ pub(crate) fn retire_overlay_paths(
             code_graph::with_code_graph(ctx, |graph| {
                 for path in paths {
                     current = Some(path.as_str());
+                    if let Some(hold) = &mut hold {
+                        hold.ensure(None)?;
+                    }
                     retire_after_event(ctx, graph, &mut conn, path)?;
                 }
                 Ok(())
             })
         });
-    result.map_err(|error| RetireFailure {
-        file_path: current.map(str::to_string),
-        message: format!("{error:#}"),
-    })
+    result.map_err(|error| (current.map(str::to_string), error))
 }
 
 /// A retirement pass that failed and why, with the path it failed on when the failure is one
@@ -202,6 +225,15 @@ pub(crate) fn retire_overlay_paths(
 pub(crate) struct RetireFailure {
     pub(crate) file_path: Option<String>,
     pub(crate) message: String,
+}
+
+impl From<(Option<String>, anyhow::Error)> for RetireFailure {
+    fn from((file_path, error): (Option<String>, anyhow::Error)) -> Self {
+        Self {
+            file_path,
+            message: format!("{error:#}"),
+        }
+    }
 }
 
 /// The content hashes of `path` that a selector on any machine or a pin naming `project` as

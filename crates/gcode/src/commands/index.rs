@@ -1,6 +1,5 @@
 use crate::commands::vector::reconcile as vector_reconcile;
 use crate::config::Context;
-use crate::db;
 use crate::graph::code_graph::{BatchGate, SnapshotHold};
 use crate::graph::report::hotspot_snapshot;
 use crate::index::api::{
@@ -461,8 +460,8 @@ pub(crate) fn run_index_locked_with_hold(
     {
         hold.ensure(None)?;
     }
-    if let Err(failure) =
-        retire::retire_overlay_paths(ctx, &outcome.deselected_paths, db::connect_readwrite)
+    if let Some(failure) =
+        retire::retire_overlay_paths_with_hold(ctx, &outcome.deselected_paths, hold.as_mut())?
     {
         outcome
             .degraded
