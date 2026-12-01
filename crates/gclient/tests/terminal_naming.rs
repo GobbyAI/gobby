@@ -126,13 +126,15 @@ async fn the_foreground_command_names_a_terminal_with_no_name_of_its_own() {
     assert_eq!(named, labels);
 }
 
-/// A managed run still uses the terminal's foreground command as its row name.
-/// The provider belongs on the agent row, not the terminal row.
+/// A managed run can appear before its session binds. Its provider and
+/// definition metadata do not replace the name of the sessionless terminal.
 #[tokio::test]
 async fn a_managed_run_is_named_by_its_command_without_a_provider_token() {
+    let mut attention = entry_with_provider(AGENT, "native", "codex");
+    attention["definition"] = json!("review-build");
     let (roster, named) = sidebar(
         vec![titled_row(AGENT, json!("gobby-codex-d0"), json!("node"))],
-        vec![entry_with_provider(AGENT, "native", "codex")],
+        vec![attention],
     )
     .await;
 
