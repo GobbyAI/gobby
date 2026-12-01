@@ -44,7 +44,6 @@ pub enum StartEntry {
     VectorStore,
     CodeIndexTasks,
     UiDevelopmentServer,
-    TranscriptPoolPrewarm,
     StartupReady,
 }
 
@@ -67,7 +66,6 @@ impl StartEntry {
             Self::VectorStore => "vector_store",
             Self::CodeIndexTasks => "code_index_tasks",
             Self::UiDevelopmentServer => "ui_development_server",
-            Self::TranscriptPoolPrewarm => "transcript_pool_prewarm",
             Self::StartupReady => "startup_ready",
         }
     }
@@ -111,7 +109,6 @@ pub const SERVICE_START_ORDER: &[StartEntry] = &[
     StartEntry::VectorStore,
     StartEntry::CodeIndexTasks,
     StartEntry::UiDevelopmentServer,
-    StartEntry::TranscriptPoolPrewarm,
     StartEntry::StartupReady,
 ];
 

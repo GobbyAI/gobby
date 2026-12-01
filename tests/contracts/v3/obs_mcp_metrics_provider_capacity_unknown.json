@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "obs_mcp_metrics_provider_capacity_unknown",
+  "kind": "mcp",
+  "family": "obs_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:6c32ced434f225c2b449258ba29fe73971253196"
+  ],
+  "ledger_key": "MCP gobby-metrics:get_provider_capacity",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-metrics",
+    "tool": "get_provider_capacity",
+    "arguments": {
+      "provider": "synthetic-provider"
+    }
+  },
+  "response": {
+    "success": true,
+    "result": {
+      "provider": "synthetic-provider",
+      "supported": false,
+      "state": "unknown",
+      "observed_at": null,
+      "windows": [],
+      "reason": "no synthetic-provider quota observation",
+      "source_version": null,
+      "details": {}
+    }
+  },
+  "mask": []
+}

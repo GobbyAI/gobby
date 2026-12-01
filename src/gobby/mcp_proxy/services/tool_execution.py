@@ -13,7 +13,7 @@ from typing import Any, cast
 from mcp.types import CallToolResult
 
 from gobby.hooks.tool_error_tracker import track_proxy_outcome
-from gobby.mcp_proxy.models import MCPError, ToolProxyErrorCode
+from gobby.mcp_proxy.models import MCPConnectFailed, MCPError, ToolProxyErrorCode
 from gobby.mcp_proxy.services.output_repair import maybe_repair_output
 from gobby.mcp_proxy.services.result_handling import build_after_tool_event
 from gobby.mcp_proxy.services.server_resolution import (
@@ -51,6 +51,16 @@ class _CallToolOutcome:
     server_name: str
     tool_name: str
     arguments: dict[str, Any]
+
+
+def _connect_failure_cause(error: BaseException) -> MCPConnectFailed | None:
+    """Return the connect failure an error was raised from, if any."""
+    current: BaseException | None = error
+    while current is not None:
+        if isinstance(current, MCPConnectFailed):
+            return current
+        current = current.__cause__
+    return None
 
 
 def _identity_arguments(arguments: str | dict[str, Any] | None) -> dict[str, Any]:
@@ -497,12 +507,21 @@ async def _call_tool_impl(
             )
 
     should_check_schema = service._validate_arguments
+    connect_failure: MCPConnectFailed | None = None
     if should_check_schema:
         validation_schema_result: dict[str, Any] | None = None
         try:
-            validation_schema_result = await service.get_tool_schema(server_name, tool_name)
+            # Pinned to the dispatched definition: the name may select another one by now.
+            validation_schema_result = await service.get_tool_schema(
+                server_name, tool_name, project_id=project_id, server_id=dispatch_id
+            )
         except Exception as schema_error:
-            logger.debug("Could not fetch schema for pre-validation: %s", schema_error)
+            # The lookup resolves the dispatch's own definition, so its connect attempts
+            # are this call's; the dispatch answers their failure rather than connecting
+            # again against the breaker.
+            connect_failure = _connect_failure_cause(schema_error)
+            if connect_failure is None:
+                logger.debug("Could not fetch schema for pre-validation: %s", schema_error)
         if validation_schema_result and validation_schema_result.get("success"):
             input_schema = validation_schema_result.get("tool", {}).get("inputSchema", {})
             if input_schema:
@@ -556,6 +575,7 @@ async def _call_tool_impl(
         intent=intent,
         offload=offload,
         completion_input=completion_input,
+        connect_failure=connect_failure,
     )
     return _CallToolOutcome(
         result,
@@ -582,6 +602,7 @@ async def _execute_tool_dispatch(
     offload: bool = True,
     dispatch_id: str | None = None,
     completion_input: dict[str, Any] | None = None,
+    connect_failure: MCPConnectFailed | None = None,
 ) -> Any:
     completion_event = None
     if emit_after_workflow and effective_session_id:
@@ -605,6 +626,7 @@ async def _execute_tool_dispatch(
         project_id=project_id,
         timeout=timeout,
         dispatch_id=dispatch_id,
+        connect_failure=connect_failure,
     )
     result = await maybe_repair_output(
         service=service,
@@ -684,6 +706,7 @@ async def _execute_tool(
     project_id: str | None,
     timeout: float | None,
     dispatch_id: str | None = None,
+    connect_failure: MCPConnectFailed | None = None,
 ) -> Any:
     is_internal = bool(
         service._internal_manager and service._internal_manager.is_internal(server_name)
@@ -725,6 +748,8 @@ async def _execute_tool(
         call_kwargs: dict[str, Any] = {"session_id": effective_session_id}
         if timeout is not None:
             call_kwargs["timeout"] = timeout
+        if connect_failure is not None:
+            call_kwargs["connect_failure"] = connect_failure
         manager_id = dispatch_id or server_name
         result = await service._mcp_manager.call_tool(
             manager_id, tool_name=tool_name, arguments=arguments, **call_kwargs
@@ -741,25 +766,35 @@ async def _execute_tool(
         return result
 
     except Exception as e:
+        connect_failed = _connect_failure_cause(e)
         if isinstance(e, TimeoutError):
             error_message = (
                 f"Tool call timed out after {timeout:g} seconds"
                 if timeout is not None
                 else "Tool call timed out"
             )
+        elif connect_failed is not None:
+            # The typed failure's own text, never a wrapper's, which may add the
+            # transport error it was raised from.
+            error_message = str(connect_failed)
         else:
             error_message = str(e) or type(e).__name__
         if not is_internal:
             error_message, counts = strip_invisible_unicode(error_message)
             log_invisible_counts(counts, "third-party MCP error")
-        is_argument_error = service._is_argument_error(error_message)
+        # A connect failure is a connection error by type, whatever its label reads as.
+        is_argument_error = connect_failed is None and service._is_argument_error(error_message)
         log_failure = logger.debug if is_argument_error else logger.warning
         log_failure("Tool call failed: %s/%s: %s", server_name, tool_name, error_message)
 
         response: dict[str, Any] = {
             "success": False,
             "error": error_message,
-            "error_code": service._classify_error(error_message, e),
+            "error_code": (
+                ToolProxyErrorCode.CONNECTION_ERROR.value
+                if connect_failed is not None
+                else service._classify_error(error_message, e)
+            ),
             "server_name": server_name,
             "tool_name": tool_name,
         }
@@ -767,7 +802,9 @@ async def _execute_tool(
         if is_argument_error:
             input_schema: dict[str, Any] | None = None
             try:
-                schema_result = await service.get_tool_schema(server_name, tool_name)
+                schema_result = await service.get_tool_schema(
+                    server_name, tool_name, project_id=project_id, server_id=dispatch_id
+                )
                 if schema_result.get("success"):
                     input_schema = schema_result.get("tool", {}).get("inputSchema", {})
             except Exception as schema_error:
@@ -784,18 +821,15 @@ async def _execute_tool(
 
         if service._fallback_resolver:
             try:
-                project_id = service._mcp_manager.project_id
-                if not project_id:
-                    from gobby.utils.project_context import get_project_context
-
-                    ctx = get_project_context()
-                    project_id = ctx.get("id") if ctx else None
+                # The caller's resolved project scopes the search; an ambient project
+                # could name servers and tools the caller cannot see.
                 if project_id:
                     suggestions = await service._fallback_resolver.find_alternatives_for_error(
                         server_name=server_name,
                         tool_name=tool_name,
                         error_message=error_message,
                         project_id=project_id,
+                        server_id=dispatch_id,
                     )
                     response["fallback_suggestions"] = suggestions
                 else:

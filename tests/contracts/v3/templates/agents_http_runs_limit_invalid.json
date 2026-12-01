@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_runs_limit_invalid",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/agents/runs",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/runs",
+    "query": {
+      "project_id": "532be639-e3fc-5a55-9064-74d78bbc94e6",
+      "limit": "0"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

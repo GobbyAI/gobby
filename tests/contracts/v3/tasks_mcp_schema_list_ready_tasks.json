@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_list_ready_tasks",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "list_ready_tasks",
+      "project_id": "88024cfe-2fb1-5644-9109-e3aeead5457a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"list_ready_tasks\",\n    \"description\": \"List tasks that are open and have no unresolved blocking dependencies.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"priority\": {\n          \"type\": \"integer\",\n          \"description\": \"Filter by priority\",\n          \"default\": null\n        },\n        \"task_type\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by type\",\n          \"default\": null\n        },\n        \"parent_task_id\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by parent task (find ready subtasks): #N, N (seq_num), path (1.2.3), or UUID\",\n          \"default\": null\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"description\": \"Max results\",\n          \"default\": 10\n        },\n        \"all_projects\": {\n          \"type\": \"boolean\",\n          \"description\": \"If true, list tasks from all projects instead of just the current project\",\n          \"default\": false\n        },\n        \"project\": {\n          \"type\": \"string\",\n          \"description\": \"Filter by project name or UUID (e.g., '_personal')\",\n          \"default\": null\n        }\n      }\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "list_ready_tasks",
+          "description": "List tasks that are open and have no unresolved blocking dependencies.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "priority": {
+                "type": "integer",
+                "description": "Filter by priority",
+                "default": null
+              },
+              "task_type": {
+                "type": "string",
+                "description": "Filter by type",
+                "default": null
+              },
+              "parent_task_id": {
+                "type": "string",
+                "description": "Filter by parent task (find ready subtasks): #N, N (seq_num), path (1.2.3), or UUID",
+                "default": null
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Max results",
+                "default": 10
+              },
+              "all_projects": {
+                "type": "boolean",
+                "description": "If true, list tasks from all projects instead of just the current project",
+                "default": false
+              },
+              "project": {
+                "type": "string",
+                "description": "Filter by project name or UUID (e.g., '_personal')",
+                "default": null
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

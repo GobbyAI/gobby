@@ -1,0 +1,7 @@
+-- A completed and a failed run under the case project's parent session.
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num, transcript_processed, created_at, updated_at, last_activity)
+VALUES ('b7de140a-c29e-5d9e-834b-7f7d69040a79', 'agents_http_admission_get_agents_runs_break_glass_selector/parent', '21000000-0000-4000-8000-000000000002', 'claude', '1d9a88ed-69a4-5b11-94c5-4790c67d6cce', 'active', 1, TRUE, '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00');
+INSERT INTO agent_runs (id, machine_id, parent_session_id, agent_name, provider, status, prompt, result, resume_metadata_json, started_at, completed_at, created_at, updated_at)
+VALUES ('5fa99aff-0125-5be2-bd49-6eef74a1324e', '21000000-0000-4000-8000-000000000002', 'b7de140a-c29e-5d9e-834b-7f7d69040a79', 'synthetic-runner', 'claude', 'completed', 'Synthetic prompt.', 'Synthetic result.', NULL, '2100-01-01T00:00:00+00:00', '2100-01-01T00:05:00+00:00', '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00');
+INSERT INTO agent_runs (id, machine_id, parent_session_id, agent_name, provider, status, prompt, result, resume_metadata_json, started_at, completed_at, created_at, updated_at)
+VALUES ('03cc579d-051c-5893-acaf-fba07fd52c41', '21000000-0000-4000-8000-000000000002', 'b7de140a-c29e-5d9e-834b-7f7d69040a79', 'synthetic-runner', 'claude', 'failed', 'Synthetic prompt.', NULL, NULL, '2100-01-01T00:05:00+00:00', '2100-01-01T00:05:00+00:00', '2100-01-01T00:05:00+00:00', '2100-01-01T00:05:00+00:00');

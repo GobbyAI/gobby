@@ -18,6 +18,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,8 +35,16 @@ from gobby.runtime_grants.handshake import decode_grant_header, encode_grant_hea
 from gobby.runtime_grants.schema import GrantBundle
 from gobby.utils.daemon_url import resolve_daemon_url
 from scripts.parity_waivers import PASSED
-from tests.contracts import corpus_v3, http_corpus, normalizers_v3, recorder_admin, recorder_v3
+from tests.contracts import (
+    corpus_v3,
+    http_corpus,
+    normalizers_v3,
+    recorder_admin,
+    recorder_daemon_v3,
+    recorder_v3,
+)
 from tests.contracts.http_corpus import CorpusError
+from tests.contracts.recorder_v3_redact import SecretRegistry
 from tests.contracts.recorder_v3_support import (
     ProviderEdgeCapture,
     recorder_credential_headers,
@@ -87,6 +96,29 @@ def test_normalizer_vector(vector: dict[str, Any]) -> None:
         return
     with pytest.raises(normalizers_v3.NormalizationError, match=re.escape(vector["error"])):
         _run_vector(vector)
+
+
+@pytest.mark.unit
+def test_normalizer_applies_to_list_index() -> None:
+    document = {"response": {"result": {"feedback_ids": ["first", "second"]}}}
+
+    normalized = normalizers_v3.normalize_document(
+        document, {"/response/result/feedback_ids/0": "alias"}, window=WINDOW
+    )
+
+    assert normalized == {"response": {"result": {"feedback_ids": ["@alias:1@", "second"]}}}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("token", ["1", "missing"])
+def test_normalizer_rejects_unresolvable_list_index(token: str) -> None:
+    pointer = f"/feedback_ids/{token}"
+    message = f"normalizer pointer {pointer} matches nothing"
+
+    with pytest.raises(normalizers_v3.NormalizationError, match=re.escape(message)):
+        normalizers_v3.normalize_document(
+            {"feedback_ids": ["first"]}, {pointer: "alias"}, window=WINDOW
+        )
 
 
 @pytest.mark.unit
@@ -287,6 +319,23 @@ def test_db_delta_reports_one_changed_column_one_removed_row_and_one_added_row(
         "removed": [{"id": "beta", "note": "two"}],
         "changed": [{"key": {"id": "alpha"}, "column": "note", "before": "one", "after": "three"}],
     }
+
+
+@pytest.mark.unit
+def test_db_delta_refuses_a_selector_missing_from_a_recorded_change() -> None:
+    entry = {
+        "table": "probe_rows",
+        "key": ["id"],
+        "order": "set",
+        "normalizers": {"owner/name": "alias"},
+    }
+    before = [{"id": 1, "owner": {"name": "same"}, "note": "one"}]
+    after = [{"id": 1, "owner": {"name": "same"}, "note": "two"}]
+
+    with pytest.raises(
+        normalizers_v3.NormalizationError, match="normalizer pointer /owner/name matches nothing"
+    ):
+        recorder_v3.table_delta(before, after, entry, window=WINDOW)
 
 
 @pytest.mark.integration
@@ -812,6 +861,168 @@ def test_rest_seed_step_refuses_a_success_false_answer() -> None:
         )
 
 
+EXPECTED_FAILURE_STEP = {
+    "method": "POST",
+    "path": "/api/mcp/synthetic-fixture/tools/fail_first",
+    "credential": "none",
+    "body": {"key": "synthetic-key"},
+    "expect": "tool_failure",
+}
+TOOL_FAILURE_BODY = {"success": False, "error": "Error executing tool fail_first: failed once"}
+
+
+def _seed_refusal(client: httpx.Client, step: Mapping[str, Any]) -> str | None:
+    """The refusal ``send_seed_http`` raises for ``step``, or None when the seed is accepted."""
+    try:
+        recorder_v3.send_seed_http(client, step, operator={})
+    except recorder_v3.RecorderError as error:
+        return str(error)
+    return None
+
+
+@pytest.mark.unit
+def test_rest_seed_step_that_expects_a_tool_failure_accepts_the_failure() -> None:
+    seen: list[httpx.Request] = []
+    refusal = _seed_refusal(_client(200, TOOL_FAILURE_BODY, seen), EXPECTED_FAILURE_STEP)
+    assert refusal is None, f"a seed that expects a tool failure refuses the failure: {refusal}"
+    assert json.loads(seen[0].content) == {"key": "synthetic-key"}, "the seed sent another body"
+
+
+@pytest.mark.unit
+def test_rest_seed_step_that_expects_a_tool_failure_refuses_a_success() -> None:
+    succeeded = _seed_refusal(_client(200, {"success": True}), EXPECTED_FAILURE_STEP)
+    assert succeeded is not None, "a seed that expects a tool failure accepts a success"
+    errored = _seed_refusal(_client(500, {"detail": "boom"}), EXPECTED_FAILURE_STEP)
+    assert errored is not None, "a seed that expects a tool failure accepts an HTTP 500"
+
+
+@pytest.mark.unit
+def test_seed_step_off_the_rest_tool_route_refuses_an_expected_tool_failure() -> None:
+    step = {**EXPECTED_FAILURE_STEP, "path": "/api/comms/send"}
+    refusal = _seed_refusal(_client(200, TOOL_FAILURE_BODY), step)
+    assert refusal is not None, "a seed off the REST tool route accepts an expected tool failure"
+
+
+SESSION_HEADER = "Probe-Session"
+CAPTURE_STEP = {
+    "method": "POST",
+    "path": "/probe/stream",
+    "credential": "none",
+    "body": {"open": True},
+    "capture_header": {SESSION_HEADER: "@probe_session@"},
+}
+
+
+def _answering(headers: Mapping[str, str], seen: list[httpx.Request]) -> httpx.Client:
+    """A client whose every answer is HTTP 200 with ``headers`` and an empty JSON object."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={}, headers=dict(headers))
+
+    return httpx.Client(base_url="http://testserver", transport=httpx.MockTransport(answer))
+
+
+@pytest.mark.unit
+def test_seed_step_returns_and_registers_the_header_it_captures() -> None:
+    value = uuid4().hex
+    registry = SecretRegistry()
+    captured = recorder_v3.send_seed_http(
+        _answering({SESSION_HEADER: value}, []), CAPTURE_STEP, operator={}, registry=registry
+    )
+    assert captured == {"@probe_session@": value}, f"the seed captured {captured!r}"
+    assert registry.redact(f"seen {value}") != f"seen {value}", (
+        "the captured header value is not registered as a run value"
+    )
+
+
+@pytest.mark.unit
+def test_seed_step_refuses_an_answer_without_the_header_it_captures() -> None:
+    refusal: str | None = None
+    try:
+        recorder_v3.send_seed_http(
+            _answering({}, []), CAPTURE_STEP, operator={}, registry=SecretRegistry()
+        )
+    except recorder_v3.RecorderError as error:
+        refusal = str(error)
+    assert refusal is not None and SESSION_HEADER in refusal, (
+        f"a seed whose answer lacks the captured header was accepted: {refusal}"
+    )
+
+
+@pytest.mark.unit
+def test_seed_step_accepts_an_accepted_notification_answer() -> None:
+    step = {
+        "method": "POST",
+        "path": "/probe/stream",
+        "credential": "none",
+        "headers": {SESSION_HEADER: "@probe_session@"},
+        "body": {"notify": True},
+    }
+
+    def accepted(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(202)
+
+    client = httpx.Client(base_url="http://testserver", transport=httpx.MockTransport(accepted))
+    refusal = _seed_refusal(client, step)
+    assert refusal is None, f"a seed answered HTTP 202 was refused: {refusal}"
+    failed = _seed_refusal(_client(204, None), step)
+    assert failed is not None, "a seed answered HTTP 204 was accepted"
+
+
+@dataclass
+class _StreamDaemon:
+    home: Path
+    http_url: str = "http://127.0.0.1:1"
+
+
+@pytest.mark.unit
+def test_a_captured_header_reaches_the_case_request_and_never_the_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.contracts import pilot_send
+
+    value = uuid4().hex
+    seen: list[httpx.Request] = []
+
+    class _Pool:
+        def __init__(self, origin: str, **_: Any) -> None:
+            self.origin = origin
+
+        def client(self, case: Mapping[str, Any]) -> httpx.Client:
+            return _answering({SESSION_HEADER: value}, seen)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(pilot_send, "ClientPool", _Pool)
+    request = {
+        "method": "GET",
+        "path": "/probe/stream",
+        "query": {},
+        "headers": {SESSION_HEADER: "@probe_session@"},
+        "body": None,
+    }
+    case = _v3_case(
+        name="probe_stream",
+        ledger_key="HTTP GET /probe/stream",
+        request=request,
+        seed=[{"http": CAPTURE_STEP}],
+    )
+    template = copy.deepcopy(case)
+    home = tmp_path / "home"
+    home.mkdir()
+    run: Any = object()
+    registry = SecretRegistry()
+    recorder_v3._run_case(
+        run, _StreamDaemon(home), case, operator={}, scratch=tmp_path, registry=registry
+    )
+    sent = [request.headers.get(SESSION_HEADER) for request in seen]
+    assert sent == [None, value], f"the case request did not carry the captured value: {sent}"
+    assert case == template, "recording the case changed the case"
+    assert registry.redact(value) != value, "the captured value is not registered"
+
+
 @pytest.mark.unit
 def test_mcp_rest_sender_requires_http_200() -> None:
     invocation = {
@@ -906,7 +1117,7 @@ def test_each_template_records_in_its_own_run(
         return {"name": template["name"]}
 
     monkeypatch.setattr(recorder_v3, "open_run_database", counting_run)
-    monkeypatch.setattr(recorder_v3, "recorder_daemon", counting_daemon)
+    monkeypatch.setattr(recorder_daemon_v3, "recorder_daemon", counting_daemon)
     monkeypatch.setattr(recorder_v3, "record_template", record)
     monkeypatch.setattr(tempfile, "mkdtemp", lambda **_: str(tmp_path / "scratch"))
     assert recorder_v3.main(["--templates", str(templates), "--out", str(out)]) == 0
@@ -1063,7 +1274,7 @@ ADMIN_LIFECYCLE_RECIPES = (
     "cookie_expired",
     "browser_cookie_live",
     "agent_bearer",
-    "signed_restart",
+    "signed_restart",     "signed_restart_bad_mac",
     "holder_bearer",
 )
 

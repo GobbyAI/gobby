@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_post",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/5da8b4b2-ee71-515d-b84c-cbd7eaa8f023/stop",
+    "query": {},
+    "headers": {},
+    "body": {
+      "reason": "Synthetic stop.",
+      "source": "synthetic"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_post.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_stop_signals",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "source",
+        "reason",
+        "acknowledged_at"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ]
+    }
+  ],
+  "mask": [
+    "/response/body/signaled_at"
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_find_by_terminal_context_api_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP POST /api/sessions/find_by_terminal_context",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/find_by_terminal_context",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "5ab5a783-c0fd-57c8-95a8-55c195e163b8"
+    },
+    "body": {
+      "project_id": "97fa6914-4720-5016-a37f-62196c9a9ed2",
+      "parent_pid": 424242,
+      "terminal_context": {
+        "parent_pid": 424242,
+        "tmux_pane": "%synthetic"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_find_by_terminal_context_api_key_selector.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

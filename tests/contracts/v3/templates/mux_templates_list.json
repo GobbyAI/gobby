@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_templates_list",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/mcp/templates",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/templates",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

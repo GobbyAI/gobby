@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_tool_approvals_ok",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/config/tool-approvals/global",
+  "request": {
+    "method": "GET",
+    "path": "/api/config/tool-approvals/global",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [],
+  "db_delta": [],
+  "mask": []
+}

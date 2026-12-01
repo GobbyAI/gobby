@@ -1,0 +1,2 @@
+-- One dream-hidden memory of the case project, which the case restores.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('083b9c60-cf7f-5289-b3b5-96cae98e2edb', '0f63619c-858f-5ad3-b6ae-363bf6a625ae', false, 'fact', 'Corpus memory for the memory_mcp_restore_memory_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', 'delete');

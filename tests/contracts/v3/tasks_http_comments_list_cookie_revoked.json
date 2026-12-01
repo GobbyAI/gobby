@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comments_list_cookie_revoked",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "tags": [
+    "head:9e0bd2342acac86ef0410f337aa0c47484eb83c5"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000000301/comments",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "a4a1039a-6de4-5fce-805e-9f0498d45aa2"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_comments_list_cookie_revoked.sql"
+    }
+  ],
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "session_invalid"
+    }
+  },
+  "mask": []
+}

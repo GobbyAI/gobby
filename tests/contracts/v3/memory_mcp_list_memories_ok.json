@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_list_memories_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:list_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "list_memories",
+    "arguments": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_list_memories_ok.sql"
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "memories": [
+        {
+          "id": "4c8d087c-f583-5d38-8e74-147b20c02537",
+          "content": "Corpus memory for the memory_mcp_list_memories_ok case.",
+          "rationale": "Recorded by the memory corpus.",
+          "type": "fact",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "tags": [],
+          "project_id": "bcdd14b7-21d7-582b-97fc-8330f621dabb",
+          "is_global": false,
+          "source_task_id": null
+        }
+      ],
+      "count": 1
+    }
+  },
+  "mask": []
+}

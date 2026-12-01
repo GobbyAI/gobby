@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_changes_diff_agent_token",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "agent_run:runner",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/changes/diff",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/6faa3ba3-a6d2-51ec-af76-4a55e9a599cf/changes/diff",
+    "query": {
+      "path": "README.md"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "runner",
+        "agent": "synthetic-runner",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "README.md": "Synthetic base.\nSynthetic dirty line.\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_changes_diff_agent_token.sql"
+    }
+  ],
+  "mask": []
+}

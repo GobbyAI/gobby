@@ -1,0 +1,82 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_delete_cookie_foreign_origin",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:a51b12f7d6fa26257b11298e441a6b2ea7107fae"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/comments/{comment_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000005601/comments/c0c0e513-4a1b-4c2d-8e3f-000000005601",
+    "query": {},
+    "headers": {
+      "Origin": "http://foreign.corpus.test",
+      "X-Gobby-Project-Id": "c4fce145-f846-5238-a079-cfd7c374a5a3"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_comment_delete_cookie_foreign_origin.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "deleted": true
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "task_id",
+        "parent_comment_id",
+        "author",
+        "author_type",
+        "body"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "id": "c0c0e513-4a1b-4c2d-8e3f-000000005601",
+            "task_id": "c0c0e512-4a1b-4c2d-8e3f-000000005601",
+            "parent_comment_id": null,
+            "author": "synthetic-author-one",
+            "author_type": "session",
+            "body": "Synthetic foreign origin comment to delete."
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

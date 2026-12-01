@@ -99,7 +99,6 @@ OP_NAMES = (
     "start_vector_store",
     "start_code_index_tasks",
     "start_ui_development_server",
-    "start_transcript_pool_prewarm",
     "start_startup_ready",
     "communications_inbound_open",
 )

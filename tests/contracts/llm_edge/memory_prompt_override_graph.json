@@ -1,0 +1,37 @@
+{
+  "completions": [
+    {
+      "route": "entity_extraction",
+      "marker": "You are a deterministic JSON entity extraction function.",
+      "pages": [
+        {
+          "entities": [
+            {
+              "entity": "Qdrant",
+              "entity_type": "tool"
+            },
+            {
+              "entity": "FalkorDB",
+              "entity_type": "tool"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "route": "relation_extraction",
+      "marker": "Respond with valid JSON.",
+      "pages": [
+        {
+          "relations": [
+            {
+              "source": "FalkorDB",
+              "relationship": "STORES_GRAPH_FOR",
+              "destination": "Qdrant"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

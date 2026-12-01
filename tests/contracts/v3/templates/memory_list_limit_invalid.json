@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_list_limit_invalid",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/memories",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories",
+    "query": {
+      "limit": "many"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

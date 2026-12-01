@@ -1,0 +1,85 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_close_task_task_not_found",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "tags": [
+    "head:7535b5d395ab15d6aa0ad7616867fe0a76b35a26"
+  ],
+  "ledger_key": "MCP gobby-tasks:close_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "close_task",
+    "arguments": {
+      "task_id": "#9090",
+      "reason": "done"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "writer",
+        "agent": "synthetic-plain"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "task_id": "#9090",
+    "preview": false,
+    "can_close": false,
+    "closed": false,
+    "blocking_reasons": [],
+    "policy_revision": null,
+    "snapshot_revision": null,
+    "commit_shas": [],
+    "candidate_commit_sha": null,
+    "error": "task_not_found",
+    "message": "Task #9090 not found in project"
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "state_bucket",
+        "closed_reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

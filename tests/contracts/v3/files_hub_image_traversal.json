@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_image_traversal",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:da87dc722027305cafc25a7ea88222a3bde0c026"
+  ],
+  "ledger_key": "HTTP GET /api/files/image",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/image",
+    "query": {
+      "project_id": "b4b2a23c-7639-5d24-9ad1-c8105dfb7572",
+      "path": "../../files/x.png"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Path traversal not allowed"
+    }
+  },
+  "mask": []
+}

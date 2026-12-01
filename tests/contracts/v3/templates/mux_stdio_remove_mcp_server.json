@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "mux_stdio_remove_mcp_server",
+  "kind": "mcp",
+  "family": "mux",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP stdio gobby:remove_mcp_server",
+  "tags": ["known_bad_candidate:stdio-mcp-registry-tools-refused"],
+  "invocation": {
+    "transport": "stdio",
+    "server": "gobby",
+    "tool": "remove_mcp_server",
+    "arguments": {"name": "mux-stdio", "scope": "global"}
+  },
+  "seed": [{"principal": {"kind": "session", "label": "caller"}}],
+  "mask": []
+}

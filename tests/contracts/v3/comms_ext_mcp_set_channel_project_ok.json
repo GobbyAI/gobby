@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_set_channel_project_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "session:admin",
+  "tags": [
+    "head:17b8ea0e0734ae705da886d2110fb7e95084f342"
+  ],
+  "ledger_key": "MCP gobby-communications:set_channel_project",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "set_channel_project",
+    "arguments": {
+      "channel": "corpus-slack",
+      "project": "comms_ext_mcp_set_channel_project_ok"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "admin",
+        "agent": "synthetic-comms-admin"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "channel": "corpus-slack",
+      "project_id": "be66483b-a868-5ade-bb3e-9f514983d28c",
+      "project_name": "comms_ext_mcp_set_channel_project_ok",
+      "project_path": "@mask@"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_channels",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "channel_type",
+        "name",
+        "enabled",
+        "config_json"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0001"
+            },
+            "column": "config_json",
+            "change": "changed"
+          }
+        ]
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {
+        "hosts": [
+          "slack.com"
+        ]
+      },
+      "recorded": [
+        {
+          "host": "slack.com",
+          "method": "POST",
+          "path": "/api/auth.test",
+          "semantic": {
+            "destination": "",
+            "text": "",
+            "filename": "",
+            "payload_sha256": ""
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {},
+  "mask": [
+    "/response/result/project_path"
+  ]
+}

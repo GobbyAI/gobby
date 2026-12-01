@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "obs_admin_status_invalid_bearer_garbage",
+  "kind": "http",
+  "family": "obs",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "tags": [
+    "head:8d878d2299dc04ef12f2095fe9b750531f6ecac8"
+  ],
+  "ledger_key": "HTTP GET /api/admin/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "invalid_token"
+    }
+  },
+  "mask": []
+}

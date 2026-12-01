@@ -1,0 +1,2 @@
+-- One global memory owned by the case project, which the case demotes.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('b8ccbbb6-3554-5d99-8392-7db388716e0e', '6a04c00a-e9d6-5916-889b-d9fad00351e6', true, 'fact', 'Corpus memory for the memory_mcp_demote_memory_from_global_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

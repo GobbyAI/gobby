@@ -1,0 +1,66 @@
+"""Pins of the schema 3 case files: the landed cases, then each pilot family's, in manifest order.
+
+The family modules are written by the recorder's ``--pins``; ``ALL`` is the manifest's case list.
+"""
+
+from tests.contracts.v3_pins.a1 import A1 as A1
+from tests.contracts.v3_pins.admin_lifecycle import ADMIN_LIFECYCLE as ADMIN_LIFECYCLE
+from tests.contracts.v3_pins.agents_http import AGENTS_HTTP as AGENTS_HTTP
+from tests.contracts.v3_pins.agents_mcp import AGENTS_MCP as AGENTS_MCP
+from tests.contracts.v3_pins.auth import AUTH as AUTH
+from tests.contracts.v3_pins.callers import CALLERS as CALLERS
+from tests.contracts.v3_pins.chat_history import CHAT_HISTORY as CHAT_HISTORY
+from tests.contracts.v3_pins.chat_ws import CHAT_WS as CHAT_WS
+from tests.contracts.v3_pins.closure import CLOSURE as CLOSURE
+from tests.contracts.v3_pins.code_index import CODE_INDEX as CODE_INDEX
+from tests.contracts.v3_pins.comms_ext import COMMS_EXT as COMMS_EXT
+from tests.contracts.v3_pins.files_hub import FILES_HUB as FILES_HUB
+from tests.contracts.v3_pins.gateway import GATEWAY as GATEWAY
+from tests.contracts.v3_pins.hooks import HOOKS as HOOKS
+from tests.contracts.v3_pins.landed import LANDED as LANDED
+from tests.contracts.v3_pins.mcp_cors import MCP_CORS as MCP_CORS
+from tests.contracts.v3_pins.memory import MEMORY as MEMORY
+from tests.contracts.v3_pins.memory_engines import MEMORY_ENGINES as MEMORY_ENGINES
+from tests.contracts.v3_pins.mux import MUX as MUX
+from tests.contracts.v3_pins.obs import OBS as OBS
+from tests.contracts.v3_pins.obs_mcp import OBS_MCP as OBS_MCP
+from tests.contracts.v3_pins.projects import PROJECTS as PROJECTS
+from tests.contracts.v3_pins.sessions_http import SESSIONS_HTTP as SESSIONS_HTTP
+from tests.contracts.v3_pins.sessions_mcp import SESSIONS_MCP as SESSIONS_MCP
+from tests.contracts.v3_pins.tasks_http import TASKS_HTTP as TASKS_HTTP
+from tests.contracts.v3_pins.tasks_mcp import TASKS_MCP as TASKS_MCP
+from tests.contracts.v3_pins.terminal_gap import TERMINAL_GAP as TERMINAL_GAP
+from tests.contracts.v3_pins.workspace_gap import WORKSPACE_GAP as WORKSPACE_GAP
+from tests.contracts.v3_pins.worktrees import WORKTREES as WORKTREES
+
+ALL: tuple[str, ...] = (
+    *LANDED,
+    *TASKS_HTTP,
+    *TASKS_MCP,
+    *HOOKS,
+    *CLOSURE,
+    *GATEWAY,
+    *CALLERS,
+    *SESSIONS_HTTP,
+    *SESSIONS_MCP,
+    *AGENTS_HTTP,
+    *AGENTS_MCP,
+    *WORKTREES,
+    *A1,
+    *AUTH,
+    *OBS,
+    *OBS_MCP,
+    *PROJECTS,
+    *FILES_HUB,
+    *TERMINAL_GAP,
+    *WORKSPACE_GAP,
+    *MEMORY,
+    *MEMORY_ENGINES,
+    *CHAT_WS,
+    *MUX,
+    *CODE_INDEX,
+    *COMMS_EXT,
+    *CHAT_HISTORY,
+    *MCP_CORS,
+    *ADMIN_LIFECYCLE,
+)

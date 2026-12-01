@@ -43,14 +43,14 @@ fn replay_request(case: &corpus::Case, recipe: &str, home: &std::path::Path) -> 
         "browser_cookie_live" => builder.header(COOKIE, browser_cookie("live")),
         "cookie_expired" => builder.header(COOKIE, "gobby_session=expired"),
         "cookie_live" => builder.header(COOKIE, "gobby_session=live"),
-        "signed_restart" => {
-            if builder
-                .headers_ref()
-                .is_some_and(|headers| !headers.contains_key("x-gobby-signed-mac"))
-            {
-                builder = builder.header("x-gobby-signed-mac", "mac");
-            }
+        "signed_restart" | "signed_restart_bad_mac" => {
+            let mac = if recipe == "signed_restart" {
+                "mac".to_owned()
+            } else {
+                "0".repeat(64)
+            };
             builder
+                .header("x-gobby-signed-mac", mac)
                 .header("x-gobby-signed-nonce", "nonce")
                 .header("x-gobby-signed-payload", "payload")
         }

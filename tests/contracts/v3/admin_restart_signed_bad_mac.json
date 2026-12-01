@@ -4,15 +4,13 @@
   "kind": "http",
   "family": "admin_lifecycle",
   "backend": "up",
-  "credential": "signed_restart",
+  "credential": "signed_restart_bad_mac",
   "ledger_key": "HTTP POST /api/admin/restart",
   "request": {
     "method": "POST",
     "path": "/api/admin/restart",
     "query": {},
-    "headers": {
-      "X-Gobby-Signed-Mac": "0000000000000000000000000000000000000000000000000000000000000000"
-    },
+    "headers": {},
     "body": null
   },
   "response": {

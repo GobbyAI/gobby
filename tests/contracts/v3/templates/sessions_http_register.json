@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_register",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/register",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/register",
+    "query": {},
+    "headers": {},
+    "body": {
+      "external_id": "sessions_http_register/subject",
+      "source": "claude",
+      "project_id": "23592f4a-68d1-51e0-9d9c-b3b78236b57d"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal"
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "external_id",
+        "project_id",
+        "source",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

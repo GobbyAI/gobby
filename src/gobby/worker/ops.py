@@ -150,11 +150,6 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={},
     ),
     DomainOp(
-        name="services.start.transcript_pool_prewarm",
-        func="gobby.worker.services:start_transcript_pool_prewarm",
-        params={},
-    ),
-    DomainOp(
         name="services.start.startup_ready",
         func="gobby.worker.services:start_startup_ready",
         params={},

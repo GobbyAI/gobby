@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_memory_dream_revert_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:memory_dream_revert",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "memory_dream_revert",
+    "arguments": {
+      "run_id": "d298c8bb-9a48-5e96-a206-6c2800c5b19c"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_memory_dream_revert_ok.sql"
+    }
+  ],
+  "mask": []
+}

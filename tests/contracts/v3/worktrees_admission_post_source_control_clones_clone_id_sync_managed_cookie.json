@@ -1,0 +1,117 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_admission_post_source_control_clones_clone_id_sync_managed_cookie",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/source-control/clones/{clone_id}/sync",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/clones/033fc74f-c49f-5e54-8b8a-d4819070bbd9/sync",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_admission_post_source_control_clones_clone_id_sync_managed_cookie/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ],
+      "dirty": {
+        ".git/config": "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n\tautocrlf = false\n\tabbrev = 12\n[commit]\n\tgpgsign = false\n[user]\n\tname = Corpus\n\temail = corpus@example.test\n[remote \"origin\"]\n\turl = .\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"synthetic-candidate\"]\n\tremote = origin\n\tmerge = refs/heads/synthetic-candidate\n"
+      }
+    },
+    {
+      "sql": "worktrees_admission_post_source_control_clones_clone_id_sync_managed_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "browser_authority_refused"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

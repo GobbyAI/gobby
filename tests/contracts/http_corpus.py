@@ -10,9 +10,10 @@ the same rules.
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from scripts.parity_waivers import (
     cite_waiver,
     load_waivers,
 )
+from tests.contracts import platform_http
 
 CORPUS_DIR = Path(__file__).resolve().parent / "http"
 MANIFEST_NAME = "manifest.json"
@@ -51,11 +53,27 @@ RECORDER_CREDENTIALS = frozenset(
         "browser_cookie_live",
         "agent_bearer",
         "signed_restart",
+        "signed_restart_bad_mac",
         "holder_bearer",
     }
 )
 CREDENTIALS = frozenset({"none", "operator", "grant"}) | RECORDER_CREDENTIALS
 SCHEMA_VERSIONS = frozenset({2, 3})
+
+
+def is_known_credential(credential: Any) -> bool:
+    """Whether ``credential`` names a recipe: a bare name, ``<kind>:<label>`` or an invalid form."""
+    from tests.contracts.recorder_v3_credentials import CredentialError, parse_credential
+
+    if not isinstance(credential, str):
+        return False
+    try:
+        parse_credential(credential)
+    except CredentialError:
+        return False
+    return True
+
+
 RESPONSE_HEADER_ALLOWLIST = (
     "cache-control",
     "content-type",
@@ -64,6 +82,8 @@ RESPONSE_HEADER_ALLOWLIST = (
     "x-gobby-machine-id",
     "x-gobby-key-id",
 )
+# The response headers a case keeps when it sets ``cors_headers`` (see normalize_response).
+CORS_HEADER_PREFIX = "access-control-"
 SECRET_KEYS = frozenset(
     {
         "dsn",
@@ -181,15 +201,27 @@ def apply_masks(document: Any, pointers: Iterable[str]) -> Any:
     return masked
 
 
-def redact_secrets(value: Any) -> Any:
-    """Replace the value of every ``SECRET_KEYS`` object key, at any depth, with ``SECRET``."""
+def redact_secrets(value: Any, keep: Collection[str] = frozenset()) -> Any:
+    """Replace the value of every ``SECRET_KEYS`` object key, at any depth, with ``SECRET``.
+
+    ``keep`` holds the RFC 6901 pointers of places the secret registry already wrote as its
+    placeholder; each is left as it is.
+    """
+    return _redact_at(value, keep, "")
+
+
+def _redact_at(value: Any, keep: Collection[str], at: str) -> Any:
     if isinstance(value, dict):
-        return {
-            key: SECRET if key in SECRET_KEYS else redact_secrets(item)
-            for key, item in value.items()
-        }
+        redacted: dict[Any, Any] = {}
+        for key, item in value.items():
+            pointer = f"{at}/{str(key).replace('~', '~0').replace('/', '~1')}"
+            if pointer in keep:
+                redacted[key] = item
+            else:
+                redacted[key] = SECRET if key in SECRET_KEYS else _redact_at(item, keep, pointer)
+        return redacted
     if isinstance(value, list):
-        return [redact_secrets(item) for item in value]
+        return [_redact_at(item, keep, f"{at}/{index}") for index, item in enumerate(value)]
     return value
 
 
@@ -214,6 +246,66 @@ def credential_headers(
     raise CorpusError(f"unknown credential recipe {credential!r}")
 
 
+MULTIPART_KEY = "multipart"
+
+
+def request_body_arguments(request: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``httpx`` body arguments of a case's request.
+
+    A request whose ``multipart`` key lists parts sends them as ``multipart/form-data`` (its
+    ``body`` is then null): a field part is ``{"name", "value"}`` and a file part is ``{"name",
+    "filename", "content_type", "content_base64"}``, in the listed order. Any other request sends
+    its ``body`` as JSON.
+    """
+    parts = request.get(MULTIPART_KEY)
+    if parts is None:
+        return {"json": request.get("body")}
+    files: list[tuple[str, tuple[str | None, bytes, str | None]]] = []
+    for part in parts:
+        if "filename" in part:
+            content = base64.b64decode(part["content_base64"], validate=True)
+            files.append((part["name"], (part["filename"], content, part["content_type"])))
+        else:
+            files.append((part["name"], (None, part["value"].encode(), None)))
+    return {"files": files}
+
+
+MULTIPART_FIELD_KEYS = frozenset({"name", "value"})
+MULTIPART_FILE_KEYS = frozenset({"name", "filename", "content_type", "content_base64"})
+
+
+def check_multipart(request: Mapping[str, Any], label: str) -> None:
+    """Refuse a malformed ``multipart`` request key: no body beside it, and well-formed parts.
+
+    A request without the key passes. Each part is exactly a field part or a file part with
+    non-empty string values (a field's value may be empty), and a file part's bytes are valid
+    base64.
+    """
+    if MULTIPART_KEY not in request:
+        return
+    parts = request[MULTIPART_KEY]
+    if request.get("body") is not None:
+        raise CorpusError(f"{label}: a multipart request carries no body")
+    if not isinstance(parts, list) or not parts:
+        raise CorpusError(f"{label}: multipart must be a non-empty list of parts")
+    for part in parts:
+        keys = set(part) if isinstance(part, dict) else set()
+        if keys not in (MULTIPART_FIELD_KEYS, MULTIPART_FILE_KEYS):
+            raise CorpusError(
+                f"{label}: a multipart part is a field {{name, value}} or a file"
+                " {name, filename, content_type, content_base64}"
+            )
+        if not all(isinstance(part[key], str) and part[key] for key in keys - {"value"}):
+            raise CorpusError(f"{label}: multipart part keys must be non-empty strings")
+        if not isinstance(part.get("value", ""), str):
+            raise CorpusError(f"{label}: a multipart field value must be a string")
+        if "content_base64" in part:
+            try:
+                base64.b64decode(part["content_base64"], validate=True)
+            except ValueError as error:
+                raise CorpusError(f"{label}: multipart content_base64 is not base64") from error
+
+
 def send_case(
     client: httpx.Client,
     case: Mapping[str, Any],
@@ -230,7 +322,7 @@ def send_case(
         request["path"],
         params=request["query"],
         headers=headers,
-        json=request["body"],
+        **request_body_arguments(request),
     )
 
 
@@ -251,20 +343,42 @@ def _normalized(document: dict[str, Any], mask: Iterable[str]) -> dict[str, Any]
 
 def normalize_response(case: Mapping[str, Any], response: httpx.Response) -> dict[str, Any]:
     """Build the case's normalized ``response``: allowlisted headers, redacted and masked body."""
+    captured = {"response": collected_response(case, response)}
+    normalized: dict[str, Any] = _normalized(captured, case["mask"])["response"]
+    return normalized
+
+
+def collected_response(case: Mapping[str, Any], response: httpx.Response) -> dict[str, Any]:
+    """The answer's status, allowlisted headers and raw body, neither redacted nor masked.
+
+    A case whose ``cors_headers`` is true also keeps every ``access-control-`` header, after the
+    allowlisted ones and in name order. It is a fixed prefix, never a list a case names, so no
+    case can opt in to a credential header. A case whose ``platform_http`` is true records the
+    platform form (``platform_http.py``): its extra headers, its session cookie object and a
+    base64 form of a body that is neither JSON nor text.
+    """
     headers = {
         name: response.headers[name]
         for name in RESPONSE_HEADER_ALLOWLIST
         if name in response.headers
     }
-    captured = {
-        "response": {
-            "status": response.status_code,
-            "headers": headers,
-            "body": _response_body(response),
-        }
+    if case.get("cors_headers") is True:
+        names = {name.lower() for name in response.headers}
+        for name in sorted(names):
+            if name.startswith(CORS_HEADER_PREFIX):
+                headers[name] = response.headers[name]
+    collected: dict[str, Any] = {
+        "status": response.status_code,
+        "headers": headers,
+        "body": _response_body(response),
     }
-    normalized: dict[str, Any] = _normalized(captured, case["mask"])["response"]
-    return normalized
+    if platform_http.opted_in(case):
+        headers.update(platform_http.extra_headers(response))
+        collected["body"] = platform_http.response_body(response)
+        cookie = platform_http.session_cookie(response)
+        if cookie is not None:
+            collected[platform_http.COOKIE_KEY] = cookie
+    return collected
 
 
 def normalize_case(case: Mapping[str, Any]) -> dict[str, Any]:

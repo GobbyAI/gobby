@@ -1,0 +1,75 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_pipeline_compose_report",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/pipelines/run",
+  "request": {
+    "method": "POST",
+    "path": "/api/pipelines/run",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "synthetic-compose-report",
+      "project_id": "3f22abfa-8a53-5a30-baf2-379984f7ef85",
+      "background": false
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "comms_ext_pipeline_compose_report.sql"},
+    {"http": {"method": "PUT", "path": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002", "credential": "operator", "body": {"config": {"allow_from": ["700001"], "operator_project_id": "3f22abfa-8a53-5a30-baf2-379984f7ef85"}}}}
+  ],
+  "db_delta": [
+    {
+      "table": "pipeline_executions",
+      "key": ["id"],
+      "columns": "all",
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "session_id": "uuid_ordinal",
+        "created_at": "ts_rank",
+        "updated_at": "ts_rank",
+        "completed_at": "ts_rank"
+      },
+      "order": "set"
+    },
+    {
+      "table": "step_executions",
+      "key": ["id"],
+      "columns": "all",
+      "normalizers": {
+        "execution_id": "uuid_ordinal",
+        "started_at": "ts_rank",
+        "completed_at": "ts_rank",
+        "input_json/session_id": "uuid_ordinal",
+        "input_json/inputs/session_id": "uuid_ordinal",
+        "input_json/invocation_id": "uuid_ordinal"
+      },
+      "order": "set"
+    },
+    {
+      "table": "status_report_runs",
+      "key": ["id"],
+      "columns": "all",
+      "normalizers": {
+        "created_at": "ts_rank"
+      },
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "provider_edge", "match": {"hosts": ["api.telegram.org"]}}
+  ],
+  "normalizers": {
+    "/response/body/execution_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/db_delta/1/recorded/added/0/input_json/project_path",
+    "/db_delta/1/recorded/added/0/output_json/file_path",
+    "/db_delta/2/recorded/added/0/file_path",
+    "/db_delta/2/recorded/added/0/artifact_digest"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_run_detail_unknown",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/agents/runs/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/runs/5e55ea11-0000-4000-8000-00000000dead",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

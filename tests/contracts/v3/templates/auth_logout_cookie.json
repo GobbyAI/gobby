@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "auth_logout_cookie",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP POST /api/auth/logout",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/logout",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "platform_http": true,
+  "mask": [
+    "/response/session_cookie/attributes/0"
+  ]
+}

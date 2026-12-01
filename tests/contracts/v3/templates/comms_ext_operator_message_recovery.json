@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_operator_message_recovery",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP PUT /api/comms/channels/{channel_id}",
+  "request": {
+    "method": "PUT",
+    "path": "/api/comms/channels/5b0c7a1e-3f2d-4c8a-9e61-0c0a0c0a0002",
+    "query": {},
+    "headers": {},
+    "body": {
+      "config": {
+        "allow_from": ["700001"],
+        "operator_project_id": "e8116a1b-fcf6-58a6-bab7-34d62b865e10"
+      }
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "seat", "agent": "synthetic-comms-operator", "fixed_session": true}},
+    {"sql": "comms_ext_operator_message_recovery.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": ["id"],
+      "columns": ["id", "channel_id", "direction", "content", "session_id", "status", "metadata_json"],
+      "order": "set"
+    },
+    {
+      "table": "inter_session_messages",
+      "key": ["id"],
+      "columns": ["id", "from_session", "to_session", "content", "message_type", "metadata_json"],
+      "order": "set"
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank"
+  },
+  "mask": [
+    "/response/body/created_at"
+  ]
+}

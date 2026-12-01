@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_mcp_tools_search_agent_bad_mac_case",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "invalid:agent_bad_mac",
+  "ledger_key": "HTTP POST /api/mcp/tools/search",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/tools/search",
+    "query": {},
+    "headers": {},
+    "body": {
+      "query": "synthetic"
+    }
+  },
+  "mask": []
+}

@@ -33,6 +33,7 @@ use tokio::{
 };
 
 mod child;
+mod group_exit;
 #[cfg(unix)]
 mod handshake;
 mod monitor;
@@ -654,6 +655,9 @@ impl BackendSupervisor {
             reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The first intent this backend announced, and when the supervisor first saw it.
             let mut announced: Option<(Intent, Instant)> = None;
+            // The leader's exit is observed without reaping it, so its group ID stays reserved
+            // while the rest of the group is ended. One wait per spawn, polled across the loop.
+            let mut leader_exit = std::pin::pin!(group_exit::leader_exit(i32::try_from(pid)?));
             // `retired_at` is the wall-clock second of a Retire's SIGTERM, when one ended it.
             let (status, reaped, retired_at): (ExitStatus, bool, Option<f64>) = loop {
                 tokio::select! { biased;
@@ -685,7 +689,11 @@ impl BackendSupervisor {
                             }
                         }
                     }
-                    status = backend.wait_and_sweep() => break (status?, false, None),
+                    exited = &mut leader_exit => {
+                        exited?;
+                        let end = backend.wait_and_sweep();
+                        break (pulse.through(None, end).await?, false, None);
+                    }
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
                             tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
@@ -757,7 +765,7 @@ impl BackendSupervisor {
             self.end_generation();
             if !reaped {
                 // The leader may exit while descendants retain sockets or stderr.
-                // `wait_and_sweep` killed its group before the reap, including exit 78.
+                // `wait_and_sweep` ended its group before the reap, including exit 78.
                 pulse.through(None, backend.finish_stderr()).await;
             }
             // The leader is reaped and its group is killed: the worker it opened is gone.
@@ -944,3 +952,6 @@ mod tests;
 #[cfg(test)]
 #[path = "backend/drain_tests.rs"]
 mod drain_tests;
+#[cfg(test)]
+#[path = "backend/group_exit_tests.rs"]
+mod group_exit_tests;

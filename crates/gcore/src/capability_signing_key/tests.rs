@@ -1,0 +1,257 @@
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::Path;
+
+use super::*;
+
+const KEY_A: [u8; 32] = [0xA5; 32];
+const KEY_B: [u8; 32] = *b"0123456789abcdefghijklmnopqrstuv";
+
+fn home() -> tempfile::TempDir {
+    tempfile::tempdir().expect("temporary gobby home")
+}
+
+fn key_path(home: &Path) -> std::path::PathBuf {
+    home.join(CAPABILITY_SIGNING_KEY_FILENAME)
+}
+
+fn write_key(path: &Path, bytes: &[u8], mode: u32) {
+    fs::write(path, bytes).expect("write key file");
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set key mode");
+}
+
+fn own_uid(path: &Path) -> u32 {
+    fs::metadata(path).expect("stat temporary home").uid()
+}
+
+fn read_bytes(home: &Path) -> Option<[u8; 32]> {
+    read_capability_signing_key(home)
+        .ok()
+        .map(|key| *key.as_bytes())
+}
+
+#[test]
+fn the_key_path_is_the_fixed_file_name_inside_gobby_home() {
+    let home = home();
+    assert_eq!(
+        capability_signing_key_path(home.path()),
+        home.path().join("capability_signing_key"),
+        "the key lives at <gobby home>/capability_signing_key"
+    );
+}
+
+#[test]
+fn the_refusal_reports_the_signing_key_unavailable_code() {
+    assert_eq!(
+        SigningKeyUnavailable::CODE,
+        "signing_key_unavailable",
+        "the refusal code keeps the wire spelling"
+    );
+    assert_eq!(
+        SigningKeyUnavailable.to_string(),
+        "signing_key_unavailable",
+        "the refusal displays as its wire code"
+    );
+}
+
+#[test]
+fn an_owner_only_32_byte_key_is_read_exactly() {
+    let home = home();
+    write_key(&key_path(home.path()), &KEY_A, 0o600);
+    assert_eq!(
+        read_bytes(home.path()),
+        Some(KEY_A),
+        "a 0600 regular file of 32 bytes yields its bytes"
+    );
+}
+
+#[test]
+fn an_owner_read_only_key_is_read_exactly() {
+    let home = home();
+    write_key(&key_path(home.path()), &KEY_B, 0o400);
+    assert_eq!(
+        read_bytes(home.path()),
+        Some(KEY_B),
+        "a 0400 regular file of 32 bytes yields its bytes"
+    );
+}
+
+#[test]
+fn a_missing_key_is_refused_and_never_created() {
+    let home = home();
+    let path = key_path(home.path());
+    let result = read_capability_signing_key(home.path());
+    assert!(result.is_err(), "a missing key file is refused");
+    assert!(
+        fs::symlink_metadata(&path).is_err(),
+        "the reader never creates the key file"
+    );
+}
+
+#[test]
+fn a_missing_gobby_home_is_refused() {
+    let home = home();
+    let absent = home.path().join("absent");
+    assert!(
+        read_capability_signing_key(&absent).is_err(),
+        "a key under a missing gobby home is refused"
+    );
+}
+
+#[test]
+fn a_symlink_to_a_valid_key_is_refused() {
+    let home = home();
+    let target = home.path().join("real_key");
+    write_key(&target, &KEY_A, 0o600);
+    std::os::unix::fs::symlink(&target, key_path(home.path())).expect("symlink key");
+    assert!(
+        read_capability_signing_key(home.path()).is_err(),
+        "the leaf is opened without following a symlink"
+    );
+}
+
+#[test]
+fn a_dangling_symlink_is_refused() {
+    let home = home();
+    std::os::unix::fs::symlink(home.path().join("nowhere"), key_path(home.path()))
+        .expect("symlink key");
+    assert!(
+        read_capability_signing_key(home.path()).is_err(),
+        "a dangling symlink at the key path is refused"
+    );
+}
+
+#[test]
+fn a_directory_at_the_key_path_is_refused() {
+    let home = home();
+    let path = key_path(home.path());
+    fs::create_dir(&path).expect("directory at key path");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("set mode");
+    assert!(
+        read_capability_signing_key(home.path()).is_err(),
+        "a directory is not a regular file"
+    );
+}
+
+#[test]
+fn a_fifo_at_the_key_path_is_refused_without_blocking() {
+    let home = home();
+    let path = key_path(home.path());
+    let c_path = CString::new(path.as_os_str().as_bytes()).expect("fifo path");
+    // SAFETY: `c_path` is a valid NUL-terminated path that outlives the call.
+    let status = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(status, 0, "create the fifo");
+    assert!(
+        read_capability_signing_key(home.path()).is_err(),
+        "a fifo with no writer is opened without blocking and refused"
+    );
+}
+
+#[test]
+fn each_group_or_other_mode_bit_is_refused() {
+    for bit in [0o040, 0o020, 0o010, 0o004, 0o002, 0o001] {
+        let home = home();
+        let mode = 0o600 | bit;
+        write_key(&key_path(home.path()), &KEY_A, mode);
+        assert!(
+            read_capability_signing_key(home.path()).is_err(),
+            "mode {mode:o} exposes the key beyond its owner and is refused"
+        );
+    }
+}
+
+#[test]
+fn a_key_owned_by_another_uid_is_refused() {
+    let home = home();
+    let path = key_path(home.path());
+    write_key(&path, &KEY_A, 0o600);
+    let foreign = own_uid(home.path()).wrapping_add(1);
+    assert!(
+        read_key_file(&path, foreign).is_err(),
+        "a key whose owner is not the expected uid is refused"
+    );
+}
+
+#[test]
+fn a_key_owned_by_the_expected_uid_is_read_exactly() {
+    let home = home();
+    let path = key_path(home.path());
+    write_key(&path, &KEY_B, 0o600);
+    let owner = own_uid(home.path());
+    assert_eq!(
+        read_key_file(&path, owner).ok().map(|key| *key.as_bytes()),
+        Some(KEY_B),
+        "a key owned by the expected uid yields its bytes"
+    );
+}
+
+#[test]
+fn a_key_of_any_length_but_32_bytes_is_refused() {
+    for length in [0_usize, 1, 31, 33, 64] {
+        let home = home();
+        write_key(&key_path(home.path()), &vec![0x5A; length], 0o600);
+        assert!(
+            read_capability_signing_key(home.path()).is_err(),
+            "a {length}-byte key file is refused"
+        );
+    }
+}
+
+#[test]
+fn a_rotated_key_is_read_again_on_the_next_call() {
+    let home = home();
+    let path = key_path(home.path());
+    write_key(&path, &KEY_A, 0o600);
+    assert_eq!(
+        read_bytes(home.path()),
+        Some(KEY_A),
+        "the first key is read"
+    );
+
+    let staged = home.path().join("staged_key");
+    write_key(&staged, &KEY_B, 0o600);
+    fs::rename(&staged, &path).expect("rotate key");
+    assert_eq!(
+        read_bytes(home.path()),
+        Some(KEY_B),
+        "the rotated key is read, not a cached copy"
+    );
+}
+
+#[test]
+fn a_key_that_becomes_invalid_is_refused_on_the_next_call() {
+    let home = home();
+    let path = key_path(home.path());
+    write_key(&path, &KEY_A, 0o600);
+    assert_eq!(
+        read_bytes(home.path()),
+        Some(KEY_A),
+        "the valid key is read"
+    );
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("widen mode");
+    assert!(
+        read_capability_signing_key(home.path()).is_err(),
+        "a key whose mode widened after a read is refused"
+    );
+
+    fs::remove_file(&path).expect("remove key");
+    assert!(
+        read_capability_signing_key(home.path()).is_err(),
+        "a key removed after a read is refused"
+    );
+}
+
+#[test]
+fn the_key_debug_form_never_shows_its_bytes() {
+    let home = home();
+    write_key(&key_path(home.path()), &KEY_B, 0o600);
+    let key = read_capability_signing_key(home.path());
+    assert_eq!(
+        format!("{key:?}"),
+        "Ok(CapabilitySigningKey(..))",
+        "the debug form is redacted"
+    );
+}

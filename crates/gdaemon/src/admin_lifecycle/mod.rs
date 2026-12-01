@@ -11,7 +11,7 @@ use gobby_core::route_family::{
 };
 
 use crate::front_door::FrontDoorState;
-use crate::front_door::admission::AdmissionHandle;
+use crate::front_door::worker_admission::AdmissionHandle;
 use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
 use crate::startup::family::row_backend;
 

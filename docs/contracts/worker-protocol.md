@@ -573,8 +573,7 @@ The entries, in start order:
 | 13 | `vector_store` | The vector store initialization. Node mode skips it. |
 | 14 | `code_index_tasks` | The code index tasks. gdaemon sends it only after entry 10 reported ready. |
 | 15 | `ui_development_server` | The UI development server, when it is enabled. |
-| 16 | `transcript_pool_prewarm` | The transcript evidence pool prewarm. |
-| 17 | `startup_ready` | Finishes the startup tracker and sets `startup_ready` on the HTTP services. |
+| 16 | `startup_ready` | Finishes the startup tracker and sets `startup_ready` on the HTTP services. |
 
 The lifespan starts run inside `http_serve`, in this order: `pending_interaction_expire`,
 `vision_temp_sweep`, `interactive_attention_monitor` and `session_liveness_monitor`. A start whose

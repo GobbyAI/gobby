@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_recall_review_lessons_for_files",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-review-learning",
+      "tool_name": "recall_review_lessons_for_files",
+      "project_id": "32a32ca5-514f-5c18-b44b-6f41b48e81c5"
+    }
+  },
+  "mask": []
+}

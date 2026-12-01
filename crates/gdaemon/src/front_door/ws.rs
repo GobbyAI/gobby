@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 use super::FrontDoorState;
-use super::admission;
+use super::worker_admission;
 use super::health::bad_gateway;
 use super::proxy::filter_response;
 
@@ -29,7 +29,7 @@ pub fn is_upgrade(headers: &HeaderMap) -> bool {
 /// side closes, so extensions, ping/pong, close codes and backpressure pass through.
 pub async fn splice(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
     if !state.client.forwards()
-        || admission::admit(
+        || worker_admission::admit(
             state.admission.as_ref(),
             request.method(),
             request.uri().path(),
@@ -60,6 +60,7 @@ where
     tokio::spawn(connection.with_upgrades());
 
     let (mut parts, body) = request.into_parts();
+    super::request_path::restore(&mut parts.uri, &mut parts.extensions);
     if let Some(path_and_query) = parts.uri.path_and_query() {
         parts.uri = Uri::from(path_and_query.clone());
     }

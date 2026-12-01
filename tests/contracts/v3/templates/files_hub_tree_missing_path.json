@@ -1,0 +1,28 @@
+{
+  "schema_version": 3,
+  "name": "files_hub_tree_missing_path",
+  "kind": "http",
+  "family": "files_hub",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/files/tree",
+  "request": {
+    "method": "GET",
+    "path": "/api/files/tree",
+    "query": {
+      "project_id": "ee1e54c2-9b1f-5c34-b196-e07aecddc49e",
+      "path": "absent"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "files"
+    }
+  ],
+  "mask": []
+}

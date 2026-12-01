@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_create_memory_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:create_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "create_memory",
+    "arguments": {
+      "content": "Corpus memory written by the MCP create case.",
+      "rationale": "Recorded by the memory corpus."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "memory": {
+        "id": "2ed4cca2-f474-5ae8-8f5d-1e8b9c94330f",
+        "project_id": "515bebc4-c777-57ff-98c7-9b3a7c684404",
+        "is_global": false,
+        "rationale": "Recorded by the memory corpus.",
+        "source_task_id": null,
+        "created_by_agent": "claude"
+      },
+      "similar_existing": []
+    }
+  },
+  "mask": []
+}

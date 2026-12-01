@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "auth_sign_in_foreign_origin",
+  "kind": "http",
+  "family": "auth",
+  "backend": "up",
+  "credential": "none",
+  "tags": [
+    "head:1d923eadb8203c8624d02392f75f403d1aaee58d"
+  ],
+  "ledger_key": "HTTP GET /api/auth/sign-in",
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/sign-in",
+    "query": {
+      "token": "short"
+    },
+    "headers": {
+      "Origin": "http://foreign.corpus.test"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 403,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json",
+      "referrer-policy": "no-referrer",
+      "content-length": "36"
+    },
+    "body": {
+      "error": "Loopback origin required"
+    }
+  },
+  "platform_http": true,
+  "mask": []
+}

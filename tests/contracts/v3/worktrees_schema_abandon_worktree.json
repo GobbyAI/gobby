@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_abandon_worktree",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-worktrees",
+      "tool_name": "abandon_worktree",
+      "project_id": "1648ecc8-479a-5f67-bd79-f48efcf3e839"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"abandon_worktree\",\n    \"description\": \"Mark a worktree as abandoned.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"worktree_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"worktree_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "abandon_worktree",
+          "description": "Mark a worktree as abandoned.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "worktree_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "worktree_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

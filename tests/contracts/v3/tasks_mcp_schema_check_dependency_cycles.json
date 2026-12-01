@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_schema_check_dependency_cycles",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:9b7186fd19207e1c3eef74fe199c47375fadd740"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-tasks",
+      "tool_name": "check_dependency_cycles",
+      "project_id": "024bc609-f9d5-5c63-a449-ab795d8892f2"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"check_dependency_cycles\",\n    \"description\": \"Detect circular dependencies in the project. Returns any cycles found.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {}\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "check_dependency_cycles",
+          "description": "Detect circular dependencies in the project. Returns any cycles found.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {}
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

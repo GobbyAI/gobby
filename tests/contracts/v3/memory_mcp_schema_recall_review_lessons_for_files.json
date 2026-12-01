@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_recall_review_lessons_for_files",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-review-learning",
+      "tool_name": "recall_review_lessons_for_files",
+      "project_id": "32a32ca5-514f-5c18-b44b-6f41b48e81c5"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"recall_review_lessons_for_files\",\n    \"description\": \"Recall compact confirmed review lessons relevant to touched files.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"file_paths\": {\n          \"type\": \"array\"\n        },\n        \"file_paths_json\": {\n          \"type\": \"string\"\n        },\n        \"project_id\": {\n          \"type\": \"string\"\n        },\n        \"session_id\": {\n          \"type\": \"string\"\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 3\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "recall_review_lessons_for_files",
+          "description": "Recall compact confirmed review lessons relevant to touched files.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "file_paths": {
+                "type": "array"
+              },
+              "file_paths_json": {
+                "type": "string"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "default": 3
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

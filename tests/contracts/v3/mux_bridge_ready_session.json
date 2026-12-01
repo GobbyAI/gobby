@@ -1,0 +1,44 @@
+{
+  "schema_version": 3,
+  "name": "mux_bridge_ready_session",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "session:caller",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/bridge/ready",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/bridge/ready",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": true,
+      "session_id": "@uuid:1@"
+    }
+  },
+  "normalizers": {
+    "/response/body/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

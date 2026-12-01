@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_messages_managed_cookie",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/ec143495-dd3d-52c7-bc1f-6e0187d4b041/messages",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-caller",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "base",
+      "dirty": {
+        "synthetic/transcript.jsonl": "{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:00.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic question.\"}}\n{\"type\": \"user\", \"uuid\": \"00000000-0000-4000-8000-000000000002\", \"parentUuid\": \"00000000-0000-4000-8000-000000000001\", \"timestamp\": \"2026-01-01T00:00:05.000Z\", \"message\": {\"role\": \"user\", \"content\": \"Synthetic follow-up.\"}}\n"
+      }
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_messages_managed_cookie.sql"
+    }
+  ],
+  "normalizers": {
+    "/response/body/messages/0/id": "alias",
+    "/response/body/messages/1/id": "alias"
+  },
+  "mask": [
+    "/response/body/response_time_ms"
+  ]
+}

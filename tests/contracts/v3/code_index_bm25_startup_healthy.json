@@ -1,0 +1,120 @@
+{
+  "schema_version": 3,
+  "name": "code_index_bm25_startup_healthy",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b75893981d02eb5e27cc93b8c656f112ea55a317"
+  ],
+  "ledger_key": "HTTP GET /api/admin/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/admin/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "status": "@mask@",
+      "degraded_services": "@mask@",
+      "dev_mode": false,
+      "project_id": "00000000-0000-0000-0000-000000000e2e",
+      "server": "@mask@",
+      "daemon": "@mask@",
+      "process": "@mask@",
+      "background_tasks": "@mask@",
+      "mcp_servers": "@mask@",
+      "internal_tools_count": "@mask@",
+      "mcp_tools_cached": "@mask@",
+      "sessions": "@mask@",
+      "tasks": "@mask@",
+      "memory": "@mask@",
+      "skills": "@mask@",
+      "pipelines": "@mask@",
+      "provider_models": "@mask@",
+      "generation_endpoints": "@mask@",
+      "database": "@mask@",
+      "system_services": "@mask@",
+      "agents": "@mask@",
+      "fd_usage": "@mask@",
+      "db_size_bytes": "@mask@",
+      "last_shutdown": "@mask@",
+      "hook_runtime": "@mask@",
+      "response_time_ms": "@mask@",
+      "status_collection": "@mask@",
+      "gterm_host": "@mask@",
+      "postgres": {
+        "dsn_host": "127.0.0.1",
+        "dsn_db": "@mask@",
+        "healthy": true,
+        "extensions": {
+          "pg_search": true,
+          "pgaudit": false,
+          "pgcrypto": true
+        },
+        "preload_libraries": [],
+        "code_index": {
+          "healthy": true,
+          "repair_command": "gobby postgres repair-code-index",
+          "indexes": [
+            {
+              "name": "public.code_symbols_search_bm25",
+              "state": "present",
+              "repaired": false,
+              "checks": [],
+              "error": null
+            },
+            {
+              "name": "public.code_content_search_bm25",
+              "state": "present",
+              "repaired": false,
+              "checks": [],
+              "error": null
+            }
+          ],
+          "verification": {
+            "verified_at": "@mask@",
+            "healthy": true
+          }
+        }
+      }
+    }
+  },
+  "mask": [
+    "/response/body/status",
+    "/response/body/degraded_services",
+    "/response/body/agents",
+    "/response/body/background_tasks",
+    "/response/body/daemon",
+    "/response/body/database",
+    "/response/body/db_size_bytes",
+    "/response/body/fd_usage",
+    "/response/body/generation_endpoints",
+    "/response/body/gterm_host",
+    "/response/body/hook_runtime",
+    "/response/body/internal_tools_count",
+    "/response/body/last_shutdown",
+    "/response/body/mcp_servers",
+    "/response/body/mcp_tools_cached",
+    "/response/body/memory",
+    "/response/body/pipelines",
+    "/response/body/postgres/dsn_db",
+    "/response/body/postgres/code_index/verification/verified_at",
+    "/response/body/process",
+    "/response/body/provider_models",
+    "/response/body/response_time_ms",
+    "/response/body/server",
+    "/response/body/sessions",
+    "/response/body/skills",
+    "/response/body/status_collection",
+    "/response/body/system_services",
+    "/response/body/tasks"
+  ]
+}

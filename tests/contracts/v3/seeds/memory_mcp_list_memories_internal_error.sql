@@ -1,0 +1,2 @@
+-- One memory of the case project whose created_at is the schema-valid 'infinity', which no Python datetime holds, so reading it fails.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('25464c7e-98a6-5c1b-8d87-9246f38eb4a1', 'cd957bc1-a7c7-5938-a9ee-d871962db03f', false, 'fact', 'Corpus memory for the memory_mcp_list_memories_internal_error case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', 'infinity', '2026-01-01 00:00:00+00', NULL, NULL);

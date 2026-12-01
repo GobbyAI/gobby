@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_reopen_task_already_open",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "ledger_key": "MCP gobby-tasks:reopen_task",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "reopen_task",
+    "arguments": {"task_id": "#1"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "writer", "agent": "synthetic-plain"}},
+    {"sql": "tasks_mcp_reopen_task_already_open.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "state_bucket", "description"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

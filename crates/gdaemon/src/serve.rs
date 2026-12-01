@@ -1,9 +1,9 @@
 //! `gdaemon serve`: bind the public HTTP and WS ports and run the front door.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(unix)]
@@ -12,33 +12,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::{
     DEFAULT_BIND_HOST, DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT, FrontDoorBootstrap,
-    HubDatabaseBootstrap, read_hub_database_bootstrap_file,
+    HubDatabaseBootstrap, RouteBackend, read_hub_database_bootstrap_file,
 };
 #[cfg(unix)]
 use gobby_core::bootstrap::{RunMode, backend_ports, bootstrap_path};
-#[cfg(unix)]
-use gobby_core::family::Extensions;
+use gobby_core::family::FamilyContext;
 #[cfg(unix)]
 use gobby_core::recovery_step::{RecoveryProgress, RecoveryRegistry};
-#[cfg(unix)]
 use gobby_core::route_family::RouteFamily;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+use tokio_rustls::rustls::ServerConfig;
 
 #[cfg(unix)]
 use crate::family_start::ActiveConfigSource;
-#[cfg(unix)]
+use crate::front_door::admission::agent::{AgentAuthority, HubAgentAuthority};
+use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::front_door::auth::AuthState;
 #[cfg(unix)]
 use crate::front_door::auth::{KeyResolver, PostgresKeyResolver};
-#[cfg(unix)]
 use crate::front_door::compare::CompareLog;
+use crate::front_door::health::BackendState;
+#[cfg(unix)]
+use crate::front_door::internal_call::InternalCaller;
 #[cfg(unix)]
 use crate::front_door::registry::selectable;
+use crate::front_door::routes::{FAMILIES, RouteTable};
 #[cfg(unix)]
 use crate::front_door::routes::{terminal_route_latch, unimplemented_families};
 #[cfg(unix)]
 use crate::front_door::tls;
-#[cfg(unix)]
 use crate::front_door::{FrontDoor, FrontDoorState};
 #[cfg(unix)]
 use crate::lifecycle::backend::BackendConfig;
@@ -46,9 +48,7 @@ use crate::lifecycle::backend::BackendConfig;
 use crate::lifecycle::recovery::{RECOVERY_ORDER, driver::RecoveryDriver};
 #[cfg(unix)]
 use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
-#[cfg(unix)]
 use crate::nodes::NativeRoutes;
-#[cfg(unix)]
 use crate::startup::StartForm;
 #[cfg(unix)]
 use crate::startup::hub::PgHubConnector;
@@ -58,31 +58,13 @@ use crate::startup::readiness::{ReadinessProbes, StoredConfigReader};
 use crate::startup::sequence::{BeforeBind, NativeContentSteps, PgHubStep, StartOutcome};
 #[cfg(unix)]
 use crate::websocket::broker::BroadcastBrokerPublisher;
-#[cfg(unix)]
 use crate::websocket::transport::NativeWs;
 #[cfg(unix)]
 use gobby_runtime::secrets::SecretStore;
 
-mod doors;
-
+pub use doors::serve_doors;
 #[cfg(unix)]
-use doors::{ListenerShared, serve_with_runtime, shutdown_signal};
-pub use doors::{serve, serve_doors};
-// The unit tests reach these through `use super::*`; the moved door code imports its own.
-#[cfg(test)]
-use crate::front_door::health::BackendState;
-#[cfg(test)]
-use crate::front_door::routes::{FAMILIES, RouteTable};
-#[cfg(test)]
-use doors::accept;
-#[cfg(test)]
-use gobby_core::{bootstrap::RouteBackend, family::FamilyContext};
-#[cfg(test)]
-use std::collections::BTreeMap;
-
-/// How long an accepted connection may take to send its first byte and, for
-/// TLS, finish the handshake before it is dropped.
-const PREAUTH_DEADLINE: Duration = Duration::from_secs(10);
+use doors::shutdown_signal;
 
 /// The routed target of the serve path's records.
 const TARGET: &str = "gobby.daemon";
@@ -90,9 +72,6 @@ const TARGET: &str = "gobby.daemon";
 /// How often the configuration poller reads the active configuration.
 #[cfg(unix)]
 const CONFIG_POLL: Duration = Duration::from_secs(5);
-
-/// First byte of a TLS record carrying a handshake (a ClientHello).
-const TLS_HANDSHAKE: u8 = 0x16;
 
 /// Soft `RLIMIT_NOFILE` target, matching the Python runner's `_raise_fd_limit`.
 #[cfg(unix)]
@@ -123,39 +102,6 @@ fn raise_nofile_limit(target: libc::rlim_t) -> std::io::Result<(libc::rlim_t, li
         return Err(std::io::Error::last_os_error());
     }
     Ok((before, raised))
-}
-
-/// Pause after a transient accept failure so descriptors or buffers can drain.
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
-
-/// Minimum spacing between transient accept-failure warnings.
-const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Accept failures caused by resource exhaustion or one aborted connection; the
-/// listener itself is still usable, so the loop backs off and keeps accepting.
-fn transient_accept_error(error: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS)
-    ) {
-        return true;
-    }
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::OutOfMemory
-    )
-}
-
-/// The accept half of a listener; tests substitute one that injects errors.
-trait AcceptSource: Send + 'static {
-    fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
-}
-
-impl AcceptSource for TcpListener {
-    fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send {
-        TcpListener::accept(self)
-    }
 }
 
 /// A bound public listener, the loopback backend it proxies to, and whether it
@@ -345,7 +291,9 @@ where
         };
         // The recovery order runs only for a worker served by the Rust runner.
         let (writer, admission) = crate::state::worker_admission(form, runner).unzip();
-        let recovery = writer.as_ref().map(|_| (RecoveryRegistry::default(), RecoveryProgress::new()));
+        let recovery = writer
+            .as_ref()
+            .map(|_| (RecoveryRegistry::default(), RecoveryProgress::new()));
         let pool = pool.context("backend requires database_url")?;
         let database_url = bootstrap
             .database_url
@@ -361,11 +309,35 @@ where
         let secrets = SecretStore::new(Arc::clone(&pool), home.to_owned());
         let reader = StoredConfigReader::new(Arc::clone(&pool), secrets);
         let probes = probes(Arc::clone(&pool));
-        let mut extensions = Extensions::new();
+        let mut extensions = InternalCaller::extensions(
+            SocketAddr::from(([127, 0, 0, 1], backend_http)),
+            Arc::clone(&auth),
+            form,
+        );
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
         }
+        // The hub answers node admission for the Projects family, which reads the authority
+        // when it starts and the hub's machine from the home. Without a readable hub machine id
+        // the family refuses a node's question as admission unavailable.
+        if let Err(error) = gobby_core::machine::read_machine_id_from_home(home) {
+            tracing::warn!(
+                target: TARGET,
+                "gdaemon serve: node admission is unavailable: {error}"
+            );
+        }
+        // One value decides class B for the node admission authority and every listener's front
+        // door, so the two cannot name different owners.
+        let browser_testing = crate::front_door::admission::browser::BrowserTesting::default();
+        crate::nodes::admission_api::install(
+            &mut extensions,
+            crate::nodes::admission_api::HubNodeAdmission::new(
+                auth.key_resolver(),
+                Arc::clone(&pool),
+                browser_testing.clone(),
+            ),
+        );
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -475,7 +447,8 @@ where
             secret.clone(),
             (form == StartForm::Worker).then(|| state.write_token.clone()),
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
-        ).with_admission(admission.clone());
+        )
+        .with_admission(admission.clone());
         let retire = tokio::spawn({
             let native_ws = native_ws.clone();
             let backend = state.backend.clone();
@@ -484,15 +457,18 @@ where
         if let (Some((native, progress, start_horizon_ms)), Ok(started), Some(writer)) =
             (recovery, started.as_ref(), writer)
         {
-            supervisor = supervisor.with_recovery(Arc::new(RecoveryDriver::new(
-                RECOVERY_ORDER,
-                native,
-                started.activation.clone(),
-                started.ctx.clone(),
-                progress,
-                bootstrap.mode,
-                start_horizon_ms,
-            ).with_admission(writer)));
+            supervisor = supervisor.with_recovery(Arc::new(
+                RecoveryDriver::new(
+                    RECOVERY_ORDER,
+                    native,
+                    started.activation.clone(),
+                    started.ctx.clone(),
+                    progress,
+                    bootstrap.mode,
+                    start_horizon_ms,
+                )
+                .with_admission(writer),
+            ));
         }
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let (context, mut lifecycle) = match started {
@@ -517,6 +493,7 @@ where
             ),
         };
         let mut owner_result = None;
+        let shutdown = shutdown_signal(runner);
         let result = serve_with_runtime(
             listeners,
             &bootstrap.front_door.routes,
@@ -531,10 +508,14 @@ where
                 native_ws: Some(native_ws),
                 context,
                 start_form: Some(form),
+                agent_authority: Some(Arc::new(HubAgentAuthority::new(Arc::clone(&pool)))),
+                session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
+                credential_home: Some(Arc::from(home)),
+                browser_testing,
             },
             async {
                 tokio::select! {
-                    () = shutdown_signal(runner) => {},
+                    () = shutdown => {},
                     finished = &mut lifecycle => { owner_result = Some(finished); },
                 }
             },
@@ -785,6 +766,104 @@ async fn bind_addr(host: &str, port: u16) -> Result<SocketAddr> {
             format!("bind host {host} has no {family} address")
         })
 }
+
+/// Serve every listener until `shutdown` resolves. With `tls`, a connection
+/// opening with a TLS handshake is served over TLS from any peer, and any
+/// other connection is served in plaintext only to a loopback peer.
+pub async fn serve(
+    listeners: Vec<PublicListener>,
+    routes: &BTreeMap<String, RouteBackend>,
+    tls: Option<Arc<ServerConfig>>,
+    auth: Arc<AuthState>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let shared = ListenerShared {
+        families: FAMILIES,
+        ..ListenerShared::default()
+    };
+    serve_with_runtime(listeners, routes, tls, auth, shared, shutdown).await
+}
+
+/// What `run` adds to every listener's [`FrontDoorState`]; `serve` sets only `families`.
+#[derive(Default)]
+struct ListenerShared {
+    /// The worker's admission generation; `None` where no Rust-managed worker serves.
+    admission: Option<crate::front_door::worker_admission::AdmissionHandle>,
+    #[cfg(unix)]
+    runtime: Option<Arc<crate::state::RuntimeState>>,
+    native: NativeRoutes,
+    compare_log: Option<Arc<CompareLog>>,
+    families: &'static [&'static dyn RouteFamily<FrontDoorState>],
+    /// One transport shared by every listener; drained after the doors stop.
+    native_ws: Option<NativeWs>,
+    /// The process's family context; without one each door keeps the unconfigured one.
+    context: Option<Arc<FamilyContext>>,
+    /// The start form each listener's proxy client is built for; `None` keeps the worker's.
+    start_form: Option<StartForm>,
+    /// The class A cookie verifier over the serve pool; `None` refuses class A cookies.
+    session_cookies: Option<Arc<SessionCookieVerifier>>,
+    /// The Gobby home holding the break-glass credential and the capability signing key;
+    /// `None` never admits break-glass or an agent bearer.
+    credential_home: Option<Arc<Path>>,
+    /// The hub liveness and session reads behind agent bearers; `None` refuses them.
+    agent_authority: Option<Arc<dyn AgentAuthority>>,
+    /// Who decides class B cookies at each listener's native serving points. `run` shares the
+    /// value with the node admission authority.
+    browser_testing: crate::front_door::admission::browser::BrowserTesting,
+}
+
+async fn serve_with_runtime(
+    listeners: Vec<PublicListener>,
+    routes: &BTreeMap<String, RouteBackend>,
+    tls: Option<Arc<ServerConfig>>,
+    auth: Arc<AuthState>,
+    shared: ListenerShared,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let mut doors = Vec::with_capacity(listeners.len());
+    for PublicListener {
+        listener,
+        backend,
+        ws_listener,
+    } in listeners
+    {
+        let mut state = FrontDoorState {
+            admission: shared.admission.clone(),
+            #[cfg(unix)]
+            runtime: shared.runtime.clone(),
+            native: shared.native.clone(),
+            compare_log: shared.compare_log.clone(),
+            ws_listener,
+            session_cookies: shared.session_cookies.clone(),
+            credential_home: shared.credential_home.clone(),
+            agent_authority: shared.agent_authority.clone(),
+            browser_testing: shared.browser_testing.clone(),
+            ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
+        };
+        if let Some(native_ws) = &shared.native_ws {
+            state.native_ws = native_ws.clone();
+        }
+        if let Some(context) = &shared.context {
+            state.context = Arc::clone(context);
+            // CORS is restart-bound, so the door reads it once, from the epoch at its start.
+            let epoch = context.config_epoch();
+            let policy = crate::front_door::cors::CorsPolicy::from_values(&epoch.active_values);
+            state = state.with_cors(policy);
+        }
+        if let Some(form) = shared.start_form {
+            state.client = crate::front_door::proxy::client_for(form);
+        }
+        let table = RouteTable::new(shared.families, routes, &state);
+        doors.push((listener, FrontDoor::new(state, table)));
+    }
+    let result = serve_doors(doors, tls, crate::heartbeat::HeartbeatHost::new(), shutdown).await;
+    if let Some(native_ws) = &shared.native_ws {
+        native_ws.shutdown().await;
+    }
+    result
+}
+
+mod doors;
 
 #[cfg(test)]
 mod tests;

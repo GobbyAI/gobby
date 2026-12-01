@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "gateway_mcp_list_tools_proxied",
+  "kind": "mcp",
+  "family": "gateway",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "scope:startup-registry"
+  ],
+  "ledger_key": "MCP HTTP gobby:list_tools",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "list_tools",
+    "arguments": {
+      "server_name": "corpus-stdio",
+      "project_id": "e76137eb-d1a2-5f08-bbef-855211080461"
+    }
+  },
+  "seed": [],
+  "mask": []
+}

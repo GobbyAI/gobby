@@ -740,15 +740,6 @@
       "note": "run_daemon's main_loop fields and owner-loop binding calls"
     },
     {
-      "id": "entry:transcript_pool_prewarm",
-      "owner_kind": "r5_start",
-      "entry": "transcript_pool_prewarm",
-      "note": "start_background_services' transcript pool prewarm",
-      "loop_list_id": "transcript-evidence-pool",
-      "successor": "no-successor",
-      "cut": "CP-PREDELETE-CUT"
-    },
-    {
       "id": "entry:startup_ready",
       "owner_kind": "r5_start",
       "entry": "startup_ready",

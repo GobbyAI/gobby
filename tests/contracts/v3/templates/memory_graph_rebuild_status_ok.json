@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_rebuild_status_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/memories/graph/rebuild/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/rebuild/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

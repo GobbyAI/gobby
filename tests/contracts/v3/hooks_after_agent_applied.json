@@ -1,0 +1,129 @@
+{
+  "schema_version": 3,
+  "name": "hooks_after_agent_applied",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "agent_run:seat",
+  "tags": [
+    "head:6293580ed0232aa1fad08cd71d541fd471897662"
+  ],
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {
+      "X-Gobby-Envelope-Id": "hooks_after_agent_applied"
+    },
+    "body": {
+      "schema_version": 1,
+      "response_capability": "hook-response.v1",
+      "enqueued_at": "2026-01-01T00:00:00Z",
+      "critical": false,
+      "hook_type": "PostInvocation",
+      "source": "agy",
+      "input_data": {
+        "session_id": "hooks_after_agent_applied/seat",
+        "machine_id": "21000000-0000-4000-8000-000000000002",
+        "cwd": "@checkout@",
+        "terminal_context": {
+          "gobby_agent_run_id": "@run_id:seat@"
+        }
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-hook-seat",
+        "source": "agy",
+        "fixed_session": true,
+        "variables": {
+          "synthetic_vector": "after_agent"
+        }
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "_gobby_delivery_receipt": {
+        "receipt_id": "@uuid:1@",
+        "original_envelope_id": "hooks_after_agent_applied",
+        "delivery_generation": 1
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "variables"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "session_id": "f9590f11-39a4-583d-a97e-c30f9eea798f"
+            },
+            "column": "variables",
+            "before": {
+              "_agent_type": "synthetic-hook-seat",
+              "synthetic_vector": "after_agent"
+            },
+            "after": {
+              "project": {
+                "id": "89dff3c8-9354-5fb5-8323-eb598f625f46",
+                "name": "hooks_after_agent_applied",
+                "path": "@mask@"
+              },
+              "_agent_type": "synthetic-hook-seat",
+              "task_claimed": false,
+              "claimed_tasks": {},
+              "stop_attempts": 1,
+              "active_task_id": null,
+              "synthetic_vector": "after_agent",
+              "task_has_commits": false,
+              "_found_work_shirk": false,
+              "turn_interrupt_initiated": false,
+              "_blocked_turn_end_pending": false,
+              "_variable_defaults_loaded": true,
+              "claimed_task_extra_skills": [],
+              "claimed_task_requires_tdd": false,
+              "synthetic_after_agent_seen": true,
+              "_found_work_shirk_confirmed": false,
+              "claimed_task_is_source_work": false,
+              "_gobby_feedback_survey_active": false,
+              "_found_work_analysis_cache_key": "@mask@",
+              "unresolvable_claimed_task_extra_skills": [],
+              "_found_work_terminal_validation_failures": []
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/body/_gobby_delivery_receipt/receipt_id": "uuid_ordinal"
+  },
+  "mask": [
+    "/db_delta/0/recorded/changed/0/after/_found_work_analysis_cache_key",
+    "/db_delta/0/recorded/changed/0/after/project/path"
+  ]
+}

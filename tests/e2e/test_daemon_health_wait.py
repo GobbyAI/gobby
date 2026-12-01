@@ -241,14 +241,14 @@ def test_timeout_captures_isolated_stacks_timings_and_safe_backend_state(
     process.poll.return_value = None
     (tmp_path / "readiness-diagnostics.pid").write_text(str(process.pid))
     (tmp_path / "startup-timings.jsonl").write_text(
-        '{"stage":"transcript pool prewarm","state":"started"}\n'
+        '{"stage":"coordination listener","state":"started"}\n'
     )
 
     def capture(sig: int) -> None:
         if sig == signal.SIGUSR2:
             (tmp_path / "startup-threads.log").write_text("Thread: blocked_startup\n")
         elif sig == signal.SIGUSR1:
-            (tmp_path / "startup-tasks.log").write_text("Task: prewarm_transcript_evidence_pool\n")
+            (tmp_path / "startup-tasks.log").write_text("Task: CoordinationWaitService.start\n")
             (tmp_path / "readiness-tasks.ready").write_text(str(process.pid))
 
     process.send_signal.side_effect = capture
@@ -272,8 +272,8 @@ def test_timeout_captures_isolated_stacks_timings_and_safe_backend_state(
     error = exc_info.value
     assert error.backend_state == "starting"
     assert "blocked_startup" in error.thread_stack_tail
-    assert "prewarm_transcript_evidence_pool" in error.task_stack_tail
-    assert "transcript pool prewarm" in error.startup_timing_tail
+    assert "CoordinationWaitService.start" in error.task_stack_tail
+    assert "coordination listener" in error.startup_timing_tail
     assert "do-not-emit" not in str(error)
     process.send_signal.assert_any_call(signal.SIGUSR2)
     process.send_signal.assert_any_call(signal.SIGUSR1)

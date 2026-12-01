@@ -225,6 +225,16 @@ def _signed_restart(context: AdminContext) -> dict[str, str]:
     return dict(headers)
 
 
+def _signed_restart_bad_mac(context: AdminContext) -> dict[str, str]:
+    """A signed restart whose payload and nonce are genuine and whose MAC is all zeros.
+
+    The recipe supplies the MAC so no case commits a signed header.
+    """
+    headers = _signed_restart(context)
+    headers[SIGNED_MAC_HEADER] = "0" * 64
+    return headers
+
+
 RECIPES: dict[str, Callable[[AdminContext], dict[str, str]]] = {
     "api_key": _api_key,
     "break_glass": _break_glass,
@@ -234,6 +244,7 @@ RECIPES: dict[str, Callable[[AdminContext], dict[str, str]]] = {
     "browser_cookie_live": _browser_cookie_live,
     "agent_bearer": _agent_bearer,
     "signed_restart": _signed_restart,
+    "signed_restart_bad_mac": _signed_restart_bad_mac,
     "holder_bearer": _holder_bearer,
 }
 

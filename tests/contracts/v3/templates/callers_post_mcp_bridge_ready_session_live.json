@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_mcp_bridge_ready_session_live",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:live",
+  "ledger_key": "HTTP POST /api/mcp/bridge/ready",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/bridge/ready",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "live",
+        "agent": "synthetic-caller"
+      }
+    }
+  ],
+  "mask": [],
+  "normalizers": {
+    "/response/body/session_id": "uuid_ordinal"
+  }
+}

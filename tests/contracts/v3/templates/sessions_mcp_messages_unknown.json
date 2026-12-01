@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_messages_unknown",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "debt:sessions.mcp-get-session-messages.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-sessions:get_session_messages",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "get_session_messages",
+    "arguments": {
+      "session_id": "5e55ea11-0000-4000-8000-00000000dead"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

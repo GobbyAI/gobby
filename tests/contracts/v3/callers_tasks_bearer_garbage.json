@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_tasks_bearer_garbage",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "invalid:bearer_garbage",
+  "tags": [
+    "head:c026921555f7e7cc7a5f58c68c0f44e2926394fe"
+  ],
+  "ledger_key": "HTTP GET /api/tasks",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.",
+      "code": "invalid_token"
+    }
+  },
+  "mask": []
+}

@@ -38,7 +38,7 @@
     {
       "channel": "pg_notify",
       "match": {"channels": ["gobby_config_changed"]},
-      "normalizers": {"/payload": "monotonic"}
+      "normalizers": {"/payload": "seq_rank"}
     }
   ],
   "normalizers": {},

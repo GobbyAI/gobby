@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_admission_delete_source_control_clones_clone_id_cookie",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "ledger_key": "HTTP DELETE /api/source-control/clones/{clone_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/source-control/clones/ed35ebad-4e9f-5220-b469-4a8d29cffa47",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_admission_delete_source_control_clones_clone_id_cookie/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_admission_delete_source_control_clones_clone_id_cookie.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    },
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

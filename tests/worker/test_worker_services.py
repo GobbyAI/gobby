@@ -58,7 +58,6 @@ DELEGATING_ENTRIES: dict[str, tuple[str, bool]] = {
     "vector_store": (f"{SUBSYSTEMS}._initialize_vector_store", True),
     "code_index_tasks": (f"{SUBSYSTEMS}._start_code_index_tasks", False),
     "ui_development_server": (f"{SUBSYSTEMS}._maybe_start_ui_dev_server", False),
-    "transcript_pool_prewarm": (f"{SUBSYSTEMS}.start_background_services", True),
 }
 START_ENTRIES = (
     "message_processor",
@@ -76,7 +75,6 @@ START_ENTRIES = (
     "vector_store",
     "code_index_tasks",
     "ui_development_server",
-    "transcript_pool_prewarm",
     "startup_ready",
 )
 ENTRY_PARAMS: dict[str, dict[str, type]] = {
@@ -157,8 +155,7 @@ async def test_each_start_op_calls_its_function_once_and_no_other(
     assert outcome["entry"] == entry
     assert outcome["ran"] is True
     assert start_spies[entry].call_count == 1
-    if entry != "transcript_pool_prewarm":
-        assert start_spies[entry].call_args.args[0] is runner
+    assert start_spies[entry].call_args.args[0] is runner
     others = {name: spy.call_count for name, spy in start_spies.items() if name != entry}
     assert others == dict.fromkeys(others, 0), "an entry that was not sent ran"
     if entry == "code_index_bm25":

@@ -1,0 +1,33 @@
+{
+  "schema_version": 3,
+  "name": "tasks_mcp_add_label_not_live_session",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "agent_run:spawned",
+  "ledger_key": "MCP gobby-tasks:add_label",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks",
+    "tool": "add_label",
+    "arguments": {"task_id": "#1", "label": "live-session"}
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "agent_run", "label": "spawned", "agent": "synthetic-plain"}},
+    {"sql": "tasks_mcp_add_label_not_live_session.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": ["id"],
+      "columns": ["id", "project_id", "seq_num", "title", "labels"],
+      "order": "as_recorded",
+      "order_by": ["project_id", "seq_num"]
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

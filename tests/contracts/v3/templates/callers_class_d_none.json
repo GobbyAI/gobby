@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "callers_class_d_none",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "none",
+  "ledger_key": "HTTP GET /api/mcp/bridge/tool-timeouts",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/bridge/tool-timeouts",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

@@ -14,7 +14,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use super::FrontDoorState;
-use super::admission;
+use super::worker_admission;
 use super::health::bad_gateway;
 use crate::startup::StartForm;
 
@@ -75,6 +75,11 @@ pub async fn forward(state: &FrontDoorState, request: Request<Body>) -> Response
     }
 }
 
+/// A response extension marking a response the backend produced. Python's CORS layer
+/// already decorated it, so the front door passes it through untouched.
+#[derive(Clone, Copy, Debug)]
+pub struct FromBackend;
+
 /// Why the backend gave no answer.
 #[derive(Debug)]
 pub enum ForwardError {
@@ -101,7 +106,7 @@ pub async fn try_forward(
     request: Request<Body>,
 ) -> Result<Response<Body>, ForwardError> {
     if !state.client.forwards()
-        || admission::admit(
+        || worker_admission::admit(
             state.admission.as_ref(),
             request.method(),
             request.uri().path(),
@@ -113,6 +118,7 @@ pub async fn try_forward(
     }
     let target = state.target;
     let (mut parts, body) = request.into_parts();
+    super::request_path::restore(&mut parts.uri, &mut parts.extensions);
     let removed = strip_hop_by_hop(&mut parts.headers);
     let body = strip_trailers(body, removed);
     let path_and_query = parts
@@ -132,7 +138,11 @@ pub async fn try_forward(
 
     let request = Request::from_parts(parts, body);
     match state.client.http.request(request).await {
-        Ok(response) => Ok(filter_response(response)),
+        Ok(response) => {
+            let mut response = filter_response(response);
+            response.extensions_mut().insert(FromBackend);
+            Ok(response)
+        }
         Err(error) if error.is_connect() => Err(ForwardError::Unavailable),
         Err(error) => Err(ForwardError::BadGateway(error.into())),
     }

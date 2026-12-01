@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_admission_get_source_control_worktrees_cookie",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "cookie:holder",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP GET /api/source-control/worktrees",
+  "request": {
+    "method": "GET",
+    "path": "/api/source-control/worktrees",
+    "query": {
+      "project_id": "e34d33ea-da77-5d80-8563-6bf8bd4dade2"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/worktrees/worktrees_admission_get_source_control_worktrees_cookie/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_admission_get_source_control_worktrees_cookie.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "worktrees": [
+        {
+          "id": "4d76a8db-24e1-50d1-aac8-af6c57518079",
+          "project_id": "e34d33ea-da77-5d80-8563-6bf8bd4dade2",
+          "machine_id": "21000000-0000-4000-8000-000000000002",
+          "task_id": null,
+          "branch_name": "synthetic-candidate",
+          "worktree_path": "@mask@",
+          "base_branch": "trunk",
+          "agent_session_id": null,
+          "status": "active",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "updated_at": "2026-01-01T00:00:00+00:00",
+          "last_activity_at": null,
+          "merged_at": null,
+          "merge_state": null,
+          "cleanup_after": null,
+          "workspace_role": "task"
+        }
+      ]
+    }
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/worktrees/0/worktree_path"
+  ]
+}

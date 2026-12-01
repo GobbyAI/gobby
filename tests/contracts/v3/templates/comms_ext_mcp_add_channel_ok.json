@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_mcp_add_channel_ok",
+  "kind": "mcp",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "session:admin",
+  "ledger_key": "MCP gobby-communications:add_channel",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-communications",
+    "tool": "add_channel",
+    "arguments": {
+      "channel_type": "slack",
+      "name": "corpus-slack-added",
+      "config": {
+        "bot_token": "$secret:corpus_slack_bot_token",
+        "signing_secret": "$secret:corpus_slack_signing_secret",
+        "default_destination": "C0CORPUS0002"
+      }
+    }
+  },
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "admin", "agent": "synthetic-comms-admin"}}
+  ],
+  "db_delta": [
+    {
+      "table": "comms_channels",
+      "key": ["id"],
+      "columns": ["id", "channel_type", "name", "enabled", "config_json"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {"hosts": ["slack.com"]}
+    }
+  ],
+  "normalizers": {
+    "/response/result/channel_id": "uuid_ordinal",
+    "/response/result/channel/id": "uuid_ordinal",
+    "/response/result/channel/created_at": "ts_rank",
+    "/response/result/channel/updated_at": "ts_rank"
+  },
+  "mask": []
+}

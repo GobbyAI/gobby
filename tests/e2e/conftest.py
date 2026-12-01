@@ -52,6 +52,7 @@ from gobby.utils.local_token import (
     read_managed_signing_key,
 )
 from gobby.utils.session_context import AGENT_RUN_ID_HEADER
+from tests.contracts.pilot_teardown import is_resource_tracker
 from tests.native_binary_selection import (
     NativeBinarySelectionError,
     select_native_binaries,
@@ -549,8 +550,13 @@ def _seed_e2e_runtime_state(
     project_dir: Path,
     *,
     terminal_host_socket_dir: Path | None = None,
+    extra_values: Mapping[str, object] | None = None,
 ) -> None:
-    """Seed installed detection manifests, runtime config and the synthetic E2E project."""
+    """Seed installed detection manifests, runtime config and the synthetic E2E project.
+
+    ``extra_values`` are further config rows written in the same patch, so the configuration
+    revision the daemon starts at does not change.
+    """
     from gobby.agents.detection.registry import sync_bundled_detection_manifests
     from gobby.storage.config_mutations import ConfigMutations, ConfigPatch
 
@@ -574,6 +580,7 @@ def _seed_e2e_runtime_state(
     }
     if terminal_host_socket_dir is not None:
         values["terminal_host.socket_dir"] = str(terminal_host_socket_dir)
+    values.update(extra_values or {})
     mutations.patch_internal(
         expected_revision=mutations.repository.current_revision(),
         patch=ConfigPatch(values=values),
@@ -862,6 +869,11 @@ def terminate_process_tree(pid: int, timeout: float = 5.0) -> None:
                 pass
             return
 
+        # A resource tracker ignores SIGTERM and unlinks only at EOF, after the rest of the
+        # tree is gone, so it is held out of both waves and killed only if it outlives them.
+        trackers = [child for child in children if is_resource_tracker(child)]
+        children = [child for child in children if child not in trackers]
+
         # Terminate children first
         for child in children:
             try:
@@ -873,21 +885,35 @@ def terminate_process_tree(pid: int, timeout: float = 5.0) -> None:
         gone, alive = psutil.wait_procs(children, timeout=timeout / 2)
 
         # Force kill remaining children
-        for p in alive:
+        killed = alive
+        for p in killed:
             try:
                 p.kill()
             except psutil.NoSuchProcess:
                 pass
 
-        # Terminate parent
+        # Terminate parent; its trackers exit once it is gone
         try:
             parent.terminate()
-            parent.wait(timeout=timeout / 2)
-        except psutil.TimeoutExpired:
-            parent.kill()
-            parent.wait(timeout=1.0)
         except psutil.NoSuchProcess:
             pass
+        _gone, alive = psutil.wait_procs([parent, *trackers], timeout=timeout / 2)
+        if parent in alive:
+            try:
+                parent.kill()
+            except psutil.NoSuchProcess:
+                pass
+        # One 1.0 s window ends every kill. A tracker gets its first half to exit after the
+        # parent, and everything killed must be gone by its end.
+        _gone, alive = psutil.wait_procs(alive, timeout=0.5)
+        for p in alive:
+            try:
+                p.kill()
+            except psutil.NoSuchProcess:
+                pass
+        _gone, survivors = psutil.wait_procs([*killed, *alive], timeout=0.5)
+        if survivors:
+            raise RuntimeError(f"processes outlived SIGKILL: {[p.pid for p in survivors]}")
 
     except psutil.NoSuchProcess:
         pass

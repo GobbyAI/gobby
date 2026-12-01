@@ -267,8 +267,12 @@ async fn foreign_bearer_on_every_python_public_path_forwards_anonymous() {
     assert!(seen.try_recv().is_err(), "native challenge reached Python");
 }
 
+/// Off the public paths the front door judges a credential as on any route: a bearer it cannot
+/// parse goes on to Python with no identity (0.9.0 c2a1d5fd36), and a value with no scheme
+/// separator is refused `missing_auth`, where a public path forwards it.
 #[tokio::test]
-async fn foreign_and_malformed_bearers_off_the_public_paths_answer_missing_auth() {
+async fn off_the_public_paths_an_unparsed_bearer_goes_to_python_and_a_schemeless_value_is_refused()
+{
     let (backend, mut seen) = header_backend().await;
     let resolver = counting_resolver(operator_identity());
     let door = proxied_public_door(backend, resolver.clone());
@@ -287,27 +291,39 @@ async fn foreign_and_malformed_bearers_off_the_public_paths_answer_missing_auth(
         off_public.push(format!("{path}x"));
     }
     for path in &off_public {
-        for authorization in [FOREIGN_BEARER, "Bearer gobby_invalid", "no-scheme-token"] {
+        for authorization in [FOREIGN_BEARER, "Bearer gobby_invalid"] {
             let request = request(
                 "POST",
                 path,
                 &[("authorization", value(authorization))],
                 true,
             );
-            let answer = forward(&door, &mut seen, request).await;
-            let answer = answer.expect_err(&format!("{path} {authorization} forwarded"));
-            assert!(
-                answer.starts_with("401 ") && answer.contains("\"missing_auth\""),
-                "{path} {authorization}: {answer}"
-            );
+            let case = format!("{path} {authorization}");
+            let headers = forward(&door, &mut seen, request)
+                .await
+                .unwrap_or_else(|answer| panic!("{case}: {answer}"));
+            assert_anonymous(&headers, &case);
+            assert_eq!(headers.get("authorization"), Some(&value(authorization)));
         }
+        let request = request(
+            "POST",
+            path,
+            &[("authorization", value("no-scheme-token"))],
+            true,
+        );
+        let answer = forward(&door, &mut seen, request).await;
+        let answer = answer.expect_err(&format!("{path} no-scheme-token forwarded"));
+        assert!(
+            answer.starts_with("401 ") && answer.contains("\"missing_auth\""),
+            "{path} no-scheme-token: {answer}"
+        );
     }
     // Python's middleware sees no WebSocket scope, so an upgrade is never public.
     let upgrade = request(
         "GET",
         "/",
         &[
-            ("authorization", value(FOREIGN_BEARER)),
+            ("authorization", value("no-scheme-token")),
             ("connection", value("upgrade")),
             ("upgrade", value("websocket")),
             ("sec-websocket-version", value("13")),
@@ -366,6 +382,8 @@ async fn resolver_failure_on_a_public_path_forwards_anonymous() {
     assert_all_forward_anonymous(&door, &mut seen, cases).await;
 }
 
+/// A cookie that is not browser-prefixed: a browser-prefixed one makes the request a class B
+/// candidate, whose bearer the front door does not resolve.
 #[tokio::test]
 async fn valid_key_on_public_paths_still_writes_identity() {
     let (backend, mut seen) = header_backend().await;
@@ -376,7 +394,7 @@ async fn valid_key_on_public_paths_still_writes_identity() {
             path,
             &[
                 ("authorization", value(&format!("Bearer {TEST_API_KEY}"))),
-                ("cookie", value("gobby_session=browser-testing.synthetic")),
+                ("cookie", value("gobby_session=synthetic-session")),
             ],
             true,
         );
@@ -388,7 +406,7 @@ async fn valid_key_on_public_paths_still_writes_identity() {
         assert_eq!(headers["x-gobby-key-id"], "operator-key", "{path}");
         assert_eq!(headers["x-gobby-front-door"], "boot-secret", "{path}");
         assert_eq!(
-            headers["cookie"], "gobby_session=browser-testing.synthetic",
+            headers["cookie"], "gobby_session=synthetic-session",
             "{path}"
         );
     }

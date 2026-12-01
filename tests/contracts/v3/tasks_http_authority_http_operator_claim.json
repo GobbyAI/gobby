@@ -1,0 +1,358 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_authority_http_operator_claim",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:69027fc738c3efde1c79d4a801e51c8d0ee25860"
+  ],
+  "ledger_key": "HTTP POST /api/tasks/{task_id}/claim",
+  "request": {
+    "method": "POST",
+    "path": "/api/tasks/b4d1e7a0-2c3f-4e5a-8b6c-11a0c0de0004/claim",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "8e3fce00-29a5-5e67-b583-8c896e5e7426"
+    },
+    "body": {
+      "session_id": "#1"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "worker",
+        "agent": "synthetic-worker"
+      }
+    },
+    {
+      "sql": "tasks_http_authority_http_operator_claim.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "ref": "#1",
+      "project_id": "8e3fce00-29a5-5e67-b583-8c896e5e7426",
+      "title": "Synthetic claimable task",
+      "state": {
+        "name": "in_progress",
+        "hold_state": null,
+        "follow_up_at": null,
+        "owner_session_id": "@uuid:1@",
+        "is_claimed": true,
+        "is_closed": false,
+        "is_escalated": false,
+        "is_blocked": false,
+        "closed_at": null,
+        "closed_reason": null,
+        "closed_in_session_id": null,
+        "closed_commit_sha": null,
+        "escalated_at": null,
+        "escalation_reason": null,
+        "assigned_agent": null,
+        "implementation_domain": null,
+        "additional_skills": null
+      },
+      "priority": 2,
+      "task_type": "task",
+      "created_at": "2026-01-01T00:00:00+00:00",
+      "updated_at": "@ts:1@",
+      "description": null,
+      "parent_task_id": null,
+      "created_in_session_id": null,
+      "claimed_by_session_id": "@uuid:1@",
+      "delegated_to_session_id": null,
+      "delegated_by_session_id": null,
+      "delegation_reason": null,
+      "delegated_at": null,
+      "closed_in_session_id": null,
+      "closed_commit_sha": null,
+      "closed_at": null,
+      "labels": [],
+      "closed_reason": null,
+      "review_status": "pending",
+      "review_feedback": null,
+      "category": "code",
+      "validation_criteria": null,
+      "review_fail_count": 0,
+      "review_epoch": 1,
+      "validation_override_reason": null,
+      "merge_in_progress": false,
+      "blocked_by_merge": false,
+      "commits": null,
+      "escalated_at": null,
+      "escalation_reason": null,
+      "is_escalated": false,
+      "seq_num": 1,
+      "path_cache": "1",
+      "start_date": null,
+      "due_date": null,
+      "assigned_agent": null,
+      "implementation_domain": null,
+      "additional_skills": null,
+      "id": "b4d1e7a0-2c3f-4e5a-8b6c-11a0c0de0004",
+      "owner_session_ref": {
+        "session_id": "@uuid:1@",
+        "ref": "tasks_http_authority_http_operator_claim#1",
+        "source": "claude"
+      }
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "updated_at",
+        "state_bucket"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "b4d1e7a0-2c3f-4e5a-8b6c-11a0c0de0004"
+            },
+            "column": "state_bucket",
+            "before": "open",
+            "after": "in_progress"
+          },
+          {
+            "key": {
+              "id": "b4d1e7a0-2c3f-4e5a-8b6c-11a0c0de0004"
+            },
+            "column": "updated_at",
+            "before": "@ts:1@",
+            "after": "@ts:2@"
+          }
+        ]
+      }
+    },
+    {
+      "table": "session_tasks",
+      "key": [
+        "session_id",
+        "task_id",
+        "action"
+      ],
+      "columns": [
+        "session_id",
+        "task_id",
+        "action",
+        "created_at"
+      ],
+      "normalizers": {
+        "session_id": "uuid_ordinal",
+        "created_at": "ts_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "session_id": "@uuid:1@",
+            "task_id": "b4d1e7a0-2c3f-4e5a-8b6c-11a0c0de0004",
+            "action": "claimed",
+            "created_at": "@ts:1@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "task_lifecycle_events",
+      "key": [
+        "task_id",
+        "to_state"
+      ],
+      "columns": [
+        "task_id",
+        "from_state",
+        "to_state",
+        "reason",
+        "by_actor",
+        "created_at"
+      ],
+      "normalizers": {
+        "by_actor": "uuid_ordinal",
+        "created_at": "ts_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "task_id": "b4d1e7a0-2c3f-4e5a-8b6c-11a0c0de0004",
+            "from_state": null,
+            "to_state": "claim:started",
+            "reason": "First task claim",
+            "by_actor": "@uuid:1@",
+            "created_at": "@ts:1@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "inter_session_messages",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "from_session",
+        "to_session",
+        "content",
+        "priority",
+        "message_type",
+        "sent_at"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal",
+        "from_session": "uuid_ordinal",
+        "to_session": "uuid_ordinal",
+        "sent_at": "ts_rank"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "id": "@uuid:1@",
+            "from_session": "@uuid:2@",
+            "to_session": "@uuid:3@",
+            "content": "#1 assigned: Synthetic claimable task",
+            "priority": "high",
+            "message_type": "task_assignment",
+            "sent_at": "@ts:1@"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "normalizers": {
+        "/timestamp": "ts_rank",
+        "/task/updated_at": "ts_rank",
+        "/task/state/owner_session_id": "uuid_ordinal",
+        "/task/claimed_by_session_id": "uuid_ordinal",
+        "/task/owner_session_ref/session_id": "uuid_ordinal"
+      },
+      "recorded": [
+        {
+          "type": "task_event",
+          "event": "task_claimed",
+          "task_id": "b4d1e7a0-2c3f-4e5a-8b6c-11a0c0de0004",
+          "timestamp": "@ts:2@",
+          "task": {
+            "ref": "#1",
+            "project_id": "8e3fce00-29a5-5e67-b583-8c896e5e7426",
+            "title": "Synthetic claimable task",
+            "state": {
+              "name": "in_progress",
+              "hold_state": null,
+              "follow_up_at": null,
+              "owner_session_id": "@uuid:1@",
+              "is_claimed": true,
+              "is_closed": false,
+              "is_escalated": false,
+              "is_blocked": false,
+              "closed_at": null,
+              "closed_reason": null,
+              "closed_in_session_id": null,
+              "closed_commit_sha": null,
+              "escalated_at": null,
+              "escalation_reason": null,
+              "assigned_agent": null,
+              "implementation_domain": null,
+              "additional_skills": null
+            },
+            "priority": 2,
+            "task_type": "task",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "@ts:1@",
+            "description": null,
+            "parent_task_id": null,
+            "created_in_session_id": null,
+            "claimed_by_session_id": "@uuid:1@",
+            "delegated_to_session_id": null,
+            "delegated_by_session_id": null,
+            "delegation_reason": null,
+            "delegated_at": null,
+            "closed_in_session_id": null,
+            "closed_commit_sha": null,
+            "closed_at": null,
+            "labels": [],
+            "closed_reason": null,
+            "review_status": "pending",
+            "review_feedback": null,
+            "category": "code",
+            "validation_criteria": null,
+            "review_fail_count": 0,
+            "review_epoch": 1,
+            "validation_override_reason": null,
+            "merge_in_progress": false,
+            "blocked_by_merge": false,
+            "commits": null,
+            "escalated_at": null,
+            "escalation_reason": null,
+            "is_escalated": false,
+            "seq_num": 1,
+            "path_cache": "1",
+            "start_date": null,
+            "due_date": null,
+            "assigned_agent": null,
+            "implementation_domain": null,
+            "additional_skills": null,
+            "id": "b4d1e7a0-2c3f-4e5a-8b6c-11a0c0de0004",
+            "owner_session_ref": {
+              "session_id": "@uuid:1@",
+              "ref": "tasks_http_authority_http_operator_claim#1",
+              "source": "claude"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "normalizers": {
+    "/response/body/updated_at": "ts_rank",
+    "/response/body/state/owner_session_id": "uuid_ordinal",
+    "/response/body/claimed_by_session_id": "uuid_ordinal",
+    "/response/body/owner_session_ref/session_id": "uuid_ordinal"
+  },
+  "mask": []
+}

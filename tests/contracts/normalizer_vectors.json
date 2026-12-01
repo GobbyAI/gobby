@@ -247,6 +247,40 @@
       "document": {"body": [{"name": "éclair"}, {"name": "zeta"}]},
       "expect": "pass",
       "normalized": {"body": [{"name": "zeta"}, {"name": "éclair"}]}
+    },
+    {
+      "id": "N22",
+      "kind": "document",
+      "normalizers": {"/response/body/content": "run_home"},
+      "document": {
+        "response": {"body": {
+          "content": "python: /tmp/test/group-0/.gobby-home/socket\nrust: '/tmp/gobby-full-daemon-Ab12Cd/home/logs'\nsibling: /tmp/test/group-0/.gobby-home-backup\nregular: /tmp/other/home",
+          "untouched": "/tmp/test/group-0/.gobby-home/files"
+        }}
+      },
+      "expect": "pass",
+      "normalized": {
+        "response": {"body": {
+          "content": "python: @run@/socket\nrust: '@run@/logs'\nsibling: /tmp/test/group-0/.gobby-home-backup\nregular: /tmp/other/home",
+          "untouched": "/tmp/test/group-0/.gobby-home/files"
+        }}
+      }
+    },
+    {
+      "id": "N23",
+      "kind": "document",
+      "normalizers": {"/body": "run_home"},
+      "document": {"body": "@run@/socket remains normalized"},
+      "expect": "pass",
+      "normalized": {"body": "@run@/socket remains normalized"}
+    },
+    {
+      "id": "N24",
+      "kind": "document",
+      "normalizers": {"/body": "run_home"},
+      "document": {"body": 23},
+      "expect": "fail",
+      "error": "run_home needs a string"
     }
   ]
 }

@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_register_unknown_parent",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35",
+    "debt:sessions.mcp-register-session.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-sessions:register_session",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "register_session",
+    "arguments": {
+      "external_id": "sessions_mcp_register_unknown_parent/subject",
+      "source": "claude",
+      "project_id": "ad521eeb-891c-5bb9-bec3-92e3b7d5ab7b",
+      "parent_session_id": "5e55ea11-0000-4000-8000-00000000dead"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "error": "Failed to register session: insert or update on table \"sessions\" violates foreign key constraint \"sessions_parent_session_id_fkey\"\nDETAIL:  Key (parent_session_id)=(5e55ea11-0000-4000-8000-00000000dead) is not present in table \"sessions\".",
+    "success": false
+  },
+  "mask": []
+}

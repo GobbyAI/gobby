@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_get_sessions_session_id_token_events_machine_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/token-events",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/57d3614e-2a95-5036-bfeb-becae66c7258/token-events",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "57d3614e-2a95-5036-bfeb-becae66c7258"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_get_sessions_session_id_token_events_machine_key_selector.sql"
+    }
+  ],
+  "mask": []
+}

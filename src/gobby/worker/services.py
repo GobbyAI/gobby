@@ -334,14 +334,6 @@ async def start_ui_development_server() -> dict[str, Any]:
     return _ran("ui_development_server")
 
 
-async def start_transcript_pool_prewarm() -> dict[str, Any]:
-    """Prewarm the transcript evidence pool."""
-    from gobby import runner_lifecycle_subsystems as subsystems
-
-    await subsystems.start_background_services(_tracker())
-    return _ran("transcript_pool_prewarm")
-
-
 async def start_startup_ready() -> dict[str, Any]:
     """Mark startup ready."""
     runner = _runner()

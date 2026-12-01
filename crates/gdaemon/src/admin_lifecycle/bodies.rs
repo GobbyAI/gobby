@@ -3,7 +3,7 @@ use axum::http::{Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::front_door::FrontDoorState;
-use crate::front_door::admission::AdmissionHandle;
+use crate::front_door::worker_admission::AdmissionHandle;
 use crate::front_door::health::{json_response, unavailable_with_admission};
 
 pub const LOGIN_GUIDANCE: &str = "Authentication required. CLI clients need an API key in bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.";

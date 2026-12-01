@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "callers_post_auth_sign_in_link_session_ended",
+  "kind": "http",
+  "family": "callers",
+  "backend": "up",
+  "credential": "session:ended",
+  "ledger_key": "HTTP POST /api/auth/sign-in-link",
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/sign-in-link",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "ended",
+        "agent": "synthetic-caller",
+        "status": "expired"
+      }
+    }
+  ],
+  "mask": []
+}

@@ -1,0 +1,66 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_clone_create_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-clones:create_clone",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-clones",
+    "tool": "create_clone",
+    "arguments": {
+      "branch_name": "synthetic-cloned"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/result/clone/id": "uuid_ordinal"
+  },
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": [
+    "/response/result/clone/clone_path",
+    "/response/result/clone/remote_url",
+    "/response/result/clone/base_branch",
+    "/response/result/clone/created_at",
+    "/response/result/clone/updated_at",
+    "/response/result/base_commit_sha",
+    "/response/result/message"
+  ]
+}

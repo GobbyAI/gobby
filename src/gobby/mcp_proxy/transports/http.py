@@ -8,7 +8,7 @@ import httpx2
 from mcp.client import Transport
 from mcp.client.streamable_http import streamable_http_client
 
-from gobby.mcp_proxy.models import MCPServerConfig
+from gobby.mcp_proxy.models import MCPError, MCPServerConfig
 from gobby.mcp_proxy.transports.base import OwnerTaskTransportConnection
 
 if TYPE_CHECKING:
@@ -56,13 +56,13 @@ class HTTPTransportConnection(OwnerTaskTransportConnection):
         from gobby.mcp_proxy.oauth import MCPOAuthStorage, PersistentOAuthProvider
 
         if self.secret_store is None:
-            raise ValueError("MCP OAuth requires an encrypted secret store")
+            raise MCPError("MCP OAuth requires an encrypted secret store")
         return PersistentOAuthProvider(self.config, MCPOAuthStorage(self.secret_store, self.config))
 
     async def _open_transport(self, stack: AsyncExitStack) -> Transport:
         """Build the Streamable HTTP transport over a client owned by ``stack``."""
         if self.config.url is None:
-            raise ValueError(f"URL is required for HTTP server '{self.config.name}'")
+            raise MCPError(f"URL is required for HTTP server '{self.config.name}'")
         managed_client = await stack.enter_async_context(
             build_mcp_http_client(self.config.headers, auth=self._oauth_auth())
         )

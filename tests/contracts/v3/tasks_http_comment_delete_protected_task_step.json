@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_delete_protected_task_step",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:90f17f32c0b52bcddec06181a5f99ff3f97091d5"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/comments/{comment_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d0401/comments/2ad7fb03-8a6e-4b12-93e5-7a9b1c3e0401",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "5e2d1a5e-ed5d-5786-a118-98f6b61563cb"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_comment_delete_protected_task_step.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Task step records cannot be deleted"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "task_id",
+        "parent_comment_id",
+        "author",
+        "author_type",
+        "body"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

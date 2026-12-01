@@ -15,7 +15,13 @@ use std::path::Path;
 use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
-use super::normalize::parse_unordered;
+use super::corpus_pilot::check_multipart;
+use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
+use super::corpus_pilot::{
+    check_pilot_keys, check_seed_capture, check_seed_capture_edge, check_seed_expect,
+    is_known_credential, is_seed_step, target_of,
+};
+use super::normalize::{PATTERN, parse_pattern, parse_unordered};
 
 /// The schema versions the loader accepts: v2 files as they are, and v3 files.
 pub const ACCEPTED_SCHEMAS: [u64; 2] = [2, 3];
@@ -25,28 +31,7 @@ const MANIFEST_FILE: &str = "manifest.json";
 
 /// JSON vectors kept beside the schema 3 cases. Tests read them; the loader never replays them
 /// (Python `V3_NON_CASE_FILES`).
-const V3_NON_CASE_FILES: [&str; 1] = ["grant_encoding.json"];
-
-/// Schema 3 keys in the order the loader requires (Python `V3_KEY_ORDER`).
-const V3_KEY_ORDER: [&str; 17] = [
-    "schema_version",
-    "name",
-    "kind",
-    "family",
-    "backend",
-    "credential",
-    "ledger_key",
-    "request",
-    "invocation",
-    "seed",
-    "response",
-    "db_delta",
-    "side_effects",
-    "normalizers",
-    "mask",
-    "waiver",
-    "native_response",
-];
+const V3_NON_CASE_FILES: [&str; 2] = ["grant_encoding.json", "landing_freeze_vector.json"];
 
 /// The schema 3 keys every case carries (Python `V3_REQUIRED_KEYS`).
 const V3_REQUIRED_KEYS: [&str; 8] = [
@@ -62,7 +47,7 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 
 /// Python's `http_corpus.CREDENTIALS`: the three plain recipes and the admin lifecycle recipes
 /// that only the v3 recorder materializes, from the run's home and database, never persisted.
-const CREDENTIALS: [&str; 12] = [
+const CREDENTIALS: [&str; 13] = [
     "none",
     "operator",
     "grant",
@@ -73,19 +58,24 @@ const CREDENTIALS: [&str; 12] = [
     "cookie_expired",
     "browser_cookie_live",
     "agent_bearer",
-    "signed_restart",
+    "signed_restart",     "signed_restart_bad_mac",
     "holder_bearer",
 ];
-const CHANNELS: [&str; 5] = [
+const CHANNELS: [&str; 6] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
     "provider_edge",
+    "llm_edge",
     "shutdown_marker",
 ];
-const SEED_STEP_SHAPE: &str = "each seed step is one http, sql or fixture object";
-const FIELD_NORMALIZERS: [&str; 5] = ["uuid_ordinal", "monotonic", "timestamp", "bytes", "none"];
+const SEED_STEP_SHAPE: &str = "each seed step is one http, sql, fixture or pilot seed object";
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
+/// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
+/// strings the self-replay writes a pattern rule's sample back into.
+const PATTERN_KINDS: [&str; 2] = ["http", "mcp"];
+const PATTERN_PLACEMENT: &str =
+    "a pattern rule belongs on a response string of an http or mcp case";
 const PARITY_VALUES: [&str; 2] = ["proxy", "native"];
 const ORIGIN_VALUES: [&str; 2] = ["python", "gdaemon"];
 
@@ -107,6 +97,8 @@ pub struct Case {
     pub family: String,
     /// `up` or `down`.
     pub backend: String,
+    /// `front_door` (the default) or `backend`: the listener the case's request is sent to.
+    pub target: String,
     /// The exact ledger key. Present on every schema 3 case; absent on schema 2 cases.
     pub ledger_key: Option<String>,
     /// The request of an HTTP case, in the recorded request shape.
@@ -118,6 +110,10 @@ pub struct Case {
     pub db_delta: Vec<Value>,
     /// Each declared `side_effects` entry as written, including its `recorded` value.
     pub side_effects: Vec<Value>,
+    /// Whether the case keeps its `access-control-` response headers (its `cors_headers` key).
+    pub cors_headers: bool,
+    /// Whether the case records the platform response form (its `platform_http` key).
+    pub platform_http: bool,
     /// Field-path normalizers of the case, keyed by RFC 6901 pointer.
     pub normalizers: Map<String, Value>,
     pub mask: Value,
@@ -184,7 +180,11 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         ));
     }
     let credential = required_str(value, &name, "credential")?;
-    if !CREDENTIALS.contains(&credential.as_str()) {
+    let known = match schema_version {
+        2 => CREDENTIALS.contains(&credential.as_str()),
+        _ => is_known_credential(&credential),
+    };
+    if !known {
         return Err(shape(
             &name,
             format!("credential {credential:?} is unknown"),
@@ -259,6 +259,7 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         check_response(&name, kind, response)?;
     }
     if schema_version == 3 {
+        check_pilot_keys(value)?;
         check_v3_optional(value, &name)?;
         check_mask_resolves(value, &name)?;
     }
@@ -272,12 +273,16 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         kind,
         family,
         backend,
+        target: target_of(value),
         ledger_key,
         request,
         invocation,
         response,
         db_delta: entries(value, &name, "db_delta")?,
         side_effects: entries(value, &name, "side_effects")?,
+        cors_headers: schema_version == 3 && value.get("cors_headers") == Some(&Value::Bool(true)),
+        platform_http: schema_version == 3
+            && value.get("platform_http") == Some(&Value::Bool(true)),
         normalizers,
         mask,
         waiver,
@@ -318,12 +323,22 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
         let steps = seed
             .as_array()
             .ok_or_else(|| shape(case, SEED_STEP_SHAPE))?;
-        if !steps.iter().all(is_seed_step) {
+        if !steps.iter().all(is_case_seed_step) {
             return Err(shape(case, SEED_STEP_SHAPE));
+        }
+        let mut bound = std::collections::BTreeSet::new();
+        for step in steps {
+            check_seed_expect(step).map_err(|detail| shape(case, detail))?;
+            check_seed_capture(step, &mut bound).map_err(|detail| shape(case, detail))?;
+            check_seed_capture_edge(step, &mut bound).map_err(|detail| shape(case, detail))?;
         }
     }
     if let Some(normalizers) = value.get("normalizers") {
-        check_normalizers(normalizers, case, false, true)?;
+        let pattern_kind = value
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| PATTERN_KINDS.contains(&kind));
+        check_normalizers(normalizers, case, false, true, pattern_kind)?;
         check_pointer_keys(normalizers, case)?;
     }
     for entry in entries(value, case, "db_delta")? {
@@ -335,17 +350,13 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
     Ok(())
 }
 
-/// One key of a known kind (Python `_is_seed_step`); a fixture step names its recorder fixture as
-/// a non-empty string.
-fn is_seed_step(step: &Value) -> bool {
-    step.as_object().is_some_and(|map| {
-        map.len() == 1
-            && map.iter().all(|(key, value)| match key.as_str() {
-                "http" | "sql" => true,
-                "fixture" => value.as_str().is_some_and(|name| !name.is_empty()),
-                _ => false,
-            })
-    })
+/// One key of a known kind, or a git step's keys (Python `_is_seed_step`); a fixture step names
+/// its recorder fixture as a non-empty string.
+fn is_case_seed_step(step: &Value) -> bool {
+    match step.as_object().and_then(|map| map.get("fixture").map(|v| (map.len(), v))) {
+        Some((len, fixture)) => len == 1 && fixture.as_str().is_some_and(|name| !name.is_empty()),
+        None => is_seed_step(step),
+    }
 }
 
 /// The schema 3 order rules of one `db_delta` entry (Python `_check_db_delta`): the table, the
@@ -379,7 +390,7 @@ fn check_db_delta(case: &str, entry: &Value) -> Result<(), CorpusError> {
         ));
     }
     if let Some(normalizers) = object.get("normalizers") {
-        check_normalizers(normalizers, case, true, false)?;
+        check_normalizers(normalizers, case, true, false, false)?;
     }
     let order = match object.get("order") {
         None => return Err(shape(case, format!("db_delta {table} order is required"))),
@@ -426,26 +437,30 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
         ));
     }
     if let Some(normalizers) = object.and_then(|map| map.get("normalizers")) {
-        check_normalizers(normalizers, case, false, false)?;
+        check_normalizers(normalizers, case, false, false, false)?;
         check_pointer_keys(normalizers, case)?;
     }
     Ok(())
 }
 
 /// A normalizer map (Python `_check_normalizers`): each value names a field normalizer, or is
-/// `{"name", "after"}` where `after` is legal only on a `db_delta` normalizer and only for timestamps.
-/// A case's own map (`allow_unordered`) may also declare a response collection
+/// `{"name", "after"}` where `after` is legal only on a `db_delta` normalizer and only for
+/// timestamps. A case's own map (`allow_unordered`) may also declare a response collection
 /// `{"name": "unordered", "key": <field>}`, which the comparison sorts by that field.
+/// A pattern rule stands only where `allow_pattern` says so: the case-level map of an http or
+/// mcp case, under a pointer that is `/response` or starts with `/response/`, never a `db_delta`
+/// column or a side-effect pointer.
 fn check_normalizers(
     normalizers: &Value,
     case: &str,
     allow_after: bool,
     allow_unordered: bool,
+    allow_pattern: bool,
 ) -> Result<(), CorpusError> {
     let map = normalizers
         .as_object()
         .ok_or_else(|| shape(case, "normalizers must be an object"))?;
-    for spec in map.values() {
+    for (pointer, spec) in map {
         if allow_unordered && let Some(key) = parse_unordered(spec) {
             key.map_err(|_| {
                 shape(
@@ -455,7 +470,10 @@ fn check_normalizers(
             })?;
             continue;
         }
-        let (_, after) = normalizer_spec(spec, case)?;
+        let (name, after) = normalizer_spec(spec, case)?;
+        if name == PATTERN && !(allow_pattern && under_response(pointer).is_some()) {
+            return Err(shape(case, PATTERN_PLACEMENT));
+        }
         if after.is_some() && !allow_after {
             return Err(shape(
                 case,
@@ -466,8 +484,21 @@ fn check_normalizers(
     Ok(())
 }
 
+/// The part of a case-level pointer below the recorded response: `""` for `/response` itself and
+/// `/rest` for `/response/rest`. A pointer that only shares the text prefix (`/responses`) is not
+/// under the response, so it yields `None`.
+pub fn under_response(pointer: &str) -> Option<&str> {
+    pointer
+        .strip_prefix("/response")
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// One normalizer spec: its field normalizer name and its `after` column, if any.
 fn normalizer_spec(spec: &Value, case: &str) -> Result<(String, Option<String>), CorpusError> {
+    if let Some(pattern) = parse_pattern(spec) {
+        pattern.map_err(|error| shape(case, error.to_string()))?;
+        return Ok((PATTERN.to_owned(), None));
+    }
     let (name, after) = match spec {
         Value::String(name) => (name.clone(), None),
         Value::Object(map)
@@ -494,7 +525,7 @@ fn normalizer_spec(spec: &Value, case: &str) -> Result<(String, Option<String>),
             format!("normalizer {name:?} is not a field normalizer"),
         ));
     }
-    if after.is_some() && name != "timestamp" {
+    if after.is_some() && !AFTER_NORMALIZERS.contains(&name.as_str()) {
         return Err(shape(case, "only the timestamp normalizer takes 'after'"));
     }
     Ok((name, after))
@@ -517,7 +548,7 @@ fn check_request_shape(request: &Value, case: &str) -> Result<(), CorpusError> {
     if request.get("method").is_some_and(Value::is_string)
         && request.get("path").is_some_and(Value::is_string)
     {
-        Ok(())
+        check_multipart(request, case)
     } else {
         Err(shape(case, "request needs a method and a path"))
     }
@@ -675,7 +706,12 @@ enum KeyParts<'a> {
     },
 }
 
-/// Parses a ledger key of `kind`: `HTTP <METHOD> <template>`, `MCP <server>:<tool>` or
+/// The ledger's method for a route served under every method: its key admits any request method
+/// (Python `ANY_METHOD`).
+const ANY_METHOD: &str = "*";
+
+/// Parses a ledger key of `kind`: `HTTP <METHOD> <template>` (the method may be `*`),
+/// `MCP <server>:<tool>` or
 /// `MCP HTTP|stdio <server>:<tool>`, `WS message <type>` and `CLI gobby <verb>`. A keyed MCP name
 /// other than `gobby` is refused (Python `_check_ledger_key`).
 fn parse_key<'a>(case: &str, kind: Kind, key: &'a str) -> Result<KeyParts<'a>, CorpusError> {
@@ -692,7 +728,8 @@ fn parse_key<'a>(case: &str, kind: Kind, key: &'a str) -> Result<KeyParts<'a>, C
                 .strip_prefix("HTTP ")
                 .and_then(|rest| rest.split_once(' '))
                 .ok_or_else(&bad)?;
-            let method_ok = !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase());
+            let method_ok = method == ANY_METHOD
+                || (!method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase()));
             if !method_ok || !template.starts_with('/') || !plain(template) {
                 return Err(bad());
             }
@@ -754,7 +791,7 @@ fn check_ledger_key(
             let requested = request
                 .and_then(|request| request["method"].as_str())
                 .unwrap_or_default();
-            if method != requested {
+            if method != ANY_METHOD && method != requested {
                 return Err(shape(
                     case,
                     format!(
@@ -1085,7 +1122,7 @@ mod tests {
         let effects = recorded_side_effects(&case).expect("side_effects recorded");
         assert_eq!(
             effects,
-            vec![json!([{"channel": "gobby_config_changed", "payload": "@seq@"}])],
+            vec![json!([{"channel": "gobby_config_changed", "payload": "@seq:1@"}])],
             "a side effect's recorded value is its capture list"
         );
     }
@@ -1774,6 +1811,19 @@ mod loader_rule_tests {
     }
 
     #[test]
+    fn a_v3_manifest_ignores_the_landing_freeze_vector() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut listed = http_case();
+        listed["name"] = json!("a");
+        write_case(dir.path(), "a.json", &listed);
+        let vector = json!({"schema_version": 3, "description": "x"});
+        write_case(dir.path(), "landing_freeze_vector.json", &vector);
+        let path = write_manifest(dir.path(), 3, &["a.json"], &families());
+        let cases = load_manifest(&path).expect("the freeze vector is not a case");
+        assert_eq!(cases.len(), 1);
+    }
+
+    #[test]
     fn a_v3_manifest_refuses_an_unlisted_json_file_that_is_not_a_declared_vector() {
         // Python: any .json file that is neither listed nor declared is refused, with or without
         // a ledger_key.
@@ -1830,6 +1880,29 @@ mod loader_rule_tests {
     }
 
     #[test]
+    fn a_schema_3_case_may_name_the_llm_edge_channel() {
+        // A side effect names the llm_edge channel and the script its model pages come from.
+        let value = json!({
+            "schema_version": 3,
+            "name": "rule_probe",
+            "kind": "http",
+            "family": "health",
+            "backend": "up",
+            "credential": "none",
+            "ledger_key": "HTTP GET /api/health",
+            "request": {"method": "GET", "path": "/api/health", "query": {}, "headers": {}, "body": null},
+            "response": {"status": 200, "headers": {}, "body": null},
+            "side_effects": [{"channel": "llm_edge", "match": {"script": "probe.json"}}],
+            "mask": []
+        });
+        let refusal = parse_case(&value).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_none(),
+            "the loader refused an llm_edge side effect: {refusal:?}"
+        );
+    }
+
+    #[test]
     fn a_schema_3_response_collection_may_be_declared_unordered_by_a_key() {
         // A channel list answers rows from an unordered read, so the case sorts them by a stable
         // key before its positional rules apply.
@@ -1877,7 +1950,7 @@ mod loader_rule_tests {
 
     /// The admin lifecycle credential recipes (R6). The recorder alone materializes them; a case
     /// names only the recipe, so the loader must know every name.
-    const ADMIN_LIFECYCLE_RECIPES: [&str; 9] = [
+    const ADMIN_LIFECYCLE_RECIPES: [&str; 10] = [
         "api_key",
         "break_glass",
         "break_glass_wrong",
@@ -1885,7 +1958,7 @@ mod loader_rule_tests {
         "cookie_expired",
         "browser_cookie_live",
         "agent_bearer",
-        "signed_restart",
+        "signed_restart",         "signed_restart_bad_mac",
         "holder_bearer",
     ];
 

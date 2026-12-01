@@ -1,0 +1,3579 @@
+{
+  "cases": [
+    {
+      "id": "ref-claim-worktree-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "claim_worktree called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "claim_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@",
+          "session_id": "@parent@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree @worktree:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "worktree",
+          "resource_id": "@worktree:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-claim-worktree-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "claim_worktree called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "claim_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@",
+          "session_id": "@parent@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-claim-worktree-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "claim_worktree called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "claim_worktree",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff",
+          "session_id": "@parent@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree '@uuid:1@' not found"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-claim-worktree-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "claim_worktree called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          }
+        },
+        "tool": "claim_worktree",
+        "args": {
+          "worktree_id": "d0d00000",
+          "session_id": "@parent@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-release-worktree-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "release_worktree called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "release_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree @worktree:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "worktree",
+          "resource_id": "@worktree:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-release-worktree-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "release_worktree called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "release_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-release-worktree-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "release_worktree called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "release_worktree",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree '@uuid:1@' not found"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-release-worktree-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "release_worktree called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          }
+        },
+        "tool": "release_worktree",
+        "args": {
+          "worktree_id": "d0d00000"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-mark-worktree-merged-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "mark_worktree_merged called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "mark_worktree_merged",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree @worktree:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "worktree",
+          "resource_id": "@worktree:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-mark-worktree-merged-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "mark_worktree_merged called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "mark_worktree_merged",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-mark-worktree-merged-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "mark_worktree_merged called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "mark_worktree_merged",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree '@uuid:1@' not found"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-mark-worktree-merged-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "mark_worktree_merged called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          }
+        },
+        "tool": "mark_worktree_merged",
+        "args": {
+          "worktree_id": "d0d00000"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-abandon-worktree-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "abandon_worktree called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "abandon_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree @worktree:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "worktree",
+          "resource_id": "@worktree:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-abandon-worktree-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "abandon_worktree called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "abandon_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-abandon-worktree-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "abandon_worktree called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "abandon_worktree",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree '@uuid:1@' not found"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-abandon-worktree-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "abandon_worktree called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          }
+        },
+        "tool": "abandon_worktree",
+        "args": {
+          "worktree_id": "d0d00000"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-reactivate-worktree-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "reactivate_worktree called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "reactivate_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree @worktree:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "worktree",
+          "resource_id": "@worktree:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-reactivate-worktree-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "reactivate_worktree called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "reactivate_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-reactivate-worktree-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "reactivate_worktree called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "reactivate_worktree",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree '@uuid:1@' not found"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-reactivate-worktree-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "reactivate_worktree called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          }
+        },
+        "tool": "reactivate_worktree",
+        "args": {
+          "worktree_id": "d0d00000"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-link-task-to-worktree-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "link_task_to_worktree called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          },
+          "tasks": {
+            "linked": {}
+          }
+        },
+        "tool": "link_task_to_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@",
+          "task_id": "@task:linked@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree @worktree:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "worktree",
+          "resource_id": "@worktree:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-link-task-to-worktree-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "link_task_to_worktree called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          },
+          "tasks": {
+            "linked": {}
+          }
+        },
+        "tool": "link_task_to_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@",
+          "task_id": "@task:linked@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-link-task-to-worktree-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "link_task_to_worktree called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          },
+          "tasks": {
+            "linked": {}
+          }
+        },
+        "tool": "link_task_to_worktree",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff",
+          "task_id": "@task:linked@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree '@uuid:1@' not found"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-link-task-to-worktree-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "link_task_to_worktree called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          },
+          "tasks": {
+            "linked": {}
+          }
+        },
+        "tool": "link_task_to_worktree",
+        "args": {
+          "worktree_id": "d0d00000",
+          "task_id": "@task:linked@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-set-worktree-note-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "set_worktree_note called on a node the caller's user owns: the gate admits the caller, then the tool refuses on a caller definition that does not grant note management before it reads the row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "set_worktree_note",
+        "args": {
+          "worktree_id": "@worktree:main@",
+          "owner": "synthetic-owner",
+          "next_action": "synthetic next action",
+          "blocker": "none"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Caller's definition must grant manage_worktree_notes"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-set-worktree-note-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "set_worktree_note called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "set_worktree_note",
+        "args": {
+          "worktree_id": "@worktree:main@",
+          "owner": "synthetic-owner",
+          "next_action": "synthetic next action",
+          "blocker": "none"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-set-worktree-note-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "set_worktree_note called with a full id that names no row: the gate admits the caller, then the tool refuses on a caller definition that does not grant note management before it reads the row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "set_worktree_note",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff",
+          "owner": "synthetic-owner",
+          "next_action": "synthetic next action",
+          "blocker": "none"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Caller's definition must grant manage_worktree_notes"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-set-worktree-note-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "set_worktree_note called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          }
+        },
+        "tool": "set_worktree_note",
+        "args": {
+          "worktree_id": "d0d00000",
+          "owner": "synthetic-owner",
+          "next_action": "synthetic next action",
+          "blocker": "none"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-sync-worktree-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "sync_worktree called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "sync_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree @worktree:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "worktree",
+          "resource_id": "@worktree:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-sync-worktree-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "sync_worktree called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "sync_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-sync-worktree-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "sync_worktree called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "sync_worktree",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree '@uuid:1@' not found"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-sync-worktree-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "sync_worktree called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          }
+        },
+        "tool": "sync_worktree",
+        "args": {
+          "worktree_id": "d0d00000"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-push-branch-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "push_branch called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "push_branch",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree @worktree:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "worktree",
+          "resource_id": "@worktree:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-push-branch-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "push_branch called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "push_branch",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-push-branch-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "push_branch called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "push_branch",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree '@uuid:1@' not found"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-push-branch-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "push_branch called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          }
+        },
+        "tool": "push_branch",
+        "args": {
+          "worktree_id": "d0d00000"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-merge-worktree-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "merge_worktree called on a node the caller's user owns: the gate admits the owner and the row goes to its node as workspace.merge.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "result": {
+            "outcome": "merged",
+            "merge_sha": "1111111111111111111111111111111111111111",
+            "target_head_sha": "2222222222222222222222222222222222222222",
+            "conflicted_files": [],
+            "dirty_paths": []
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "merged": true,
+          "target_branch": "main",
+          "merge_sha": "1111111111111111111111111111111111111111",
+          "target_head_sha": "2222222222222222222222222222222222222222",
+          "pushed": false,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "merged",
+              "cleanup_after": "<datetime>",
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": "<datetime>"
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-merge-worktree-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "merge_worktree called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-merge-worktree-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "merge_worktree called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Worktree '@uuid:1@' not found"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-merge-worktree-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "merge_worktree called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "d0d00000"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-delete-worktree-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "delete_worktree called on a node the caller's user owns: the gate admits the owner and the row goes to its node as workspace.remove.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.remove",
+          "result": {
+            "outcome": "removed"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.remove",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "force": false,
+              "force_delete_branch": false,
+              "merged_into": null
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-delete-worktree-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "delete_worktree called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-delete-worktree-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "delete_worktree called with a full id that names no row: the gate admits the caller and the tool answers already deleted.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "d0d00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "already_deleted": true
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-delete-worktree-ambiguous",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "delete_worktree called with a prefix two rows share: the ownership gate refuses ambiguous_reference before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {},
+            "twin": {}
+          }
+        },
+        "tool": "delete_worktree",
+        "args": {
+          "worktree_id": "d0d00000"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Ambiguous workspace reference; pass the full workspace UUID to disambiguate.",
+          "error_code": "ambiguous_reference",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            },
+            {
+              "id": "@worktree:twin@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/twin",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/twin",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-claim-clone-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "claim_clone called on a node the caller's user owns: the gate admits the caller, then the tool refuses on no session context before it reads the row.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "claim_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "No session context available"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-claim-clone-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "claim_clone called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "claim_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-claim-clone-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "claim_clone called with a full id that names no row: the gate admits the caller, then the tool refuses on no session context before it reads the row.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "claim_clone",
+        "args": {
+          "clone_id": "c0c00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "No session context available"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-release-clone-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "release_clone called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "release_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Clone @clone:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "clone",
+          "resource_id": "@clone:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-release-clone-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "release_clone called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "release_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-release-clone-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "release_clone called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "release_clone",
+        "args": {
+          "clone_id": "c0c00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Clone not found: @uuid:1@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-link-task-to-clone-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "link_task_to_clone called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          },
+          "tasks": {
+            "linked": {}
+          }
+        },
+        "tool": "link_task_to_clone",
+        "args": {
+          "clone_id": "@clone:main@",
+          "task_id": "@task:linked@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Clone @clone:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "clone",
+          "resource_id": "@clone:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-link-task-to-clone-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "link_task_to_clone called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          },
+          "tasks": {
+            "linked": {}
+          }
+        },
+        "tool": "link_task_to_clone",
+        "args": {
+          "clone_id": "@clone:main@",
+          "task_id": "@task:linked@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-link-task-to-clone-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "link_task_to_clone called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          },
+          "tasks": {
+            "linked": {}
+          }
+        },
+        "tool": "link_task_to_clone",
+        "args": {
+          "clone_id": "c0c00000-0000-4000-8000-0000000000ff",
+          "task_id": "@task:linked@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Clone not found: @uuid:1@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-sync-clone-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "sync_clone called on a node the caller's user owns: the gate admits the owner and the tool body refuses a row another machine holds (machine_ownership_mismatch).",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "sync_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Clone @clone:main@ belongs to machine @remote-machine@, not current machine @local-machine@",
+          "error_code": "machine_ownership_mismatch",
+          "resource_kind": "clone",
+          "resource_id": "@clone:main@",
+          "owner_machine_id": "@remote-machine@",
+          "current_machine_id": "@local-machine@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-sync-clone-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "sync_clone called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "sync_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-sync-clone-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "sync_clone called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "sync_clone",
+        "args": {
+          "clone_id": "c0c00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Clone not found: @uuid:1@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-merge-clone-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "merge_clone called on a node the caller's user owns: the gate admits the owner and the row goes to its node as workspace.merge.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "merge_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "result": {
+            "outcome": "merged",
+            "merge_sha": "1111111111111111111111111111111111111111",
+            "target_head_sha": "2222222222222222222222222222222222222222",
+            "conflicted_files": [],
+            "dirty_paths": []
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "merged": true,
+          "target_branch": "main",
+          "merge_sha": "1111111111111111111111111111111111111111",
+          "target_head_sha": "2222222222222222222222222222222222222222",
+          "pushed": false,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "clone",
+              "path": "/node-only/@remote-machine@/clones/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "merged",
+              "cleanup_after": "<datetime>",
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-merge-clone-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "merge_clone called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "merge_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-merge-clone-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "merge_clone called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "merge_clone",
+        "args": {
+          "clone_id": "c0c00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Clone not found: @uuid:1@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-delete-clone-owned",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "delete_clone called on a node the caller's user owns: the gate admits the owner and the row goes to its node as workspace.remove.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "delete_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        },
+        "script": {
+          "command": "workspace.remove",
+          "result": {
+            "outcome": "removed"
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.remove",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "clone",
+              "path": "/node-only/@remote-machine@/clones/main",
+              "branch_name": "synthetic/main",
+              "source_root": "/node-only/@remote-machine@/checkout",
+              "force": false,
+              "force_delete_branch": false,
+              "merged_into": null
+            },
+            "timeout_ms": 30000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-delete-clone-foreign",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "delete_clone called on a node another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "delete_clone",
+        "args": {
+          "clone_id": "@clone:main@"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-delete-clone-unknown",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "delete_clone called with a full id that names no row: the gate admits the caller and the tool finds no row.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "delete_clone",
+        "args": {
+          "clone_id": "c0c00000-0000-4000-8000-0000000000ff"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "Clone not found: @uuid:1@"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-create-worktree-foreign-hub",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "create_worktree called on a hub whose machine another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "create_worktree",
+        "args": {
+          "branch_name": "synthetic/new"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-cleanup-stale-worktrees-foreign-hub",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "cleanup_stale_worktrees called on a hub whose machine another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "cleanup_stale_worktrees",
+        "args": {},
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-create-clone-foreign-hub",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "create_clone called on a hub whose machine another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "create_clone",
+        "args": {
+          "branch_name": "synthetic/new"
+        },
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-cleanup-stale-clones-foreign-hub",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "cleanup_stale_clones called on a hub whose machine another user owns: the ownership gate refuses machine_not_owned before the tool runs.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "cleanup_stale_clones",
+        "args": {},
+        "caller": "foreign"
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_owned",
+          "error_code": "machine_not_owned",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ref-create-worktree-unregistered-hub-machine-is-refused-machine-not-found",
+      "kind": "reference",
+      "provenance": "synthetic",
+      "description": "create_worktree on a hub whose own machine has no machines row: the ownership gate cannot find the machine and refuses machine_not_found before the tool runs.",
+      "input": {
+        "seed": {
+          "hub_machine": "unregistered"
+        },
+        "tool": "create_worktree",
+        "args": {
+          "branch_name": "synthetic/new"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error": "machine_not_found",
+          "error_code": "machine_not_found",
+          "stage": "none"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

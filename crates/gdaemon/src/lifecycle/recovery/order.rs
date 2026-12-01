@@ -21,7 +21,7 @@ use gobby_core::startup_step::StepOutcome;
 use serde_json::{Value, json};
 
 use super::{OrderReport, RecoveryDriver, RecoveryRow, Round};
-use crate::front_door::admission::AdmissionState;
+use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::recovery::SlotSpec;
 use crate::lifecycle::recovery::carry::{
     CallClass, StepRecords, agent_run_params, barrier_complete_params, classification_params,

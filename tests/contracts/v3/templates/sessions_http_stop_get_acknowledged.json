@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_get_acknowledged",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/c9502ef6-9d22-5f8f-9d89-99286ba34ff0/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_get_acknowledged.sql"
+    }
+  ],
+  "mask": []
+}

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{AdminLifecycleFamily, LEASE_HANDOFF_PATH, RESTART_PATH, SHUTDOWN_PATH};
 use crate as daemon;
 use crate::front_door::FrontDoorState;
-use crate::front_door::admission::{AdmissionHandle, AdmissionState, AdmissionWriter};
+use crate::front_door::worker_admission::{AdmissionHandle, AdmissionState, AdmissionWriter};
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
 
@@ -115,13 +115,20 @@ async fn ports_extension_missing_in_rust_mode_answers_typed_503() {
 
 #[tokio::test]
 async fn python_mode_still_proxies_admin_lifecycle_requests() {
+    use axum::http::header::AUTHORIZATION;
+    use support::key;
+
     let target = stub_target().await;
     let context = context(Path::new(""), RunnerMode::Python, None);
     let door = native_door(state(target, context), FAMILIES);
     for path in ROWS {
-        let response = door
-            .handle(request(path).body(Body::empty()).unwrap(), peer(), false)
-            .await;
+        // The front door authenticates before any after-authenticate claim, as Python's
+        // middleware does, so the proxied request carries the operator's key.
+        let request = request(path)
+            .header(AUTHORIZATION, format!("Bearer {}", key()))
+            .body(Body::empty())
+            .unwrap();
+        let response = door.handle(request, peer(), false).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
     }
 }

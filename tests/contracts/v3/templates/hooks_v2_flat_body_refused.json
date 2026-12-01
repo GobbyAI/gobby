@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "hooks_v2_flat_body_refused",
+  "kind": "http",
+  "family": "hooks",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/hooks/execute",
+  "request": {
+    "method": "POST",
+    "path": "/api/hooks/execute",
+    "query": {},
+    "headers": {"X-Gobby-Envelope-Id": "hooks_v2_flat_body_refused"},
+    "body": {
+      "hook_type": "Notification",
+      "input_data": {},
+      "source": "claude"
+    }
+  },
+  "seed": [
+    {"project": {}}
+  ],
+  "db_delta": [],
+  "mask": []
+}

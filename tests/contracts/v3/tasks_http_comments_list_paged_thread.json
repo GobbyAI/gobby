@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comments_list_paged_thread",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:baf137d181747f279f6b5f997ca86dff4f47e6d0"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/comments",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e1601/comments",
+    "query": {
+      "limit": "2",
+      "offset": "1"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "30d28cc9-aab0-50a4-95f5-f29e1a981353"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_comments_list_paged_thread.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "comments": [
+        {
+          "id": "e6a3b7d9-4c2f-4d8e-9fa1-3c5d7e9f1602",
+          "task_id": "d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e1601",
+          "parent_comment_id": null,
+          "author": "synthetic-author-two",
+          "author_type": "session",
+          "body": "Synthetic second comment.",
+          "created_at": "2026-01-02T00:00:01Z",
+          "updated_at": "2026-01-02T00:00:01Z"
+        },
+        {
+          "id": "e6a3b7d9-4c2f-4d8e-9fa1-3c5d7e9f1603",
+          "task_id": "d5f2a6c8-3b1e-4c7d-8e90-2b4c6d8e1601",
+          "parent_comment_id": "e6a3b7d9-4c2f-4d8e-9fa1-3c5d7e9f1601",
+          "author": "synthetic-author-two",
+          "author_type": "session",
+          "body": "Synthetic reply to the first.",
+          "created_at": "2026-01-02T00:00:02Z",
+          "updated_at": "2026-01-02T00:00:02Z"
+        }
+      ],
+      "count": 2,
+      "total": 4
+    }
+  },
+  "mask": []
+}

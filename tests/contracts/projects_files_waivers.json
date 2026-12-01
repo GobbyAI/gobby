@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "waivers": [
+    {
+      "id": "projects.projects-put.cross-store-recovery",
+      "surface": "HTTP PUT /api/projects/{project_id}",
+      "behaviour": "A policy save that raises after project.json was published rolls the row update back but leaves the published file, so the two stores disagree",
+      "decision": ".gobby/plans/gdaemon-projects-files-docs-family.md#4.6",
+      "replacement": "The native update journals the metadata publication under the project lock and recovers or rolls it back with the row, so a failed save leaves neither store changed"
+    },
+    {
+      "id": "projects.projects-patch.cross-store-recovery",
+      "surface": "HTTP PATCH /api/projects/{project_id}",
+      "behaviour": "A policy save that raises after project.json was published rolls the row update back but leaves the published file, so the two stores disagree",
+      "decision": ".gobby/plans/gdaemon-projects-files-docs-family.md#4.6",
+      "replacement": "The native update journals the metadata publication under the project lock and recovers or rolls it back with the row, so a failed save leaves neither store changed"
+    }
+  ]
+}

@@ -3,6 +3,7 @@
 
 use super::{
     BackendConfig,
+    group_exit::{GROUP_EXIT_WAIT, end_group_blocking, end_group_then_reap},
     spawn::{SPAWN_DEADLINE, seal_inherited_descriptors, seal_plan, spawn_bounded},
 };
 use crate::lease::{NamedGuard, NamedLock};
@@ -31,7 +32,7 @@ use tokio::{
     process::{Child, Command},
     sync::watch,
     task::JoinHandle,
-    time::{Instant, sleep, sleep_until, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 
 use crate::lifecycle::stop::budget::KILL_REAP;
@@ -365,17 +366,16 @@ impl BackendChild {
         }
     }
 
-    /// Waits for the leader's own exit, then sweeps its group and reaps it. The leader stays
-    /// unreaped until the sweep, so its PID still names the group the sweep kills (E5).
+    /// Ends the group of a leader seen exiting on its own: the rest of the group gets
+    /// `GROUP_EXIT_WAIT` to leave, a member still alive then is killed, and only then is the
+    /// leader reaped, so its PID still names the group throughout (E5).
     pub(super) async fn wait_and_sweep(&mut self) -> Result<ExitStatus> {
-        let Some(leader) = self.group else {
-            return Ok(self.child.wait().await?);
-        };
-        while !leader_has_exited(leader) {
-            sleep(LEADER_POLL).await;
+        #[cfg(test)]
+        if self.group.is_some() {
+            self.leader_unreaped_at_sweep = Some(self.child.id().is_some());
         }
-        self.kill_group()?;
-        Ok(timeout(KILL_REAP, self.child.wait()).await??)
+        let end = end_group_then_reap(&mut self.child, &mut self.group, GROUP_EXIT_WAIT);
+        Ok(timeout(GROUP_EXIT_WAIT + KILL_REAP, end).await??)
     }
 
     /// Reaps the swept leader and settles stderr inside one window that ends at `reap_end`: the
@@ -403,7 +403,11 @@ impl BackendChild {
 impl Drop for BackendChild {
     fn drop(&mut self) {
         self.stderr.abort();
-        if let Err(error) = self.kill_group() {
+        // A supervisor that leaves early (an error, a panic, a cancelled future) still owns the
+        // group here, so the group gets the same bounded wait as after a leader's own exit.
+        if let Some(group) = self.group.take()
+            && let Err(error) = end_group_blocking(group, GROUP_EXIT_WAIT)
+        {
             tracing::warn!(target: "gobby.lifecycle", "backend group cleanup: {error}");
         }
     }

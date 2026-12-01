@@ -1,0 +1,39 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_add_duplicate",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP POST /api/mcp/servers",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/servers",
+    "query": {},
+    "headers": {},
+    "body": {
+      "name": "mux-stdio",
+      "transport": "stdio",
+      "command": "mux-stdio",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "success": false,
+      "error": "duplicate",
+      "name": "mux-stdio",
+      "id": "2a6f851a-b1f9-56b7-b3f9-5bc0c533ebb2",
+      "scope": "global",
+      "template": null
+    }
+  },
+  "mask": []
+}

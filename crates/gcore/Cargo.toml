@@ -24,7 +24,7 @@ search = []
 graph-analytics = []
 ai = ["dep:reqwest", "dep:base64", "dep:bytes", "dep:httpdate", "dep:rand", "reqwest/multipart"]
 # The `RouteFamily` seam gdaemon and its family crates share.
-route-family = ["dep:axum", "postgres-pool"]
+route-family = ["dep:axum", "postgres-pool", "dep:hmac"]
 # The loopback break-glass credential: OS-random bytes, base64url-encoded.
 break-glass = ["dep:rand", "dep:base64"]
 full = ["postgres", "falkor", "qdrant", "indexing", "search", "graph-analytics", "ai", "break-glass"]
@@ -72,8 +72,18 @@ rand = { version = "0.8", optional = true }
 ureq = { version = "2", features = ["json"] }
 ignore = { version = "0.4", optional = true }
 sha2 = "0.11"
+# Capability token MACs; 0.13 pairs with sha2 0.11 above.
+hmac = { version = "0.13", optional = true }
 urlencoding = { version = "2", optional = true }
 axum = { version = "0.8", default-features = false, optional = true }
+
+# The project metadata guard's Windows leg: LockFileEx and handle-validated no-follow opens.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
 
 [dev-dependencies]
 tempfile = "3"

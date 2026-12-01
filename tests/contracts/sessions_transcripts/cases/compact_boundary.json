@@ -1,0 +1,1231 @@
+{
+  "cases": [
+    {
+      "id": "compact_boundary_inside_window",
+      "kind": "compact_boundary",
+      "provenance": "synthetic",
+      "cli_format": "codex",
+      "operation": "between",
+      "files": [
+        {
+          "path": "work/rollout.jsonl",
+          "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Compact soon.\"}]}}\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:05:00+00:00\"}\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:20:00+00:00\"}\n"
+        }
+      ],
+      "queries": [
+        {
+          "transcript": "work/rollout.jsonl",
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:00:00+00:00",
+          "deadline": "2026-08-27T12:10:00+00:00"
+        },
+        {
+          "transcript": "work/rollout.jsonl",
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:10:00+00:00",
+          "deadline": "2026-08-27T12:30:00+00:00"
+        },
+        {
+          "transcript": "work/rollout.jsonl",
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:05:00+00:00",
+          "deadline": "2026-08-27T12:05:00+00:00"
+        },
+        {
+          "transcript": "work/rollout.jsonl",
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:00:00+00:00",
+          "deadline": "2026-08-27T12:30:00+00:00"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "query": {
+              "transcript": "work/rollout.jsonl",
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:00:00+00:00",
+              "deadline": "2026-08-27T12:10:00+00:00"
+            },
+            "boundary": "2026-08-27T12:05:00+00:00"
+          },
+          {
+            "query": {
+              "transcript": "work/rollout.jsonl",
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:10:00+00:00",
+              "deadline": "2026-08-27T12:30:00+00:00"
+            },
+            "boundary": "2026-08-27T12:20:00+00:00"
+          },
+          {
+            "query": {
+              "transcript": "work/rollout.jsonl",
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:05:00+00:00",
+              "deadline": "2026-08-27T12:05:00+00:00"
+            },
+            "boundary": "2026-08-27T12:05:00+00:00"
+          },
+          {
+            "query": {
+              "transcript": "work/rollout.jsonl",
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:00:00+00:00",
+              "deadline": "2026-08-27T12:30:00+00:00"
+            },
+            "boundary": "2026-08-27T12:05:00+00:00"
+          }
+        ]
+      }
+    },
+    {
+      "id": "compact_boundary_refusals",
+      "kind": "compact_boundary",
+      "provenance": "synthetic",
+      "cli_format": "codex",
+      "operation": "between",
+      "files": [
+        {
+          "path": "work/rollout.jsonl",
+          "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Compact soon.\"}]}}\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:05:00+00:00\"}\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:20:00+00:00\"}\n"
+        },
+        {
+          "path": "work/dir/inner.jsonl",
+          "text": "{}\n"
+        },
+        {
+          "path": "work/no-meta.jsonl",
+          "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}}\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:05:00+00:00\"}\n"
+        },
+        {
+          "path": "work/bad-first.jsonl",
+          "text": "{not json\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:05:00+00:00\"}\n"
+        },
+        {
+          "path": "work/odd-records.jsonl",
+          "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"the word compacted appears here\"}]}}\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:05:00\"}\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"}}\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"not a time\"}\n{\"type\":\"compacted\", broken\n[\"compacted\"]\n"
+        }
+      ],
+      "queries": [
+        {
+          "transcript": null,
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:00:00+00:00",
+          "deadline": "2026-08-27T12:10:00+00:00"
+        },
+        {
+          "transcript": "work/missing.jsonl",
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:00:00+00:00",
+          "deadline": "2026-08-27T12:10:00+00:00"
+        },
+        {
+          "transcript": "work/dir",
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:00:00+00:00",
+          "deadline": "2026-08-27T12:10:00+00:00"
+        },
+        {
+          "transcript": "work/no-meta.jsonl",
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:00:00+00:00",
+          "deadline": "2026-08-27T12:10:00+00:00"
+        },
+        {
+          "transcript": "work/rollout.jsonl",
+          "external_id": "other-session",
+          "authored_at": "2026-08-27T12:00:00+00:00",
+          "deadline": "2026-08-27T12:10:00+00:00"
+        },
+        {
+          "transcript": "work/bad-first.jsonl",
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:00:00+00:00",
+          "deadline": "2026-08-27T12:10:00+00:00"
+        },
+        {
+          "transcript": "work/rollout.jsonl",
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:06:00+00:00",
+          "deadline": "2026-08-27T12:19:00+00:00"
+        },
+        {
+          "transcript": "work/odd-records.jsonl",
+          "external_id": "codex-session",
+          "authored_at": "2026-08-27T12:00:00+00:00",
+          "deadline": "2026-08-27T12:10:00+00:00"
+        }
+      ],
+      "expect": {
+        "answers": [
+          {
+            "query": {
+              "transcript": null,
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:00:00+00:00",
+              "deadline": "2026-08-27T12:10:00+00:00"
+            },
+            "boundary": null
+          },
+          {
+            "query": {
+              "transcript": "work/missing.jsonl",
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:00:00+00:00",
+              "deadline": "2026-08-27T12:10:00+00:00"
+            },
+            "boundary": null
+          },
+          {
+            "query": {
+              "transcript": "work/dir",
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:00:00+00:00",
+              "deadline": "2026-08-27T12:10:00+00:00"
+            },
+            "boundary": null
+          },
+          {
+            "query": {
+              "transcript": "work/no-meta.jsonl",
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:00:00+00:00",
+              "deadline": "2026-08-27T12:10:00+00:00"
+            },
+            "boundary": null
+          },
+          {
+            "query": {
+              "transcript": "work/rollout.jsonl",
+              "external_id": "other-session",
+              "authored_at": "2026-08-27T12:00:00+00:00",
+              "deadline": "2026-08-27T12:10:00+00:00"
+            },
+            "boundary": null
+          },
+          {
+            "query": {
+              "transcript": "work/bad-first.jsonl",
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:00:00+00:00",
+              "deadline": "2026-08-27T12:10:00+00:00"
+            },
+            "boundary": null
+          },
+          {
+            "query": {
+              "transcript": "work/rollout.jsonl",
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:06:00+00:00",
+              "deadline": "2026-08-27T12:19:00+00:00"
+            },
+            "boundary": null
+          },
+          {
+            "query": {
+              "transcript": "work/odd-records.jsonl",
+              "external_id": "codex-session",
+              "authored_at": "2026-08-27T12:00:00+00:00",
+              "deadline": "2026-08-27T12:10:00+00:00"
+            },
+            "boundary": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "compact_boundary_codex_fresh_compacted",
+      "kind": "compact_boundary",
+      "provenance": "synthetic",
+      "cli_format": "codex",
+      "operation": "codex_fresh_compacted",
+      "scenarios": [
+        {
+          "name": "codex rollout",
+          "transcript": "work/rollout.jsonl",
+          "steps": [
+            {
+              "call": "saw_fresh_compacted"
+            },
+            {
+              "append": "{\"timestamp\":\"2026-08-27T12:00:03.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"still working\"}]}}\n"
+            },
+            {
+              "call": "saw_fresh_compacted"
+            },
+            {
+              "append": "{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:30:00+00:00\"}"
+            },
+            {
+              "call": "saw_fresh_compacted"
+            },
+            {
+              "append": "\n"
+            },
+            {
+              "call": "saw_fresh_compacted"
+            },
+            {
+              "call": "saw_fresh_compacted"
+            },
+            {
+              "truncate": 10
+            },
+            {
+              "call": "saw_fresh_compacted"
+            }
+          ],
+          "cursor": "codex",
+          "files": [
+            {
+              "path": "work/rollout.jsonl",
+              "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Compact soon.\"}]}}\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:05:00+00:00\"}\n{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:20:00+00:00\"}\n"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "scenarios": [
+          {
+            "name": "codex rollout",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "call": "saw_fresh_compacted"
+                },
+                "answer": false,
+                "offset": 465
+              },
+              {
+                "step": {
+                  "append": "{\"timestamp\":\"2026-08-27T12:00:03.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"still working\"}]}}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "saw_fresh_compacted"
+                },
+                "answer": false,
+                "offset": 635
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:30:00+00:00\"}"
+                }
+              },
+              {
+                "step": {
+                  "call": "saw_fresh_compacted"
+                },
+                "answer": false,
+                "offset": 727
+              },
+              {
+                "step": {
+                  "append": "\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "saw_fresh_compacted"
+                },
+                "answer": true,
+                "offset": 728
+              },
+              {
+                "step": {
+                  "call": "saw_fresh_compacted"
+                },
+                "answer": false,
+                "offset": 728
+              },
+              {
+                "step": {
+                  "truncate": 10
+                }
+              },
+              {
+                "step": {
+                  "call": "saw_fresh_compacted"
+                },
+                "answer": {
+                  "error": "TranscriptObservationError",
+                  "message": "transcript was truncated: <home>/work/rollout.jsonl"
+                },
+                "offset": 728
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "compact_boundary_droid_fresh_compacted",
+      "kind": "compact_boundary",
+      "provenance": "synthetic",
+      "cli_format": "droid",
+      "operation": "droid_fresh_compacted",
+      "scenarios": [
+        {
+          "name": "droid session",
+          "transcript": "work/droid.jsonl",
+          "steps": [
+            {
+              "append": "{\"type\":\"message\",\"id\":\"m2\"}\n"
+            },
+            {
+              "call": "saw_fresh_compacted"
+            },
+            {
+              "append": "{\"type\":\"compaction_state\",\"summary\":\"s\"}\n"
+            },
+            {
+              "call": "saw_fresh_compacted"
+            },
+            {
+              "call": "saw_fresh_compacted"
+            },
+            {
+              "replace": "{\"type\":\"session_start\",\"id\":\"droid-session\"}\n"
+            },
+            {
+              "call": "saw_fresh_compacted"
+            }
+          ],
+          "cursor": "droid",
+          "files": [
+            {
+              "path": "work/droid.jsonl",
+              "text": "{\"type\":\"session_start\",\"id\":\"droid-session\"}\n"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "scenarios": [
+          {
+            "name": "droid session",
+            "opened": "cursor",
+            "steps": [
+              {
+                "step": {
+                  "append": "{\"type\":\"message\",\"id\":\"m2\"}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "saw_fresh_compacted"
+                },
+                "answer": false,
+                "offset": 75
+              },
+              {
+                "step": {
+                  "append": "{\"type\":\"compaction_state\",\"summary\":\"s\"}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "saw_fresh_compacted"
+                },
+                "answer": true,
+                "offset": 117
+              },
+              {
+                "step": {
+                  "call": "saw_fresh_compacted"
+                },
+                "answer": false,
+                "offset": 117
+              },
+              {
+                "step": {
+                  "replace": "{\"type\":\"session_start\",\"id\":\"droid-session\"}\n"
+                }
+              },
+              {
+                "step": {
+                  "call": "saw_fresh_compacted"
+                },
+                "answer": {
+                  "error": "TranscriptObservationError",
+                  "message": "transcript was replaced: <home>/work/droid.jsonl"
+                },
+                "offset": 117
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "compact_boundary_reconcile",
+      "kind": "compact_boundary",
+      "provenance": "synthetic",
+      "cli_format": "codex",
+      "operation": "reconcile",
+      "files": [
+        {
+          "path": "work/rollout.jsonl",
+          "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+        },
+        {
+          "path": "work/claude.jsonl",
+          "text": "{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-27T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Prompt 0: describe widget step 0.\"}}\n{\"type\":\"assistant\",\"uuid\":\"a0\",\"timestamp\":\"2026-08-27T12:00:01Z\",\"message\":{\"id\":\"msg-0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Widget step 0 done.\"}]}}\n"
+        }
+      ],
+      "sessions": {
+        "synthetic-session": {
+          "source": "codex",
+          "transcript": "work/rollout.jsonl"
+        },
+        "synthetic-claude": {
+          "source": "claude",
+          "transcript": "work/claude.jsonl"
+        },
+        "synthetic-unavailable": {
+          "source": "codex"
+        }
+      },
+      "steps": [
+        {
+          "reconcile": true
+        },
+        {
+          "reconcile": true,
+          "session_id": "synthetic-claude"
+        },
+        {
+          "reconcile": true,
+          "session_id": "synthetic-unavailable"
+        },
+        {
+          "reconcile": true,
+          "session_id": "synthetic-unknown"
+        },
+        {
+          "register": "work/rollout.jsonl",
+          "source": "codex"
+        },
+        {
+          "append": "{\"timestamp\":\"2026-08-27T12:00:05.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Another widget answer.\"}]}}\n",
+          "path": "work/rollout.jsonl"
+        },
+        {
+          "reconcile": true
+        },
+        {
+          "new_processor": {
+            "session_manager": false
+          }
+        },
+        {
+          "reconcile": true
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "step": {
+              "reconcile": true
+            },
+            "answer": {
+              "flushed": true,
+              "error": null
+            },
+            "calls": [
+              {
+                "collaborator": "session_manager",
+                "method": "get",
+                "args": [
+                  "synthetic-session"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_manager",
+                "method": "revive_expired_terminal_session",
+                "args": [
+                  "synthetic-session"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "websocket",
+                "method": "broadcast",
+                "args": [
+                  {
+                    "type": "session_message",
+                    "session_id": "synthetic-session",
+                    "message": {
+                      "id": "synthetic-session-user-0",
+                      "role": "user",
+                      "content": "Run the widget check.",
+                      "timestamp": "2026-08-27T12:00:01+00:00",
+                      "content_blocks": [
+                        {
+                          "type": "text",
+                          "content": "Run the widget check.",
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "server_name": null,
+                          "source": null,
+                          "raw": null,
+                          "source_line": 0,
+                          "block_type": null
+                        }
+                      ],
+                      "model": null,
+                      "usage": null
+                    },
+                    "complete": true
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "websocket",
+                "method": "broadcast",
+                "args": [
+                  {
+                    "type": "session_message",
+                    "session_id": "synthetic-session",
+                    "message": {
+                      "id": "synthetic-session-assistant-synthetic-session:codex:1",
+                      "role": "assistant",
+                      "content": "Widget check passed.",
+                      "timestamp": "2026-08-27T12:00:02+00:00",
+                      "content_blocks": [
+                        {
+                          "type": "text",
+                          "content": "Widget check passed.",
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "server_name": null,
+                          "source": null,
+                          "raw": null,
+                          "source_line": 1,
+                          "block_type": null
+                        }
+                      ],
+                      "model": null,
+                      "usage": null
+                    },
+                    "complete": false
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_manager",
+                "method": "touch",
+                "args": [
+                  "synthetic-session"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_manager",
+                "method": "update_stats",
+                "args": [
+                  "synthetic-session"
+                ],
+                "kwargs": {
+                  "message_count": 2,
+                  "turn_count": 1,
+                  "tool_call_count": 0,
+                  "last_assistant_content": "Widget check passed."
+                },
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "registered_path": null,
+              "source": null,
+              "has_parser": false,
+              "has_index_appender": false,
+              "file_state_recorded": false,
+              "byte_offset": null,
+              "message_index": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "current_group": null,
+              "restored_render": false,
+              "mirror_start_offset": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "stopped": false
+            }
+          },
+          {
+            "step": {
+              "reconcile": true,
+              "session_id": "synthetic-claude"
+            },
+            "answer": {
+              "flushed": false,
+              "error": "session is not registered as Codex"
+            },
+            "calls": [
+              {
+                "collaborator": "session_manager",
+                "method": "get",
+                "args": [
+                  "synthetic-claude"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "registered_path": null,
+              "source": null,
+              "has_parser": false,
+              "has_index_appender": false,
+              "file_state_recorded": false,
+              "byte_offset": null,
+              "message_index": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "current_group": null,
+              "restored_render": false,
+              "mirror_start_offset": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "stopped": false
+            }
+          },
+          {
+            "step": {
+              "reconcile": true,
+              "session_id": "synthetic-unavailable"
+            },
+            "answer": {
+              "flushed": false,
+              "error": "Codex session transcript is unavailable"
+            },
+            "calls": [
+              {
+                "collaborator": "session_manager",
+                "method": "get",
+                "args": [
+                  "synthetic-unavailable"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "registered_path": null,
+              "source": null,
+              "has_parser": false,
+              "has_index_appender": false,
+              "file_state_recorded": false,
+              "byte_offset": null,
+              "message_index": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "current_group": null,
+              "restored_render": false,
+              "mirror_start_offset": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "stopped": false
+            }
+          },
+          {
+            "step": {
+              "reconcile": true,
+              "session_id": "synthetic-unknown"
+            },
+            "answer": {
+              "flushed": false,
+              "error": "session is not registered as Codex"
+            },
+            "calls": [
+              {
+                "collaborator": "session_manager",
+                "method": "get",
+                "args": [
+                  "synthetic-unknown"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "registered_path": null,
+              "source": null,
+              "has_parser": false,
+              "has_index_appender": false,
+              "file_state_recorded": false,
+              "byte_offset": null,
+              "message_index": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "current_group": null,
+              "restored_render": false,
+              "mirror_start_offset": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "stopped": false
+            }
+          },
+          {
+            "step": {
+              "register": "work/rollout.jsonl",
+              "source": "codex"
+            },
+            "answer": null,
+            "calls": [
+              {
+                "collaborator": "session_manager",
+                "method": "update_stats",
+                "args": [
+                  "synthetic-session"
+                ],
+                "kwargs": {
+                  "message_count": 2,
+                  "turn_count": 1,
+                  "tool_call_count": 0,
+                  "last_assistant_content": "Widget check passed."
+                },
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "registered_path": "<home>/work/rollout.jsonl",
+              "source": "codex",
+              "has_parser": true,
+              "has_index_appender": true,
+              "file_state_recorded": true,
+              "byte_offset": 464,
+              "message_index": 1,
+              "stats": {
+                "message_count": 2,
+                "turn_count": 1,
+                "tool_call_count": 0,
+                "last_assistant_content": "Widget check passed."
+              },
+              "stats_hydration_skipped": false,
+              "current_group": "synthetic-session-assistant-synthetic-session:codex:1",
+              "restored_render": true,
+              "mirror_start_offset": 464,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "stopped": false
+            }
+          },
+          {
+            "step": {
+              "append": "{\"timestamp\":\"2026-08-27T12:00:05.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Another widget answer.\"}]}}\n",
+              "path": "work/rollout.jsonl"
+            }
+          },
+          {
+            "step": {
+              "reconcile": true
+            },
+            "answer": {
+              "flushed": true,
+              "error": null
+            },
+            "calls": [
+              {
+                "collaborator": "session_manager",
+                "method": "revive_expired_terminal_session",
+                "args": [
+                  "synthetic-session"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "websocket",
+                "method": "broadcast",
+                "args": [
+                  {
+                    "type": "session_message",
+                    "session_id": "synthetic-session",
+                    "message": {
+                      "id": "synthetic-session-assistant-synthetic-session:codex:1",
+                      "role": "assistant",
+                      "content": "Widget check passed.Another widget answer.",
+                      "timestamp": "2026-08-27T12:00:02+00:00",
+                      "content_blocks": [
+                        {
+                          "type": "text",
+                          "content": "Widget check passed.Another widget answer.",
+                          "tool_calls": null,
+                          "tool_name": null,
+                          "server_name": null,
+                          "source": null,
+                          "raw": null,
+                          "source_line": 1,
+                          "block_type": null
+                        }
+                      ],
+                      "model": null,
+                      "usage": null
+                    },
+                    "complete": false
+                  }
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_manager",
+                "method": "touch",
+                "args": [
+                  "synthetic-session"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "session_manager",
+                "method": "update_stats",
+                "args": [
+                  "synthetic-session"
+                ],
+                "kwargs": {
+                  "message_count": 3,
+                  "turn_count": 2,
+                  "tool_call_count": 0,
+                  "last_assistant_content": "Another widget answer."
+                },
+                "outcome": "ok"
+              }
+            ],
+            "state": {
+              "registered_path": "<home>/work/rollout.jsonl",
+              "source": "codex",
+              "has_parser": true,
+              "has_index_appender": true,
+              "file_state_recorded": true,
+              "byte_offset": 643,
+              "message_index": 2,
+              "stats": {
+                "message_count": 3,
+                "turn_count": 2,
+                "tool_call_count": 0,
+                "last_assistant_content": "Another widget answer."
+              },
+              "stats_hydration_skipped": false,
+              "current_group": "synthetic-session-assistant-synthetic-session:codex:1",
+              "restored_render": true,
+              "mirror_start_offset": 464,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [
+                2
+              ],
+              "pending_turn_completion": false,
+              "quota_caught_up": true,
+              "stopped": false
+            }
+          },
+          {
+            "step": {
+              "new_processor": {
+                "session_manager": false
+              }
+            },
+            "answer": null,
+            "calls": [],
+            "state": {
+              "registered_path": null,
+              "source": null,
+              "has_parser": false,
+              "has_index_appender": false,
+              "file_state_recorded": false,
+              "byte_offset": null,
+              "message_index": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "current_group": null,
+              "restored_render": false,
+              "mirror_start_offset": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "stopped": false
+            }
+          },
+          {
+            "step": {
+              "reconcile": true
+            },
+            "answer": {
+              "flushed": false,
+              "error": "session is not registered as Codex"
+            },
+            "calls": [],
+            "state": {
+              "registered_path": null,
+              "source": null,
+              "has_parser": false,
+              "has_index_appender": false,
+              "file_state_recorded": false,
+              "byte_offset": null,
+              "message_index": null,
+              "stats": null,
+              "stats_hydration_skipped": false,
+              "current_group": null,
+              "restored_render": false,
+              "mirror_start_offset": null,
+              "mirror_eligible_ids": [],
+              "mirror_eligible_lines": [],
+              "pending_turn_completion": false,
+              "quota_caught_up": false,
+              "stopped": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "compact_boundary_out_of_band_watch",
+      "kind": "compact_boundary",
+      "provenance": "synthetic",
+      "cli_format": "codex",
+      "operation": "watch",
+      "scenarios": [
+        {
+          "name": "compacted on the second poll",
+          "session_id": "synthetic-session-compacted",
+          "transcript": "work/compacted.jsonl",
+          "files": [
+            {
+              "path": "work/compacted.jsonl",
+              "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+            }
+          ],
+          "poll_actions": [
+            {
+              "poll": 2,
+              "append": "{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:30:00+00:00\"}\n"
+            }
+          ]
+        },
+        {
+          "name": "never compacted",
+          "session_id": "synthetic-session-idle",
+          "transcript": "work/idle.jsonl",
+          "files": [
+            {
+              "path": "work/idle.jsonl",
+              "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+            }
+          ]
+        },
+        {
+          "name": "transcript replaced",
+          "session_id": "synthetic-session-replaced",
+          "transcript": "work/replaced.jsonl",
+          "files": [
+            {
+              "path": "work/replaced.jsonl",
+              "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+            }
+          ],
+          "poll_actions": [
+            {
+              "poll": 1,
+              "replace": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+            }
+          ]
+        },
+        {
+          "name": "a handoff wait is submitted during the watch",
+          "session_id": "synthetic-session-waited",
+          "transcript": "work/waited.jsonl",
+          "files": [
+            {
+              "path": "work/waited.jsonl",
+              "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+            }
+          ],
+          "poll_actions": [
+            {
+              "poll": 1,
+              "submit_wait": true
+            },
+            {
+              "poll": 2,
+              "append": "{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:30:00+00:00\"}\n"
+            }
+          ]
+        },
+        {
+          "name": "public entry without a transcript",
+          "entry": "public",
+          "session_id": "synthetic-session-missing",
+          "transcript": "work/none.jsonl"
+        },
+        {
+          "name": "public entry while a handoff wait is submitted",
+          "entry": "public",
+          "submit_wait_first": true,
+          "session_id": "synthetic-session-armed",
+          "transcript": "work/armed.jsonl",
+          "files": [
+            {
+              "path": "work/armed.jsonl",
+              "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+            }
+          ]
+        },
+        {
+          "name": "public entry schedules the watch",
+          "entry": "public",
+          "session_id": "synthetic-session-scheduled",
+          "transcript": "work/scheduled.jsonl",
+          "files": [
+            {
+              "path": "work/scheduled.jsonl",
+              "text": "{\"timestamp\":\"2026-08-27T12:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-session\",\"cwd\":\"/work/repo\"}}\n{\"timestamp\":\"2026-08-27T12:00:01.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Run the widget check.\"}]}}\n{\"timestamp\":\"2026-08-27T12:00:02.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Widget check passed.\"}]}}\n"
+            }
+          ],
+          "poll_actions": [
+            {
+              "poll": 1,
+              "append": "{\"type\":\"compacted\",\"payload\":{\"message\":\"summary\"},\"timestamp\":\"2026-08-27T12:30:00+00:00\"}\n"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "watch_seconds": 600.0,
+        "poll_seconds": 2.0,
+        "scenarios": [
+          {
+            "name": "compacted on the second poll",
+            "returned": null,
+            "polls": 2,
+            "elapsed_seconds": 4.0,
+            "calls": [
+              {
+                "collaborator": "compact_watch",
+                "method": "continue_pending_handoff",
+                "args": [
+                  "synthetic-session-compacted"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "compact_watch",
+                "method": "release_awaiting_handoff",
+                "args": [
+                  "synthetic-session-compacted"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ]
+          },
+          {
+            "name": "never compacted",
+            "returned": null,
+            "polls": 300,
+            "elapsed_seconds": 600.0,
+            "calls": [
+              {
+                "collaborator": "compact_watch",
+                "method": "release_awaiting_handoff",
+                "args": [
+                  "synthetic-session-idle"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ]
+          },
+          {
+            "name": "transcript replaced",
+            "returned": null,
+            "polls": 1,
+            "elapsed_seconds": 2.0,
+            "calls": [
+              {
+                "collaborator": "compact_watch",
+                "method": "release_awaiting_handoff",
+                "args": [
+                  "synthetic-session-replaced"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ]
+          },
+          {
+            "name": "a handoff wait is submitted during the watch",
+            "returned": null,
+            "polls": 2,
+            "elapsed_seconds": 4.0,
+            "calls": []
+          },
+          {
+            "name": "public entry without a transcript",
+            "returned": false,
+            "polls": 0,
+            "elapsed_seconds": 0.0,
+            "calls": []
+          },
+          {
+            "name": "public entry while a handoff wait is submitted",
+            "returned": false,
+            "polls": 0,
+            "elapsed_seconds": 0.0,
+            "calls": []
+          },
+          {
+            "name": "public entry schedules the watch",
+            "returned": true,
+            "polls": 1,
+            "elapsed_seconds": 2.0,
+            "calls": [
+              {
+                "collaborator": "compact_watch",
+                "method": "continue_pending_handoff",
+                "args": [
+                  "synthetic-session-scheduled"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "compact_watch",
+                "method": "release_awaiting_handoff",
+                "args": [
+                  "synthetic-session-scheduled"
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

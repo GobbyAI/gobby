@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_search_memories_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.mcp-search-memories.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:search_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "search_memories",
+    "arguments": {
+      "query": "Corpus memory for the memory_mcp_search_memories_internal_error case"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_search_memories_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

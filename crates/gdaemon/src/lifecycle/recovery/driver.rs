@@ -15,7 +15,7 @@ use serde_json::json;
 use super::SlotSpec;
 use super::carry::{classification_params, decode_drain, decode_outcome};
 use crate::front_door::FrontDoorState;
-use crate::front_door::admission::{AdmissionHandle, AdmissionWriter};
+use crate::front_door::worker_admission::{AdmissionHandle, AdmissionWriter};
 use crate::lifecycle::backend::SupervisorExit;
 use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,

@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_restore_memories",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "restore_memories",
+      "project_id": "62af8bb1-0524-5bbd-a107-09f9257299c4"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"restore_memories\",\n    \"description\": \"Restore memories from ~/.gobby/backups/<project-uuid>/memories.jsonl when backup timestamps win.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {},\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "restore_memories",
+          "description": "Restore memories from ~/.gobby/backups/<project-uuid>/memories.jsonl when backup timestamps win.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_rebuild_ok",
+  "kind": "http",
+  "family": "code_index",
+  "daemon": "own",
+  "backend": "up",
+  "credential": "grant",
+  "ledger_key": "HTTP POST /api/code-index/graph/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/code-index/graph/rebuild",
+    "query": {"project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9"},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

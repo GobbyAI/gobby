@@ -1,17 +1,14 @@
-//! Door serving: each listener's front door, the accept loop, the pre-authentication peek and
-//! handshake, the per-connection HTTP service, and the process signal wait.
+//! The public listeners' connection layer: the accept loops, each connection's first-byte
+//! and TLS preauthentication, the HTTP/1 service, and the shutdown signal that stops them.
 
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::body::Body;
-use gobby_core::bootstrap::RouteBackend;
-use gobby_core::family::FamilyContext;
-use gobby_core::route_family::RouteFamily;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -21,96 +18,49 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
-use super::{
-    ACCEPT_BACKOFF, ACCEPT_WARNING_INTERVAL, AcceptSource, PREAUTH_DEADLINE, PublicListener,
-    TARGET, TLS_HANDSHAKE, plaintext_allowed, transient_accept_error,
-};
-use crate::front_door::auth::AuthState;
-use crate::front_door::compare::CompareLog;
-use crate::front_door::health::BackendState;
-use crate::front_door::routes::{FAMILIES, RouteTable};
-use crate::front_door::{FrontDoor, FrontDoorState};
+use super::{TARGET, plaintext_allowed};
+use crate::front_door::FrontDoor;
 #[cfg(any(unix, windows))]
 use crate::lifecycle::worker_handshake::RunnerMode;
-use crate::nodes::NativeRoutes;
-use crate::startup::StartForm;
-use crate::websocket::transport::NativeWs;
 
-/// Serve every listener until `shutdown` resolves. With `tls`, a connection
-/// opening with a TLS handshake is served over TLS from any peer, and any
-/// other connection is served in plaintext only to a loopback peer.
-pub async fn serve(
-    listeners: Vec<PublicListener>,
-    routes: &BTreeMap<String, RouteBackend>,
-    tls: Option<Arc<ServerConfig>>,
-    auth: Arc<AuthState>,
-    shutdown: impl Future<Output = ()>,
-) -> Result<()> {
-    let shared = ListenerShared {
-        families: FAMILIES,
-        ..ListenerShared::default()
-    };
-    serve_with_runtime(listeners, routes, tls, auth, shared, shutdown).await
-}
+/// How long an accepted connection may take to send its first byte and, for
+/// TLS, finish the handshake before it is dropped.
+const PREAUTH_DEADLINE: Duration = Duration::from_secs(10);
 
-/// What `run` adds to every listener's [`FrontDoorState`]; `serve` sets only `families`.
-#[derive(Default)]
-pub(super) struct ListenerShared {
-    pub(super) admission: Option<crate::front_door::admission::AdmissionHandle>,
+/// First byte of a TLS record carrying a handshake (a ClientHello).
+const TLS_HANDSHAKE: u8 = 0x16;
+
+/// Pause after a transient accept failure so descriptors or buffers can drain.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Minimum spacing between transient accept-failure warnings.
+const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Accept failures caused by resource exhaustion or one aborted connection; the
+/// listener itself is still usable, so the loop backs off and keeps accepting.
+fn transient_accept_error(error: &std::io::Error) -> bool {
     #[cfg(unix)]
-    pub(super) runtime: Option<Arc<crate::state::RuntimeState>>,
-    pub(super) native: NativeRoutes,
-    pub(super) compare_log: Option<Arc<CompareLog>>,
-    pub(super) families: &'static [&'static dyn RouteFamily<FrontDoorState>],
-    /// One transport shared by every listener; drained after the doors stop.
-    pub(super) native_ws: Option<NativeWs>,
-    /// The process's family context; without one each door keeps the unconfigured one.
-    pub(super) context: Option<Arc<FamilyContext>>,
-    /// The start form each listener's proxy client is built for; `None` keeps the worker's.
-    pub(super) start_form: Option<StartForm>,
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS)
+    ) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::OutOfMemory
+    )
 }
 
-pub(super) async fn serve_with_runtime(
-    listeners: Vec<PublicListener>,
-    routes: &BTreeMap<String, RouteBackend>,
-    tls: Option<Arc<ServerConfig>>,
-    auth: Arc<AuthState>,
-    shared: ListenerShared,
-    shutdown: impl Future<Output = ()>,
-) -> Result<()> {
-    let mut doors = Vec::with_capacity(listeners.len());
-    for PublicListener {
-        listener,
-        backend,
-        ws_listener,
-    } in listeners
-    {
-        let mut state = FrontDoorState {
-            admission: shared.admission.clone(),
-            #[cfg(unix)]
-            runtime: shared.runtime.clone(),
-            native: shared.native.clone(),
-            compare_log: shared.compare_log.clone(),
-            ws_listener,
-            ..FrontDoorState::new(backend, BackendState::Down, auth.clone())
-        };
-        if let Some(native_ws) = &shared.native_ws {
-            state.native_ws = native_ws.clone();
-        }
-        if let Some(context) = &shared.context {
-            state.context = Arc::clone(context);
-        }
-        if let Some(form) = shared.start_form {
-            state.client = crate::front_door::proxy::client_for(form);
-        }
-        let table = RouteTable::new(shared.families, routes, &state);
-        doors.push((listener, FrontDoor::new(state, table)));
+/// The accept half of a listener; tests substitute one that injects errors.
+pub(super) trait AcceptSource: Send + 'static {
+    fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
+}
+
+impl AcceptSource for TcpListener {
+    fn accept(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send {
+        TcpListener::accept(self)
     }
-    let result = serve_doors(doors, tls, crate::heartbeat::HeartbeatHost::new(), shutdown).await;
-    if let Some(native_ws) = &shared.native_ws {
-        native_ws.shutdown().await;
-    }
-    result
 }
 
 /// Serve prepared backend or node doors on their public listeners.
@@ -173,16 +123,20 @@ pub(super) async fn accept(
         };
         let front_door = front_door.clone();
         let acceptor = acceptor.clone();
+        // The connection's own local address, as uvicorn reports the ASGI `server`: on a
+        // wildcard bind it is the interface the peer reached, not the listener's address.
+        let local = stream.local_addr().ok();
         tokio::spawn(async move {
+            let connection = Connection { peer, local };
             let Some(acceptor) = acceptor else {
-                return serve_connection(stream, peer, false, front_door).await;
+                return serve_connection(stream, connection, false, front_door).await;
             };
             match tokio::time::timeout(PREAUTH_DEADLINE, preauth(stream, peer, &acceptor)).await {
                 Ok(Ok(Preauth::Tls(stream))) => {
-                    serve_connection(stream, peer, true, front_door).await
+                    serve_connection(stream, connection, true, front_door).await
                 }
                 Ok(Ok(Preauth::Plain(stream))) => {
-                    serve_connection(stream, peer, false, front_door).await
+                    serve_connection(stream, connection, false, front_door).await
                 }
                 Ok(Ok(Preauth::Refused) | Err(_)) | Err(_) => {}
             }
@@ -215,13 +169,27 @@ async fn preauth(
     }
 }
 
-async fn serve_connection<S>(stream: S, peer: SocketAddr, https: bool, front_door: FrontDoor)
+/// The two socket addresses of one accepted connection.
+#[derive(Clone, Copy)]
+struct Connection {
+    peer: SocketAddr,
+    local: Option<SocketAddr>,
+}
+
+async fn serve_connection<S>(stream: S, connection: Connection, https: bool, front_door: FrontDoor)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let Connection { peer, local } = connection;
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
         let front_door = front_door.clone();
-        async move { Ok::<_, Infallible>(front_door.handle(request.map(Body::new), peer, https).await) }
+        let mut request = request.map(Body::new);
+        if let Some(local) = local {
+            request
+                .extensions_mut()
+                .insert(crate::front_door::browser_testing::LocalAddress(local));
+        }
+        async move { Ok::<_, Infallible>(front_door.handle(request, peer, https).await) }
     });
     let _ = http1::Builder::new()
         .serve_connection(TokioIo::new(stream), service)
@@ -229,36 +197,40 @@ where
         .await;
 }
 
+/// Resolves on SIGTERM or SIGINT, and on SIGHUP under the Rust runner. Every handler is
+/// registered when this is called, not when the future is first polled: `serve_doors`
+/// spawns the accept loops before it polls its shutdown future, so `/api/health` can answer
+/// first, and a signal sent then must not meet the default action, which kills the process
+/// before graceful shutdown. A handler that cannot be installed is logged and never fires.
 #[cfg(unix)]
-pub(super) async fn shutdown_signal(mode: RunnerMode) {
+pub(super) fn shutdown_signal(mode: RunnerMode) -> impl Future<Output = ()> {
     use tokio::signal::unix::{SignalKind, signal};
-
-    tokio::select! {
-        () = wait_ctrl_c() => {}
-        () = wait_signal("SIGTERM", signal(SignalKind::terminate()), async |s| s.recv().await) => {}
-        // A disabled select arm still constructs its future. Register only when polled.
-        () = async {
-            wait_signal("SIGHUP", signal(SignalKind::hangup()), async |s| s.recv().await).await;
-        }, if mode == RunnerMode::Rust => {}
+    let interrupt = signal(SignalKind::interrupt());
+    let terminate = signal(SignalKind::terminate());
+    let hangup = (mode == RunnerMode::Rust).then(|| signal(SignalKind::hangup()));
+    async move {
+        tokio::select! {
+            () = wait_signal("SIGINT", interrupt, async |s| s.recv().await) => {}
+            () = wait_signal("SIGTERM", terminate, async |s| s.recv().await) => {}
+            () = async {
+                match hangup {
+                    Some(hangup) => wait_signal("SIGHUP", hangup, async |s| s.recv().await).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
     }
 }
 
 #[cfg(windows)]
 #[allow(dead_code, reason = "Windows serve has no configured supervisor yet")]
 pub(super) async fn shutdown_signal(_mode: RunnerMode) {
-    use tokio::signal::windows::{ctrl_close, ctrl_shutdown};
+    use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_shutdown};
 
     tokio::select! {
-        () = wait_ctrl_c() => {}
+        () = wait_signal("Ctrl-C", ctrl_c(), async |s| s.recv().await) => {}
         () = wait_signal("CTRL_CLOSE", ctrl_close(), async |s| s.recv().await) => {}
         () = wait_signal("CTRL_SHUTDOWN", ctrl_shutdown(), async |s| s.recv().await) => {}
-    }
-}
-
-#[cfg(any(unix, windows))]
-async fn wait_ctrl_c() {
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        disable_signal("Ctrl-C", error).await;
     }
 }
 
@@ -274,12 +246,9 @@ async fn wait_signal<T>(
                 std::future::pending::<()>().await;
             }
         }
-        Err(error) => disable_signal(name, error).await,
+        Err(error) => {
+            tracing::warn!(target: TARGET, signal = name, %error, "shutdown signal registration failed");
+            std::future::pending::<()>().await;
+        }
     }
-}
-
-#[cfg(any(unix, windows))]
-async fn disable_signal(signal: &str, error: std::io::Error) {
-    tracing::warn!(target: TARGET, signal, %error, "shutdown signal registration failed");
-    std::future::pending::<()>().await;
 }

@@ -1,0 +1,78 @@
+{
+  "schema_version": 3,
+  "name": "tasks_ops_set_affected_files_claim_authority_required",
+  "kind": "mcp",
+  "family": "tasks_mcp",
+  "backend": "up",
+  "credential": "session:writer",
+  "tags": [
+    "head:6de551d3a9c2b4b30236ed52f7f1005e614e919b"
+  ],
+  "ledger_key": "MCP gobby-tasks-ops:set_affected_files",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-tasks-ops",
+    "tool": "set_affected_files",
+    "arguments": {
+      "task_id": "#1",
+      "files": [
+        "synthetic/a.py"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "writer",
+        "agent": "synthetic-plain"
+      }
+    },
+    {
+      "sql": "tasks_ops_set_affected_files_claim_authority_required.sql"
+    }
+  ],
+  "response": {
+    "success": false,
+    "status": "error",
+    "error": "Cannot set_affected_files: task #1 is claimed by session '7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6f01'.",
+    "error_code": "TASK_CLAIM_CONFLICT",
+    "claimed_by": "7a0f3c51-1d2e-4b6a-8c90-5e1f2a3b6f01",
+    "message": "Message the owner via gobby-agents:send_message; claim_task if the claim is stale."
+  },
+  "db_delta": [
+    {
+      "table": "task_affected_files",
+      "key": [
+        "task_id",
+        "file_path"
+      ],
+      "columns": [
+        "task_id",
+        "file_path",
+        "annotation_source"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

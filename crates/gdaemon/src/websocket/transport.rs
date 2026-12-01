@@ -36,7 +36,7 @@ use super::transport_support::{
     canonical, close_after_upgrade, close_frame, close_leg, close_unregistered, handshake,
     is_loopback, same_bytes, send_leg,
 };
-use crate::front_door::admission::{self, AdmissionHandle};
+use crate::front_door::worker_admission::{self, AdmissionHandle};
 use crate::front_door::health::{BackendState, unavailable, unavailable_with_admission};
 use crate::lifecycle::backend::BackendStatus;
 
@@ -247,7 +247,7 @@ impl NativeWs {
         peer: SocketAddr,
         backend_state: BackendState,
     ) -> Response<Body> {
-        let refusal = admission::admit(
+        let refusal = worker_admission::admit(
             self.admission.as_ref(),
             request.method(),
             request.uri().path(),

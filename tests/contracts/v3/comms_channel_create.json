@@ -67,10 +67,7 @@
             "channel_type": "slack",
             "name": "corpus-created",
             "enabled": true,
-            "config_json": {
-              "bot_token": "$secret:corpus_slack_bot_token",
-              "signing_secret": "$secret:corpus_slack_signing_secret"
-            }
+            "config_json": "@denied@"
           }
         ],
         "removed": [],

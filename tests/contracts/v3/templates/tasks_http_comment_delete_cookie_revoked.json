@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_comment_delete_cookie_revoked",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "cookie_revoked:holder",
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/comments/{comment_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000001501/comments/c0c0e513-4a1b-4c2d-8e3f-000000001501",
+    "query": {},
+    "headers": {"X-Gobby-Project-Id": "7d887160-e25c-58aa-9dea-9aaa4d37d3bf"},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "tasks_http_comment_delete_cookie_revoked.sql"}
+  ],
+  "db_delta": [
+    {
+      "table": "task_comments",
+      "key": ["id"],
+      "columns": ["id", "task_id", "parent_comment_id", "author", "author_type", "body"],
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {"channel": "ws_publish", "match": {"types": ["task_event"]}}
+  ],
+  "mask": []
+}

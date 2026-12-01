@@ -17,11 +17,40 @@ mod host_process_fixture;
 #[path = "node_support/mod.rs"]
 mod node_support;
 
+#[path = "admission_agent.rs"]
+#[cfg(unix)]
+mod admission_agent;
+
+#[path = "admission_cookie.rs"]
+mod admission_cookie;
+
+#[path = "admission_cors.rs"]
+mod admission_cors;
+
+#[path = "admission_internal.rs"]
+mod admission_internal;
+
+#[path = "admission_isolation.rs"]
+mod admission_isolation;
+
+#[path = "admission_local.rs"]
+#[cfg(unix)]
+mod admission_local;
+
+#[path = "admission_wiring.rs"]
+mod admission_wiring;
+
+#[path = "callers_replay.rs"]
+mod callers_replay;
+
 #[path = "cli_contract.rs"]
 mod cli_contract;
 
 #[path = "compare.rs"]
 mod compare;
+
+#[path = "decoded_path.rs"]
+mod decoded_path;
 
 #[path = "family_lifecycle.rs"]
 mod family_lifecycle;
@@ -37,6 +66,9 @@ mod front_door;
 
 #[path = "full_daemon.rs"]
 mod full_daemon;
+
+#[path = "full_daemon_session_token.rs"]
+mod full_daemon_session_token;
 
 #[path = "heartbeat.rs"]
 mod heartbeat;
@@ -58,6 +90,43 @@ mod logging;
 
 #[path = "loopback_network.rs"]
 mod loopback_network;
+
+#[path = "mcp_caller_sessions.rs"]
+mod mcp_caller_sessions;
+
+#[path = "mcp_cancel.rs"]
+mod mcp_cancel;
+
+#[path = "mcp_discovery.rs"]
+#[cfg(unix)]
+mod mcp_discovery;
+
+#[path = "mcp_gateway.rs"]
+mod mcp_gateway;
+
+#[path = "mcp_guards.rs"]
+mod mcp_guards;
+
+#[path = "mcp_hosts.rs"]
+mod mcp_hosts;
+
+#[path = "mcp_intercept.rs"]
+#[cfg(unix)]
+mod mcp_intercept;
+
+#[path = "mcp_mount.rs"]
+#[cfg(unix)]
+mod mcp_mount;
+
+#[path = "mcp_routing.rs"]
+mod mcp_routing;
+
+#[path = "mcp_runtime.rs"]
+mod mcp_runtime;
+
+#[path = "mcp_session.rs"]
+#[cfg(unix)]
+mod mcp_session;
 
 #[path = "native_ws_transport.rs"]
 mod native_ws_transport;
@@ -91,6 +160,12 @@ mod pid_file_golden;
 
 #[path = "pool_budget.rs"]
 mod pool_budget;
+
+#[path = "project_admission.rs"]
+mod project_admission;
+
+#[path = "projects_browser_admission.rs"]
+mod projects_browser_admission;
 
 #[path = "recovery_crash_points.rs"]
 mod recovery_crash_points;

@@ -1,0 +1,115 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependency_remove_blocks",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:bead87defd35db1442c771702c3ec973262d30a3"
+  ],
+  "ledger_key": "HTTP DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}",
+  "request": {
+    "method": "DELETE",
+    "path": "/api/tasks/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1701/dependencies/19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1702",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "4732ecbe-b0fc-51a3-9e76-588fbddfe1d9"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "tasks_http_dependency_remove_blocks.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "removed": true,
+      "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1701",
+      "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1702"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "tasks",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "seq_num",
+        "title",
+        "updated_at",
+        "state_bucket"
+      ],
+      "normalizers": {
+        "updated_at": "ts_rank"
+      },
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1701"
+            },
+            "column": "updated_at",
+            "before": "@ts:1@",
+            "after": "@ts:2@"
+          }
+        ]
+      }
+    },
+    {
+      "table": "task_dependencies",
+      "key": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "columns": [
+        "task_id",
+        "depends_on",
+        "dep_type"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [
+          {
+            "task_id": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1701",
+            "depends_on": "19c6eaf2-7f5d-4a01-82d4-6f8a0b2d1702",
+            "dep_type": "blocks"
+          }
+        ],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "ws_publish",
+      "match": {
+        "types": [
+          "task_event"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}
