@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -150,6 +150,19 @@ pub fn native_bin_name(name: &str) -> String {
     } else {
         name.to_owned()
     }
+}
+
+/// The managed native binary directory, as Python's `native_bin_dir`: `GOBBY_NATIVE_BIN_DIR`
+/// when it is set and not empty, else `.gobby/bin` under the user's home. `None` without a home.
+pub fn native_bin_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| native_bin_dir_for(&home))
+}
+
+/// [`native_bin_dir`] for the user whose home is `user_home`.
+pub fn native_bin_dir_for(user_home: &Path) -> PathBuf {
+    std::env::var_os("GOBBY_NATIVE_BIN_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| user_home.join(".gobby").join("bin"), PathBuf::from)
 }
 
 /// Probes one member's embedded schema identity under [`PROBE_TIMEOUT`].

@@ -28,6 +28,7 @@ const TEMPORARY_EXIT: i32 = 75;
 const NODE_REFUSAL: &str = "datastore_mode: remote is a node; a node runs no Python daemon and \
      never takes the hub lease. See docs/guides/shared-stack.md (Client setup).";
 const NO_HUB_URL: &str = "Schema data preflight requires a readable hub URL; refusing restart";
+const NO_CONFIG_SERVICE: &str = "start proof is unavailable: no config service";
 
 /// The configuration values the proof judges. An error is the text of a failed read.
 pub trait ProofConfig: Send + Sync {
@@ -36,16 +37,16 @@ pub trait ProofConfig: Send + Sync {
     fn sandbox_enabled(&self) -> BoxFuture<'_, Result<bool, String>>;
 }
 
-/// The configuration of a form with no config service.
+/// The configuration of a form with no config service: every read fails, so the proof refuses.
 struct NoConfigService;
 
 impl ProofConfig for NoConfigService {
     fn build_root(&self) -> BoxFuture<'_, Result<Option<String>, String>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async { Err(NO_CONFIG_SERVICE.to_owned()) })
     }
 
     fn sandbox_enabled(&self) -> BoxFuture<'_, Result<bool, String>> {
-        Box::pin(async { Ok(false) })
+        Box::pin(async { Err(NO_CONFIG_SERVICE.to_owned()) })
     }
 }
 
@@ -76,7 +77,7 @@ impl StartProofPort for RustStartProof {
 }
 
 impl RustStartProof {
-    /// The proof of a form with no config service.
+    /// The proof of a form with no config service; it fails closed.
     pub fn without_config(home: &Path, bin_dir: PathBuf) -> Self {
         Self {
             home: home.to_owned(),

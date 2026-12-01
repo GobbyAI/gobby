@@ -318,16 +318,15 @@ where
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
         }
+        let bin =
+            gobby_core::installed_set::native_bin_dir().unwrap_or_else(|| home.join("bin"));
         if let Some(ports) = admin_ports::build(
             form,
             runner,
             supervisor.stop_control(),
             supervisor.worker_ops(),
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
-            admin_ports::Dirs {
-                home,
-                bin: home.join("bin"),
-            },
+            admin_ports::Dirs { home, bin },
             &pool,
         ) {
             extensions.insert(ports);

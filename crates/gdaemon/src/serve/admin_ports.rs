@@ -13,8 +13,9 @@ use crate::admin_lifecycle::bindings::{
 use crate::admin_lifecycle::blockers::PgBlockerCounts;
 use crate::admin_lifecycle::handlers::RestartGate;
 use crate::admin_lifecycle::handoff_guard::PgHandoffGuard;
-use crate::admin_lifecycle::ports::AdminLifecyclePorts;
+use crate::admin_lifecycle::ports::{AdminLifecyclePorts, StartProofPort};
 use crate::front_door::admission::cookie::SessionCookieVerifier;
+use crate::lifecycle::start_proof::RustStartProof;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::WorkerOps;
@@ -31,12 +32,12 @@ pub(super) struct Dirs<'a> {
 /// its rows are Python's. A home with no readable machine id has none either, so the claim
 /// answers the typed 503.
 pub(super) fn build(
-    _form: StartForm,
+    form: StartForm,
     mode: RunnerMode,
     stop: StopControl,
     ops: WorkerOps,
     worker: SocketAddr,
-    Dirs { home, bin: _bin }: Dirs<'_>,
+    Dirs { home, bin }: Dirs<'_>,
     pool: &Arc<Pool>,
 ) -> Option<AdminLifecyclePorts> {
     if mode != RunnerMode::Rust {
@@ -53,11 +54,15 @@ pub(super) fn build(
         }
     };
     let cookies = SessionCookieVerifier::new(Arc::clone(pool));
+    let start_proof: Arc<dyn StartProofPort> = match form {
+        StartForm::Worker => Arc::new(WorkerStartProof::new(ops.clone())),
+        StartForm::NoWorker => Arc::new(RustStartProof::without_config(home, bin)),
+    };
     Some(AdminLifecyclePorts {
         cookie: Arc::new(SessionCookies::new(Some(Arc::new(cookies)))),
         managed: Arc::new(WorkerManagedActivation::new(ops.clone())),
         protected_runs: Arc::new(WorkerProtectedRuns::new(worker, home.to_owned())),
-        start_proof: Arc::new(WorkerStartProof::new(ops.clone())),
+        start_proof,
         notices: Arc::new(WorkerNotices::new(ops)),
         blockers: Arc::new(PgBlockerCounts::new(Arc::clone(pool))),
         handoff: Arc::new(PgHandoffGuard::new(Arc::clone(pool))),
