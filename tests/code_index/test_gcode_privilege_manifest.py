@@ -33,6 +33,7 @@ def _postgres_call_inventory() -> dict[str, dict[str, int]]:
                 # External modules enabled only for tests/test support.
                 or relative
                 in {
+                    "crates/gcode/src/graph/code_graph/read/support/falkor_store.rs",
                     "crates/gcode/src/visibility/grant_fixture.rs",
                     "crates/gcode/src/visibility/pin_fixture.rs",
                     "crates/gcode/src/test_env.rs",

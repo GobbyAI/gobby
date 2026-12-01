@@ -126,6 +126,7 @@
     {"path": "crates/gcore/src/schema/runner.rs", "calls": {"batch_execute": 6, "execute": 2, "query": 3, "query_one": 6, "query_opt": 3}, "classification": "operator-only"},
     {"path": "crates/gcore/src/schema/runner_plan.rs", "calls": {"batch_execute": 4, "query": 2}, "classification": "operator-only"},
     {"path": "crates/gcore/src/schema/sweep.rs", "calls": {"batch_execute": 1, "query": 1, "query_one": 2, "query_opt": 1}, "classification": "operator-only"},
-    {"path": "crates/gcore/src/schema/verify.rs", "calls": {"query": 5}, "classification": "operator-only"}
+    {"path": "crates/gcore/src/schema/verify.rs", "calls": {"query": 5}, "classification": "operator-only"},
+    {"path": "crates/gcore/src/session_variables.rs", "calls": {"execute": 2, "query": 1, "query_one": 1, "query_opt": 1}, "classification": "operator-only"}
   ]
 }
