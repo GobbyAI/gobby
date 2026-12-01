@@ -910,6 +910,67 @@ fn move_parent(tree: &Worktree) -> anyhow::Result<String> {
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
+fn claimed_repin_preserves_the_version_another_machine_pins() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_foreign_pin")? else {
+        return Ok(());
+    };
+    let tree = Worktree::claimable(config)?;
+    let mut owner = tree.conn()?;
+    let first = tree.parent_head()?;
+    let inherited_hash = file_hash(&tree.parent_root, KEPT)?;
+    pin_and_project(&tree, &first, &[KEPT])?;
+    let overlay = db::id_param(&tree.overlay.project_id)?;
+    let foreign_machine = uuid::Uuid::new_v4();
+    assert_eq!(
+        owner.execute(
+            "INSERT INTO code_overlay_pins
+                (machine_id, overlay_project_id, file_path, source_project_id, content_hash,
+                 graph_projected)
+             VALUES ($1, $2, $3, $4, $5, true)",
+            &[
+                &foreign_machine,
+                &overlay,
+                &KEPT,
+                &db::id_param(&tree.parent.project_id)?,
+                &inherited_hash,
+            ],
+        )?,
+        1,
+    );
+    assert_eq!(
+        graph_hashes(&mut live.0, &tree.overlay.project_id, KEPT)?,
+        set(&[&inherited_hash]),
+    );
+    let _registration = RegisteredWorktree::register_under_existing_parent(
+        &mut owner,
+        &tree.parent.database_url,
+        &tree.parent.project_id,
+        &tree.overlay_root.to_string_lossy(),
+    )?;
+    let claimed = MaintenancePrincipal::issue(
+        &mut owner,
+        &tree.parent.database_url,
+        &tree.parent.project_id,
+        Some(&tree.overlay.project_id),
+    )?;
+    let ctx = Context {
+        database_url: claimed.database_url.clone(),
+        ..tree.overlay.clone()
+    };
+    let new_hash = move_parent(&tree)?;
+    pin::run(&ctx, Format::Json)?;
+    assert_eq!(tree.pins(&mut owner)?.get(KEPT), Some(&new_hash));
+    assert_eq!(
+        graph_hashes(&mut live.0, &tree.overlay.project_id, KEPT)?,
+        set(&[&inherited_hash]),
+        "the graph copy of the registry version still selected by the other machine must survive",
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
 fn repin_retires_unpinned_overlay_copy() -> anyhow::Result<()> {
     let Some((config, mut live)) = live_graph("gcode_retire_event_repin")? else {
         return Ok(());
