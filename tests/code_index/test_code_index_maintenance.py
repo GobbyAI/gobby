@@ -128,6 +128,7 @@ class RecordingGcodeGateway:
         self.graph_clear_result = graph_clear_result or {"success": True}
         self.graph_project_ids = graph_project_ids or []
         self.graph_projects_calls: list[tuple[Path, dict[str, str] | None]] = []
+        self.rootless_graph_projects_calls: list[tuple[str, dict[str, str] | None]] = []
         self.vector_sync_result = vector_sync_result or {"success": True}
         self.vector_clear_result = vector_clear_result or {"success": True}
         self.maintenance_result = maintenance_result
@@ -194,6 +195,12 @@ class RecordingGcodeGateway:
         self, project_root: Path, *, env: dict[str, str] | None = None
     ) -> list[str]:
         self.graph_projects_calls.append((project_root, env))
+        return list(self.graph_project_ids)
+
+    async def graph_projects_for_id(
+        self, project_id: str, *, env: dict[str, str] | None = None
+    ) -> list[str]:
+        self.rootless_graph_projects_calls.append((project_id, env))
         return list(self.graph_project_ids)
 
 
@@ -1190,6 +1197,56 @@ async def test_adopts_graph_ids_unknown_to_hub(
         "the adopted row is purged after its clear"
     )
     assert code_storage.get_project_stats(overlay_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_kind", ["live_overlay", "stale_selector", "deleted_registry"])
+async def test_adopts_unknown_graph_id_with_only_a_rootless_listing_target(
+    code_storage: CodeIndexStorage, tmp_path: Path, target_kind: str
+) -> None:
+    root = tmp_path / "root"
+    if target_kind == "live_overlay":
+        root.mkdir()
+        target_id = code_index_id_for_root(root)
+    else:
+        target_id = str(uuid.uuid4())
+        code_storage.db.execute(
+            """INSERT INTO projects (id, name, created_at, deleted_at)
+               VALUES (%s, %s, NOW(), CASE WHEN %s THEN NOW() END)""",
+            (target_id, f"registry-{target_id}", target_kind == "deleted_registry"),
+        )
+    if target_kind != "deleted_registry":
+        code_storage.upsert_project_stats(
+            IndexedProject(id=target_id, root_path=str(root)), mode=IndexWriteMode.OVERLAY
+        )
+    unknown_id = str(uuid.uuid4())
+    gateway = RecordingGcodeGateway(graph_project_ids=[unknown_id])
+
+    await _run_maintenance(_orphan_sweep_context(code_storage, gateway))
+
+    assert gateway.rootless_graph_projects_calls == [(target_id, _LAUNCH_ENV)]
+    assert gateway.graph_projects_calls == []
+    assert gateway.maintenance_calls == []
+    assert unknown_id in gateway.graph_cleared
+    assert gateway.dropped_collections == [unknown_id]
+    assert not _hub_row_exists(code_storage, unknown_id)
+
+
+@pytest.mark.asyncio
+async def test_graph_discovery_without_an_admitted_target_warns_once(
+    code_storage: CodeIndexStorage, caplog: pytest.LogCaptureFixture
+) -> None:
+    unknown_id = str(uuid.uuid4())
+    gateway = RecordingGcodeGateway(graph_project_ids=[unknown_id])
+
+    with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
+        await _run_maintenance(_orphan_sweep_context(code_storage, gateway))
+
+    assert gateway.rootless_graph_projects_calls == []
+    assert gateway.graph_projects_calls == []
+    assert gateway.graph_cleared == []
+    assert not _hub_row_exists(code_storage, unknown_id)
+    assert caplog.text.count("no admitted maintenance target") == 1
 
 
 class _ListingFailsGcodeGateway(RecordingGcodeGateway):

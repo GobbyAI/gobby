@@ -365,6 +365,24 @@ fn graph_projects_parses() {
 }
 
 #[test]
+fn graph_projects_accepts_a_rootless_maintenance_target() {
+    let parsed = Cli::try_parse_from([
+        "gcode",
+        "graph",
+        "projects",
+        "--project-id",
+        "11111111-1111-4111-8111-111111111111",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        parsed.is_ok(),
+        "graph projects accepts a maintenance target without resolving a checkout: {:?}",
+        parsed.err().map(|error| error.kind())
+    );
+}
+
+#[test]
 fn parse_graph_report_global_format() {
     let cli = Cli::try_parse_from([
         "gcode", "graph", "report", "--top-n", "5", "--format", "text",
