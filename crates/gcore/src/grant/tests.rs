@@ -3398,7 +3398,6 @@ fn config_retry_with(harness: &Harness, retried: GrantBundle) -> (GrantError, Pa
         Step::Handshake {
             grant: Box::new(retried),
         },
-        Step::Config { revision: 2 },
     ]);
     write_binding_for(harness, &scripted.url, &grant.deployment.token);
     let error = acquire_with(&harness.request(Some(scripted.url.clone())))

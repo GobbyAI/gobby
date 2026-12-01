@@ -476,6 +476,13 @@ fn fresh_shared_grant(
     let grant = match load_grant_file(destination) {
         Ok(grant) => grant,
         Err(error) if cache::is_missing_grant_file(&error) => return Ok(None),
+        // A cache this binary cannot read is no shared grant: the caller's
+        // handshake replaces it, as an acquire would.
+        Err(
+            GrantError::Malformed(_)
+            | GrantError::PayloadSkew { .. }
+            | GrantError::ApiContractMismatch { .. },
+        ) => return Ok(None),
         Err(error) => {
             return Err(annotate_source(
                 error,
@@ -823,16 +830,24 @@ fn fetch_settings_coherent(
     } else {
         let token = interactive_bearer(&ctx.home)?;
         let session_id = interactive_session_id(ctx);
-        (
-            challenge_and_handshake(
-                &ctx.daemon_url,
-                &token,
-                ctx.interactive_identity(session_id.as_deref()),
-                None,
-                ctx.deadline,
-            )?,
-            interactive_bearer(&ctx.home).ok(),
-        )
+        let retried = challenge_and_handshake(
+            &ctx.daemon_url,
+            &token,
+            ctx.interactive_identity(session_id.as_deref()),
+            None,
+            ctx.deadline,
+        )?;
+        // The retry is cached and bound like the first grant, so it passes
+        // the same checks, pinned to the first grant's deployment.
+        validate_grant(
+            &retried,
+            &ctx.project_id,
+            &ctx.machine_id,
+            Some(grant.deployment.token.as_str()),
+            ctx.code_overlay_project_id.as_deref(),
+            false,
+        )?;
+        (retried, interactive_bearer(&ctx.home).ok())
     };
     let timeout = ctx.remaining()?;
     let retried_settings = fetch_runtime_config(
