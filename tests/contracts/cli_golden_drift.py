@@ -39,22 +39,47 @@ def _authored(golden: Mapping[str, Any]) -> dict[str, Any]:
     return authored
 
 
-@functools.cache
-def _committed(repo_root: Path, head: str, path: Path) -> bytes | None:
-    """The bytes ``path`` held at commit ``head`` of ``repo_root``, or None when it lacks them."""
-    relative = path.relative_to(repo_root).as_posix()
-    shown = subprocess.run(
-        ["git", "-C", str(repo_root), "show", f"{head}:{relative}"],
+class _UnreadableInputError(Exception):
+    """An input of a golden that cannot be read at its recording head; the message says why."""
+
+
+def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args],
         capture_output=True,
         check=False,
     )
-    return shown.stdout if shown.returncode == 0 else None
 
 
-def _startup(manifest: bytes | None, family: str) -> object:
+@functools.cache
+def _head_in_clone(repo_root: Path, head: str) -> bool:
+    """Whether commit ``head`` is an object of the clone at ``repo_root``."""
+    return _git(repo_root, "cat-file", "-e", f"{head}^{{commit}}").returncode == 0
+
+
+@functools.cache
+def _committed(repo_root: Path, head: str, path: Path, label: str) -> bytes:
+    """The bytes ``path`` held at commit ``head`` of ``repo_root``.
+
+    Raises _UnreadableInputError naming why when the head is not in this clone, when the head's
+    tree has no ``path`` (named by ``label``), or when git fails to read it for any other reason.
+    """
+    if not _head_in_clone(repo_root, head):
+        raise _UnreadableInputError(f"recording head {head} is not in this clone")
+    relative = path.relative_to(repo_root).as_posix()
+    listed = _git(repo_root, "ls-tree", "--name-only", head, "--", relative)
+    if listed.returncode != 0:
+        raise _UnreadableInputError(f"git cannot read {relative} at its head {head}")
+    if listed.stdout.decode("utf-8", "replace").strip() != relative:
+        raise _UnreadableInputError(f"{label} is not in its head {head}")
+    shown = _git(repo_root, "cat-file", "blob", f"{head}:{relative}")
+    if shown.returncode != 0:
+        raise _UnreadableInputError(f"git cannot read {relative} at its head {head}")
+    return shown.stdout
+
+
+def _startup(manifest: bytes, family: str) -> object:
     """The family's startup block in the manifest bytes, or None when there is none."""
-    if manifest is None:
-        return None
     return json.loads(manifest).get("startup", {}).get(family)
 
 
@@ -67,19 +92,27 @@ def input_drift(
     """Why the golden's inputs now differ from the ones committed at its recording head, if so.
 
     The inputs are the golden's template, each SQL seed file it applies and its family's manifest
-    startup block, all under ``v3_dir`` in the git checkout at ``repo_root``.
+    startup block, all under ``v3_dir`` in the git checkout at ``repo_root``. A recording head
+    this clone lacks, an input its head lacks and an input git cannot read at its head are each
+    reported as such, never as current.
     """
     heads = [tag[len(_HEAD_TAG) :] for tag in golden.get("tags", []) if tag.startswith(_HEAD_TAG)]
     if len(heads) != 1:
         return "no single recording head"
     head = heads[0]
+    try:
+        return _drift_at(golden, head, v3_dir=v3_dir, repo_root=repo_root)
+    except _UnreadableInputError as unreadable:
+        return str(unreadable)
+
+
+def _drift_at(golden: Mapping[str, Any], head: str, *, v3_dir: Path, repo_root: Path) -> str | None:
+    """``input_drift`` at the golden's one recording ``head``."""
     template = v3_dir / "templates" / f"{golden['name']}.json"
     if not template.is_file():
         return "template is missing"
-    committed_template = _committed(repo_root, head, template)
-    if committed_template is None or json.loads(committed_template) != json.loads(
-        template.read_bytes()
-    ):
+    committed_template = _committed(repo_root, head, template, "template")
+    if json.loads(committed_template) != json.loads(template.read_bytes()):
         return f"template not committed as it is now at its head {head}"
     for step in golden.get("seed", []):
         seed = step.get("sql")
@@ -88,11 +121,11 @@ def input_drift(
         seed_path = v3_dir / "seeds" / str(seed)
         if not seed_path.is_file():
             return f"seed {seed} is missing"
-        if _committed(repo_root, head, seed_path) != seed_path.read_bytes():
+        if _committed(repo_root, head, seed_path, f"seed {seed}") != seed_path.read_bytes():
             return f"seed {seed} not committed as it is now at its head {head}"
     family = str(golden["family"])
     manifest = v3_dir / "manifest.json"
-    if _startup(_committed(repo_root, head, manifest), family) != _startup(
+    if _startup(_committed(repo_root, head, manifest, "manifest"), family) != _startup(
         manifest.read_bytes(), family
     ):
         return f"{family} startup not committed as it is now at its head {head}"

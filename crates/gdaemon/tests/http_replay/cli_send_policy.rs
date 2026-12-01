@@ -6,8 +6,9 @@
 //! what recording refuses:
 //!
 //! - the invocation gives only `argv`, `stdin`, `timeout_s`, `sandbox`, `cwd`, `archive`,
-//!   `plan`, `reset_service_start`, `transcript_archive` and `aged_build_cache`, a boolean
-//!   `reset_service_start`, a `transcript_archive` that selects a listed external ID,
+//!   `plan`, `reset_service_start`, `transcript_archive`, `aged_build_cache` and
+//!   `uninstalled_home`, a boolean `reset_service_start`, an `uninstalled_home` that is `true`
+//!   and names no path, a `transcript_archive` that selects a listed external ID,
 //!   an `aged_build_cache` that selects a listed build folder, a `cwd` that names a fixture
 //!   `tests/contracts/cli_cwd_fixtures.json` lists, an
 //!   `archive` (beside the `archive` cwd only) that names an archive variant that file lists, a
@@ -79,7 +80,7 @@ pub(super) const AGED_BUILD_CACHE_KEY: &str = "aged_build_cache";
 /// Runs the case in its own sealed home with no install: no `bootstrap.yaml` and no `bin/gdaemon`.
 pub(super) const UNINSTALLED_HOME_KEY: &str = "uninstalled_home";
 /// The keys a cli invocation may give. Any other key, a misspelled mode key among them, is refused.
-const INVOCATION_KEYS: [&str; 10] = [
+const INVOCATION_KEYS: [&str; 11] = [
     "argv",
     "stdin",
     "timeout_s",
@@ -90,6 +91,7 @@ const INVOCATION_KEYS: [&str; 10] = [
     RESET_SERVICE_START_KEY,
     TRANSCRIPT_ARCHIVE_KEY,
     AGED_BUILD_CACHE_KEY,
+    UNINSTALLED_HOME_KEY,
 ];
 /// The cwd fixture an `archive` variant goes with.
 const ARCHIVE_CWD: &str = "archive";
@@ -753,6 +755,14 @@ fn check_case(case: &Value, roots: &SendRoots<'_>, policy: &CliPolicy) -> Result
         .is_some_and(|value| !value.is_boolean())
     {
         return Err(format!("{RESET_SERVICE_START_KEY} must be a boolean"));
+    }
+    if invocation
+        .get(UNINSTALLED_HOME_KEY)
+        .is_some_and(|value| value != &Value::Bool(true))
+    {
+        return Err(format!(
+            "{UNINSTALLED_HOME_KEY} must be true; it names no path"
+        ));
     }
     if let Some(cwd) = invocation.get(CWD_KEY) {
         let fixtures = cwd_fixture_names()?;

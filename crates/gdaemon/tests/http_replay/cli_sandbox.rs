@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::cli_send_policy::UNINSTALLED_HOME_KEY;
 use super::db_delta::Row;
 use super::{DriverError, shape};
 
@@ -74,6 +75,9 @@ const SHARED_GDAEMON_DIR: &str = "gobby-cli-sandbox-gdaemon";
 /// (`GOBBY_HOME/bin`, where the CLI's install check looks for gdaemon) and `.gobby/bin`
 /// (`HOME/.gobby/bin`, where its native binary resolver looks first).
 const BIN_DIRS: [&str; 2] = ["bin", ".gobby/bin"];
+/// The two files the CLI's install check reads, relative to the sealed home, as Python's
+/// `UNINSTALLED_HOME_FILES`: the only files an `uninstalled_home` case removes.
+const UNINSTALLED_HOME_FILES: [&str; 2] = ["bootstrap.yaml", "bin/gdaemon"];
 
 /// Hard-link the shared copy of the checkout's gdaemon ([`shared_gdaemon`]) to
 /// `<home>/.gobby/bin/gdaemon`, where the CLI's native binary resolver looks first, so a verb
@@ -166,9 +170,35 @@ fn publish_shared_gdaemon() -> std::io::Result<PathBuf> {
 
 /// Remove the install a case's `uninstalled_home` key asks to remove from its sealed `home`, as
 /// Python's `uninstall_case_home` does. Only `bootstrap.yaml` and `bin/gdaemon` of `home` are
-/// ever removed.
+/// ever removed. The key's one admitted value is `true`; any other value is refused, as is a
+/// removal through a link (`bin`, `bootstrap.yaml` or `bin/gdaemon` planted as one), before
+/// anything is removed.
 pub(super) fn uninstall_case_home(home: &Path, invocation: &Value) -> Result<(), String> {
-    let _ = (home, invocation);
+    let Some(value) = invocation.get(UNINSTALLED_HOME_KEY) else {
+        return Ok(());
+    };
+    if value != &Value::Bool(true) {
+        return Err(format!(
+            "{UNINSTALLED_HOME_KEY} must be true; it names no path"
+        ));
+    }
+    for relative in ["bin", "bootstrap.yaml", "bin/gdaemon"] {
+        let linked = std::fs::symlink_metadata(home.join(relative))
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if linked {
+            return Err(format!(
+                "the CLI home's {relative} is a link; {UNINSTALLED_HOME_KEY} removes nothing \
+                 through one"
+            ));
+        }
+    }
+    for relative in UNINSTALLED_HOME_FILES {
+        match std::fs::remove_file(home.join(relative)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("the CLI home's {relative}: {error}")),
+        }
+    }
     Ok(())
 }
 

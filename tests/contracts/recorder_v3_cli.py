@@ -55,7 +55,11 @@ import yaml
 
 from gobby.utils.env import E2E_ISOLATED_HOME_ENV
 from tests.contracts.cli_edge_relay import ChildEdgeRelay
-from tests.contracts.cli_send_policy import RESET_SERVICE_START_KEY, check_cli_send
+from tests.contracts.cli_send_policy import (
+    RESET_SERVICE_START_KEY,
+    UNINSTALLED_HOME_KEY,
+    check_cli_send,
+)
 from tests.contracts.cli_text_aliases import (
     RunText,
     alias_cli_response,
@@ -106,6 +110,9 @@ SEALED_BOOTSTRAP_FILE = Path(__file__).resolve().parent / "cli_sealed_bootstrap.
 MANAGED_BIN_DIR = Path(".gobby") / "bin"
 # Where the CLI's install check looks for gdaemon, GOBBY_HOME/bin under the sandbox home.
 INSTALL_BIN_DIR = Path("bin")
+# The two files the CLI's install check reads, relative to the sandbox home: the only files an
+# ``uninstalled_home`` case removes.
+UNINSTALLED_HOME_FILES = (Path("bootstrap.yaml"), INSTALL_BIN_DIR / "gdaemon")
 # The machine every CLI case runs as, written to the home's machine_id file, the Rust replay's too:
 # the isolated daemon's own machine, which cli_machine_identity.json pins for both sides.
 SANDBOX_MACHINE_ID = E2E_MACHINE_ID
@@ -512,9 +519,24 @@ def open_cli_sandbox(
 def uninstall_case_home(sandbox: CliSandbox, invocation: Mapping[str, Any]) -> None:
     """Remove the install a case's ``uninstalled_home`` key asks to remove from its sealed home.
 
-    Only ``bootstrap.yaml`` and ``bin/gdaemon`` of ``sandbox.home`` are ever removed.
+    Only ``bootstrap.yaml`` and ``bin/gdaemon`` of ``sandbox.home`` are ever removed. The key's
+    one admitted value is ``true``; any other value is refused, as is a removal through a link
+    (``bin``, ``bootstrap.yaml`` or ``bin/gdaemon`` planted as one), before anything is removed.
+    Reopening the family's home (``open_cli_sandbox``) writes both files back.
     """
-    return
+    if UNINSTALLED_HOME_KEY not in invocation:
+        return
+    if invocation[UNINSTALLED_HOME_KEY] is not True:
+        raise CliSandboxError(f"{UNINSTALLED_HOME_KEY} must be true; it names no path")
+    home = sandbox.home
+    for relative in (INSTALL_BIN_DIR, *UNINSTALLED_HOME_FILES):
+        if (home / relative).is_symlink():
+            raise CliSandboxError(
+                f"the CLI home's {relative} is a link; {UNINSTALLED_HOME_KEY} removes nothing "
+                "through one"
+            )
+    for relative in UNINSTALLED_HOME_FILES:
+        (home / relative).unlink(missing_ok=True)
 
 
 def cli_run_text(sandbox: CliSandbox, *, archive: Path | None = None) -> RunText:
@@ -713,6 +735,7 @@ def send_cli_case(
     sent = check_cli_send(
         case, home=sandbox.home, cwd=sandbox.cwd, database_url=sandbox.database_url
     )
+    uninstall_case_home(sandbox, invocation)
     if invocation.get(RESET_SERVICE_START_KEY, False):
         reset_service_start(sandbox)
     stage_transcript_archive(sandbox, invocation)

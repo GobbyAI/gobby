@@ -96,6 +96,7 @@ INVOCATION_KEYS = frozenset(
         RESET_SERVICE_START_KEY,
         TRANSCRIPT_ARCHIVE_KEY,
         AGED_BUILD_CACHE_KEY,
+        UNINSTALLED_HOME_KEY,
     }
 )
 # Each variant key, its required cwd if any, and the variants the fixture file lists.
@@ -373,6 +374,8 @@ def check_cli_send(
         refuse(f"gives the invocation keys {unknown}, which a cli invocation does not have")
     if not isinstance(invocation.get(RESET_SERVICE_START_KEY, False), bool):
         refuse(f"{RESET_SERVICE_START_KEY} must be a boolean")
+    if UNINSTALLED_HOME_KEY in invocation and invocation[UNINSTALLED_HOME_KEY] is not True:
+        refuse(f"{UNINSTALLED_HOME_KEY} must be true; it names no path")
     if CWD_KEY in invocation and not _is_name(invocation[CWD_KEY], CWD_FIXTURES):
         refuse(
             f"names the cwd {invocation[CWD_KEY]!r}, which is not a cwd fixture "

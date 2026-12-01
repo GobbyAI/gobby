@@ -89,8 +89,8 @@ mod sealed_home_tests;
 
 use super::cli_sandbox::{
     ChildRelay, CliEdge, CliRun, ClosedEdge, captured_argv, edge_env, host_roots, install_gdaemon,
-    invocation_timeout, run_with_timeout, sealed_envelope_key, stub_path, write_machine_id,
-    write_private,
+    invocation_timeout, run_with_timeout, sealed_envelope_key, stub_path, uninstall_case_home,
+    write_machine_id, write_private,
 };
 use super::cli_send_policy::{
     POLICY_PATH, RESET_SERVICE_START_KEY, SendRoots, case_document, check_cli_send, load_cli_policy,
@@ -337,6 +337,8 @@ fn sealed(
         write_private(&home.join(ENVELOPE_KEY_NAME), envelope).map_err(DriverError::Io)?;
     }
     write_machine_id(&home).map_err(|error| shape(format!("{}: {error}", case.name)))?;
+    uninstall_case_home(&home, invocation)
+        .map_err(|error| shape(format!("{}: {error}", case.name)))?;
     if invocation[RESET_SERVICE_START_KEY].as_bool() == Some(true) {
         for name in ["gobby.pid.lock", "gobby.pid.service-nonce"] {
             match std::fs::remove_file(home.join(name)) {
