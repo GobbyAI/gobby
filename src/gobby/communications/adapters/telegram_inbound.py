@@ -403,7 +403,7 @@ def parse_telegram_update(
         metadata["voice_note"] = False
 
     content = text if text else caption
-    if attachment is None and sticker is not None:
+    if sticker is not None:
         sticker_text = telegram_sticker_text(sticker[1])
         content = f"{content.strip()}\n\n{sticker_text}" if content.strip() else sticker_text
     content_type = "attachment" if attachment is not None or sticker is not None else "text"

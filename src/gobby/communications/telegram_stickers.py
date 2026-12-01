@@ -88,4 +88,4 @@ def _optional_string(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-__all__ = ["telegram_sticker_attachments"]
+__all__ = ["telegram_sticker_attachments", "telegram_sticker_text"]
