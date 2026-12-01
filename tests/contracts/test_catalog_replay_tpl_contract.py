@@ -72,7 +72,7 @@ IMPORT_SIBLING = "synthetic-tpl-mw-sibling"
 IMPORT_ERROR = (
     "Failed to sync imported workflow @checkout@/.gobby/workflows/rules/mixed.yaml: Failed to"
     " sync rule 'synthetic-tpl-mw-refused' from mixed.yaml: Rule 'synthetic-tpl-mw-refused':"
-    " when: '(' was never closed (<unknown>, line 1)"
+    " when: Function not allowed: synthetic_tpl_missing"
 )
 # A view over rule_definitions that the case's SQL seed creates: the reload also syncs the bundled
 # tree, whose rows a case file may not name.
@@ -81,7 +81,7 @@ IMPORT_ROWS = "synthetic_tpl_rule_rows"
 RULE_SYNC_LEGS = {
     "invalid rule refusal, CLI rule import leg": "REC-CLI #25947",
     "invalid rule refusal, startup bundled sync leg": "TPL",
-    "invalid rule refusal, installer user rule sync leg": "V1B",
+    "invalid rule refusal, installer user rule sync leg": "V1B: the user rule sync",
 }
 # Agent API tokens are refused on every agent-definition route. Python's gateway answers first,
 # 401 with code route_not_permitted, before the route's own 403 "Agent API tokens cannot access
