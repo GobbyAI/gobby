@@ -59,11 +59,9 @@
   ],
   "mask": [
     "/response/result/message",
-    "/response/result/agents_synced",
     "/response/result/pipelines_synced",
     "/response/result/rules_synced",
     "/response/result/variables_synced",
-    "/response/result/detection_manifests_synced",
     "/response/result/bundled_sync_errors",
     "/response/result/detection_manifests_reloaded"
   ]
