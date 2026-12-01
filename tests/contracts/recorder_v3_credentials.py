@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import re
 import secrets
 import time
@@ -415,22 +416,39 @@ def _required_capability(context: RecipeContext, request: Mapping[str, Any] | No
     return route.required.name
 
 
+def _operation_set(operations: list[Any]) -> frozenset[str]:
+    """Broker operations as a set: their order and repeats grant nothing."""
+    return frozenset(json.dumps(operation, sort_keys=True) for operation in operations)
+
+
+def _capability_forms(grant: GrantBundle) -> tuple[dict[str, Any], frozenset[str]]:
+    """The grant's capabilities by name and its broker operations, operations as sets."""
+    capabilities = grant.capabilities.model_dump(mode="json")
+    operations = _operation_set(capabilities.pop("broker_operations"))
+    forms = {
+        name: {**value, "operations": _operation_set(value["operations"])}
+        if "operations" in value
+        else value
+        for name, value in capabilities.items()
+    }
+    return forms, operations
+
+
 def check_capability_removal(minted: GrantBundle, presented: GrantBundle) -> None:
     """Refuse ``presented`` unless it is ``minted`` with capabilities withdrawn and none added.
 
     Every capability ``presented`` holds must be the one ``minted`` holds or be unavailable, its
     broker operations must be among the minted ones, it must withdraw at least one capability or
     operation, and no field outside the capabilities, checksum and signature may differ.
+    Operations compare as sets, so a reorder or a repeat neither adds nor withdraws one.
     """
     unsigned = {"capabilities", "payload_checksum", "signature"}
     rest = presented.model_dump(mode="json", exclude=unsigned)
     if rest != minted.model_dump(mode="json", exclude=unsigned):
         raise CredentialError("the changed grant alters a field outside its capabilities")
-    before = minted.capabilities.model_dump(mode="json")
-    after = presented.capabilities.model_dump(mode="json")
-    before_operations = before.pop("broker_operations")
-    after_operations = after.pop("broker_operations")
-    if any(operation not in before_operations for operation in after_operations):
+    before, before_operations = _capability_forms(minted)
+    after, after_operations = _capability_forms(presented)
+    if not after_operations <= before_operations:
         raise CredentialError(
             "the changed grant lists a broker operation the minted grant does not"
         )
