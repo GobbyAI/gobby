@@ -33,14 +33,14 @@ TEMPLATES = Path(__file__).resolve().parent / "v3" / "templates"
 SEED_INDEX = 2
 # SHA-256 of each committed archive's decoded bytes.
 ARCHIVE_DIGESTS = {
-    "zip_valid": "72ce0dfa41c17203a33ebd7095ee48d09ef7e00c9cd7f3f8fd184f68860cde7c",
-    "zip_traversal": "84fe317ad0bd72f9b7bb945a63dbd320725c0d0de815fa536f8d3bd23676b834",
-    "zip_absolute": "56217ef418617b006b478735b91867cc5b058ceda42e055a55f295a4460ca5d6",
-    "zip_symlink": "662f4b7a1bd70c815085b98a851bcb1181e6951e6f725bc7d26fd65427deea38",
-    "zip_many_members": "b8e9e7964d11b5fd30c08da0ea1bc072b71668e467c43c183804d7b9e967fa1f",
-    "zip_ratio": "308ec991c67b49fa9523ddecb212f8077fec16abc92fa463120f0fa3fe3ee798",
-    "zip_failure_cleanup": "b3d90e8c0ddbcfd61f5a9f4e105875ddd3749d8aa781756116dba50894826129",
-    "scanner_companion": "f21af4d87984cced47bbd41191fd4db8dfa82a61e41fe31968bc489b84394ef8",
+    "zip_valid": "5f2947bf76e8649380a95286bacc6c77a98d73534bc69fe0d6b7bb90f233fc5d",
+    "zip_traversal": "6e84e16c6b56d5e9d0b1b793a388ed14a64a997a5a99c4285010e8853c44ab01",
+    "zip_absolute": "0d46471eaadeb6c1cd17a2679ba0155cd9391d49b096a1f7d3334fb07ffd73d3",
+    "zip_symlink": "9ddfb8fe52b892c9bfc350132f41da51055f7809c8c30702e5fe033b47e7cba7",
+    "zip_many_members": "d193876fdef4a5b1e47aa6b52773d89f0837913021120fb30ec0b738170a2c39",
+    "zip_ratio": "6624c38eff146ac40eabc38f0389531c58bf5ebf6a1b6f70f47df44418d19715",
+    "zip_failure_cleanup": "68676ecea1ee7aa0ed5b614572b60c59d8f52fc292057da593f6e7ccce081509",
+    "scanner_companion": "749648405284dcc909c0b03605eac9f876d38697e4b4ed6b80b564b99be53e79",
 }
 BINARY = tuple(scenario for scenario in ARCHIVE_SCENARIOS if scenario != "zip_malformed")
 
@@ -105,6 +105,17 @@ def test_archive_seed_matches_its_pin_and_recipe(scenario: str, tmp_path: Path) 
     assert observed == expected
     if all(member.compress_type == zipfile.ZIP_STORED for member in zip_seeds.members(scenario)):
         assert zip_seeds.build(scenario) == data
+
+
+def test_each_archive_installs_its_own_skill_name() -> None:
+    names = [
+        member.data.decode().split("\n", 2)[1]
+        for scenario in BINARY
+        for member in zip_seeds.members(scenario)
+        if member.name == "SKILL.md"
+    ]
+    assert names == [f"name: {zip_seeds.skill_name(scenario)}" for scenario in BINARY]
+    assert len(set(names)) == len(BINARY)
 
 
 def test_ratio_archive_deflates_its_repeated_member(tmp_path: Path) -> None:

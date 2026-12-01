@@ -154,14 +154,14 @@ PROOF_SHAPE_PINS = {
 # The content_base64 archive seed of each skills ZIP and scanner-companion install, in its
 # template and its recording (tests/contracts/catalog/catalog_skills/zip_seeds.py).
 ARCHIVE_SEED_PINS = {
-    "zip_valid": "8ca31b15821c660a01549a722f4e14c327a2a813713a3c7cb57059f1e055375b",
-    "zip_traversal": "f6153661f7a4a69bacc05b091aa0281c9c3177108d4ec0128a57c7f0881c428e",
-    "zip_absolute": "c6dc04365d6045b018a1744ec82831aaf3b6a5e2874ed6704c3a96ac91751bf3",
-    "zip_symlink": "38e482f7094df5cd120be24a20dc6c8e6096f1215337678d79ef86fcc721f21d",
-    "zip_many_members": "457911b1deeae58a49cf8879e0ab5bd948420d360723d9b5078b58fd17eae778",
-    "zip_ratio": "1fe6df516e99723e1c5b5e0a6c900fefe73d373021c559fb3c8c31a548aff52b",
-    "zip_failure_cleanup": "084e82e3d8acb3d3e8f14ad892b99405a48861cecc78758fe6651cc6302c8740",
-    "scanner_companion": "95a7a5dbcf6e1eb040e8c26c3d5bf804f7c780592a9429b8353d6a3a8588c9ed",
+    "zip_valid": "b5649c73e63d5d55b68afe58636ff53faed0135c1facf2da3c2ac47ccba7a8ba",
+    "zip_traversal": "c1521f03a3fdec0d5de8a5802934f23697c65c34338b499f375f78ebc78cbca2",
+    "zip_absolute": "edea88aef7e7bb326fa34e9fe2657ecf00341bab0964e542fdaadae58fcace8d",
+    "zip_symlink": "955c3c28084fed7329d351ae361bf92ccc85356e22cee8f64a7a8f2bc28a5790",
+    "zip_many_members": "4e7537b53c3dd11fbf781eeb6245175407e01f977b9fd6f941de3bacb67026bc",
+    "zip_ratio": "a317fd39c275d98e7fa3800dd9c0163a9398514de0052e9abc452f05606e23bd",
+    "zip_failure_cleanup": "e06749e95e84344adca7e45a6ca954623fef76ee8f61eaf50d4625cb8493a4ac",
+    "scanner_companion": "d841fcf404de3618b992bf9a73929e34427475786a455ac7924772331a77b999",
 }
 PROOF_SHAPE_PINS |= {
     (
