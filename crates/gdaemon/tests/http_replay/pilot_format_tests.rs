@@ -1002,6 +1002,52 @@ fn a_catalog_case_may_name_the_provider_loopback_channel() {
 }
 
 #[test]
+fn a_catalog_case_validates_stub_calls_captures() {
+    // A run-local stub's call log is a case side effect (Python `corpus_v3.CHANNELS` and
+    // `stubs.stub_calls_problem`).
+    for matched in [
+        json!({"stubs": ["synthstub"]}),
+        json!({"stubs": ["synthstub", "otherstub"], "order": "argv"}),
+    ] {
+        let listed = case_with_side_effects(
+            "catalog_probe_stub_calls",
+            json!([{"channel": "stub_calls", "match": matched}]),
+        );
+        let refusal = parse_case(&listed).err().map(|error| error.to_string());
+        assert!(
+            refusal.is_none(),
+            "the loader refused the stub_calls capture {matched}: {refusal:?}"
+        );
+    }
+    for (matched, detail) in [
+        (json!({}), "stubs list"),
+        (json!({"stubs": []}), "stubs list"),
+        (json!({"stubs": "synthstub"}), "stubs list"),
+        (json!({"stubs": [""]}), "bare executable name"),
+        (json!({"stubs": ["sub/synthstub"]}), "bare executable name"),
+        (json!({"stubs": [".."]}), "bare executable name"),
+        (json!({"stubs": ["synthstub", "synthstub"]}), "twice"),
+        (json!({"stubs": ["synthstub"], "order": "arrival"}), "order"),
+        (
+            json!({"stubs": ["synthstub"], "extra": true}),
+            "unknown match keys",
+        ),
+    ] {
+        let value = case_with_side_effects(
+            "catalog_probe_stub_calls",
+            json!([{"channel": "stub_calls", "match": matched}]),
+        );
+        let refusal = parse_case(&value).err().map(|error| error.to_string());
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|text| text.contains("stub_calls") && text.contains(detail)),
+            "{matched} loads or names another refusal: {refusal:?}"
+        );
+    }
+}
+
+#[test]
 fn a_catalog_case_validates_provider_loopback_order() {
     for (order, accepted) in [
         (json!("request"), true),

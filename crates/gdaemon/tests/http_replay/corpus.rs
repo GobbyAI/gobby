@@ -20,6 +20,7 @@ use super::corpus_pilot::check_multipart;
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
 use super::corpus_pilot::{
     check_catalog_seed, check_git_delta, check_provider_loopback, check_qdrant_state,
+    check_stub_calls,
 };
 use super::corpus_pilot::{
     check_pilot_keys, check_seed_capture, check_seed_capture_edge, check_seed_expect,
@@ -50,7 +51,7 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 8] = [
+const CHANNELS: [&str; 9] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
@@ -59,6 +60,7 @@ const CHANNELS: [&str; 8] = [
     "git_delta",
     "llm_edge",
     "qdrant_state",
+    "stub_calls",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 /// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
@@ -438,6 +440,10 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
     if effect["channel"] == "qdrant_state" {
         check_qdrant_state(&effect["match"])
             .map_err(|detail| shape(case, format!("a qdrant_state capture {detail}")))?;
+    }
+    if effect["channel"] == "stub_calls" {
+        check_stub_calls(&effect["match"])
+            .map_err(|detail| shape(case, format!("a stub_calls capture {detail}")))?;
     }
     Ok(())
 }

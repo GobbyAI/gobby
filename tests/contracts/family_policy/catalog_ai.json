@@ -12,38 +12,18 @@
       "owner": "Rust AI chunk: keep the not-found reload covered by a unit test at the provider seam"
     },
     {
-      "item": "Daemon case: catalog_ai_chat_claude_tool_callback",
-      "reason": "The static executable stub cannot drive the SDK's in-process MCP callback; the in-process case chat_claude_tool_callback exercises its registered tool handler.",
-      "owner": "Rust AI chunk"
-    },
-    {
       "item": "Daemon case: catalog_ai_chat_droid_tool_callback",
       "reason": "The static executable stub cannot dial the runtime-assigned MCP listener with its authorization header; the in-process case chat_droid_tool_callback exercises the tool dispatch.",
       "owner": "Rust AI chunk"
     },
     {
-      "item": "Daemon case: catalog_ai_chat_claude_text",
-      "reason": "Recording attempt: the request got no answer and the recorder's client raised httpx.ReadTimeout after its 30 s send timeout (tests/contracts/pilot_send.py:193). The Agent SDK sends an initialize control request and waits up to 60 s for its reply (claude_agent_sdk/_internal/query.py:124), and the static executable stub prints fixed stdout and exits without reading stdin (tests/contracts/catalog/fakes/stubs.py:84-109), so the reply never comes. There is no in-process case for the claude tool_chat text path.",
-      "owner": "Rust AI chunk"
-    },
-    {
-      "item": "Daemon case: catalog_ai_chat_codex_events",
-      "reason": "Recording attempt: Python answered 500 {\"detail\": \"tool_chat failed\"} (src/gobby/servers/routes/llm.py:393-395). The app-server client waits for the reply to its initialize request (src/gobby/adapters/codex_impl/client_lifecycle.py:75) and raises 'Failed to start Codex app-server: Codex app-server process terminated' when the stub exits first (client_lifecycle.py:100; reproduced by starting the client against the same empty stub). The static executable stub cannot read a request before it answers (tests/contracts/catalog/fakes/stubs.py:84-109), and the client numbers its requests at run time (client_rpc.py:20-24). There is no in-process case for the codex tool_chat event path.",
-      "owner": "Rust AI chunk"
-    },
-    {
-      "item": "Daemon case: catalog_ai_chat_droid_text",
-      "reason": "Recording attempt: Python answered 400 capability_unavailable with the reason 'Droid stream-JSON-RPC contract unavailable: Droid JSON-RPC stream closed unexpectedly' (src/gobby/ai/_tool_chat_droid.py:208, 309). Each request carries a fresh uuid4 id (_tool_chat_droid.py:145), which a static executable stub cannot echo in its reply (tests/contracts/catalog/fakes/stubs.py:84-109). There is no in-process case for the droid tool_chat text path.",
-      "owner": "Rust AI chunk"
-    },
-    {
       "item": "Daemon case: catalog_ai_vision_claude_upload",
-      "reason": "The vision adapter uses a stateful SDK exchange (src/gobby/ai/vision.py:117–129), while executable stubs print fixed argv-selected stdout and exit (tests/contracts/catalog/fakes/stubs.py:84–109). The in-process case vision_claude_upload records the SDK image message and returned description.",
+      "reason": "The vision adapter uses a stateful SDK exchange (src/gobby/ai/vision.py:117–129), while executable stubs print fixed argv-selected stdout and exit (tests/contracts/catalog/fakes/stubs.py:192-219). The in-process case vision_claude_upload records the SDK image message and returned description.",
       "owner": "Rust AI chunk"
     },
     {
       "item": "Daemon case: catalog_ai_vision_codex_responses",
-      "reason": "The vision adapter starts a thread and streams a turn over app-server stdio (src/gobby/ai/vision.py:180–206), which the static executable stub cannot exchange (tests/contracts/catalog/fakes/stubs.py:84–109). The in-process case vision_codex_responses records thread and turn inputs and the mapped result.",
+      "reason": "The vision adapter starts a thread and streams a turn over app-server stdio (src/gobby/ai/vision.py:180–206), which the static executable stub cannot exchange (tests/contracts/catalog/fakes/stubs.py:192-219). The in-process case vision_codex_responses records thread and turn inputs and the mapped result.",
       "owner": "Rust AI chunk"
     },
     {
@@ -115,6 +95,11 @@
       "item": "Daemon case: catalog_ai_switch_abort_running_staging",
       "reason": "A held provider reply is released after the answer, so it cannot drive cooperative cleanup while the abort request waits. The in-process case switch_abort_running_staging drives the abort event and duplicate resume through a controlled runner.",
       "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_switch_start_crash_gc_before_journal_delete, a kill after GC returns and before the switch journal is deleted",
+      "reason": "Python has no such boundary: complete_switch clears the journal before GC runs (src/gobby/ai/embedding_switch.py:384-421), so no case can stop the daemon between GC's return and a journal delete. catalog_ai_switch_start_crash_gc_delete is the nearest recorded kill.",
+      "owner": "AI-2 (embedding switch, #25091): if the Rust switch deletes its journal after GC, kill at that boundary in its crash-point corpus and prove resume completes"
     }
   ],
   "admits": [

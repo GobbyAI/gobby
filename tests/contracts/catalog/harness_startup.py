@@ -3,9 +3,10 @@
 The recorder applies the harness keys around daemon startup and keeps them out of the startup
 applier's input.
 
-- ``stubs``: ``[{name, replies: [{argv, stdout, stderr, exit_code}]}]``. Each stub is written into
-  the run's own ``path-bin``, which leads the daemon's PATH. ``argv`` is a list of strings, or
-  ``null`` to answer any call.
+- ``stubs``: ``[{name, replies: [{argv, stdout, stderr, exit_code, stdio?}]}]``. Each stub is
+  written into the run's own ``path-bin``, which leads the daemon's PATH. ``argv`` is a list of
+  strings, or ``null`` to answer any call. ``stdio`` is a dialogue of ``{match, id?, write}``
+  steps held over stdin and stdout after the reply's output (``fakes.stubs``).
 - ``loopback_fakes``: ``{<name>: {port?, replies: [{method, path, status?, body?, headers?,
   hold?, before_case?}]}}``. Each fake is started on loopback, and ``@loopback:<name>@`` in a
   startup ``config`` value is replaced by that fake's base URL. A ``port`` binds that fixed port;
@@ -30,6 +31,7 @@ from sys import float_info
 from typing import Any
 
 from tests.contracts.catalog.fakes.qdrant import FORBIDDEN_PORTS
+from tests.contracts.catalog.fakes.stubs import stdio_problem
 
 QDRANT_KEY = "qdrant"
 # The daemon config key the harness points at the disposable Qdrant's proxy.
@@ -40,7 +42,7 @@ LOOPBACK_PLACEHOLDER = re.compile(r"@loopback:([A-Za-z0-9_-]+)@")
 _FAKE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 _QDRANT_NAME = re.compile(r"[A-Za-z0-9_-]+(?:@[A-Za-z0-9_-]+)?")
 SWITCH_GRAPH_STATES = ("staged", "promoted")
-_STUB_REPLY_KEYS = frozenset({"argv", "stdout", "stderr", "exit_code"})
+_STUB_REPLY_KEYS = frozenset({"argv", "stdout", "stderr", "exit_code", "stdio"})
 _FAKE_KEYS = frozenset({"port", "replies", "down_until_stub"})
 _RESERVED_LOOPBACK_PORTS = FORBIDDEN_PORTS | {11434, 26379}
 _FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers", "hold", "before_case"})
@@ -133,6 +135,8 @@ def _stub_reply_problem(reply: Any) -> str | None:
         return "a stub reply stdout and stderr are strings"
     if not _is_int(reply.get("exit_code", 0)):
         return "a stub reply exit_code is an integer"
+    if "stdio" in reply:
+        return stdio_problem(reply["stdio"])
     return None
 
 

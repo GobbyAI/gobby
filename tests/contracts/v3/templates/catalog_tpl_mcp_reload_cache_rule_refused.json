@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "catalog_tpl_mcp_reload_cache_rule_refused",
+  "kind": "mcp",
+  "family": "catalog_tpl",
+  "backend": "up",
+  "credential": "operator",
+  "daemon": "own",
+  "ledger_key": "MCP gobby-workflows:reload_cache",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-workflows",
+    "tool": "reload_cache",
+    "arguments": {
+      "project_path": "@checkout@",
+      "project_id": "874fb0d2-145d-5bcc-a46d-839d6db05c6d"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "file": {
+        "path": ".gobby/workflows/rules/mixed.yaml",
+        "text": "group: synthetic-tpl-group\nrules:\n  synthetic-tpl-mw-refused:\n    event: task_close\n    when: \"synthetic_tpl_missing()\"\n    effects:\n      - type: block\n        reason: synthetic-tpl\n  synthetic-tpl-mw-sibling:\n    event: task_close\n    when: \"False\"\n    effects:\n      - type: block\n        reason: synthetic-tpl\n",
+        "mtime": "2026-01-01T00:00:00+00:00"
+      }
+    },
+    {
+      "sql": "catalog_tpl_mcp_reload_cache_rule_refused.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "synthetic_tpl_rule_rows",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "name",
+        "description",
+        "enabled",
+        "enabled_pinned",
+        "priority",
+        "sources",
+        "definition_json",
+        "source",
+        "tags",
+        "deleted_at"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set"
+    }
+  ],
+  "mask": [
+    "/response/result/message",
+    "/response/result/agents_synced",
+    "/response/result/pipelines_synced",
+    "/response/result/rules_synced",
+    "/response/result/variables_synced",
+    "/response/result/detection_manifests_synced",
+    "/response/result/bundled_sync_errors",
+    "/response/result/detection_manifests_reloaded"
+  ]
+}

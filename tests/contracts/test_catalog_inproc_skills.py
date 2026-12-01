@@ -28,8 +28,9 @@ from clawcare.scanner.rules import resolve_rules
 
 from tests.contracts import pilot_policy
 from tests.contracts.catalog import corpus
-from tests.contracts.catalog.catalog_skills import targets
+from tests.contracts.catalog.catalog_skills import targets, zip_seeds
 from tests.contracts.test_catalog_replay_skills import (
+    ARCHIVE_SCENARIOS,
     FAMILY,
     HTTP_ROWS,
     HUB_STUB_SCENARIOS,
@@ -73,16 +74,7 @@ GITHUB_SCENARIOS = (
     "github_binary_companions",
     "github_clone_failure",
 )
-ZIP_SCENARIOS = (
-    "zip_valid",
-    "zip_traversal",
-    "zip_absolute",
-    "zip_symlink",
-    "zip_malformed",
-    "zip_many_members",
-    "zip_ratio",
-    "zip_failure_cleanup",
-)
+ZIP_SCENARIOS = zip_seeds.ZIP_SCENARIOS
 HUB_SCENARIOS = {
     "hub_collection_search": "search_hub",
     "hub_collection_install": "install_skill",
@@ -106,7 +98,14 @@ SOURCE_SCENARIOS = {
     "scanner_companion": MCP_ROWS["install_skill"],
     "retention_purge": PURGE_ROW,
 }
-INPROC_ONLY = SOURCE_SCENARIOS.keys() - set(SCANNER_SCENARIOS) - set(HUB_STUB_SCENARIOS)
+INPROC_ONLY = (
+    SOURCE_SCENARIOS.keys()
+    - set(SCANNER_SCENARIOS)
+    - set(HUB_STUB_SCENARIOS)
+    - set(ARCHIVE_SCENARIOS)
+)
+# The one ZIP observation no daemon leg can make: the extraction directory under the host TMPDIR.
+EXTRACTION_OBSERVATION = "skills zip extraction directory daemon observation"
 
 
 def _case_id(name: str) -> str:
@@ -178,6 +177,28 @@ def test_source_scenario_has_a_wire_policy_row(scenario: str) -> None:
     matching = [row for row in policy["cannot_record"] if row.get("evidence_twin") == case_id]
     assert len(matching) == 1, f"{case_id} has no unique cannot_record row"
     assert matching[0].get("reason") and matching[0].get("owner")
+
+
+@pytest.mark.parametrize("scenario", ARCHIVE_SCENARIOS)
+def test_archive_scenario_has_no_cannot_record_leg_row(scenario: str) -> None:
+    """Its daemon leg is named in test_catalog_replay_skills.py; only the TMPDIR row stays."""
+    case_id = _case_id(f"{FAMILY}_inproc_{scenario}")
+    assert case_id in CASES, f"{case_id} is not recorded"
+    policy = pilot_policy.load_family_policies()[FAMILY]
+    legs = [
+        row
+        for row in policy["cannot_record"]
+        if row.get("evidence_twin") == case_id and row["item"] != EXTRACTION_OBSERVATION
+    ]
+    assert legs == [], f"{case_id} still has a cannot_record leg row"
+
+
+def test_zip_extraction_directory_row_is_the_one_zip_row() -> None:
+    policy = pilot_policy.load_family_policies()[FAMILY]
+    zip_rows = [row for row in policy["cannot_record"] if row["item"].startswith("skills zip ")]
+    assert [row["item"] for row in zip_rows] == [EXTRACTION_OBSERVATION]
+    assert zip_rows[0]["evidence_twin"] == _case_id(f"{FAMILY}_inproc_zip_failure_cleanup")
+    assert "TMPDIR" in zip_rows[0]["reason"] and zip_rows[0]["owner"]
 
 
 def test_zip_limits_debt_is_documented() -> None:

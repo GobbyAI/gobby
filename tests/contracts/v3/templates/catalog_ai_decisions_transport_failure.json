@@ -35,6 +35,14 @@
           "decision"
         ]
       }
+    },
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "lms"
+        ]
+      }
     }
   ],
   "mask": []

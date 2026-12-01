@@ -626,7 +626,7 @@ def _run_case(
             pool = open_pool(current)
             return pool.client(case)
 
-        binding = CaseBinding(daemon, pool.client(case))
+        binding = CaseBinding(daemon, pool.client(case), case)
         prepared = prepare_case(
             run, daemon, case, client=binding.client, registry=run_registry, operator=operator
         )
@@ -705,6 +705,10 @@ def _run_case(
                 elif channel == "qdrant_state":
                     captures[index] = daemon_cases.qdrant_state_capture(
                         daemon, effect["match"], case_name=str(case["name"]), run_url=run.url
+                    )
+                elif channel == "stub_calls":
+                    captures[index] = daemon_cases.stub_calls_capture(
+                        daemon, effect["match"], seeded=prepared.seeded
                     )
                 elif channel == LLM_EDGE_CHANNEL and llm_edge is not None:
                     captures[index] = stack.enter_context(

@@ -163,3 +163,13 @@ BEHAVIOUR = {
 }
 
 CRASH_POINTS = tuple(name for name in BEHAVIOUR["switch_start"] if name.startswith("crash_"))
+# Persisted-state stand-ins: each of these crash points is recorded as a resume from the
+# state seeded at its boundary, and no daemon is killed there, because Python sends no
+# external request at that boundary for a case to hold. Each still owes a real kill test
+# to the Rust embedding switch chunk.
+CRASH_STAND_INS = (
+    "crash_stage_checks",
+    "crash_flip_after_tool_alias",
+    "crash_promote_staged_vectors",
+    "crash_complete_before_active",
+)

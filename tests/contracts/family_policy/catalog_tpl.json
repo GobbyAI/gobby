@@ -10,6 +10,24 @@
       "item": "POST /api/variables/{ref}/restore-from-template",
       "reason": "A success needs a bundled variable template in the template hash cache, so the case would name a bundled definition; only the refusals are recorded",
       "owner": "TPL native tests over a synthetic template cache"
+    },
+    {
+      "item": "invalid rule refusal, CLI rule import leg",
+      "reason": "gobby rules import runs the rule sync in the CLI process on its own hub connection (src/gobby/cli/rules.py:285, 305, 307), prints each error to stderr and exits 1 (src/gobby/cli/rules.py:308-315); no daemon request runs it, and a pilot case is http or mcp only (tests/contracts/pilot_scan.py:329 refuses kind cli), so a case of this family carries no CLI output or exit code. The in-process twin records the refusal text, and catalog_tpl_mcp_reload_cache_rule_refused records the daemon leg that shares the import function",
+      "evidence_twin": "sync_rules_invalid_when_siblings_written",
+      "owner": "REC-CLI #25947"
+    },
+    {
+      "item": "invalid rule refusal, startup bundled sync leg",
+      "reason": "Daemon startup runs the bundled rule sync (src/gobby/sync_registry.py:27) only in dev mode (src/gobby/runner_init/storage.py:76-78), and it reads the bundled tree of the source the daemon runs from. The recorder daemon starts in its run root, outside the source tree (tests/contracts/recorder_v3_isolation.py:510), so startup skips the step, and an invalid entry would have to be written into the bundled tree itself. The in-process twin runs the same function over a synthetic tree and records its refusal",
+      "evidence_twin": "sync_rules_invalid_when_siblings_written",
+      "owner": "TPL: its native bundled sync runs no rule dry run, so its generic test over every bundled YAML carries the refusal (docs/port/map-v2.md:974)"
+    },
+    {
+      "item": "invalid rule refusal, installer user rule sync leg",
+      "reason": "gobby install and gobby sync run the user rule sync (src/gobby/cli/installers/shared.py:329) in the CLI process, outside dev mode only (src/gobby/cli/installers/shared.py:258-259), and that caller reads only the synced and updated counts (src/gobby/cli/installers/shared.py:361-364), so the refusal reaches nothing but the log; no daemon request runs it. The in-process twin records the refusal in the sync function's own result",
+      "evidence_twin": "sync_rules_invalid_when_siblings_written",
+      "owner": "V1B: the user rule sync of gobby install and gobby sync (src/gobby/cli/installers/shared.py:329 and :361-364), whose closed set is what Python's entry points run (docs/port/map-v2.md:2014)"
     }
   ],
   "admits": [],
@@ -84,6 +102,9 @@
       {"server": "gobby-workflows", "tool": "update_pipeline"},
       {"server": "gobby-workflows", "tool": "delete_pipeline"},
       {"server": "gobby-workflows", "tool": "export_pipeline"}
+    ],
+    "import": [
+      {"server": "gobby-workflows", "tool": "reload_cache"}
     ]
   }
 }

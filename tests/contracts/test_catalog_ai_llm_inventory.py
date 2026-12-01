@@ -13,13 +13,9 @@ CRASH_GAPS = {
     "crash_gc_before_journal_delete": "Python clears the journal in complete_switch before GC.",
 }
 DEFERRED = {f"{FAMILY}_switch_start_{name}": reason for name, reason in CRASH_GAPS.items()}
-# Each cannot_record name maps to its in-process twin, or to None when no in-process case covers it.
-CANNOT_RECORD: dict[str, str | None] = {
-    f"{FAMILY}_chat_claude_tool_callback": "chat_claude_tool_callback",
+# Each cannot_record name maps to its in-process twin, the evidence its row names.
+CANNOT_RECORD: dict[str, str] = {
     f"{FAMILY}_chat_droid_tool_callback": "chat_droid_tool_callback",
-    f"{FAMILY}_chat_claude_text": None,
-    f"{FAMILY}_chat_codex_events": None,
-    f"{FAMILY}_chat_droid_text": None,
     f"{FAMILY}_vision_claude_upload": "vision_claude_upload",
     f"{FAMILY}_vision_codex_responses": "vision_codex_responses",
     f"{FAMILY}_vision_hostile_filename": "vision_hostile_filename",
@@ -85,6 +81,19 @@ def test_named_llm_case(name: str) -> None:
 def test_deferred_llm_case(name: str) -> None:
     assert DEFERRED[name]
     assert recorded_name(name) not in CASES
+    rows = pilot_policy.load_family_policies()[FAMILY]["cannot_record"]
+    owned = [row for row in rows if name in row["item"]]
+    assert len(owned) == 1, f"{name} has no single cannot_record row"
+    assert owned[0]["owner"]
+
+
+@pytest.mark.parametrize(
+    "point", [point for point in llm_cases.CRASH_POINTS if point not in CRASH_GAPS]
+)
+def test_crash_case_kills_unless_stand_in(point: str) -> None:
+    case = CASES[recorded_name(f"{FAMILY}_switch_start_{point}")]
+    kills = any("restart_daemon" in step for step in case.get("seed", []))
+    assert kills is (point not in llm_cases.CRASH_STAND_INS)
 
 
 @pytest.mark.parametrize("name", CANNOT_RECORD)
@@ -95,8 +104,5 @@ def test_cannot_record_has_owned_evidence(name: str) -> None:
     assert len(owned) == 1, f"{name} has no single cannot_record row"
     assert owned[0]["owner"]
     evidence = CANNOT_RECORD[name]
-    if evidence is None:
-        assert "no in-process case" in owned[0]["reason"]
-        return
     assert evidence in owned[0]["reason"]
     assert any(case["id"] == evidence for case in corpus.load_family(FAMILY))

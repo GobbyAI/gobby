@@ -4,16 +4,23 @@ Every test reads the committed corpus and first requires the family's cases, pin
 file to exist, so none passes on an absent corpus. The rows are the template registry
 surfaces: rules, pipeline definitions, agent definitions, variables, prompts and the config
 template over HTTP, and the rule, variable, agent-definition and pipeline-definition tools of
-gobby-workflows. Pipeline execution tools are not registry rows and are not named here.
+gobby-workflows. Pipeline execution tools are not registry rows and are not named here. The
+cache reload tool is not a registry row either; its one case records the refusal of an invalid
+rule file entry by the workflow import it runs.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
-from tests.contracts import pilot_family, pilot_policy, pilot_scan
+import yaml
+
+from gobby.workflows.sync_rules import PROJECT_IMPORT_TAG
+from tests.contracts import pilot_family, pilot_policy, pilot_scan, recorder_v3_seeds
+from tests.contracts.catalog.catalog_tpl import dryrun
 
 FAMILY = "catalog_tpl"
 FAMILIES = (FAMILY,)
@@ -57,6 +64,25 @@ REGISTRY_TOOLS = (
     "delete_pipeline",
     "export_pipeline",
 )
+# The tool that runs the workflow import (workflows/imports.py). Its answer reports an import
+# refusal beside success true, so it has no success and refusal pair to hold.
+IMPORT_TOOLS = ("reload_cache",)
+IMPORT_CASE = f"{FAMILY}_mcp_reload_cache_rule_refused"
+IMPORT_SIBLING = "synthetic-tpl-mw-sibling"
+IMPORT_ERROR = (
+    "Failed to sync imported workflow @checkout@/.gobby/workflows/rules/mixed.yaml: Failed to"
+    " sync rule 'synthetic-tpl-mw-refused' from mixed.yaml: Rule 'synthetic-tpl-mw-refused':"
+    " when: Function not allowed: synthetic_tpl_missing"
+)
+# A view over rule_definitions that the case's SQL seed creates: the reload also syncs the bundled
+# tree, whose rows a case file may not name.
+IMPORT_ROWS = "synthetic_tpl_rule_rows"
+# The rule sync surfaces no daemon case drives, each with the owner of its refusal.
+RULE_SYNC_LEGS = {
+    "invalid rule refusal, CLI rule import leg": "REC-CLI #25947",
+    "invalid rule refusal, startup bundled sync leg": "TPL",
+    "invalid rule refusal, installer user rule sync leg": "V1B: the user rule sync",
+}
 # Agent API tokens are refused on every agent-definition route. Python's gateway answers first,
 # 401 with code route_not_permitted, before the route's own 403 "Agent API tokens cannot access
 # agent definitions" (servers/routes/agents.py) can run; either refusal counts.
@@ -157,7 +183,7 @@ def test_every_registry_row_has_success_and_refusal() -> None:
 
 
 def test_cases_name_only_registry_rows() -> None:
-    rows = set(_registry_rows())
+    rows = {*_registry_rows(), *(f"MCP {SERVER}:{tool}" for tool in IMPORT_TOOLS)}
     stray = [
         f"{case['name']}: {case.get('ledger_key')}"
         for case in _cases()
@@ -186,6 +212,60 @@ def test_agent_definition_routes_refuse_agent_tokens() -> None:
         if not refusals:
             missing.append(key)
     assert not missing, f"agent-definition routes without an agent-token refusal: {missing}"
+
+
+def test_rule_import_records_the_refused_rule_and_its_written_sibling() -> None:
+    cases = {str(case["name"]): case for case in _cases()}
+    assert IMPORT_CASE in cases, f"{IMPORT_CASE} is not recorded"
+    case = cases[IMPORT_CASE]
+    assert case["ledger_key"] == f"MCP {SERVER}:{IMPORT_TOOLS[0]}"
+    result = case["response"]["result"]
+    assert case["response"]["success"] is True and result["success"] is True
+    assert result["imported_workflows_synced"] == 0
+    assert result["imported_workflow_sync_errors"] == [IMPORT_ERROR]
+    [delta] = case["db_delta"]
+    assert delta["table"] == IMPORT_ROWS
+    recorded = delta["recorded"]
+    assert recorded["removed"] == [] and recorded["changed"] == []
+    [row] = recorded["added"]
+    assert row["name"] == IMPORT_SIBLING
+    assert row["project_id"] == recorder_v3_seeds.case_project_id(IMPORT_CASE)
+    assert row["tags"] == ["user", PROJECT_IMPORT_TAG]
+
+
+def test_rule_import_template_syncs_only_its_own_rule_file(tmp_path: Path) -> None:
+    path = pilot_family.V3_DIR / "templates" / f"{IMPORT_CASE}.json"
+    assert path.is_file(), f"{IMPORT_CASE} has no template"
+    template = json.loads(path.read_text())
+    # The reload writes the bundled tree into the daemon's database, so no other case shares it.
+    assert template["daemon"] == "own"
+    assert template["credential"] == "operator"
+    assert template["invocation"]["arguments"] == {
+        "project_path": "@checkout@",
+        "project_id": recorder_v3_seeds.case_project_id(IMPORT_CASE),
+    }
+    [file] = [step["file"] for step in template["seed"] if "file" in step]
+    assert file["path"] == ".gobby/workflows/rules/mixed.yaml"
+    # The real rule sync over a registry stub: it refuses the first entry and writes the second.
+    (tmp_path / "mixed.yaml").write_text(file["text"], encoding="utf-8")
+    synced = dryrun.rule_sync_path(tmp_path, tmp_path / "mixed.yaml")
+    [error] = synced["errors"]
+    assert IMPORT_ERROR.endswith(error)
+    assert list(yaml.safe_load(file["text"])["rules"])[1:] == [IMPORT_SIBLING]
+    assert synced["synced"] == 1 and len(synced["created"]) == 1
+
+
+def test_each_rule_sync_leg_without_a_daemon_case_is_owned() -> None:
+    rows = _family_policy()["cannot_record"]
+    owners = {
+        item: [str(row["owner"]) for row in rows if row["item"] == item] for item in RULE_SYNC_LEGS
+    }
+    missing = [item for item, named in owners.items() if len(named) != 1]
+    assert not missing, f"rule sync legs without one cannot_record row: {missing}"
+    wrong = [
+        item for item, owner in RULE_SYNC_LEGS.items() if not owners[item][0].startswith(owner)
+    ]
+    assert not wrong, f"rule sync legs under another owner: {wrong}"
 
 
 def test_tpl_cases_pinned() -> None:
