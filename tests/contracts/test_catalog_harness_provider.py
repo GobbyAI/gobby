@@ -482,6 +482,15 @@ def _fake_entry(hold: Any, key: str = "hold") -> dict[str, Any]:
     return {"loopback_fakes": {"synthetic_llm": {"replies": [reply]}}}
 
 
+@pytest.mark.parametrize("port", [6333, 6334, 11434, 26333, 26379, 60891, 60892])
+def test_the_startup_shape_refuses_a_reserved_loopback_port(port: int) -> None:
+    entry = _fake_entry(False)
+    entry["loopback_fakes"]["synthetic_llm"]["port"] = port
+    assert harness_startup_problem(entry) == (
+        f"loopback fake synthetic_llm port {port} is reserved for a service"
+    )
+
+
 @pytest.mark.parametrize("flag", [True, False])
 def test_the_startup_shape_accepts_a_boolean_before_case(flag: bool) -> None:
     problem = harness_startup_problem(_fake_entry(flag, "before_case"))
