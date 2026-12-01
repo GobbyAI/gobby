@@ -694,3 +694,132 @@ async fn the_session_stub_refuses_a_message_without_the_replay_key() {
         "the stub answers initialize only for the replay key's bearer credential"
     );
 }
+
+/// The answer pointer the base64url-JSON MCP case declares.
+const B64_ANSWER_POINTER: &str = "/response/result/structuredContent/next";
+/// The answer pointer the base64url-JSON MCP case masks and leaves undeclared.
+const B64_UNDECLARED_POINTER: &str = "/response/result/structuredContent/note";
+
+/// The shared base64url-JSON vector `id` (`tests/contracts/b64json_vectors.json`).
+fn b64json_vector(id: &str) -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/contracts/b64json_vectors.json");
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read vectors")).expect("json");
+    file["vectors"]
+        .as_array()
+        .expect("vectors")
+        .iter()
+        .find(|vector| vector["id"] == id)
+        .cloned()
+        .expect("the vector is present")
+}
+
+/// A call answer carrying `next` and `note` as structured content.
+fn b64json_reply(next: &Value, note: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "content": [{"type": "text", "text": "answered-by-the-session"}],
+            "structuredContent": {"next": next.clone(), "note": note.clone()},
+        },
+    })
+}
+
+/// A synthetic http MCP case whose call sends `cursor` as a placeholder and whose recorded answer
+/// holds `next` (declared) and `note` (masked, undeclared) as placeholders.
+fn b64json_case(cursor: &Value, next: &Value, note: &Value) -> Case {
+    let mut case = synthetic_case("mcp_http_b64json_probe", "mcp", Kind::Mcp, "http");
+    if let Some(invocation) = case.invocation.as_mut() {
+        invocation["arguments"]["cursor"] = cursor.clone();
+    }
+    case.response = Some(b64json_reply(next, note));
+    case.b64json_answers = vec![B64_ANSWER_POINTER.to_owned()];
+    case.mask = json!([B64_UNDECLARED_POINTER]);
+    case
+}
+
+#[tokio::test]
+async fn a_b64json_mcp_case_sends_the_encoded_value_and_observes_its_clear_form() {
+    // The backend answers the encoded value, so the observation holds the clear form only if the
+    // MCP path contracts the declared answer as the REST path does.
+    let sent_vector = b64json_vector("RT_PREFIX");
+    let answer_vector = b64json_vector("RT_CURSOR");
+    let note = json!("synthetic note");
+    let case = b64json_case(
+        &sent_vector["placeholder"],
+        &answer_vector["placeholder"],
+        &note,
+    );
+    let window = open_window();
+    let answered = b64json_reply(&answer_vector["encoded"], &note);
+    let (backend, log, task) = session_backend(answered.clone(), Framing::EventStream).await;
+    let mut transports = Transports::recorded();
+    transports.http_backend = Some(backend);
+    let home = tempfile::tempdir().expect("home");
+
+    let observed = observe(&case, home.path(), &window, &transports).await;
+    task.abort();
+    let received = log.lock().expect("session log").clone();
+    let call = received
+        .iter()
+        .find(|request| request.body["method"] == "tools/call")
+        .map(|request| request.body["params"]["arguments"]["cursor"].clone());
+
+    assert_eq!(
+        call,
+        Some(sent_vector["encoded"].clone()),
+        "the tools/call message did not carry the encoded cursor"
+    );
+    let observed = observed.expect("observe");
+    let pointers = [B64_ANSWER_POINTER.to_owned()];
+    assert_eq!(
+        observed.response,
+        super::b64_json::contracted_response(answered, &pointers),
+        "the MCP answer is not contracted as the REST path contracts it"
+    );
+    assert_eq!(
+        observed.response["result"]["structuredContent"]["next"], answer_vector["placeholder"],
+        "the observed answer is not its clear form"
+    );
+    let replay = classify(&case, &no_waivers(), &observed, &window);
+    assert!(
+        matches!(replay, Ok(Replay::Match)),
+        "the case replays: {replay:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_b64json_mcp_case_self_replays_through_the_session_stub() {
+    // The stub answers the recording with every placeholder expanded: the undeclared, masked note
+    // is observed encoded, and the declared answer holds its clear form again.
+    let sent_vector = b64json_vector("RT_PREFIX");
+    let answer_vector = b64json_vector("RT_CURSOR");
+    let undeclared = b64json_vector("RT_KEY_ORDER");
+    let case = b64json_case(
+        &sent_vector["placeholder"],
+        &answer_vector["placeholder"],
+        &undeclared["placeholder"],
+    );
+    let window = open_window();
+    let home = tempfile::tempdir().expect("home");
+
+    let observed = observe(&case, home.path(), &window, &Transports::recorded())
+        .await
+        .expect("observe");
+    let replay = classify(&case, &no_waivers(), &observed, &window);
+
+    assert_eq!(
+        observed.response["result"]["structuredContent"]["note"], undeclared["encoded"],
+        "the session stub did not answer the expanded recording"
+    );
+    assert_eq!(
+        observed.response["result"]["structuredContent"]["next"], answer_vector["placeholder"],
+        "the self-replayed answer is not its clear form"
+    );
+    assert!(
+        matches!(replay, Ok(Replay::Match)),
+        "the case self-replays: {replay:?}"
+    );
+}
