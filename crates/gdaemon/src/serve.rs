@@ -224,6 +224,7 @@ where
         .enable_all()
         .build()
         .context("failed to start the tokio runtime")?;
+    let mut stop_control = None;
     let result = runtime.block_on(async {
         let home = path.parent().context("bootstrap has no parent directory")?;
         let Some((secret, auth, (backend_http, _), pool, terminals, families)) = native else {
@@ -510,7 +511,7 @@ where
                 .with_admission(writer),
             ));
         }
-        let stop_control = (runner == RunnerMode::Rust).then(|| supervisor.stop_control());
+        stop_control = (runner == RunnerMode::Rust).then(|| supervisor.stop_control());
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let (context, mut lifecycle) = match started {
             Ok(started) => (
@@ -533,52 +534,55 @@ where
                 tokio::spawn(crate::state::RuntimeState::hold_refused(supervisor, shutdown)),
             ),
         };
-        let mut owner_result = None;
-        let mut signalled = false;
-        let mut signal = pin!(signal_stop(shutdown_signal(runner), stop_control.clone()));
-        let result = serve_with_runtime(
-            listeners,
-            &bootstrap.front_door.routes,
-            tls.map(|loaded| loaded.config),
-            auth,
-            ListenerShared {
-                admission,
-                runtime: Some(state),
-                native: native_routes,
-                compare_log: Some(compare_log),
-                families,
-                native_ws: Some(native_ws),
-                context,
-                start_form: Some(form),
-                agent_authority: Some(Arc::new(HubAgentAuthority::new(Arc::clone(&pool)))),
-                session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
-                credential_home: Some(Arc::from(home)),
-                browser_testing,
-            },
-            async {
-                tokio::select! {
-                    () = &mut signal => { signalled = true; },
-                    finished = &mut lifecycle => { owner_result = Some(finished); },
-                }
-            },
-        )
-        .await;
-        retire.abort();
-        // The applier first: a gate still waiting must not see the poller's signal dropped.
-        for task in applier.iter().chain(&poller) {
-            task.abort();
-        }
-        stop.send_replace(true);
-        match owner_result {
-            Some(finished) => finished,
-            None => lifecycle.await,
-        }
-        .context("runtime owner task failed")??;
-        // A signal during the teardown counts too.
-        signalled = signalled || signal.now_or_never().is_some();
-        result.map(|()| ServeExit::of(stop_control.as_ref(), signalled))
+        let served = async {
+            let mut owner_result = None;
+            let mut signalled = false;
+            let mut signal = pin!(signal_stop(shutdown_signal(runner), stop_control.clone()));
+            let result = serve_with_runtime(
+                listeners,
+                &bootstrap.front_door.routes,
+                tls.map(|loaded| loaded.config),
+                auth,
+                ListenerShared {
+                    admission,
+                    runtime: Some(state),
+                    native: native_routes,
+                    compare_log: Some(compare_log),
+                    families,
+                    native_ws: Some(native_ws),
+                    context,
+                    start_form: Some(form),
+                    agent_authority: Some(Arc::new(HubAgentAuthority::new(Arc::clone(&pool)))),
+                    session_cookies: Some(Arc::new(SessionCookieVerifier::new(pool))),
+                    credential_home: Some(Arc::from(home)),
+                    browser_testing,
+                },
+                async {
+                    tokio::select! {
+                        () = &mut signal => { signalled = true; },
+                        finished = &mut lifecycle => { owner_result = Some(finished); },
+                    }
+                },
+            )
+            .await;
+            retire.abort();
+            // The applier first: a gate still waiting must not see the poller's signal dropped.
+            for task in applier.iter().chain(&poller) {
+                task.abort();
+            }
+            stop.send_replace(true);
+            match owner_result {
+                Some(finished) => finished,
+                None => lifecycle.await,
+            }
+            .context("runtime owner task failed")??;
+            // A signal during the teardown counts too.
+            signalled = signalled || signal.now_or_never().is_some();
+            result.map(|()| ServeExit::of(stop_control.as_ref(), signalled))
+        };
+        ending::by_teardown(stop_control.as_ref(), served).await
     });
-    drop(runtime);
+    ending::end_runtime(runtime, stop_control.as_ref());
     exit_on_readiness_failure(&result);
     result
 }
@@ -926,6 +930,8 @@ async fn serve_with_runtime(
 #[cfg(unix)]
 mod admin_ports;
 mod doors;
+#[cfg(unix)]
+pub(crate) mod ending;
 
 #[cfg(test)]
 mod tests;

@@ -29,6 +29,7 @@ mod generation;
 mod marker;
 mod pre_ready;
 mod retire;
+mod serve_end;
 mod signal;
 mod teardown;
 
