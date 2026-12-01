@@ -1370,7 +1370,7 @@ async def test_graph_discovery_without_an_admitted_target_adopts_unknown_namespa
     assert factory.calls[:1] == [("", 60)]
     assert gateway.rootless_graph_projects_calls == [("", _LAUNCH_ENV)]
     assert gateway.graph_projects_calls == []
-    assert gateway.graph_cleared == [unknown_id]
+    assert gateway.graph_cleared == [unknown_id, f"vector:{unknown_id}"]
     assert gateway.dropped_collections == [unknown_id]
     assert not _hub_row_exists(code_storage, unknown_id)
 

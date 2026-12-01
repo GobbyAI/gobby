@@ -13,8 +13,9 @@ from types import TracebackType
 from typing import Any
 from uuid import uuid4
 
+from gobby.paths import get_gobby_home
 from gobby.runtime_grants.handshake import HandshakeRejection, HandshakeService
-from gobby.runtime_grants.launch import ManagedLaunch, materialize_managed_launch
+from gobby.runtime_grants.launch import ManagedLaunch, materialize_managed_launch, write_grant_file
 from gobby.storage.managed_credentials import ManagedCredentialManager
 from gobby.utils.local_token import read_managed_signing_key
 
@@ -68,6 +69,22 @@ class HandshakeMaintenanceLaunchFactory:
         timeout_seconds: float,
         code_overlay_project_id: str | None = None,
     ) -> Iterator[ManagedLaunch]:
+        if not project_id:
+            if code_overlay_project_id is not None:
+                raise HandshakeRejection(
+                    "namespace listing cannot claim an overlay", code="claims_mismatch"
+                )
+            with tempfile.TemporaryDirectory(prefix="gobby-mnt-") as directory:
+                grant = self._handshake.issue_for_namespace_listing(execution_id=str(uuid4()))
+                path = write_grant_file(Path(directory) / "grant.json", grant)
+                yield ManagedLaunch(
+                    path,
+                    {
+                        "GOBBY_HOME": str(get_gobby_home().resolve()),
+                        "GOBBY_MANAGED_EXECUTION_BOOTSTRAP": str(path),
+                    },
+                )
+            return
         signing_key = read_managed_signing_key()
         if not signing_key:
             raise HandshakeRejection("signing_key_unavailable", code="signing_key_unavailable")

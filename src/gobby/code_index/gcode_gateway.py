@@ -327,19 +327,23 @@ class GcodeGateway(GcodeReconcileMixin):
         self, project_root: Path, *, env: Mapping[str, str] | None = None
     ) -> list[str]:
         """Every project namespace the code-index graph holds, read through ``project_root``."""
-        return await self._graph_projects("--project", str(project_root), env=env)
+        return await self._graph_projects(["--project", str(project_root)], env=env)
 
     async def graph_projects_for_id(
         self, project_id: str, *, env: Mapping[str, str] | None = None
     ) -> list[str]:
         """List namespaces under a maintenance grant for a project with no local checkout."""
         project_id = _validate_user_gcode_value("project_id", project_id)
-        return await self._graph_projects("--project-id", project_id, env=env)
+        return await self._graph_projects(["--project-id", project_id], env=env)
+
+    async def graph_projects_without_project(self, *, env: Mapping[str, str]) -> list[str]:
+        """List namespaces from a project-less maintenance grant."""
+        return await self._graph_projects([], env=env)
 
     async def _graph_projects(
-        self, flag: str, value: str, *, env: Mapping[str, str] | None
+        self, selectors: list[str], *, env: Mapping[str, str] | None
     ) -> list[str]:
-        result = await self._run_json(["graph", "projects", flag, value], env=env)
+        result = await self._run_json(["graph", "projects", *selectors], env=env)
         project_ids = result.get("project_ids")
         if not isinstance(project_ids, list) or not all(
             isinstance(project_id, str) for project_id in project_ids

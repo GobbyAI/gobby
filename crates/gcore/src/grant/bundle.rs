@@ -54,6 +54,9 @@ pub enum FalkorCapability {
     Brokered {
         operations: Vec<BrokerOperation>,
     },
+    NamespaceListing {
+        project_ids: Vec<String>,
+    },
     Unavailable {},
 }
 

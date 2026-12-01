@@ -45,6 +45,10 @@ pub(crate) fn read_graph_project_ids(client: &mut GraphClient) -> anyhow::Result
 pub(crate) fn run(ctx: &Context, format: Format) -> anyhow::Result<()> {
     code_graph::require_graph_reads(ctx)?;
     let project_ids = code_graph::with_required_core_graph(ctx, read_graph_project_ids)?;
+    print_project_ids(&project_ids, format)
+}
+
+pub(crate) fn print_project_ids(project_ids: &[String], format: Format) -> anyhow::Result<()> {
     match format {
         Format::Json => output::print_json(&json!({ "project_ids": project_ids })),
         Format::Text => output::print_text(&project_ids.join("\n")),

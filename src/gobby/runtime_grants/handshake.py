@@ -203,6 +203,21 @@ class HandshakeService:
         )
         return self._issue(principal)
 
+    def issue_for_namespace_listing(self, *, execution_id: str) -> GrantBundle:
+        """Issue a local maintenance snapshot without a project or datastore credential."""
+        return self.grants.issue(
+            principal=GrantPrincipal(
+                kind="maintenance",
+                machine_id=self.local_machine_id,
+                project_id="",
+                execution_id=execution_id,
+                session_id=None,
+            ),
+            postgres=None,
+            now=self.clock(),
+            ttl_seconds=60,
+        )
+
     def _issue(self, principal: GrantPrincipal, *, token_exp: int | None = None) -> GrantBundle:
         key = (
             self.principal_lock_key or (lambda kind, machine, project: (kind, machine, project))

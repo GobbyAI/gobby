@@ -39,7 +39,9 @@ pub fn falkor_from_grant(grant: &GrantBundle) -> Option<FalkorConfig> {
             password: (!password.is_empty()).then(|| password.clone()),
             graph_name: FALKORDB_GRAPH_NAME.to_string(),
         }),
-        FalkorCapability::Brokered { .. } | FalkorCapability::Unavailable {} => None,
+        FalkorCapability::Brokered { .. }
+        | FalkorCapability::NamespaceListing { .. }
+        | FalkorCapability::Unavailable {} => None,
     }
 }
 
