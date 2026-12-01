@@ -2609,7 +2609,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.52"
+version = "0.1.53"
 dependencies = [
  "anyhow",
  "clap",
@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "base64 0.22.1",
  "bincode",

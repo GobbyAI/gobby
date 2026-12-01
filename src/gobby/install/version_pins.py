@@ -7,9 +7,9 @@ MANAGED_BIN_VERSION_PINS: dict[str, str] = {
     "ghook": "0.9.88",
     "gcode": "1.9.126",
     "gdaemon": "0.4.178",
-    "gterm": "0.1.40",
+    "gterm": "0.1.41",
     "gclient": "0.1.149",
-    "gmcp": "0.1.52",
+    "gmcp": "0.1.53",
 }
 
 UNPUBLISHED_MANAGED_BINS: frozenset[str] = frozenset({"gterm", "gclient", "gmcp"})
