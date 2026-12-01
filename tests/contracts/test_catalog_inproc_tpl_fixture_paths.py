@@ -1,19 +1,22 @@
 """The catalog_tpl fixture writers keep every entry beneath their temporary root.
 
-A fixture tree's paths are install-relative. ``write_tree``, ``generate_tree`` and the sync
-runner's ``unreadable`` step refuse, before touching anything, a path that leaves the root by
-``..``, by being absolute, or through a symlink inside the root that points outside it.
+A fixture tree's paths are install-relative. ``write_tree``, ``generate_tree``, the ``rule_sync``
+target and the sync runner's ``unreadable`` step refuse, before touching anything, a path that
+leaves the root by ``..``, by being absolute, or through a symlink inside the root that points
+outside it.
 """
 
 from __future__ import annotations
 
 import stat
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from tests.contracts.catalog.catalog_tpl import dryrun, fixture_tree
+from tests.contracts.catalog.catalog_tpl import dryrun, fixture_tree, targets
 
 pytestmark = pytest.mark.unit
 
@@ -122,3 +125,22 @@ def test_make_unreadable_clears_the_mode_of_an_inside_file(layout: tuple[Path, P
         assert stat.S_IMODE((root / "dir/file.txt").stat().st_mode) == 0
     finally:
         (root / "dir/file.txt").chmod(0o644)
+
+
+@pytest.mark.parametrize("kind", ["dotdot", "absolute", "symlink"])
+def test_rule_sync_refuses_an_escaping_rule_file_before_writing_it(
+    layout: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    root, outside = layout
+
+    @contextmanager
+    def fixed_scratch(prefix: str = "") -> Iterator[str]:
+        """The layout's root in place of the target's fresh temporary directory."""
+        yield str(root)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", fixed_scratch)
+    escaping = _escaping(kind, outside)
+    with pytest.raises(ValueError, match=REFUSED):
+        targets.dryrun_targets()["rule_sync"]("rules: {}\n", relative=escaping)
+    assert (outside / "victim.txt").read_text(encoding="utf-8") == "kept"
+    assert not (outside / "group").exists(), "a parent directory was made outside the root"
