@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
@@ -31,12 +31,14 @@ from psycopg import sql
 
 from tests.contracts import pilot_teardown
 from tests.contracts.pilot_lifeline import daemon_lifeline
+from tests.contracts.recorder_v3_support import RecorderError
 from tests.fixtures.build_timeout import outside_test_timeout
 
 if TYPE_CHECKING:
     from tests.contracts.catalog.fakes.stubs import StubExecutable
     from tests.contracts.recorder_daemon_v3 import RecorderDaemon
     from tests.contracts.recorder_v3 import RunDatabase
+    from tests.contracts.recorder_v3_stores import RunStores
     from tests.e2e import conftest as e2e
     from tests.fixtures import external_write_audit
 
@@ -93,6 +95,24 @@ def require_provider_edge[Edge](edge: Edge | None, what: str) -> Edge:
     if edge is None:
         raise ProviderEdgeMissingError(f"{what} needs a provider edge and none was given")
     return edge
+
+
+def issued_vector_urls(stores: Iterable[RunStores], loopback_urls: Iterable[str]) -> frozenset[str]:
+    """The vector store URLs a run issued: each store's Qdrant URL when the store has one, and
+    the run's loopback fakes and disposable Qdrant proxy by their exact base URLs."""
+    return frozenset((*(store.qdrant_url for store in stores if store.has_qdrant), *loopback_urls))
+
+
+def refuse_unissued_vector_url(url: object, issued: Collection[str]) -> str:
+    """Return ``url`` when it is exactly one the run issued; refuse anything else.
+
+    An unset URL is refused too: the daemon would then reach whatever Qdrant its defaults find.
+    """
+    if not isinstance(url, str) or url not in issued:
+        raise RecorderError(
+            f"the daemon's vector store {url!r} is not one the run issued: {sorted(issued)}"
+        )
+    return url
 
 
 class RoleProvenanceError(RuntimeError):
@@ -582,6 +602,7 @@ def isolated_recorder_daemon(
             run_root=run_root,
             audit_root=audit_root,
             path_bin_entries=fakes.stub_names,
+            loopback_urls=fakes.loopback_urls,
         ) as daemon,
     ):
         yield with_fakes(daemon, fakes)
