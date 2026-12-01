@@ -1398,6 +1398,36 @@ async def test_failed_daemon_namespace_listing_adopts_nothing(
 
 
 @pytest.mark.asyncio
+async def test_every_refused_listing_launch_falls_back_to_the_daemon_listing(
+    code_storage: CodeIndexStorage,
+) -> None:
+    first, second = sorted(str(uuid.uuid4()) for _ in range(2))
+    for project_id in (first, second):
+        _soft_deleted_listing_target(code_storage, project_id)
+    unknown_id = str(uuid.uuid4())
+    gateway = RecordingGcodeGateway(graph_project_ids=[unknown_id])
+    factory = _RecordingListingLaunchFactory(
+        {
+            first: RuntimeError("candidate grant refused"),
+            second: RuntimeError("candidate grant refused"),
+        }
+    )
+    lister = _RecordingNamespaceLister([unknown_id])
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.launch_factory = factory
+    context.graph_namespace_lister = lister
+
+    await _run_maintenance(context)
+
+    assert factory.calls == [(first, 60), (second, 60)]
+    assert gateway.rootless_graph_projects_calls == []
+    assert lister.calls == 1, "no launch was admitted, so the daemon lists the namespaces"
+    assert gateway.graph_cleared == [unknown_id, f"vector:{unknown_id}"]
+    assert gateway.dropped_collections == [unknown_id]
+    assert not _hub_row_exists(code_storage, unknown_id)
+
+
+@pytest.mark.asyncio
 async def test_empty_registry_adopts_and_clears_nothing(code_storage: CodeIndexStorage) -> None:
     seeded = code_storage.db.fetchall("SELECT id::text AS id FROM projects")
     assert {row["id"] for row in seeded} <= CHECKOUT_FREE_PROJECT_IDS, (
@@ -1461,14 +1491,17 @@ async def test_rootless_listing_failure_does_not_try_another_listing(
         _soft_deleted_listing_target(code_storage, project_id)
     gateway = _ListingFailsGcodeGateway()
     factory = _RecordingListingLaunchFactory()
+    lister = _RecordingNamespaceLister([str(uuid.uuid4())])
     context = _orphan_sweep_context(code_storage, gateway)
     context.launch_factory = factory
+    context.graph_namespace_lister = lister
 
     with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
         await _run_maintenance(context)
 
     assert factory.calls == [(first, 60)]
     assert gateway.rootless_graph_projects_calls == [(first, _LAUNCH_ENV)]
+    assert lister.calls == 0, "an admitted listing that fails stays fail-closed"
     assert gateway.graph_cleared == []
     assert "graph namespace query failed" in caplog.text
 
