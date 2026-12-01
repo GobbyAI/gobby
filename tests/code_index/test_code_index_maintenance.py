@@ -33,6 +33,7 @@ from gobby.code_index.models import IndexedFile, IndexedProject, IndexWriteMode
 from gobby.code_index.storage import CodeIndexStorage
 from gobby.code_index.sync_breaker import BreakerState, SyncCircuitBreaker
 from gobby.runtime_grants.launch import ManagedLaunch
+from gobby.storage.projects import CHECKOUT_FREE_PROJECT_IDS
 from gobby.utils.machine_id import require_machine_id
 
 pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("isolate_maintenance_logs")]
@@ -1393,6 +1394,26 @@ async def test_failed_daemon_namespace_listing_adopts_nothing(
     assert gateway.graph_cleared == []
     assert gateway.dropped_collections == []
     assert "graph store down" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_empty_registry_adopts_and_clears_nothing(code_storage: CodeIndexStorage) -> None:
+    seeded = code_storage.db.fetchall("SELECT id::text AS id FROM projects")
+    assert {row["id"] for row in seeded} <= CHECKOUT_FREE_PROJECT_IDS, (
+        "a fresh hub holds only its seeded system projects"
+    )
+    unknown_id = str(uuid.uuid4())
+    gateway = RecordingGcodeGateway(graph_project_ids=[unknown_id])
+    lister = _RecordingNamespaceLister([unknown_id])
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.graph_namespace_lister = lister
+
+    await _run_maintenance(context)
+
+    assert lister.calls == 1, "the shared graph does hold a namespace"
+    assert gateway.graph_cleared == []
+    assert gateway.dropped_collections == []
+    assert not _hub_row_exists(code_storage, unknown_id)
 
 
 class _RecordingNamespaceLister:
