@@ -100,6 +100,11 @@
       "item": "Daemon case: catalog_ai_switch_abort_running_staging",
       "reason": "A held provider reply is released after the answer, so it cannot drive cooperative cleanup while the abort request waits. The in-process case switch_abort_running_staging drives the abort event and duplicate resume through a controlled runner.",
       "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_switch_start_crash_gc_before_journal_delete, a kill after GC returns and before the switch journal is deleted",
+      "reason": "Python has no such boundary: complete_switch clears the journal before GC runs (src/gobby/ai/embedding_switch.py:384-421), so no case can stop the daemon between GC's return and a journal delete. catalog_ai_switch_start_crash_gc_delete is the nearest recorded kill.",
+      "owner": "AI-2 (embedding switch, #25091): if the Rust switch deletes its journal after GC, kill at that boundary in its crash-point corpus and prove resume completes"
     }
   ],
   "admits": [
