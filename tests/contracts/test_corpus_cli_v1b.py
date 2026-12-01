@@ -23,7 +23,8 @@ from typing import Any
 import pytest
 
 from tests.contracts import pilot_family, pilot_policy
-from tests.contracts.cli_send_policy import check_cli_send
+from tests.contracts.cli_golden_drift import stale_goldens
+from tests.contracts.cli_send_policy import UNINSTALLED_HOME_KEY, check_cli_send
 
 pytestmark = pytest.mark.unit
 
@@ -110,6 +111,11 @@ REKEY = "CLI gobby secrets rekey"
 REWRAPPED_COLUMN = "wrapped_dek"
 RECORDED_FIELDS = ("db_delta", "side_effects")
 RUN_DATABASE_URL = "postgresql://cli:cli@127.0.0.1:5432/cli_v1b_probe"
+# A component install in a home with no bootstrap.yaml and no managed gdaemon: the CLI's install
+# check refuses it before it looks at the cwd, so the refusal is never the git repository one.
+NOT_INSTALLED_CASE = "cli_v1b_install_git_hooks_not_installed"
+NOT_INSTALLED_REFUSAL = "Error: Gobby is not installed; run `gobby install` first.\n"
+NOT_A_REPOSITORY = "is not a git repository"
 
 
 def _cases() -> list[dict[str, Any]]:
@@ -303,6 +309,26 @@ def test_every_cli_v1b_golden_is_recorded_from_its_current_template() -> None:
         elif _authored(golden) != template:
             stale.append(f"{template.get('name')}: recorded from an older template")
     assert not stale, f"cli_v1b goldens that need a re-record: {stale}"
+
+
+def test_every_cli_v1b_golden_is_recorded_from_inputs_committed_at_its_head() -> None:
+    _cases()
+    assert not (stale := stale_goldens(FAMILY)), f"cli_v1b goldens need a re-record: {stale}"
+
+
+def test_install_git_hooks_not_installed_records_the_not_installed_refusal() -> None:
+    case = {str(item["name"]): item for item in _cases()}.get(NOT_INSTALLED_CASE)
+    assert case is not None, f"no recorded {NOT_INSTALLED_CASE} golden"
+    invocation = case.get("invocation")
+    assert isinstance(invocation, Mapping) and invocation.get(UNINSTALLED_HOME_KEY) is True, (
+        f"{NOT_INSTALLED_CASE} does not run in an uninstalled home"
+    )
+    response = case.get("response")
+    stderr = str(response.get("stderr") or "") if isinstance(response, Mapping) else ""
+    assert _exit(case) == 2 and stderr.endswith(NOT_INSTALLED_REFUSAL), (
+        f"{NOT_INSTALLED_CASE} exits {_exit(case)} with {stderr!r}, not the not-installed refusal"
+    )
+    assert NOT_A_REPOSITORY not in stderr, f"{NOT_INSTALLED_CASE} records the repository refusal"
 
 
 def test_no_cli_v1b_output_repeats_a_value_typed_on_stdin() -> None:

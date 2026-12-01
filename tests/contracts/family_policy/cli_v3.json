@@ -2,11 +2,6 @@
   "family": "cli_v3",
   "cannot_record": [
     {
-      "item": "CLI gobby sessions approve-dirty-paths",
-      "reason": "The path approval command requires the bootstrap operator credential.",
-      "owner": "Claude recording lane"
-    },
-    {
       "item": "CLI gobby agents kill success path",
       "reason": "A successful kill signals an agent process. This family records terminal refusals only.",
       "owner": "V3 native CLI"

@@ -49,6 +49,19 @@ DEFERRED_ROWS = {
         "skills update",
     )
 }
+# The graph rebuild success the family cannot record, and the in-process tests that cover its
+# result instead, each named as a pytest node id in the row's reason.
+REBUILD_GRAPH_ROW = f"{PREFIX}memory rebuild-graph success path"
+REBUILD_GRAPH_OWNER = "Rust memory graph chunk"
+REBUILD_GRAPH_CAUSE = (
+    "The CLI's --wait output depends on whether its first status poll sees the rebuild job"
+    " still running (src/gobby/cli/memory/graph.py:245-264), so no deterministic golden exists."
+)
+REBUILD_GRAPH_COVERAGE = (
+    "tests/cli/test_memory_coverage.py::TestRebuildGraph::test_rebuild_graph_success",
+    "tests/memory/test_manager_knowledge_graph_wiring.py::TestGraphDelegation"
+    "::test_rebuild_knowledge_graph_marks_successful_memories_processed",
+)
 WRITE_TABLES = {
     "memory create": "memories",
     "memory dedupe": "memories",
@@ -273,9 +286,19 @@ def test_v4_policy_matches_deferrals() -> None:
     entries = {entry["item"]: entry for entry in policy["cannot_record"]}
     assert entries.keys() == DEFERRED_ROWS
     assert all(entry["reason"] and entry["owner"] for entry in entries.values())
-    assert entries[f"{PREFIX}memory rebuild-graph success path"]["reason"] == (
-        "needs a run-scoped Falkor startup fixture with harness-managed synthetic credentials"
-    )
+    rebuild = entries[REBUILD_GRAPH_ROW]
+    assert rebuild["owner"] == REBUILD_GRAPH_OWNER
+    assert rebuild["reason"].startswith(REBUILD_GRAPH_CAUSE), rebuild["reason"]
+    missing = []
+    for node in REBUILD_GRAPH_COVERAGE:
+        test_file, *names = node.split("::")
+        source = (pilot_family.REPO_ROOT / test_file).read_text(encoding="utf-8")
+        if node not in rebuild["reason"] or not all(
+            re.search(rf"^\s*(?:class|(?:async\s+)?def)\s+{name}\b", source, re.MULTILINE)
+            for name in names
+        ):
+            missing.append(node)
+    assert not missing, f"the rebuild-graph deferral names no covering test {missing}"
 
 
 def test_v4_goldens_are_pinned_in_manifest_order(v4_cases: list[dict[str, Any]]) -> None:

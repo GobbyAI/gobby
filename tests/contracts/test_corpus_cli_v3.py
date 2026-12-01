@@ -45,9 +45,13 @@ REFUSAL_ONLY = {
     "panes wait",
     "sessions terminate-terminal",
 }
-DEFERRED_ROWS = {f"{KEY_PREFIX}{row} success path" for row in REFUSAL_ONLY} | {
-    "CLI gobby sessions approve-dirty-paths",
-}
+DEFERRED_ROWS = {f"{KEY_PREFIX}{row} success path" for row in REFUSAL_ONLY}
+# The operator's dirty-path approval, sent with the sealed home's bootstrap key: the isolated
+# daemon's own operator key, minted for the run. It approves one file of the case's git cwd for a
+# seeded session.
+APPROVE_DIRTY_PATHS_CASE = "cli_v3_sessions_approve_dirty_paths"
+APPROVED_SESSION = "a3110000-0000-4000-8000-000000000001"
+APPROVED_PATH = "README.md"
 # The successes that need the sandboxed CLI to run as its isolated daemon's machine, each with
 # the effects its golden must record.
 MACHINE_SCOPED_SUCCESSES = {
@@ -323,3 +327,22 @@ def test_v3_state_reading_templates_start_from_the_family_reset() -> None:
 
 def test_v3_goldens_match_their_templates() -> None:
     assert not (stale := stale_goldens(FAMILY)), f"V3 goldens need a re-record: {stale}"
+
+
+def test_v3_approve_dirty_paths_records_the_operator_approval() -> None:
+    """The approval exits 0, names the approved file and adds the session's variables row."""
+    case = {item["name"]: item for item in pilot_family.family_cases(FAMILY)}.get(
+        APPROVE_DIRTY_PATHS_CASE
+    )
+    assert case is not None, f"V3 has no recorded {APPROVE_DIRTY_PATHS_CASE} golden"
+    response = case["response"]
+    assert response["exit"] == 0, f"{APPROVE_DIRTY_PATHS_CASE} exits {response['exit']}"
+    assert not any(tag.startswith("known_bad_candidate:") for tag in case.get("tags", []))
+    lines = response["stdout"].splitlines()
+    assert lines[:1] and lines[0].startswith("Approved for session "), response["stdout"]
+    assert lines[0].endswith(" in @root:cwd@:"), response["stdout"]
+    assert any(line.startswith(f"  {APPROVED_PATH} (") for line in lines[1:]), response["stdout"]
+    added = [row for _table, row in pilot_family.recorded_rows(case, "added")]
+    assert added == [{"session_id": APPROVED_SESSION}], (
+        f"{APPROVE_DIRTY_PATHS_CASE} adds {added}, not the approved session's variables row"
+    )

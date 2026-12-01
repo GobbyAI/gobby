@@ -11,7 +11,8 @@
       "install",
       "git-hooks"
     ],
-    "stdin": null
+    "stdin": null,
+    "uninstalled_home": true
   },
   "mask": []
 }

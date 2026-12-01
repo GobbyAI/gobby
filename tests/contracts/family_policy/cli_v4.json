@@ -23,8 +23,8 @@
     },
     {
       "item": "CLI gobby memory rebuild-graph success path",
-      "reason": "needs a run-scoped Falkor startup fixture with harness-managed synthetic credentials",
-      "owner": "REC-CLI engine"
+      "reason": "The CLI's --wait output depends on whether its first status poll sees the rebuild job still running (src/gobby/cli/memory/graph.py:245-264), so no deterministic golden exists. The success result is covered in process by tests/cli/test_memory_coverage.py::TestRebuildGraph::test_rebuild_graph_success and tests/memory/test_manager_knowledge_graph_wiring.py::TestGraphDelegation::test_rebuild_knowledge_graph_marks_successful_memories_processed.",
+      "owner": "Rust memory graph chunk"
     },
     {
       "item": "CLI gobby memory reindex-embeddings success path",
