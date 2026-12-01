@@ -465,6 +465,40 @@ fn index_run_cleanup_degradation_omits_the_path_it_never_reached() -> anyhow::Re
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
+fn full_index_checks_the_hold_before_retiring_deselected_paths() -> anyhow::Result<()> {
+    use crate::commands::index::run_index_locked_with_hold;
+    use crate::graph::code_graph::hold_observer::with_ensure_failure_after;
+    use crate::graph::code_graph::{SnapshotHold, SnapshotHoldFailure};
+
+    let (config, mut live) = live_graph("gcode_retire_hold")?
+        .expect("isolated FalkorDB is required to check the retirement gate");
+    let tree = Worktree::new(config)?;
+    let overlay = &tree.overlay.project_id;
+    write_and_sync(&tree.overlay, &tree.overlay_root, PATH, FIRST)?;
+    std::fs::remove_file(tree.overlay_root.join(PATH))?;
+    let mut request = whole_tree_sync_request(&tree.overlay_root);
+    request.full = true;
+
+    let result = with_ensure_failure_after(1, || {
+        let hold = SnapshotHold::acquire(&tree.overlay, None)?;
+        run_index_locked_with_hold(&tree.overlay, request, Some(hold))
+    });
+
+    assert_eq!(
+        graph_hashes(&mut live.0, overlay, PATH)?,
+        set(&[&hasher::content_hash(FIRST)]),
+        "the hold must be checked before retiring a deselected path"
+    );
+    assert!(
+        result.is_err_and(|error| error.is::<SnapshotHoldFailure>()),
+        "index must report the failed retirement hold"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
 fn index_run_retires_deleted_file_version() -> anyhow::Result<()> {
     let Some((config, mut live)) = live_graph("gcode_retire_event_delete")? else {
         return Ok(());

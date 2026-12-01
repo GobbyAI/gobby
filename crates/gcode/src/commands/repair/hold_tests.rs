@@ -4,7 +4,7 @@ mod serial_db {
     use std::path::PathBuf;
     use std::time::Instant;
 
-    use super::super::{RepairMode, run_locked};
+    use super::super::{RepairMode, RepairOutput, run_locked};
     use crate::config::{Context, FalkorConfig};
     use crate::db;
     use crate::graph::code_graph::hold_observer::{
@@ -79,6 +79,64 @@ mod serial_db {
         (project_id, cleanup)
     }
 
+    struct FullRepairFixture {
+        ctx: Context,
+        graph: gobby_core::falkor::GraphClient,
+        _root: tempfile::TempDir,
+        _cleanup: ProjectCleanup,
+    }
+
+    impl FullRepairFixture {
+        fn new(sources: &[(&str, &str)]) -> anyhow::Result<Self> {
+            let store = gobby_test_support::falkor_store::isolated_falkor()?
+                .expect("isolated FalkorDB is required for the repair projection worker");
+            let database_url = crate::test_env::postgres_test_database_url("repair hold tests");
+            let (project_id, cleanup) = fresh_project(&database_url);
+            let root = tempfile::tempdir()?;
+            let mut ctx = repair_ctx(&database_url, &project_id);
+            ctx.project_root = root.path().canonicalize()?;
+            for (path, content) in sources {
+                std::fs::write(ctx.project_root.join(path), content)?;
+            }
+            let mut conn = db::connect_readwrite(&database_url)?;
+            crate::test_env::seed_test_checkout(&mut conn, &project_id, &ctx.project_root)
+                .map_err(anyhow::Error::msg)?;
+            let config = FalkorConfig {
+                host: store.host,
+                port: store.port,
+                password: Some(store.password),
+                graph_name: gobby_test_support::falkor_store::unique_graph_name(
+                    "gcode_repair_hold",
+                ),
+            };
+            let mut graph = gobby_core::falkor::GraphClient::from_config(
+                &config.connection_config(),
+                &config.graph_name,
+            )?;
+            // The fixture owns a graph even when a failed hold prevents every projection.
+            graph.query("CREATE (:TestFixture)", None)?;
+            ctx.falkordb = Some(config);
+            Ok(Self {
+                ctx,
+                graph,
+                _root: root,
+                _cleanup: cleanup,
+            })
+        }
+
+        fn fail_after(&self, successful_ensures: usize) -> anyhow::Result<RepairOutput> {
+            with_ensure_failure_after(successful_ensures, || run_locked(&self.ctx, Instant::now()))
+        }
+    }
+
+    impl Drop for FullRepairFixture {
+        fn drop(&mut self) {
+            if let Err(error) = self.graph.delete_graph() {
+                eprintln!("could not delete the repair hold test graph: {error:#}");
+            }
+        }
+    }
+
     #[test]
     #[cfg_attr(
         not(gcode_postgres_tests),
@@ -117,33 +175,10 @@ mod serial_db {
     )]
     #[serial_test::serial(serial_db)]
     fn repair_retries_full_reindex_after_worker_loses_snapshot_hold() -> anyhow::Result<()> {
-        let store = gobby_test_support::falkor_store::isolated_falkor()?
-            .expect("isolated FalkorDB is required for the repair projection worker");
-        let database_url = crate::test_env::postgres_test_database_url("repair hold tests");
-        let (project_id, _cleanup) = fresh_project(&database_url);
-        let root = tempfile::tempdir()?;
-        let mut ctx = repair_ctx(&database_url, &project_id);
-        ctx.project_root = root.path().canonicalize()?;
-        std::fs::write(ctx.project_root.join("lib.rs"), "pub fn projected() {}\n")?;
-        let mut conn = db::connect_readwrite(&database_url)?;
-        crate::test_env::seed_test_checkout(&mut conn, &project_id, &ctx.project_root)
-            .map_err(anyhow::Error::msg)?;
-        let graph = FalkorConfig {
-            host: store.host,
-            port: store.port,
-            password: Some(store.password),
-            graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_repair_hold"),
-        };
-        let mut graph_client = gobby_core::falkor::GraphClient::from_config(
-            &graph.connection_config(),
-            &graph.graph_name,
-        )?;
-        ctx.falkordb = Some(graph);
-
+        let fixture = FullRepairFixture::new(&[("lib.rs", "pub fn projected() {}\n")])?;
         // The index-pass and pre-sync ensures succeed. The worker's first refresh fails.
-        let first = with_ensure_failure_after(2, || run_locked(&ctx, Instant::now()));
-        let second = run_locked(&ctx, Instant::now());
-        graph_client.delete_graph()?;
+        let first = fixture.fail_after(2);
+        let second = run_locked(&fixture.ctx, Instant::now());
 
         assert_eq!(
             (
@@ -155,6 +190,67 @@ mod serial_db {
                 RepairMode::FullReindex,
             ),
             "repair must surface the worker's hold failure and retry the full reindex",
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn repair_checks_the_hold_before_indexing_any_file() -> anyhow::Result<()> {
+        let fixture = FullRepairFixture::new(&[("lib.rs", "pub fn discovered() {}\n")])?;
+        let result = fixture.fail_after(0);
+        let mut conn = db::connect_readwrite(&fixture.ctx.database_url)?;
+        let indexed: i64 = conn
+            .query_one(
+                "SELECT count(*) FROM code_indexed_file_states WHERE project_id = $1",
+                &[&db::id_param(&fixture.ctx.project_id)?],
+            )?
+            .get(0);
+        assert_eq!(indexed, 0, "the hold must be checked before indexing files");
+        assert!(
+            result.is_err_and(|error| error.is::<crate::graph::code_graph::SnapshotHoldFailure>()),
+            "repair must report the failed pre-index hold"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_checks_the_hold_before_even_an_empty_resync() -> anyhow::Result<()> {
+        let fixture = FullRepairFixture::new(&[])?;
+        let result = fixture.fail_after(1);
+        assert!(
+            result.is_err_and(|error| error.is::<crate::graph::code_graph::SnapshotHoldFailure>()),
+            "repair must check the hold before beginning an empty re-sync"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_checks_the_hold_between_projected_files() -> anyhow::Result<()> {
+        let mut fixture = FullRepairFixture::new(&[
+            ("one.rs", "pub fn first() {}\n"),
+            ("two.rs", "pub fn second() {}\n"),
+        ])?;
+        let result = fixture.fail_after(3);
+        let rows = fixture
+            .graph
+            .query("MATCH (n:CodeFile) RETURN count(n) AS files", None)?;
+        assert_eq!(
+            rows[0]["files"].as_i64(),
+            Some(1),
+            "the worker must recheck the hold before projecting its second file"
+        );
+        assert!(
+            result.is_err_and(|error| error.is::<crate::graph::code_graph::SnapshotHoldFailure>()),
+            "repair must report the failed per-file hold"
         );
         Ok(())
     }
