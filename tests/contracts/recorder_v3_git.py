@@ -180,9 +180,13 @@ def apply_git_steps(step: Mapping[str, Any], *, checkout: Path, run_root: Path) 
     _checked_hooks(hooks, CHECKOUT_HOOKS, "checkout")
     bare: Path | None = None
     if origin is not None:
-        bare = (run_root / str(origin.get("dir", ""))).resolve()
-        if not str(origin.get("dir", "")) or not bare.is_relative_to(run_root.resolve()):
+        origin_dir = str(origin.get("dir", ""))
+        resolved_root = run_root.resolve()
+        bare = (resolved_root / origin_dir).resolve()
+        if not origin_dir or not bare.is_relative_to(resolved_root):
             raise GitHistoryError("a git origin lies outside the run root")
+        if bare == resolved_root:
+            raise GitHistoryError("a git origin must be below the run root")
         _checked_hooks(origin.get("hooks") or {}, ORIGIN_HOOKS, "origin")
     if origin is not None and bare is not None:
         _apply_origin(origin, bare, checkout=checkout, home=run_root)
