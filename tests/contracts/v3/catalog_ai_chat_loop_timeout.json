@@ -7,7 +7,7 @@
   "credential": "grant_for:seat",
   "group": "llm_tool_chat_held",
   "tags": [
-    "head:75a77fd71f0833ff610a28ee234f69df6790c283"
+    "head:702d7afc65f6c2c8262aff5c20f23fdc6d2b16b3"
   ],
   "ledger_key": "HTTP POST /api/llm/chat/completions",
   "request": {
@@ -39,7 +39,7 @@
         "max_tool_calls": 2,
         "max_bytes_per_tool_result": 4096,
         "tool_timeout_seconds": 30,
-        "loop_timeout_seconds": 1
+        "loop_timeout_seconds": 10
       }
     }
   },
@@ -72,7 +72,53 @@
           "held"
         ]
       },
-      "recorded": []
+      "recorded": [
+        {
+          "fake": "held",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": "User:\nInspect the synthetic fixture."
+              }
+            ],
+            "model": "synthetic-held-model",
+            "max_tokens": 8000,
+            "tool_choice": "auto",
+            "tools": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "gcode_search",
+                  "description": "Hybrid code search (BM25 + semantic + graph). Best for fuzzy concepts or natural-language queries. args: [\"query\", optional path filters].",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "args": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Arguments for `gcode search` (flags and positionals)."
+                      }
+                    },
+                    "required": [],
+                    "additionalProperties": false
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
     }
   ],
   "mask": []
