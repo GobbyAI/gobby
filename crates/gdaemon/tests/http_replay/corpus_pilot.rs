@@ -103,7 +103,7 @@ pub const INVALID_FORMS: [&str; 19] = [
 ];
 
 /// The per-case seed step kinds (Python `SEED_KINDS`).
-pub const SEED_KINDS: [&str; 10] = [
+pub const SEED_KINDS: [&str; 12] = [
     "http",
     "sql",
     "project",
@@ -114,6 +114,8 @@ pub const SEED_KINDS: [&str; 10] = [
     "symlink",
     "wait_held",
     "files",
+    "hold_qdrant",
+    "restart_daemon",
 ];
 
 const TARGETS: [&str; 2] = ["front_door", "backend"];
@@ -166,6 +168,135 @@ pub fn is_seed_step(step: &Value) -> bool {
             map.contains_key("git") && map.keys().all(|key| GIT_STEP_KEYS.contains(&key.as_str()));
         single || git
     })
+}
+
+fn has_exact_keys(value: &Value, keys: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key)))
+}
+
+/// Validate Qdrant holds and owned daemon restarts with the Python recorder's seed rules.
+pub fn check_catalog_seed(step: &Value, daemon: Option<&str>) -> Result<(), String> {
+    if let Some(hold) = step.get("hold_qdrant") {
+        return check_qdrant_hold(hold).map_err(|detail| format!("hold_qdrant {detail}"));
+    }
+    if let Some(restart) = step.get("restart_daemon") {
+        if daemon != Some("own") {
+            return Err("restart_daemon requires \"daemon\": \"own\"".to_owned());
+        }
+        return check_restart(restart).map_err(|detail| format!("restart_daemon {detail}"));
+    }
+    Ok(())
+}
+
+fn check_qdrant_hold(hold: &Value) -> Result<(), &'static str> {
+    if !hold.is_object() {
+        return Err("must be an object");
+    }
+    if !has_exact_keys(hold, &["method", "path_prefix", "nth"]) {
+        return Err("needs exactly method, path_prefix and nth");
+    }
+    if !matches!(
+        hold["method"].as_str(),
+        Some("GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS")
+    ) {
+        return Err("method must name a supported uppercase HTTP method");
+    }
+    if !hold["path_prefix"]
+        .as_str()
+        .is_some_and(|path| path.starts_with('/'))
+    {
+        return Err("path_prefix must start with '/'");
+    }
+    if !hold["nth"].as_u64().is_some_and(|nth| nth > 0) {
+        return Err("nth must be a positive integer");
+    }
+    Ok(())
+}
+
+fn check_restart(restart: &Value) -> Result<(), &'static str> {
+    let qdrant = has_exact_keys(restart, &["qdrant", "timeout_seconds"]);
+    if !qdrant && !has_exact_keys(restart, &["fake", "count", "timeout_seconds"]) {
+        return Err("needs fake, count and timeout_seconds, or qdrant and timeout_seconds");
+    }
+    if !restart["timeout_seconds"]
+        .as_f64()
+        .is_some_and(|seconds| 0.0 < seconds && seconds <= 30.0)
+    {
+        return Err("timeout_seconds must be greater than 0 and at most 30");
+    }
+    if qdrant {
+        return if restart["qdrant"].as_bool() == Some(true) {
+            Ok(())
+        } else {
+            Err("qdrant must be true")
+        };
+    }
+    if !restart["fake"]
+        .as_str()
+        .is_some_and(|name| !name.is_empty())
+    {
+        return Err("fake must be a nonempty name");
+    }
+    if !restart["count"].as_u64().is_some_and(|count| count > 0) {
+        return Err("count must be a positive integer");
+    }
+    Ok(())
+}
+
+/// Validate Qdrant capture matches with Python's collection-absence and graph rules.
+pub fn check_qdrant_state(matched: &Value) -> Result<(), String> {
+    let Some(map) = matched.as_object() else {
+        return Err("needs a match object".to_owned());
+    };
+    let unknown: BTreeSet<_> = map
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "wait_for_absent" | "switch_graph"))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!("has unknown match keys {unknown:?}"));
+    }
+    if let Some(state) = map.get("switch_graph") {
+        if !matches!(state.as_str(), Some("staged" | "promoted")) {
+            return Err("switch_graph must be staged or promoted".to_owned());
+        }
+        if !map.contains_key("wait_for_absent") {
+            return Err("switch_graph requires wait_for_absent".to_owned());
+        }
+    }
+    let Some(wait) = map.get("wait_for_absent") else {
+        return Ok(());
+    };
+    if !has_exact_keys(wait, &["collection", "deadline_seconds"]) {
+        return Err("wait_for_absent needs exactly collection and deadline_seconds".to_owned());
+    }
+    if !wait["collection"]
+        .as_str()
+        .is_some_and(is_qdrant_collection)
+    {
+        return Err("wait_for_absent needs a valid collection name".to_owned());
+    }
+    if !wait["deadline_seconds"]
+        .as_f64()
+        .is_some_and(|seconds| seconds.is_finite() && seconds > 0.0)
+    {
+        return Err("wait_for_absent deadline_seconds must be a finite positive number".to_owned());
+    }
+    Ok(())
+}
+
+fn is_qdrant_collection(name: &str) -> bool {
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    };
+    match name.split_once('@') {
+        Some((base, suffix)) => valid(base) && valid(suffix),
+        None => valid(name),
+    }
 }
 
 /// The REST tool route, the one path on which an `http` seed step may expect a tool failure.

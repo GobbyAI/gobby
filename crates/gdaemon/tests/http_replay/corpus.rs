@@ -17,7 +17,9 @@ use serde_json::{Map, Value, json};
 
 use super::corpus_pilot::check_multipart;
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
-use super::corpus_pilot::{check_git_delta, check_provider_loopback};
+use super::corpus_pilot::{
+    check_catalog_seed, check_git_delta, check_provider_loopback, check_qdrant_state,
+};
 use super::corpus_pilot::{
     check_pilot_keys, check_seed_capture, check_seed_capture_edge, check_seed_expect,
     is_known_credential, is_seed_step, target_of,
@@ -47,7 +49,7 @@ const V3_REQUIRED_KEYS: [&str; 8] = [
 ];
 
 const CREDENTIALS: [&str; 3] = ["none", "operator", "grant"];
-const CHANNELS: [&str; 7] = [
+const CHANNELS: [&str; 8] = [
     "pg_notify",
     "ws_publish",
     "files_home_write",
@@ -55,6 +57,7 @@ const CHANNELS: [&str; 7] = [
     "provider_loopback",
     "git_delta",
     "llm_edge",
+    "qdrant_state",
 ];
 const MCP_TRANSPORTS: [&str; 3] = ["http", "stdio", "rest"];
 /// The case kinds on whose response a pattern rule may stand (Python `PATTERN_KINDS`): the only
@@ -322,6 +325,8 @@ fn check_v3_optional(value: &Value, case: &str) -> Result<(), CorpusError> {
             check_seed_expect(step).map_err(|detail| shape(case, detail))?;
             check_seed_capture(step, &mut bound).map_err(|detail| shape(case, detail))?;
             check_seed_capture_edge(step, &mut bound).map_err(|detail| shape(case, detail))?;
+            check_catalog_seed(step, value.get("daemon").and_then(Value::as_str))
+                .map_err(|detail| shape(case, detail))?;
         }
     }
     if let Some(normalizers) = value.get("normalizers") {
@@ -428,6 +433,10 @@ fn check_side_effect(case: &str, effect: &Value) -> Result<(), CorpusError> {
     }
     check_provider_loopback(case, effect)?;
     check_git_delta(case, effect)?;
+    if effect["channel"] == "qdrant_state" {
+        check_qdrant_state(&effect["match"])
+            .map_err(|detail| shape(case, format!("a qdrant_state capture {detail}")))?;
+    }
     Ok(())
 }
 
