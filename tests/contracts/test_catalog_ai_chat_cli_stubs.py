@@ -33,6 +33,36 @@ CASES: dict[str, tuple[str, str, int, str, str]] = {
     "catalog_ai_chat_droid_text": (ANSWER, "synthetic-droid-model", 1, "cli", "completed"),
 }
 SESSION = UUID("22446688-2244-4244-8244-224466882244")
+# The claude stub's result usage, as the provider normalizes it.
+CLAUDE_USAGE = {
+    "completion_tokens": 5,
+    "input_tokens": 3,
+    "output_tokens": 5,
+    "prompt_tokens": 3,
+    "total_tokens": 8,
+}
+
+
+def _expected_body(name: str) -> dict[str, Any]:
+    """The route body a case answers when its stub drives the adapter to the scripted answer."""
+    text, model, turns, style, stop = CASES[name]
+    body = _template(name)["request"]["body"]
+    expected: dict[str, Any] = {
+        "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "model": model,
+        "investigation": {
+            "caller": body["caller"],
+            "request_id": body["request_id"],
+            "tool_use_count": 0,
+            "turns": turns,
+            "tools": {},
+            "adapter_style": style,
+            "stop_reason": stop,
+        },
+    }
+    if style == "llm_provider":
+        expected["usage"] = CLAUDE_USAGE
+    return expected
 
 
 def _group() -> dict[str, Any]:
@@ -99,5 +129,18 @@ async def test_a_cli_stub_drives_its_adapter_to_the_scripted_answer(
     outcomes = []
     for _attempt in range(2):
         service = build_daemon_tool_chat_service(DaemonConfig())
-        outcomes.append(_outcome(await service.chat_result(request)))
+        result = await service.chat_result(request)
+        outcomes.append(_outcome(result))
+        usage = CLAUDE_USAGE if result.adapter_style == "llm_provider" else None
+        assert result.usage == usage, f"{name} reported usage {result.usage}"
+        assert (result.tool_use_count, result.tools) == (0, {}), f"{name} called tools"
     assert outcomes == [CASES[name]] * 2, f"{name} answered {outcomes}"
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_a_recorded_cli_case_answers_its_scripted_body(name: str) -> None:
+    recorded = V3 / f"{name}.json"
+    assert recorded.exists(), f"{name} is not recorded"
+    response = json.loads(recorded.read_text())["response"]
+    assert response["status"] == 200, f"{name} recorded {response['status']}: {response['body']}"
+    assert response["body"] == _expected_body(name), f"{name} recorded {response['body']}"
