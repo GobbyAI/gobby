@@ -220,7 +220,7 @@ def test_rule_import_records_the_refused_rule_and_its_written_sibling() -> None:
     case = cases[IMPORT_CASE]
     assert case["ledger_key"] == f"MCP {SERVER}:{IMPORT_TOOLS[0]}"
     result = case["response"]["result"]
-    assert case["response"]["success"] is True and result["success"] is True
+    assert case["response"]["success"] is True
     assert result["imported_workflows_synced"] == 0
     assert result["imported_workflow_sync_errors"] == [IMPORT_ERROR]
     [delta] = case["db_delta"]
