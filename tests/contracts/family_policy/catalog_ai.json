@@ -12,11 +12,6 @@
       "owner": "Rust AI chunk: keep the not-found reload covered by a unit test at the provider seam"
     },
     {
-      "item": "Daemon case: catalog_ai_chat_claude_tool_callback",
-      "reason": "The static executable stub cannot drive the SDK's in-process MCP callback; the in-process case chat_claude_tool_callback exercises its registered tool handler.",
-      "owner": "Rust AI chunk"
-    },
-    {
       "item": "Daemon case: catalog_ai_chat_droid_tool_callback",
       "reason": "The static executable stub cannot dial the runtime-assigned MCP listener with its authorization header; the in-process case chat_droid_tool_callback exercises the tool dispatch.",
       "owner": "Rust AI chunk"

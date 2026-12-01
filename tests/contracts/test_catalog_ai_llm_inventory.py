@@ -15,7 +15,6 @@ CRASH_GAPS = {
 DEFERRED = {f"{FAMILY}_switch_start_{name}": reason for name, reason in CRASH_GAPS.items()}
 # Each cannot_record name maps to its in-process twin, the evidence its row names.
 CANNOT_RECORD: dict[str, str] = {
-    f"{FAMILY}_chat_claude_tool_callback": "chat_claude_tool_callback",
     f"{FAMILY}_chat_droid_tool_callback": "chat_droid_tool_callback",
     f"{FAMILY}_vision_claude_upload": "vision_claude_upload",
     f"{FAMILY}_vision_codex_responses": "vision_codex_responses",
