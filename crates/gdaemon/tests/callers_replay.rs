@@ -1047,9 +1047,11 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
     let surfaces = surfaces();
 
     let mut claimed = Vec::new();
+    let mut verified = Vec::new();
     for (method, route) in signed_routes() {
         let method = Method::from_bytes(method.as_bytes()).expect("a signed method");
         let route = route.as_str();
+        let start = claimed.len();
         for family in &families {
             for prefix in family.prefixes() {
                 if under_prefix(route, prefix) {
@@ -1082,10 +1084,38 @@ fn recorded_callers_signed_routes_are_claimed_by_no_family() {
                 }
             }
         }
+        let (excepted, rest): (Vec<_>, Vec<_>) =
+            claimed.drain(start..).partition(|(name, _, _)| {
+                NATIVELY_VERIFIED_SIGNED_ROUTES.contains(&(*name, method.as_str(), route))
+            });
+        claimed.extend(rest);
+        verified.extend(
+            excepted
+                .into_iter()
+                .map(|(name, route, how)| (name, method.to_string(), route.to_owned(), how)),
+        );
     }
 
     assert_eq!(claimed, Vec::new());
+    // Each exception must still be claimed, so a stale entry fails here too.
+    assert_eq!(
+        verified,
+        [(
+            "admin_lifecycle",
+            "POST".to_owned(),
+            "/api/admin/restart".to_owned(),
+            "claim row"
+        )]
+    );
 }
+
+/// The signed routes a native family may claim, because its admission hands the signature (MAC,
+/// nonce freshness and replay) to a verifier and refuses before any handler runs. Every entry
+/// needs a ruling: the R6 admin lifecycle family sends a signed restart through its
+/// managed-activation port, and GET `/api/admin/cron/protected-runs`, which no family verifies,
+/// stays unclaimed.
+const NATIVELY_VERIFIED_SIGNED_ROUTES: [(&str, &str, &str); 1] =
+    [("admin_lifecycle", "POST", "/api/admin/restart")];
 
 #[test]
 fn recorded_callers_cases_replay_through_the_native_front_door() {

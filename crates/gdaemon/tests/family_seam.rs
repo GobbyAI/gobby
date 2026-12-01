@@ -727,7 +727,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         .map(str::trim)
         .filter(|line| line.starts_with('&'))
         .collect();
-    assert_eq!(entries.len(), 4, "one family per line in FAMILIES");
+    assert_eq!(entries.len(), 5, "one family per line in FAMILIES");
     let mut sorted = entries.clone();
     sorted.sort_unstable();
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
@@ -1314,7 +1314,13 @@ async fn composition_preserves_startup() {
     let families = selectable(None, home);
     assert_eq!(
         family_names(&families),
-        ["health", "projects", "startup_progress", "terminal_ws"],
+        [
+            "admin_lifecycle",
+            "health",
+            "projects",
+            "startup_progress",
+            "terminal_ws"
+        ],
         "projects sits at its sorted place without a pool"
     );
     #[cfg(unix)]
@@ -1334,6 +1340,7 @@ async fn composition_preserves_startup() {
         assert_eq!(
             family_names(&selectable(Some(&pool), home)),
             [
+                "admin_lifecycle",
                 "health",
                 "projects",
                 "startup_progress",
