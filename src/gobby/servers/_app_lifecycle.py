@@ -252,10 +252,6 @@ def create_lifespan(
             logger.debug("Completion registry connected to session coordinator")
 
         app.state.server = server
-        from gobby.servers.routes.llm import start_vision_temp_cleanup_task
-
-        if _entry_on(server, "vision_temp_sweep"):
-            start_vision_temp_cleanup_task(app)
 
         runtime_manager = getattr(server.services, "web_chat_runtime_manager", None)
 
@@ -399,13 +395,6 @@ def create_lifespan(
                 logger.debug("Voice resources cleaned up")
             except Exception as e:
                 logger.warning("Failed to clean up voice resources: %s", e)
-
-        from gobby.servers.routes.llm import stop_vision_temp_cleanup_task
-
-        try:
-            await stop_vision_temp_cleanup_task(app)
-        except Exception as e:
-            logger.warning("Failed to stop vision temp cleanup task: %s", e)
 
         if getattr(app.state, "codex_sync_task", None):
             app.state.codex_sync_task.cancel()

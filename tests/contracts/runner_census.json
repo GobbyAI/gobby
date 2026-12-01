@@ -295,7 +295,7 @@
     },
     {
       "cadence": null,
-      "cite": "src/gobby/servers/_app_lifecycle.py:289",
+      "cite": "src/gobby/servers/_app_lifecycle.py:285",
       "creator": "gobby.servers._app_lifecycle:create_lifespan.<locals>.lifespan",
       "debt": null,
       "key": null,
@@ -305,7 +305,7 @@
     },
     {
       "cadence": null,
-      "cite": "src/gobby/servers/_app_lifecycle.py:326",
+      "cite": "src/gobby/servers/_app_lifecycle.py:322",
       "creator": "gobby.agents.interactive_attention_monitor:InteractiveAttentionMonitor.start",
       "debt": null,
       "key": "task|gobby.agents.interactive_attention_monitor:InteractiveAttentionMonitor.start|gobby.agents.interactive_attention_monitor:InteractiveAttentionMonitor._poll_loop",
@@ -315,7 +315,7 @@
     },
     {
       "cadence": null,
-      "cite": "src/gobby/servers/_app_lifecycle.py:354",
+      "cite": "src/gobby/servers/_app_lifecycle.py:350",
       "creator": "gobby.sessions.liveness_monitor:SessionLivenessMonitor.start",
       "debt": null,
       "key": "task|gobby.sessions.liveness_monitor:SessionLivenessMonitor.start|gobby.sessions.liveness_monitor:SessionLivenessMonitor._poll_loop",

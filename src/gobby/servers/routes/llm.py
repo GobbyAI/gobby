@@ -2,18 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import os
-import stat
-import tempfile
-import time
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import UUID4, AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from gobby.ai import (
@@ -23,20 +16,15 @@ from gobby.ai import (
     ToolChatRequest,
     ToolLoopLimits,
     ToolPolicy,
-    VisionExtractRequest,
     build_daemon_ai_capability_registry,
-    build_daemon_vision_extract_service,
 )
 from gobby.config.app import DaemonConfig
 from gobby.config.feature_base import (
     FeatureCandidateInput,
     FeatureProfile,
 )
-from gobby.llm.base import validate_vision_description
-from gobby.llm.image_payloads import MAX_IMAGE_BYTES, prepare_image_inputs
-from gobby.servers.chat_attachment_limits import resolve_server_attachment_limits
+from gobby.llm.image_payloads import prepare_image_inputs
 from gobby.servers.responses import JSONResponse
-from gobby.servers.upload_limits import read_bounded_upload
 from gobby.sessions.clear_run_lineage import current_run_session_id
 
 if TYPE_CHECKING:
@@ -63,10 +51,6 @@ def _server_operation(server: HTTPServer, name: str) -> tuple[DaemonConfig | Non
 
 DEFAULT_TEXT_GENERATE_PROFILE = FeatureProfile.LOW.value
 DEFAULT_CHAT_COMPLETIONS_PROFILE = FeatureProfile.HIGH.value
-_VISION_TEMP_DIR_NAME = "gobby-vision"
-_VISION_TEMP_MAX_AGE_SECONDS = 24 * 60 * 60
-_VISION_TEMP_CLEANUP_INTERVAL_SECONDS = max(60.0, min(3600.0, _VISION_TEMP_MAX_AGE_SECONDS / 2))
-_VISION_TEMP_CLEANUP_TASK_ATTR = "vision_temp_cleanup_task"
 
 
 class TextGeneratePayload(BaseModel):
@@ -394,83 +378,7 @@ def create_llm_router(server: HTTPServer) -> APIRouter:
             logger.exception("tool_chat failed")
             raise HTTPException(status_code=500, detail="tool_chat failed") from e
 
-    @router.get("/vision/status")
-    async def vision_status() -> dict[str, Any]:
-        """Return vision_extract capability status."""
-        registry = build_daemon_ai_capability_registry(server.config)
-        return registry.status(AICapability.VISION_EXTRACT).to_dict()
-
-    @router.post("/vision/extract")
-    async def extract_vision(
-        file: UploadFile = File(...),
-        provider: str | None = Form(default=None),
-        model: str | None = Form(default=None),
-        context: str | None = Form(default=None),
-    ) -> Any:
-        """Extract a text description from an uploaded image."""
-        config = server.config
-        if config is None:
-            raise HTTPException(status_code=503, detail="Daemon config not found")
-
-        max_upload_bytes = min(
-            MAX_IMAGE_BYTES,
-            resolve_server_attachment_limits(server).max_file_bytes,
-        )
-        image_bytes = await _read_bounded_image_upload(file, max_bytes=max_upload_bytes)
-        try:
-            image_path = _write_temp_image(image_bytes, file.filename)
-        except RuntimeError as e:
-            logger.error("Vision upload preparation failed: %s", e)
-            raise HTTPException(status_code=500, detail="Vision upload failed") from e
-
-        try:
-            service = build_daemon_vision_extract_service(config)
-            result = await service.extract(
-                VisionExtractRequest(
-                    image_path=str(image_path),
-                    provider=provider or None,
-                    model=model or None,
-                    context=context or None,
-                    caller="llm-vision-route",
-                )
-            )
-            description = validate_vision_description(result.text)
-            return {
-                "text": description,
-                "description": description,
-                "ocr_text": result.ocr_text,
-                "bytes": len(image_bytes),
-                "content_type": file.content_type or "application/octet-stream",
-                "capability": result.capability.value,
-                "provider": result.provider,
-                "model": result.model,
-            }
-        except CapabilityUnavailableError as e:
-            logger.info("Vision capability unavailable: %s", e)
-            return JSONResponse(status_code=400, content=_capability_error_detail(e))
-        except ValueError as e:
-            logger.info("Vision extraction rejected: %s", e)
-            raise HTTPException(status_code=400, detail=str(e)) from e
-        except Exception as e:
-            logger.exception("Vision extraction failed")
-            raise HTTPException(status_code=500, detail="Vision extraction failed") from e
-        finally:
-            if image_path is not None:
-                try:
-                    image_path.unlink(missing_ok=True)
-                except OSError:
-                    logger.warning("Failed to remove vision temp file %s", image_path)
-
     return router
-
-
-async def _read_bounded_image_upload(
-    file: UploadFile,
-    *,
-    max_bytes: int = MAX_IMAGE_BYTES,
-) -> bytes:
-    """Read at most one byte past the provider image limit."""
-    return await read_bounded_upload(file, max_bytes=max_bytes, label="Image")
 
 
 def _capability_error_detail(error: CapabilityUnavailableError) -> dict[str, Any]:
@@ -483,105 +391,4 @@ def _capability_error_detail(error: CapabilityUnavailableError) -> dict[str, Any
     }
 
 
-def _write_temp_image(image_bytes: bytes, filename: str | None) -> Path:
-    suffix = _image_suffix(filename)
-    temp_dir = _vision_temp_dir()
-    image_path: Path | None = None
-    try:
-        with NamedTemporaryFile(
-            delete=False,
-            prefix="vision-",
-            suffix=suffix,
-            dir=temp_dir,
-        ) as temp_file:
-            image_path = Path(temp_file.name)
-            temp_file.write(image_bytes)
-            # Extraction runs in the daemon process, so uploaded images stay owner-only.
-            os.chmod(temp_file.name, stat.S_IRUSR | stat.S_IWUSR)
-            return image_path
-    except OSError as exc:
-        if image_path is not None:
-            try:
-                image_path.unlink(missing_ok=True)
-            except OSError:
-                logger.debug("Failed to remove incomplete vision temp file %s", image_path)
-        raise RuntimeError(f"Failed to write vision temp image in {str(temp_dir)!r}") from exc
-
-
-def _vision_temp_dir() -> Path:
-    try:
-        temp_dir = Path(tempfile.gettempdir()) / _VISION_TEMP_DIR_NAME
-        temp_dir.mkdir(mode=stat.S_IRWXU, exist_ok=True)
-        os.chmod(temp_dir, stat.S_IRWXU)
-        return temp_dir
-    except OSError as exc:
-        logger.error("Failed to prepare vision temp directory %s", _VISION_TEMP_DIR_NAME)
-        raise RuntimeError(
-            f"Failed to prepare vision temp directory {_VISION_TEMP_DIR_NAME!r}"
-        ) from exc
-
-
-def _cleanup_stale_vision_temp_files(now: float | None = None) -> None:
-    temp_dir = Path(tempfile.gettempdir()) / _VISION_TEMP_DIR_NAME
-    if not temp_dir.is_dir():
-        return
-    cutoff = (time.time() if now is None else now) - _VISION_TEMP_MAX_AGE_SECONDS
-    for path in temp_dir.iterdir():
-        if not path.is_file():
-            continue
-        try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink()
-        except OSError:
-            logger.debug("Failed to remove stale vision temp file %s", path, exc_info=True)
-
-
-def _run_vision_temp_cleanup_once() -> None:
-    try:
-        _cleanup_stale_vision_temp_files()
-    except OSError:
-        logger.debug("Failed to scan vision temp directory", exc_info=True)
-
-
-async def _vision_temp_cleanup_loop() -> None:
-    while True:
-        _run_vision_temp_cleanup_once()
-        await asyncio.sleep(_VISION_TEMP_CLEANUP_INTERVAL_SECONDS)
-
-
-def start_vision_temp_cleanup_task(app: Any) -> None:
-    _run_vision_temp_cleanup_once()
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    existing = getattr(app.state, _VISION_TEMP_CLEANUP_TASK_ATTR, None)
-    if existing is not None and not existing.done():
-        existing.cancel()
-    setattr(
-        app.state,
-        _VISION_TEMP_CLEANUP_TASK_ATTR,
-        loop.create_task(_vision_temp_cleanup_loop()),
-    )
-
-
-async def stop_vision_temp_cleanup_task(app: Any) -> None:
-    task = getattr(app.state, _VISION_TEMP_CLEANUP_TASK_ATTR, None)
-    if task is None:
-        return
-    task.cancel()
-    try:
-        await task
-    except (asyncio.CancelledError, RuntimeError):
-        pass
-    setattr(app.state, _VISION_TEMP_CLEANUP_TASK_ATTR, None)
-
-
-def _image_suffix(filename: str | None) -> str:
-    suffix = Path(filename or "").suffix.lower()
-    if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp"}:
-        return suffix
-    return ".png"
-
-
-__all__ = ["create_llm_router", "start_vision_temp_cleanup_task", "stop_vision_temp_cleanup_task"]
+__all__ = ["create_llm_router"]

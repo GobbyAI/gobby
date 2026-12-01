@@ -687,7 +687,7 @@ def test_refusal_only_rows_are_decided_by_the_grant_header_not_the_caller_kind(
 ) -> None:
     policy = pilot_policy.load_policy()
     rows = _refusal_only_rows(policy)
-    assert len(rows) == 11, f"{len(rows)} refusal-only rows, not 8 POST and 3 grant status rows"
+    assert len(rows) == 9, f"{len(rows)} refusal-only rows, not 7 POST and 2 grant status rows"
     sends = itertools.count()
     admitting: list[str] = []
     for method, route in rows:

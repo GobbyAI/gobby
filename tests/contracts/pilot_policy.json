@@ -209,10 +209,6 @@
       },
       {
         "method": "GET",
-        "route": "/api/llm/vision/status"
-      },
-      {
-        "method": "GET",
         "route": "/api/voice/status"
       },
       {
@@ -318,10 +314,6 @@
       {
         "method": "POST",
         "route": "/api/llm/chat/completions"
-      },
-      {
-        "method": "POST",
-        "route": "/api/llm/vision/extract"
       },
       {
         "method": "POST",
@@ -1318,7 +1310,7 @@
       "status": "refusal_only",
       "reason": "the answer carries every capability's bindings, and each provider binding's available field re-probes the provider CLI on the daemon PATH under a TTL, so it names host state",
       "read": [
-        "src/gobby/servers/routes/llm.py:231-235",
+        "src/gobby/servers/routes/llm.py:215-219",
         "src/gobby/ai/registry.py:224-245",
         "src/gobby/ai/registry.py:376-382",
         "src/gobby/ai/registry_builder.py:370-400",
@@ -1326,19 +1318,6 @@
         "src/gobby/providers/registry.py:29-31",
         "src/gobby/providers/version_gate.py:80-91",
         "src/gobby/providers/version_gate.py:119-134"
-      ]
-    },
-    {
-      "method": "GET",
-      "route": "/api/llm/vision/status",
-      "status": "refusal_only",
-      "reason": "the vision bindings of the CLI providers carry an availability probe that looks the provider CLI up on the daemon PATH, so the answer names host state",
-      "read": [
-        "src/gobby/servers/routes/llm.py:397-401",
-        "src/gobby/ai/registry.py:224-245",
-        "src/gobby/ai/registry.py:364-374",
-        "src/gobby/ai/registry_builder.py:460-500",
-        "src/gobby/providers/registry.py:29-31"
       ]
     },
     {
@@ -2329,7 +2308,6 @@
       "owner": "SEAM-CALLERS for the grant admission; the row's own family for the status body",
       "rows": [
         "GET /api/llm/status",
-        "GET /api/llm/vision/status",
         "GET /api/voice/status"
       ]
     },

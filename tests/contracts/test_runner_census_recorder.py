@@ -52,9 +52,9 @@ CENSUS_PATH = REPO / "tests" / "contracts" / "runner_census.json"
 LIFESPAN_CITES = {
     "src/gobby/servers/_app_lifecycle.py:108",
     "src/gobby/servers/_app_lifecycle.py:194",
-    "src/gobby/servers/_app_lifecycle.py:289",
-    "src/gobby/servers/_app_lifecycle.py:326",
-    "src/gobby/servers/_app_lifecycle.py:354",
+    "src/gobby/servers/_app_lifecycle.py:285",
+    "src/gobby/servers/_app_lifecycle.py:322",
+    "src/gobby/servers/_app_lifecycle.py:350",
 }
 
 
