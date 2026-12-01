@@ -14,7 +14,7 @@ mod serial_db {
     use crate::graph::code_graph::hold_observer::observe_holds;
     use crate::index::api;
     use crate::index::import_resolution::UNPARSED_IMPORT_PREFIX;
-    use crate::models::{ImportRelation, IndexedFile};
+    use crate::models::{CallRelation, CallTargetKind, ImportRelation, IndexedFile, Symbol};
     use crate::projection::sync::pinned;
     use crate::visibility::grant_fixture::{
         MaintenancePrincipal, RegisteredWorktree, path_overlay_id,
@@ -1311,6 +1311,234 @@ mod serial_db {
             ),
             "once both copies are back the second repair reports nothing"
         );
+        Ok(())
+    }
+
+    /// Named symbols each timed version holds, every one calling the next.
+    const TIMED_SYMBOLS_PER_VERSION: usize = 30;
+    /// Paths whose replaced version is stranded while their current version stays selected.
+    const TIMED_REPLACED_PATHS: usize = 200;
+    /// Paths whose selector is gone, each with two stranded versions.
+    const TIMED_DELETED_PATHS: usize = 150;
+
+    /// Records a version of `path` in `project` with [`TIMED_SYMBOLS_PER_VERSION`] named
+    /// symbols, each calling the next, plus the fixture's one import, selected on this machine,
+    /// and projects it into `project`'s namespace through the production reader and writer.
+    fn seed_timed_version(
+        fixture: &mut PinFixture,
+        client: &mut GraphClient,
+        project: &str,
+        path: &str,
+        hash: &str,
+    ) -> anyhow::Result<()> {
+        let first = fixture.version(project, path, hash, "fn_0")?;
+        let symbols = (0..TIMED_SYMBOLS_PER_VERSION)
+            .map(|index| {
+                let name = format!("fn_{index}");
+                Symbol {
+                    id: Symbol::make_id(project, path, hash, &name, "function", index),
+                    name: name.clone(),
+                    qualified_name: name,
+                    byte_start: index,
+                    byte_end: index + 1,
+                    line_start: index + 1,
+                    line_end: index + 1,
+                    ..first.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        api::upsert_symbols(&mut fixture.conn, &symbols)?;
+        let calls = symbols
+            .windows(2)
+            .map(|pair| CallRelation {
+                caller_symbol_id: pair[0].id.clone(),
+                callee_symbol_id: Some(pair[1].id.clone()),
+                callee_file_path: Some(path.to_string()),
+                callee_file_content_hash: Some(hash.to_string()),
+                callee_name: pair[1].name.clone(),
+                callee_target_kind: CallTargetKind::Symbol,
+                callee_external_module: None,
+                file_path: path.to_string(),
+                content_hash: hash.to_string(),
+                line: pair[0].line_start,
+            })
+            .collect::<Vec<_>>();
+        api::upsert_calls(&mut fixture.conn, project, path, hash, &calls)?;
+        project_version(&mut fixture.conn, client, project, project, path, hash)
+    }
+
+    /// The `GRAPH.QUERY` and `GRAPH.RO_QUERY` calls the store has served since it started, read
+    /// from `INFO commandstats` over a plain connection. The count is store-wide.
+    fn store_graph_query_calls(config: &FalkorConfig) -> anyhow::Result<u64> {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+        let stream = std::net::TcpStream::connect((config.host.as_str(), config.port))?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        let mut writer = stream.try_clone()?;
+        let mut reader = BufReader::new(stream);
+        let command = |args: &[&str]| {
+            args.iter()
+                .fold(format!("*{}\r\n", args.len()), |mut out, arg| {
+                    out.push_str(&format!("${}\r\n{arg}\r\n", arg.len()));
+                    out
+                })
+        };
+        let mut line = String::new();
+        if let Some(password) = config.password.as_deref() {
+            writer.write_all(command(&["AUTH", password]).as_bytes())?;
+            reader.read_line(&mut line)?;
+            anyhow::ensure!(line.starts_with("+OK"), "AUTH was refused: {line:?}");
+        }
+        writer.write_all(command(&["INFO", "commandstats"]).as_bytes())?;
+        line.clear();
+        reader.read_line(&mut line)?;
+        let length: usize = line
+            .trim_end()
+            .strip_prefix('$')
+            .ok_or_else(|| anyhow::anyhow!("INFO returned no bulk string: {line:?}"))?
+            .parse()?;
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        String::from_utf8(body)?
+            .lines()
+            .map(str::to_ascii_lowercase)
+            .filter_map(|stat| {
+                ["cmdstat_graph.query:", "cmdstat_graph.ro_query:"]
+                    .iter()
+                    .find_map(|prefix| stat.strip_prefix(prefix).map(str::to_string))
+            })
+            .map(|fields| {
+                fields
+                    .split(',')
+                    .find_map(|field| field.strip_prefix("calls="))
+                    .ok_or_else(|| anyhow::anyhow!("no call count in {fields:?}"))?
+                    .parse::<u64>()
+                    .map_err(anyhow::Error::from)
+            })
+            .sum()
+    }
+
+    /// Times one nightly repair pass whose backstop retires exactly its per-run limit of stranded
+    /// registry versions: the replaced version of each of 200 selected paths, and both versions
+    /// of each of 150 paths whose selector is gone. Every version is a real hub row projected by
+    /// the production writer with 30 symbols in a call chain and one import. It prints the pass's
+    /// wall time and the store's graph query count over the pass, and asserts only what the
+    /// backstop already does: all 500 retired, none deferred, the selected versions kept.
+    ///
+    /// A measurement, not a gate: it is gated on `GCODE_BACKSTOP_TIMING` rather than
+    /// `#[ignore]`d, so an ordinary run returns at once and only a timing run seeds and repairs.
+    /// Run it alone against the isolated store:
+    ///
+    /// ```bash
+    /// GCODE_BACKSTOP_TIMING=1 DATABASE_URL=<test hub> \
+    ///   GOBBY_TEST_FALKOR_PASSWORD=<isolated store password> \
+    ///   cargo nextest run -p gobby-code --no-capture \
+    ///   -E 'test(backstop_pass_over_a_full_run_of_stranded_versions_timed)'
+    /// ```
+    ///
+    /// The query count is store-wide, so it is exact only while nothing else uses the store.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn backstop_pass_over_a_full_run_of_stranded_versions_timed() -> anyhow::Result<()> {
+        if std::env::var_os("GCODE_BACKSTOP_TIMING").is_none() {
+            return Ok(());
+        }
+        let Some((config, mut live)) = live_graph("gcode_repair_backstop_timed")? else {
+            return Ok(());
+        };
+        let mut fixture = PinFixture::new()?;
+        let registry = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        let mut kept = BTreeSet::new();
+        for index in 0..TIMED_REPLACED_PATHS {
+            let path = format!("replaced_{index:03}.rs");
+            for hash in ["hash-replaced", "hash-current"] {
+                seed_timed_version(&mut fixture, &mut live.0, &registry, &path, hash)?;
+            }
+            kept.insert((path, "hash-current".to_string()));
+        }
+        let mut deleted = Vec::new();
+        for index in 0..TIMED_DELETED_PATHS {
+            let path = format!("deleted_{index:03}.rs");
+            for hash in ["hash-first", "hash-second"] {
+                seed_timed_version(&mut fixture, &mut live.0, &registry, &path, hash)?;
+            }
+            deleted.push(path);
+        }
+        fixture.conn.execute(
+            "DELETE FROM code_indexed_file_states WHERE project_id = $1 AND file_path = ANY($2)",
+            &[&db::id_param(&registry)?, &deleted],
+        )?;
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &registry)?;
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let principal =
+            MaintenancePrincipal::issue(&mut fixture.conn, &owner_database_url, &registry, None)?;
+        let ctx = Context {
+            database_url: principal.database_url.clone(),
+            project_id: registry.clone(),
+            falkordb: Some(config.clone()),
+            index_scope: ProjectIndexScope::Single,
+            ..fixture.ctx.clone()
+        };
+
+        let queries_before = store_graph_query_calls(&config)?;
+        let started = Instant::now();
+        let output = run_locked(&ctx, started)
+            .map_err(|error| anyhow::anyhow!("repair failed: {error:#}"))?;
+        let elapsed = started.elapsed();
+        let queries_after = store_graph_query_calls(&config)?;
+        eprintln!(
+            "backstop timing: {:.3} s wall, {} ms reported by repair, {} graph queries on the \
+             store over the pass, summary {:?}",
+            elapsed.as_secs_f64(),
+            output.duration_ms,
+            queries_after.saturating_sub(queries_before),
+            output.graph_reconcile.backstop,
+        );
+
+        assert_eq!(
+            (
+                output.mode,
+                output.graph_reconcile.skipped_reason.clone(),
+                output
+                    .graph_reconcile
+                    .backstop
+                    .as_ref()
+                    .map(|backstop| (backstop.retired_versions, backstop.deferred_versions)),
+            ),
+            (RepairMode::Repair, None, Some((500, 0))),
+            "the incremental repair retires exactly its limit of stranded versions: {output:?}"
+        );
+        let remaining = live
+            .0
+            .query(
+                "MATCH (f:CodeFile {project: $project})-[r:DEFINES|IMPORTS]->()
+                 RETURN DISTINCT f.path AS p, r.content_hash AS h",
+                Some(HashMap::from([(
+                    "project".to_string(),
+                    format!("'{registry}'"),
+                )])),
+            )?
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.get("p")?.as_str()?.to_string(),
+                    row.get("h")?.as_str()?.to_string(),
+                ))
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            remaining, kept,
+            "only the selected version of each replaced path is left in the graph"
+        );
+        for path in &deleted {
+            assert_eq!(
+                path_node_count(&mut live.0, &registry, path)?,
+                0,
+                "no file node or symbol of deleted {path} is left in the graph"
+            );
+        }
         Ok(())
     }
 }
