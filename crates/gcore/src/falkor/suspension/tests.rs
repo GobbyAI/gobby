@@ -19,6 +19,8 @@ struct FakeState {
     bgsave_polls: usize,
     holder_refreshes: usize,
     failed_commands: usize,
+    before_restore: Option<Box<dyn FnOnce() + Send>>,
+    restorations: usize,
 }
 
 impl FakeState {
@@ -103,7 +105,15 @@ impl SuspensionStore for FakeStore {
     }
 
     fn config_set_save(&mut self, value: &str) -> anyhow::Result<()> {
-        self.check()?.save = value.to_string();
+        if !value.is_empty() {
+            let before_restore = self.check()?.before_restore.take();
+            if let Some(before_restore) = before_restore {
+                before_restore();
+            }
+        }
+        let mut state = self.check()?;
+        state.save = value.to_string();
+        state.restorations += usize::from(!value.is_empty());
         Ok(())
     }
 
@@ -299,6 +309,59 @@ fn expired_holder_healed() {
         "heal restores the schedule once every holder key has expired"
     );
     assert_eq!(store.saved(), None, "heal deletes the saved key");
+
+    let next = acquire(&store, timing());
+    assert_eq!(store.save(), "", "the later acquire suspends saves again");
+    assert_eq!(
+        store.saved().as_deref(),
+        Some(SCHEDULE),
+        "the later acquire records the recovered schedule"
+    );
+    drop(next);
+}
+
+#[test]
+fn heal_aborts_when_a_holder_is_published_after_the_scan() {
+    let mut store = FakeStore::with_save("");
+    assert!(
+        store
+            .set_nx(SAVED_KEY, SCHEDULE)
+            .expect("seed saved schedule")
+    );
+    let holder_store = store.handle();
+    let holder = Arc::new(Mutex::new(None));
+    let live_holder = Arc::clone(&holder);
+    store.lock().before_restore = Some(Box::new(move || {
+        let mut hold = acquire(&holder_store, timing());
+        hold.ensure(None).expect("refresh concurrent hold");
+        *live_holder.lock().expect("retain concurrent hold") = Some(hold);
+    }));
+
+    heal(&mut store).expect("heal during holder publication");
+
+    assert_eq!(store.holders().len(), 1, "the concurrent holder is live");
+    assert_eq!(store.save(), "", "heal must leave saves suspended");
+    assert_eq!(store.saved().as_deref(), Some(SCHEDULE));
+}
+
+#[test]
+fn concurrent_healers_restore_the_schedule_once() {
+    let mut store = FakeStore::with_save("");
+    assert!(
+        store
+            .set_nx(SAVED_KEY, SCHEDULE)
+            .expect("seed saved schedule")
+    );
+    let mut other_healer = store.handle();
+    store.lock().before_restore = Some(Box::new(move || {
+        heal(&mut other_healer).expect("second healer restores the schedule");
+    }));
+
+    heal(&mut store).expect("first healer exits cleanly after the second wins");
+
+    assert_eq!(store.save(), SCHEDULE);
+    assert_eq!(store.saved(), None);
+    assert_eq!(store.lock().restorations, 1, "only one healer may restore");
 }
 
 #[test]

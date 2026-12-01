@@ -53,6 +53,52 @@ fn failed_worktree_registration_preserves_the_existing_parent() -> anyhow::Resul
     Ok(())
 }
 
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn rebuild_stops_before_the_next_file_when_the_hold_refresh_fails() -> anyhow::Result<()> {
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
+        return Ok(());
+    };
+    let graph = FalkorConfig {
+        host: store.host,
+        port: store.port,
+        password: Some(store.password),
+        graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_rebuild_hold"),
+    };
+    let mut live = LiveGraph(GraphClient::from_config(
+        &graph.connection_config(),
+        &graph.graph_name,
+    )?);
+    let mut fixture = PinFixture::new()?;
+    let project = fixture.ctx.project_id.clone();
+    fixture.version(&project, "first.rs", "first-hash", "first")?;
+    fixture.version(&project, "second.rs", "second-hash", "second")?;
+    fixture.ctx.falkordb = Some(graph);
+
+    let result = crate::graph::code_graph::hold_observer::with_ensure_failure_after(1, || {
+        super::rebuild_project_graph(&fixture.ctx)
+    });
+
+    let files = live.0.query(
+        "MATCH (n:CodeFile {project: $project}) RETURN count(n) AS files",
+        Some(std::collections::HashMap::from([(
+            "project".to_string(),
+            format!("'{project}'"),
+        )])),
+    )?;
+    assert_eq!(
+        files[0]["files"].as_i64(),
+        Some(1),
+        "rebuild must stop before starting the second file's graph work"
+    );
+    let Err(error) = result else {
+        panic!("a rebuild must surface the suspension refresh failure");
+    };
+    assert!(format!("{error:#}").contains("snapshot suspension heartbeat failed"));
+    Ok(())
+}
+
 /// Drops the uniquely named graph when the test ends, assertion failures included.
 struct LiveGraph(GraphClient);
 

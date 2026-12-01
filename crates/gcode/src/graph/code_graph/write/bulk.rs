@@ -241,6 +241,8 @@ impl SnapshotHold {
 
 impl BatchGate for SnapshotHold {
     fn ensure(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
+        #[cfg(test)]
+        hold_observer::check_ensure()?;
         match self.suspension.as_mut() {
             Some(suspension) => suspension.ensure(deadline),
             None => Ok(()),
@@ -305,6 +307,31 @@ pub(crate) mod hold_observer {
     thread_local! {
         static EVENTS: RefCell<Option<Vec<HoldEvent>>> = const { RefCell::new(None) };
         static ACQUIRE_DEADLINES: RefCell<Vec<Option<Instant>>> = const { RefCell::new(Vec::new()) };
+        static FAIL_AFTER_ENSURES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn with_ensure_failure_after<T>(
+        successful_ensures: usize,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let previous =
+            FAIL_AFTER_ENSURES.with(|remaining| remaining.replace(Some(successful_ensures)));
+        let (result, _) = observe_holds(f);
+        FAIL_AFTER_ENSURES.with(|remaining| remaining.set(previous));
+        result
+    }
+
+    pub(super) fn check_ensure() -> anyhow::Result<()> {
+        FAIL_AFTER_ENSURES.with(|remaining| {
+            if let Some(count) = remaining.get() {
+                anyhow::ensure!(
+                    count > 0,
+                    "snapshot suspension heartbeat failed: test connection lost"
+                );
+                remaining.set(Some(count - 1));
+            }
+            Ok(())
+        })
     }
 
     /// Run `f` under [`observe_holds`], returning its value and the deadline each acquired hold
