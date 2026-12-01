@@ -246,6 +246,45 @@ fn check_restart(restart: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Validate a `stub_calls` capture match (Python `stubs.stub_calls_problem`): a non-empty list
+/// of distinct bare stub names and an optional `order` of `"argv"`.
+pub fn check_stub_calls(matched: &Value) -> Result<(), String> {
+    let Some(map) = matched.as_object() else {
+        return Err("needs a match object".to_owned());
+    };
+    let unknown: BTreeSet<_> = map
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "stubs" | "order"))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!("has unknown match keys {unknown:?}"));
+    }
+    let Some(stubs) = map
+        .get("stubs")
+        .and_then(Value::as_array)
+        .filter(|stubs| !stubs.is_empty())
+    else {
+        return Err("needs a stubs list".to_owned());
+    };
+    let mut seen = BTreeSet::new();
+    for stub in stubs {
+        let bare = stub
+            .as_str()
+            .filter(|name| !name.is_empty() && !name.contains('/') && !matches!(*name, "." | ".."));
+        let Some(name) = bare else {
+            return Err(format!("stub {stub} is not a bare executable name"));
+        };
+        if !seen.insert(name) {
+            return Err("lists a stub twice".to_owned());
+        }
+    }
+    match map.get("order") {
+        None => Ok(()),
+        Some(order) if order.as_str() == Some("argv") => Ok(()),
+        Some(order) => Err(format!("order is absent or \"argv\", not {order}")),
+    }
+}
+
 /// Validate Qdrant capture matches with Python's collection-absence and graph rules.
 pub fn check_qdrant_state(matched: &Value) -> Result<(), String> {
     let Some(map) = matched.as_object() else {

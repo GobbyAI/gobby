@@ -1028,7 +1028,10 @@ fn a_catalog_case_validates_stub_calls_captures() {
         (json!({"stubs": [".."]}), "bare executable name"),
         (json!({"stubs": ["synthstub", "synthstub"]}), "twice"),
         (json!({"stubs": ["synthstub"], "order": "arrival"}), "order"),
-        (json!({"stubs": ["synthstub"], "extra": true}), "unknown match keys"),
+        (
+            json!({"stubs": ["synthstub"], "extra": true}),
+            "unknown match keys",
+        ),
     ] {
         let value = case_with_side_effects(
             "catalog_probe_stub_calls",

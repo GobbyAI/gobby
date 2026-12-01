@@ -113,6 +113,26 @@ def test_the_capture_holds_the_listed_stubs_calls_after_the_boundary(tmp_path: P
     ]
 
 
+def test_the_recorder_capture_reads_the_run_log_and_writes_the_checkout_as_a_placeholder(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from tests.contracts.catalog import daemon_cases
+    from tests.contracts.recorder_v3_isolation import stub_call_log
+    from tests.contracts.recorder_v3_seeds import CHECKOUT_PLACEHOLDER, SeededCase
+
+    run_root = tmp_path / "run"
+    checkout = run_root / "checkout"
+    checkout.mkdir(parents=True)
+    daemon = SimpleNamespace(home=run_root / ".gobby-home")
+    capture = daemon_cases.stub_calls_capture(
+        daemon, {"stubs": ["synthstub"]}, seeded=SeededCase(checkout=checkout)
+    )
+    _append_calls(stub_call_log(run_root), ("synthstub", "index", str(checkout)))
+    assert capture.drain() == [{"name": "synthstub", "argv": ["index", CHECKOUT_PLACEHOLDER]}]
+
+
 def test_the_capture_of_an_absent_log_is_empty(tmp_path: Path) -> None:
     capture = _capture(tmp_path / "stub-calls.log", {"stubs": ["synthstub"]}, tmp_path)
     assert capture.drain() == []

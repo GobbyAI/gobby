@@ -9,6 +9,11 @@ the stub must be the only match for its name.
 The call log is a sequence of NUL-terminated fields, one record per call: the stub's name, the
 argument count, then each argument. NUL is the one byte an argument cannot hold, so the log
 needs no escaping. A call no reply matches exits ``UNSCRIPTED_EXIT`` with a one-line stderr.
+
+A case captures the calls its listed stubs receive as a ``stub_calls`` side effect:
+``{"channel": "stub_calls", "match": {"stubs": [<name>, ...], "order"?: "argv"}}``. The capture
+starts at the case boundary, after the seeds, and keeps the calls in log order, or sorted by stub
+name then argv under ``order: "argv"`` for stubs the daemon may probe concurrently.
 """
 
 from __future__ import annotations
@@ -16,13 +21,17 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 STUB_LOG_NAME = "stub-calls.log"
 UNSCRIPTED_EXIT = 127
+STUB_CALLS_CHANNEL = "stub_calls"
+# The one order a stub_calls capture may name: by stub name, then argv.
+STUB_CALLS_ORDER = "argv"
+_STUB_CALLS_KEYS = frozenset({"stubs", "order"})
 
 
 class StubShadowError(ValueError):
@@ -109,11 +118,15 @@ def stub_script(stub: StubExecutable, log: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _is_bare_name(name: object) -> bool:
+    return isinstance(name, str) and bool(name) and "/" not in name and name not in {".", ".."}
+
+
 def _refusal(stub: StubExecutable, reserved: frozenset[str], seen: set[str]) -> str | None:
     from tests.contracts.recorder_v3_isolation import SYSTEM_PATH_DIRS
 
     name = stub.name
-    if not name or "/" in name or name in {".", ".."}:
+    if not _is_bare_name(name):
         return f"stub name {name!r} is not a bare executable name"
     if name in reserved:
         return f"stub {name} would shadow a tool the run links into path-bin"
@@ -172,3 +185,46 @@ def read_stub_calls(log: Path) -> list[dict[str, Any]]:
         calls.append({"name": name, "argv": argv})
         index += 2 + count
     return calls
+
+
+def stub_calls_problem(match: Mapping[str, Any]) -> str | None:
+    """Why a ``stub_calls`` capture's match is malformed, or None: a non-empty list of distinct
+    bare stub names and an optional ``order`` of ``"argv"``."""
+    if unknown := sorted(set(match) - _STUB_CALLS_KEYS):
+        return f"has unknown match keys {unknown}"
+    stubs = match.get("stubs")
+    if not isinstance(stubs, list) or not stubs:
+        return "needs a stubs list"
+    for name in stubs:
+        if not _is_bare_name(name):
+            return f"stub {name!r} is not a bare executable name"
+    if len(set(stubs)) != len(stubs):
+        return "lists a stub twice"
+    if "order" in match and match["order"] != STUB_CALLS_ORDER:
+        return f'order is absent or "{STUB_CALLS_ORDER}", not {match["order"]!r}'
+    return None
+
+
+class StubCallsCapture:
+    """The calls the listed stubs receive from its construction (the case boundary) to ``drain``.
+
+    The log is never truncated: the capture keeps the call count at the boundary and drains the
+    calls after it, with the run's own paths written as placeholders by ``placeholders``.
+    """
+
+    def __init__(
+        self, log: Path, match: Mapping[str, Any], *, placeholders: Callable[[Any], Any]
+    ) -> None:
+        self._log = log
+        self._names = frozenset(match["stubs"])
+        self._sorted = match.get("order") == STUB_CALLS_ORDER
+        self._placeholders = placeholders
+        self._offset = len(read_stub_calls(log))
+
+    def drain(self) -> list[dict[str, Any]]:
+        calls = read_stub_calls(self._log)[self._offset :]
+        listed = [call for call in calls if call["name"] in self._names]
+        captured: list[dict[str, Any]] = self._placeholders(listed)
+        if self._sorted:
+            captured.sort(key=lambda call: (call["name"], call["argv"]))
+        return captured

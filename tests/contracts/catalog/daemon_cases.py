@@ -51,6 +51,7 @@ from tests.contracts.catalog.fakes.qdrant import (
 )
 from tests.contracts.catalog.fakes.stubs import (
     STUB_LOG_NAME,
+    StubCallsCapture,
     StubExecutable,
     StubReply,
     StubTrigger,
@@ -80,6 +81,7 @@ from tests.contracts.recorder_v3_isolation import (
     RemovalRefusedError,
     install_stub_executables,
     real_home,
+    stub_call_log,
 )
 from tests.contracts.recorder_v3_startup import StartupError
 from tests.contracts.recorder_v3_support import RecorderError
@@ -450,6 +452,19 @@ def arm_qdrant_hold(step: Any, proxy: HoldableProxy | None) -> None:
     if proxy is None:
         raise RecorderError("a hold_qdrant seed needs a disposable Qdrant proxy")
     proxy.hold(step["method"], step["path_prefix"], nth=step["nth"])
+
+
+def stub_calls_capture(daemon: Any, match: Mapping[str, Any], *, seeded: Any) -> StubCallsCapture:
+    """Capture the listed stubs' calls from the case boundary, with the run root and the seeded
+    checkout (``seeded``, the case's ``SeededCase``) written as placeholders."""
+    from tests.contracts.recorder_v3_seeds import response_paths_as_placeholders
+
+    run_root = daemon.home.parent
+
+    def placeholders(value: Any) -> Any:
+        return response_paths_as_placeholders(value, seeded=seeded, run_root=run_root)
+
+    return StubCallsCapture(stub_call_log(run_root), match, placeholders=placeholders)
 
 
 def qdrant_state_capture(

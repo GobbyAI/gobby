@@ -16,6 +16,7 @@ from typing import Any
 
 from tests.contracts.b64json_placeholder import ANSWERS_KEY, answers_problem
 from tests.contracts.catalog.daemon_restart import RESTART_KEY, restart_problem
+from tests.contracts.catalog.fakes.stubs import STUB_CALLS_CHANNEL, stub_calls_problem
 from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
     harness_startup_problem,
@@ -55,6 +56,7 @@ CHANNELS = frozenset(
         "provider_loopback",
         "qdrant_state",
         "git_delta",
+        STUB_CALLS_CHANNEL,
     }
 )
 # The run home directories a files_home_write capture may snapshot; a match without a root names
@@ -875,6 +877,8 @@ def _check_side_effect(effect: Any, file_name: str) -> None:
         raise CorpusError(f"{file_name}: a qdrant_state capture {problem}")
     if effect["channel"] == "git_delta":
         _check_git_delta(effect["match"], file_name)
+    if effect["channel"] == STUB_CALLS_CHANNEL and (problem := stub_calls_problem(effect["match"])):
+        raise CorpusError(f"{file_name}: a stub_calls capture {problem}")
 
 
 def _check_provider_loopback(match: Mapping[str, Any], file_name: str) -> None:
