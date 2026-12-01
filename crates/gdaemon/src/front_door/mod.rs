@@ -298,17 +298,21 @@ impl FrontDoor {
         }
         // A preflight is decided before the claim phases and authentication, as Python's
         // outermost CORS layer decides it. One a native family owns is answered here, also
-        // before the refusal gate. Any other is forwarded to Python unauthenticated, but
-        // still meets the refusal gate's 503 and the upgrade-only listener's 426.
+        // before the refusal gate, and so is every plain preflight in the no-worker form,
+        // which has no Python to answer it. Any other is forwarded to Python
+        // unauthenticated, but still meets the refusal gate's 503 and the upgrade-only
+        // listener's 426.
         let preflight = cors::is_preflight(request.method(), request.headers());
+        let no_worker = !backend_state.client.forwards() && !upgrade && !backend_state.ws_listener;
         if !refused
             && preflight
-            && table.preflight_owned(
-                backend_state,
-                cors::requested_method(request.headers()).as_ref(),
-                &request_path::of(&request),
-                upgrade,
-            )
+            && (no_worker
+                || table.preflight_owned(
+                    backend_state,
+                    cors::requested_method(request.headers()).as_ref(),
+                    &request_path::of(&request),
+                    upgrade,
+                ))
         {
             return backend_state.cors.preflight(request.headers());
         }
