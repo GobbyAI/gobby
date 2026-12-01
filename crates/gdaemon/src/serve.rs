@@ -319,11 +319,15 @@ where
             extensions.insert(progress.clone());
         }
         if let Some(ports) = admin_ports::build(
+            form,
             runner,
             supervisor.stop_control(),
             supervisor.worker_ops(),
             SocketAddr::from(([127, 0, 0, 1], backend_http)),
-            home,
+            admin_ports::Dirs {
+                home,
+                bin: home.join("bin"),
+            },
             &pool,
         ) {
             extensions.insert(ports);

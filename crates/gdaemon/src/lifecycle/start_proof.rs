@@ -36,6 +36,19 @@ pub trait ProofConfig: Send + Sync {
     fn sandbox_enabled(&self) -> BoxFuture<'_, Result<bool, String>>;
 }
 
+/// The configuration of a form with no config service.
+struct NoConfigService;
+
+impl ProofConfig for NoConfigService {
+    fn build_root(&self) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn sandbox_enabled(&self) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
 /// The start proof over the installed binaries in `bin_dir`, the bootstrap and the hub.
 pub struct RustStartProof {
     pub home: PathBuf,
@@ -63,6 +76,17 @@ impl StartProofPort for RustStartProof {
 }
 
 impl RustStartProof {
+    /// The proof of a form with no config service.
+    pub fn without_config(home: &Path, bin_dir: PathBuf) -> Self {
+        Self {
+            home: home.to_owned(),
+            bin_dir,
+            bootstrap_path: home.join("bootstrap.yaml"),
+            config: Arc::new(NoConfigService),
+            bound: Duration::from_secs(60),
+        }
+    }
+
     /// Python's steps in Python's order; an error is the refusal.
     async fn prove(&self) -> Result<(), String> {
         let path = self.bootstrap_path.clone();

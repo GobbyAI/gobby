@@ -1,7 +1,7 @@
 //! The admin lifecycle ports the serve path installs.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gobby_core::machine::read_machine_id_from_home;
@@ -18,16 +18,25 @@ use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::WorkerOps;
+use crate::startup::StartForm;
+
+/// The directories the ports read.
+pub(super) struct Dirs<'a> {
+    pub home: &'a Path,
+    /// The installed native binaries.
+    pub bin: PathBuf,
+}
 
 /// The ports of a Rust-mode daemon, over the loopback `worker`. Python mode has none, because
 /// its rows are Python's. A home with no readable machine id has none either, so the claim
 /// answers the typed 503.
 pub(super) fn build(
+    _form: StartForm,
     mode: RunnerMode,
     stop: StopControl,
     ops: WorkerOps,
     worker: SocketAddr,
-    home: &Path,
+    Dirs { home, bin: _bin }: Dirs<'_>,
     pool: &Arc<Pool>,
 ) -> Option<AdminLifecyclePorts> {
     if mode != RunnerMode::Rust {
@@ -66,10 +75,15 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
+    use crate::admin_lifecycle::ports::PortUnavailable;
 
     const MACHINE: &str = "41000000-0000-4000-8000-00000000000a";
 
     fn built(mode: RunnerMode, home: &Path) -> Option<AdminLifecyclePorts> {
+        built_as(StartForm::Worker, mode, home)
+    }
+
+    fn built_as(form: StartForm, mode: RunnerMode, home: &Path) -> Option<AdminLifecyclePorts> {
         let pool = Pool::build(
             "postgresql://test@127.0.0.1:1/test",
             PoolSettings {
@@ -80,11 +94,15 @@ mod tests {
         )
         .expect("lazy pool");
         build(
+            form,
             mode,
             StopControl::new().0,
             WorkerOps::new(watch::channel(None).1),
             ([127, 0, 0, 1], 1).into(),
-            home,
+            Dirs {
+                home,
+                bin: home.join("bin"),
+            },
             &Arc::new(pool),
         )
     }
@@ -98,5 +116,38 @@ mod tests {
         assert_eq!(machine.as_deref(), Some(MACHINE));
         assert!(built(RunnerMode::Python, home.path()).is_none());
         assert!(without_machine.is_none());
+    }
+
+    /// The worker form asks the worker, which is not serving here. The no-worker form runs the
+    /// Rust proof, which refuses at its first configuration read. The mixed set refuses first,
+    /// so the proof reads the bin directory it was given.
+    #[tokio::test]
+    async fn no_worker_form_binds_rust_proof_failing_closed_without_config() {
+        let home = tempfile::tempdir().expect("a home");
+        std::fs::write(home.path().join("machine_id"), MACHINE).expect("write the machine id");
+        let proof = |form| {
+            built_as(form, RunnerMode::Rust, home.path())
+                .expect("admin ports")
+                .start_proof
+        };
+        let no_config = "agent_build.build_root is invalid: \
+                         start proof is unavailable: no config service";
+
+        assert_eq!(
+            proof(StartForm::Worker).refusal().await,
+            Err(PortUnavailable)
+        );
+        assert_eq!(
+            proof(StartForm::NoWorker).refusal().await,
+            Ok(Some(no_config.to_owned()))
+        );
+
+        std::fs::create_dir(home.path().join("bin")).expect("create the bin directory");
+        std::fs::write(home.path().join("bin/ghook"), "").expect("install a member");
+        let refusal = proof(StartForm::NoWorker).refusal().await;
+        assert!(
+            matches!(&refusal, Ok(Some(text)) if text.starts_with("mixed installed binary set: ")),
+            "{refusal:?}"
+        );
     }
 }
