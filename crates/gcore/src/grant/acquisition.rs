@@ -774,8 +774,19 @@ fn persist_interactive(
         &ctx.project_id,
         ctx.code_overlay_project_id.as_deref(),
     );
+    // A newer cache written by a concurrent acquire wins only when it passes
+    // the same checks as this handshake grant.
     if let Ok(existing) = load_grant_file(&path)
         && !newer_generation(Some(&existing), &grant)
+        && validate_grant(
+            &existing,
+            &ctx.project_id,
+            &ctx.machine_id,
+            Some(grant.deployment.token.as_str()),
+            ctx.code_overlay_project_id.as_deref(),
+            false,
+        )
+        .is_ok()
     {
         let settings = matching_settings(&path, &existing);
         return Ok(AcquiredGrant {
