@@ -499,6 +499,52 @@ fn full_index_checks_the_hold_before_retiring_deselected_paths() -> anyhow::Resu
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
+fn full_index_stops_before_retiring_the_next_path_when_the_hold_fails() -> anyhow::Result<()> {
+    use crate::commands::index::run_index_locked_with_hold;
+    use crate::graph::code_graph::hold_observer::with_ensure_failure_after;
+    use crate::graph::code_graph::{SnapshotHold, SnapshotHoldFailure};
+
+    let (config, mut live) = live_graph("gcode_retire_per_path_hold")?
+        .expect("isolated FalkorDB is required to check the retirement gate");
+    let tree = Worktree::new(config)?;
+    let overlay = &tree.overlay.project_id;
+    let paths = [(PATH, FIRST), (OTHER_PATH, SECOND)];
+    for (path, code) in paths {
+        write_and_sync(&tree.overlay, &tree.overlay_root, path, code)?;
+    }
+    for (path, code) in paths {
+        assert!(graph_hashes(&mut live.0, overlay, path)?.contains(&hasher::content_hash(code)));
+        std::fs::remove_file(tree.overlay_root.join(path))?;
+    }
+    let mut request = whole_tree_sync_request(&tree.overlay_root);
+    request.full = true;
+
+    // Allow the index pass, the retirement phase, and the first path to pass their checks.
+    let result = with_ensure_failure_after(3, || {
+        let hold = SnapshotHold::acquire(&tree.overlay, None)?;
+        run_index_locked_with_hold(&tree.overlay, request, Some(hold))
+    });
+
+    let mut remaining = 0;
+    for (path, code) in paths {
+        remaining += usize::from(
+            graph_hashes(&mut live.0, overlay, path)?.contains(&hasher::content_hash(code)),
+        );
+    }
+    assert_eq!(
+        remaining, 1,
+        "only the first deselected path may be retired"
+    );
+    assert!(
+        result.is_err_and(|error| error.is::<SnapshotHoldFailure>()),
+        "full index must report the failed per-path hold"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
 fn index_run_retires_deleted_file_version() -> anyhow::Result<()> {
     let Some((config, mut live)) = live_graph("gcode_retire_event_delete")? else {
         return Ok(());
