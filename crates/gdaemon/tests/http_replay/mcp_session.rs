@@ -15,7 +15,8 @@
 //! message without it, and answers the call with the recording. Its accept and serve errors fail
 //! the observation. The call's base64url-JSON and large-body placeholders are expanded before it
 //! is sent and before the stub answers, and its declared answers are contracted, as an HTTP case's
-//! are (`b64_json.rs`, `large_body.rs`).
+//! are (`b64_json.rs`, `large_body.rs`). A differential leg expands the call's base64url-JSON
+//! placeholders and contracts its declared answers the same way.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -391,11 +392,17 @@ pub(super) async fn session_leg(
         .invocation
         .as_ref()
         .ok_or_else(|| shape(format!("{} has no invocation", case.name)))?;
+    // A leg serves no recording, so only the invocation's placeholders expand.
+    let (invocation, _) = b64_json::expanded_exchange(invocation, Value::Null)
+        .map_err(|error| shape(format!("{}: {}", case.name, error.0)))?;
     let backends = Backends::new([(case.family.as_str(), backend)]);
     let (addr, listener) = session_listener(&Door::of(families), &backends, target, home).await;
     let _listener = Leg(vec![listener]);
     Ok(Observation {
-        response: session_call(addr, invocation).await?,
+        response: b64_json::contracted_response(
+            session_call(addr, &invocation).await?,
+            &case.b64json_answers,
+        ),
         db_delta: extras.db_delta,
         side_effects: extras.side_effects,
     })
