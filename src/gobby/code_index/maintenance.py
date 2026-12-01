@@ -129,8 +129,9 @@ async def _run_maintenance(
     list_graph_projects = bool(context.config.graph_enabled)
     graph_project_ids: list[str] = []
 
-    active_project_ids = {str(project.id) for project in projects}
-    for stale_project_id in set(missing_root_observations) - active_project_ids:
+    indexed_project_ids = {str(project.id) for project in projects}
+    active_local_ids: list[str] = []
+    for stale_project_id in set(missing_root_observations) - indexed_project_ids:
         missing_root_observations.pop(stale_project_id, None)
 
     for project in projects:
@@ -165,6 +166,7 @@ async def _run_maintenance(
             await _reconcile_stale_selector(context, project_id, "missing_root")
             continue
 
+        active_local_ids.append(project_id)
         if (
             gcode_gateway is not None
             and factory is not None
@@ -241,28 +243,49 @@ async def _run_maintenance(
             )
 
     if list_graph_projects:
-        graph_project_ids = await _list_graph_projects_without_root(context)
+        graph_project_ids = await _list_graph_projects_without_root(context, active_local_ids)
     if graph_project_ids:
         await _adopt_unknown_graph_projects(context, graph_project_ids)
 
 
-async def _list_graph_projects_without_root(context: CodeIndexContext) -> list[str]:
+async def _list_graph_projects_without_root(
+    context: CodeIndexContext, active_local_ids: list[str]
+) -> list[str]:
     gateway = context.gcode_gateway
     factory = context.launch_factory
     if gateway is None or factory is None:
         return []
-    project_id = await context.run_db(context.storage.graph_listing_maintenance_target)
-    if project_id is None:
+    targets = await context.run_db(
+        context.storage.graph_listing_maintenance_targets, active_local_ids
+    )
+    if not targets:
         logger.warning("Skipping graph namespace listing: no admitted maintenance target")
         return []
-    try:
-        async with open_launch_async(factory, project_id, timeout_seconds=60) as launch:
-            return await gateway.graph_projects_for_id(project_id, env=launch.env)
-    except Exception as error:
-        logger.warning(
-            "Listing code-index graph projects failed; adopting none this pass: %s", error
-        )
-        return []
+    breaker = context.daemon_config_breaker
+    for project_id in targets:
+        if not breaker.should_attempt():
+            break
+        listing_started = False
+        graph_project_ids: list[str] = []
+        try:
+            async with open_launch_async(factory, project_id, timeout_seconds=60) as launch:
+                listing_started = True
+                graph_project_ids = await gateway.graph_projects_for_id(project_id, env=launch.env)
+        except Exception as error:
+            if isinstance(error, GcodeDaemonConfigUnavailableError):
+                breaker.record_failure()
+            else:
+                breaker.record_inconclusive()
+            if listing_started:
+                logger.warning(
+                    "Listing code-index graph projects failed; adopting none this pass: %s", error
+                )
+                break
+            logger.warning("Graph namespace listing launch failed for %s: %s", project_id, error)
+        else:
+            breaker.record_success()
+            return graph_project_ids
+    return []
 
 
 async def _list_graph_projects(

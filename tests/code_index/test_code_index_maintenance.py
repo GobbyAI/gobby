@@ -391,8 +391,8 @@ async def test_maintenance_retries_pending_vector_projection_cleanup(tmp_path: P
         def list_orphaned_index_projects(self) -> list[str]:
             return []
 
-        def graph_listing_maintenance_target(self) -> str:
-            return "proj-retry"
+        def graph_listing_maintenance_targets(self, _active_local_ids: list[str]) -> list[str]:
+            return ["proj-retry"]
 
         def get_project_stats(self, project_id: str) -> IndexedProject:
             assert project_id == "proj-retry"
@@ -1193,6 +1193,7 @@ async def test_adopts_graph_ids_unknown_to_hub(
         "a graph project id unknown to the hub is cleared in the pass that lists it"
     )
     assert gcode_gateway.graph_projects_calls == [(root, _LAUNCH_ENV)]
+    assert gcode_gateway.rootless_graph_projects_calls == []
     assert project_id not in gcode_gateway.graph_cleared
     assert overlay_id not in gcode_gateway.graph_cleared
     assert gcode_gateway.dropped_collections == [unknown_id]
@@ -1369,6 +1370,33 @@ class _ListingFailsGcodeGateway(RecordingGcodeGateway):
         self.graph_projects_calls.append((project_root, env))
         raise RuntimeError("unrecognized subcommand 'projects'")
 
+    async def graph_projects_for_id(
+        self, project_id: str, *, env: dict[str, str] | None = None
+    ) -> list[str]:
+        self.rootless_graph_projects_calls.append((project_id, env))
+        raise RuntimeError("graph namespace query failed")
+
+
+@pytest.mark.asyncio
+async def test_rootless_listing_failure_does_not_try_another_listing(
+    code_storage: CodeIndexStorage, caplog: pytest.LogCaptureFixture
+) -> None:
+    first, second = sorted(str(uuid.uuid4()) for _ in range(2))
+    for project_id in (first, second):
+        _soft_deleted_listing_target(code_storage, project_id)
+    gateway = _ListingFailsGcodeGateway()
+    factory = _RecordingListingLaunchFactory()
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.launch_factory = factory
+
+    with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
+        await _run_maintenance(context)
+
+    assert factory.calls == [(first, 60)]
+    assert gateway.rootless_graph_projects_calls == [(first, _LAUNCH_ENV)]
+    assert gateway.graph_cleared == []
+    assert "graph namespace query failed" in caplog.text
+
 
 async def test_graph_listing_failure_adopts_nothing_and_keeps_the_reindex_healthy(
     code_storage: CodeIndexStorage, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -1376,6 +1404,7 @@ async def test_graph_listing_failure_adopts_nothing_and_keeps_the_reindex_health
     """A gcode without the listing costs one warning; the reindex and its breaker are untouched."""
     root = tmp_path / "repo"
     _active_registry_project(code_storage, root)
+    _soft_deleted_listing_target(code_storage, str(uuid.uuid4()))
     gcode_gateway = _ListingFailsGcodeGateway()
     context = _orphan_sweep_context(code_storage, gcode_gateway)
 
@@ -1384,6 +1413,7 @@ async def test_graph_listing_failure_adopts_nothing_and_keeps_the_reindex_health
 
     assert gcode_gateway.maintenance_calls == [(root, 900)]
     assert gcode_gateway.graph_projects_calls == [(root, _LAUNCH_ENV)]
+    assert gcode_gateway.rootless_graph_projects_calls == []
     assert context.daemon_config_breaker.state is BreakerState.CLOSED
     assert gcode_gateway.graph_cleared == []
     assert code_storage.list_orphaned_index_projects() == []
