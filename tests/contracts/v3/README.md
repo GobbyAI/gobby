@@ -872,3 +872,96 @@ local daemon. It is not a shared family: every case starts its own daemon. Recor
   remote read, the forward to the owner hub and the owner refusal each have a cannot-record row
   in `../family_policy/chat_history.json`, owned by the chat port, which proves them by unit test
   against a fake owner hub.
+
+## Operator CLI corpus
+
+The seven `cli_<chunk>` families record the operator CLI, one family per verb chunk of the port
+map: `cli_v1a`, `cli_v1b`, `cli_v2`, `cli_v3`, `cli_v4`, `cli_v5a` and `cli_v5b`. Together they own
+the 342 `CLI gobby` ledger rows that the chunks' ledger selectors match (V1A 44, V1B 34, V2 55,
+V3 68, V4 61, V5A 44, V5B 36): 53 group rows and 289 leaves. The one other `CLI gobby` row,
+`gobby mcp-server`, belongs to the MCP crate chunk and has no CLI golden. The landed `cli` case
+`cli_schema_help` is unchanged. A case records stdout, stderr and the exit code, plus its
+`db_delta` and side effects, against its family's isolated daemon and per-run database.
+
+### Pins
+
+- Each family has its pin test module, `tests/contracts/test_corpus_cli_<chunk>.py`, and its
+  recorder-written case list, `tests/contracts/v3_pins/cli_<chunk>.py`.
+- `tests/contracts/test_corpus_cli_rows.py` spans all seven families. Every owned row has a golden
+  in its owner's family and in no other cli family. Every leaf has a success golden (a run that is
+  not `--help` and exits 0, or one tagged `known_bad_candidate:<slug>`) or a
+  `<row> success path` entry in the `cannot_record` list of
+  `tests/contracts/family_policy/cli_<chunk>.json`, with its reason and a settled owner. Each family
+  pin module declares that list exactly, as `DEFERRED_ROWS` or `UNRECORDABLE`.
+- Group rows record `--help` and an unknown subcommand. A leaf records a success and, where one
+  exists, a refusal.
+- Each family pin module also runs the drift check, `tests/contracts/cli_golden_drift.py`. A golden
+  is current only when its template, every SQL seed it applies and the family's manifest startup
+  block were committed, unchanged, at the head its `head:` tag names. A drifted family is
+  re-recorded whole at one head, and its pin module is regenerated with `--pins`.
+
+### Key and invocation
+
+A ledger key is `CLI gobby <words>`, and the case's argv starts with those words. An invocation
+may give only these keys; both loaders and the send policy refuse any other:
+
+- `argv`, `stdin` (the empty string when absent; the child never inherits the recorder's stdin)
+  and `timeout_s` (expiry is recorded as a failure, never a crash).
+- `sandbox`: `live` (the default), `stub` (requires an `external_argv` side effect), `test_hub`
+  (the only mode whose argv may name the run database) or `help` (requires `--help`).
+- `cwd`: a fixture from `tests/contracts/cli_cwd_fixtures.json`: `scratch`, `project`, `git`,
+  `archive`, `plan` or `checkout`. `archive` and `plan` take a variant key of the same name.
+- `transcript_archive` and `aged_build_cache`: fixture variants written under the sealed home.
+- `reset_service_start`: clears the sealed home's service start reservation before the case.
+- `uninstalled_home`: `true` only, and it names no path. The case runs in its family's sealed home
+  with `bootstrap.yaml` and `bin/gdaemon` removed.
+
+### Sandbox
+
+`tests/contracts/recorder_v3_cli.py` seals one CLI home per family. HOME and GOBBY_HOME point at
+it, and its `bootstrap.yaml` names the family daemon's ports, the per-run database URL on the
+isolated test hub and a credential minted at run time. The home also holds a copy of the daemon's
+envelope key, a fixed machine id that matches the isolated daemon's, and the checkout's own
+gdaemon build at `<home>/.gobby/bin/gdaemon`, never anything under the real home.
+GOBBY_DAEMON_URL names the family daemon, the env is scrubbed of inherited `GOBBY_*` and `PG*`
+variables, and the child's outbound HTTPS goes through the run's provider edge.
+
+PATH starts with `tests/contracts/cli_stubs/`. Every tool that `tools.json` lists resolves to
+`argv_stub.py`, which writes its argv to a capture file that the case records as the
+`external_argv` side effect. A run is refused when a listed tool resolves anywhere else. File and
+directory changes under the sealed home and the cwd are recorded as `cli_files_write`.
+
+`tests/contracts/cli_send_policy.py`, with its data file `cli_send_policy.json`, checks every case
+before the child starts. It expands `@root:home@`, `@root:cwd@` and `@run:database_url@`, keeps
+every path argument under the home or the cwd, admits only loopback URLs off the reserved ports,
+and admits the run database only in `test_hub` mode. The Rust replay reads the same file
+(`crates/gdaemon/tests/http_replay/cli_send_policy.rs`) and spawns only the expanded argv.
+
+### Text aliases
+
+`tests/contracts/cli_text_aliases.py` and `crates/gdaemon/tests/http_replay/text_alias.rs` alias
+values inside stdout, stderr and recorded argv, in order of first appearance: ids, SHAs,
+timestamps, printed tokens, ports, byte sizes, elapsed times, the account uid, the run database
+name, and the run, cwd, checkout, venv and interpreter roots. Both read the shared vectors in
+`tests/contracts/cli_text_alias_vectors.json`. No CLI golden uses a constant mask.
+
+### Waivers
+
+No CLI case in this directory cites a waiver, and docs/contracts/parity-waivers.json holds no CLI
+entry. A citation lands only in the activation commit that flips its surface, and until then a
+verb chunk replays over a fixture copy. `tests/contracts/test_corpus_cli_cited.py` proves the rule
+with one synthetic cited cli case over a fixture waiver manifest: `native_response` is required
+exactly when a case cites a waiver, and both loaders shape-check it.
+
+### Replay
+
+- Python: the e2e targets `tests/contracts/test_corpus_cli_v1a_replay.py`,
+  `test_corpus_cli_v1b_replay.py`, `test_replay_cli_v2.py`, `test_replay_cli_v3.py`,
+  `test_replay_cli_v4.py`, `test_corpus_cli_v5a_replay.py` and `test_corpus_cli_v5b_replay.py`
+  re-run every case of the family against a fresh isolated daemon and compare it with its golden.
+  Run them serially, without `-n`.
+- Rust: `v3_cases_proxy_self_replay` answers each cli case from its recording. A run against a
+  named daemon (`crates/gdaemon/tests/http_replay/cli_observe/`) spawns the CLI in a fresh sealed
+  home with that daemon's URL and observes stdout, stderr, the exit code, the file changes,
+  `external_argv` and `db_delta` from the run itself. It refuses a URL on the operator daemon's
+  default port and never falls back to it.
