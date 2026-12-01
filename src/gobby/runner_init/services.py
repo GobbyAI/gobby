@@ -460,6 +460,7 @@ def _build_code_index(runner: GobbyRunner, config: DaemonConfig) -> CodeIndexCon
         return None
     from gobby.code_index.context import CodeIndexContext
     from gobby.code_index.gcode_gateway import GcodeGateway
+    from gobby.code_index.graph_namespaces import graph_namespace_lister
     from gobby.code_index.storage import CodeIndexStorage
 
     return CodeIndexContext(
@@ -467,6 +468,7 @@ def _build_code_index(runner: GobbyRunner, config: DaemonConfig) -> CodeIndexCon
         gcode_gateway=GcodeGateway(),
         config=config.code_index,
         run_db=runner.db_executor.run,
+        graph_namespace_lister=graph_namespace_lister(config.databases),
     )
 
 
@@ -742,6 +744,7 @@ def _init_code_indexer(runner: GobbyRunner) -> None:
         try:
             from gobby.code_index.context import CodeIndexContext
             from gobby.code_index.gcode_gateway import GcodeGateway
+            from gobby.code_index.graph_namespaces import graph_namespace_lister
             from gobby.code_index.storage import CodeIndexStorage
 
             ci_config = runner.startup_config.code_index
@@ -753,6 +756,7 @@ def _init_code_indexer(runner: GobbyRunner) -> None:
                 gcode_gateway=ci_gcode_gateway,
                 config=ci_config,
                 run_db=runner.db_executor.run,
+                graph_namespace_lister=graph_namespace_lister(runner.startup_config.databases),
             )
 
             logger.info("Code indexer initialized")

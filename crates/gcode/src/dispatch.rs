@@ -1,6 +1,5 @@
 use crate::{commands, config, freshness, output};
-use clap::{CommandFactory as _, FromArgMatches as _};
-use gobby_core::grant::{self, GrantError};
+use clap::Parser as _;
 use std::path::Path;
 
 use crate::cli::{
@@ -10,91 +9,6 @@ use crate::cli::{
 #[path = "dispatch_navigation.rs"]
 mod navigation;
 mod usage;
-
-fn admit_namespace_listing(path: &[&str], project_selected: bool) -> Result<(), GrantError> {
-    if path == ["graph", "projects"] && !project_selected {
-        return Ok(());
-    }
-    Err(GrantError::Unauthorized("claims_mismatch".into()))
-}
-
-fn namespace_listing_ids(bundle: &grant::GrantBundle) -> Result<Option<&[String]>, GrantError> {
-    let capabilities = &bundle.capabilities;
-    let grant::FalkorCapability::NamespaceListing { project_ids } = &capabilities.falkordb else {
-        if bundle.principal.project_id.is_empty() {
-            return Err(GrantError::Unauthorized("claims_mismatch".into()));
-        }
-        return Ok(None);
-    };
-    let principal = &bundle.principal;
-    let ai_unavailable = [
-        &capabilities.embed,
-        &capabilities.text_generate,
-        &capabilities.tool_chat,
-        &capabilities.vision_extract,
-        &capabilities.audio_transcribe,
-    ]
-    .into_iter()
-    .all(|capability| matches!(capability, grant::AiCapability::Unavailable {}));
-    if principal.kind != grant::PrincipalKind::Maintenance
-        || !principal.project_id.is_empty()
-        || principal.code_overlay_project_id.is_some()
-        || principal.session_id.is_some()
-        || principal.execution_id.as_deref().is_none_or(str::is_empty)
-        || !matches!(
-            capabilities.postgres,
-            grant::PostgresCapability::Unavailable {}
-        )
-        || !matches!(capabilities.qdrant, grant::QdrantCapability::Unavailable {})
-        || !ai_unavailable
-        || !capabilities.broker_operations.is_empty()
-    {
-        return Err(GrantError::Unauthorized("claims_mismatch".into()));
-    }
-    Ok(Some(project_ids))
-}
-
-fn dispatch_namespace_listing(
-    cli: &Cli,
-    matches: &clap::ArgMatches,
-    format: output::Format,
-) -> anyhow::Result<bool> {
-    let Some(path) = std::env::var_os(grant::MANAGED_BOOTSTRAP_ENV) else {
-        return Ok(false);
-    };
-    let bundle = grant::load_grant_file(Path::new(&path))?;
-    let Some(project_ids) = namespace_listing_ids(&bundle)? else {
-        return Ok(false);
-    };
-
-    let mut command_path = Vec::new();
-    let mut scope = matches;
-    while let Some((name, child)) = scope.subcommand() {
-        command_path.push(name);
-        scope = child;
-    }
-    let project_selected = cli.project.is_some()
-        || matches!(
-            cli.command,
-            Command::Graph {
-                command: GraphCommand::Projects {
-                    project_id: Some(_)
-                },
-            }
-        );
-    admit_namespace_listing(&command_path, project_selected)?;
-    let machine_id = gobby_core::machine::read_local_machine_id()?;
-    grant::validate_for_construction(&bundle, "", &machine_id, None, None, true)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs()
-        .try_into()?;
-    if bundle.is_expired(now) {
-        return Err(GrantError::Expired.into());
-    }
-    commands::graph::print_project_ids(project_ids, format)?;
-    Ok(true)
-}
 
 static STDERR_LOGGER: StderrLogger = StderrLogger;
 
@@ -462,19 +376,12 @@ pub(crate) fn run_with_exit_code() -> std::process::ExitCode {
 }
 
 fn run() -> anyhow::Result<()> {
-    let matches = match Cli::command().try_get_matches() {
-        Ok(matches) => matches,
-        Err(error) => return usage::handle_parse_error(error),
-    };
-    let cli = match Cli::from_arg_matches(&matches) {
+    let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error) => return usage::handle_parse_error(error.format(&mut Cli::command())),
+        Err(error) => return usage::handle_parse_error(error),
     };
     init_logger(cli.quiet);
     let format = cli::effective_format(cli.format, &cli.command);
-    if dispatch_namespace_listing(&cli, &matches, format)? {
-        return Ok(());
-    }
     let effective_token_budget = cli::effective_token_budget(format, &cli.command);
     let evidence_request = match &cli.command {
         Command::Evidence {

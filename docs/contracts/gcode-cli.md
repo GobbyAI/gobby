@@ -18,11 +18,6 @@ read, that connection restores a schedule that a bulk operation suspended and no
 live holder still holds (`CONFIG SET save`) and deletes the key that recorded
 it, so the command can write store configuration.
 
-When maintenance has no admitted project, it can run `graph projects` without
-a project selector using a project-less maintenance grant. That grant holds a
-read-only snapshot of the namespace IDs and admits only this command. The
-subprocess receives no datastore credentials.
-
 Maintenance can pass `--orphan-only` with `--project-id` to `graph clear` and
 `vector clear`. While holding the project write lock, each clear checks that
 no machine selects the indexed project and no registry row owns it. A revived

@@ -252,15 +252,17 @@ async def _run_maintenance(
 async def _list_graph_projects_without_root(
     context: CodeIndexContext, active_local_ids: list[str]
 ) -> list[str]:
+    targets = await context.run_db(
+        context.storage.graph_listing_maintenance_targets, active_local_ids
+    )
+    if not targets:
+        return await _list_graph_namespaces_in_daemon(context)
     gateway = context.gcode_gateway
     factory = context.launch_factory
     if gateway is None or factory is None:
         return []
-    targets = await context.run_db(
-        context.storage.graph_listing_maintenance_targets, active_local_ids
-    )
     breaker = context.daemon_config_breaker
-    for project_id in targets or [""]:
+    for project_id in targets:
         if not breaker.should_attempt():
             break
         listing_started = False
@@ -268,12 +270,7 @@ async def _list_graph_projects_without_root(
         try:
             async with open_launch_async(factory, project_id, timeout_seconds=60) as launch:
                 listing_started = True
-                if project_id:
-                    graph_project_ids = await gateway.graph_projects_for_id(
-                        project_id, env=launch.env
-                    )
-                else:
-                    graph_project_ids = await gateway.graph_projects_without_project(env=launch.env)
+                graph_project_ids = await gateway.graph_projects_for_id(project_id, env=launch.env)
         except Exception as error:
             if isinstance(error, GcodeDaemonConfigUnavailableError):
                 breaker.record_failure()
@@ -284,15 +281,25 @@ async def _list_graph_projects_without_root(
                     "Listing code-index graph projects failed; adopting none this pass: %s", error
                 )
                 break
-            logger.warning(
-                "Graph namespace listing launch failed for %s: %s",
-                project_id or "project-less maintenance",
-                error,
-            )
+            logger.warning("Graph namespace listing launch failed for %s: %s", project_id, error)
         else:
             breaker.record_success()
             return graph_project_ids
     return []
+
+
+async def _list_graph_namespaces_in_daemon(context: CodeIndexContext) -> list[str]:
+    """With no admitted target to launch gcode under, the daemon reads the namespaces itself."""
+    lister = context.graph_namespace_lister
+    if lister is None:
+        return []
+    try:
+        return await lister()
+    except Exception as error:
+        logger.warning(
+            "Listing code-index graph namespaces failed; adopting none this pass: %s", error
+        )
+        return []
 
 
 async def _list_graph_projects(

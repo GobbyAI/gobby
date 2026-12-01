@@ -2,35 +2,19 @@
 
 from __future__ import annotations
 
-import json
-import os
-import subprocess
-import time
 from pathlib import Path
 from typing import Any, cast
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import pytest
-from falkordb import FalkorDB
 
-from gobby.runtime_grants import DeploymentGrantContext, GrantBundle, GrantService
+from gobby.runtime_grants import GrantBundle
 from gobby.runtime_grants.handshake import HandshakeService
 from gobby.runtime_grants.launch import ManagedLaunch, merge_child_env
 from gobby.runtime_grants.maintenance import HandshakeMaintenanceLaunchFactory
-from gobby.runtime_grants.schema import FalkorNamespaceListing, GrantPrincipal, PostgresDirect
-from gobby.runtime_grants.signing import signature_matches
 from gobby.storage.managed_credentials import ManagedCredentialManager
-from gobby.storage.schema_contract import expected_schema_identity
 from gobby.utils.local_token import read_managed_api_token
 from tests._timing import drain_asyncio_tasks
-from tests.runtime_grants.support import (
-    DEPLOYMENT_TOKEN,
-    FENCING_EPOCH,
-    GOLDEN_SECRET,
-    StaticRuntime,
-    config_snapshot,
-    daemon_config,
-)
 
 pytestmark = pytest.mark.unit
 
@@ -176,104 +160,6 @@ def _factory(
         credentials=cast(ManagedCredentialManager, credentials),
         machine_id="machine-1",
     )
-
-
-@pytest.mark.integration
-def test_namespace_listing_launch_issues_only_ids_to_gcode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    host = os.environ.get("GOBBY_TEST_FALKOR_HOST")
-    port = os.environ.get("GOBBY_TEST_FALKOR_PORT")
-    password = os.environ.get("GOBBY_TEST_FALKOR_PASSWORD")
-    if host != "127.0.0.1" or port != "26379" or not password:
-        pytest.skip("requires the isolated FalkorDB test store")
-    binary = Path(__file__).resolve().parents[2] / "target/debug/gcode"
-    if not binary.is_file():
-        pytest.skip("requires the checkout gcode binary")
-    machine_id = str(uuid4())
-    monkeypatch.setenv("GOBBY_HOME", str(tmp_path))
-    (tmp_path / "machine_id").write_text(machine_id)
-    monkeypatch.setattr(
-        "gobby.runtime_grants.service.installed_schema_identity", expected_schema_identity
-    )
-    config = daemon_config(falkor_host=host, falkor_port=int(port), falkor_password=password)
-    service = GrantService(
-        StaticRuntime(config_snapshot(config, revision=1)),
-        DeploymentGrantContext(DEPLOYMENT_TOKEN, FENCING_EPOCH, GOLDEN_SECRET),
-    )
-
-    def issue_postgres(_principal: GrantPrincipal) -> PostgresDirect:
-        pytest.fail("the listing must not issue a PostgreSQL credential")
-
-    credentials = _RecordingCredentials()
-    factory = HandshakeMaintenanceLaunchFactory(
-        handshake=HandshakeService(
-            grants=service,
-            local_machine_id=machine_id,
-            issue_postgres=issue_postgres,
-            admitted_projects=frozenset(),
-            clock=lambda: int(time.time()),
-        ),
-        credentials=cast(ManagedCredentialManager, credentials),
-        machine_id=machine_id,
-    )
-    store = FalkorDB(host=host, port=int(port), password=password, socket_timeout=5)
-    graph = store.select_graph("gobby_code")
-    project_id = str(uuid4())
-    try:
-        graph.query(
-            "CREATE (:CodeFile {project: $id, file_path: 'private-file-content'})",
-            {"id": project_id},
-        )
-        with factory.open("", timeout_seconds=60) as launch:
-            raw = launch.grant_path.read_bytes()
-            grant = GrantBundle.model_validate_json(raw)
-            assert signature_matches(grant, GOLDEN_SECRET)
-            assert grant.principal.kind == "maintenance"
-            assert grant.principal.project_id == ""
-            assert (
-                grant.capabilities.postgres.mode == grant.capabilities.qdrant.mode == "unavailable"
-            )
-            assert grant.capabilities.broker_operations == ()
-            assert isinstance(grant.capabilities.falkordb, FalkorNamespaceListing)
-            assert project_id in grant.capabilities.falkordb.project_ids
-            assert b"private-file-content" not in raw
-            assert b"managed_api_token" not in raw
-            assert "GOBBY_PROJECT_ID" not in launch.env
-            list_result = subprocess.run(
-                [str(binary), "--format", "json", "graph", "projects"],
-                env=merge_child_env(launch.env),
-                cwd=tmp_path,
-                capture_output=True,
-                timeout=10,
-                check=True,
-            )
-            assert json.loads(list_result.stdout) == {
-                "project_ids": list(grant.capabilities.falkordb.project_ids)
-            }
-            for command in (
-                ["contract"],
-                ["graph", "clear"],
-                ["--project", str(tmp_path), "graph", "projects"],
-                ["graph", "projects", "--project-id", project_id],
-            ):
-                refused = subprocess.run(
-                    [str(binary), *command],
-                    env=merge_child_env(launch.env),
-                    cwd=tmp_path,
-                    capture_output=True,
-                    timeout=10,
-                    check=False,
-                )
-                assert refused.returncode != 0
-                assert json.loads(refused.stderr)["error"] == "unauthorized"
-        assert not launch.grant_path.exists()
-        assert credentials.revoked == []
-    finally:
-        try:
-            graph.query("MATCH (n:CodeFile {project: $id}) DELETE n", {"id": project_id})
-        finally:
-            store.close()
 
 
 def test_open_does_not_revoke_when_issue_fails() -> None:

@@ -38,13 +38,6 @@ class FalkorDirect(BaseModel):
     password: str
 
 
-class FalkorNamespaceListing(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    mode: Literal["namespace_listing"] = "namespace_listing"
-    project_ids: tuple[str, ...]
-
-
 class QdrantDirect(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -83,7 +76,7 @@ PostgresCapability = Annotated[
     Field(discriminator="mode"),
 ]
 FalkorCapability = Annotated[
-    FalkorDirect | FalkorNamespaceListing | BrokeredCapability | UnavailableCapability,
+    FalkorDirect | BrokeredCapability | UnavailableCapability,
     Field(discriminator="mode"),
 ]
 QdrantCapability = Annotated[

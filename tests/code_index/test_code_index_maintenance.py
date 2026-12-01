@@ -208,10 +208,6 @@ class RecordingGcodeGateway:
         self.rootless_graph_projects_calls.append((project_id, env))
         return list(self.graph_project_ids)
 
-    async def graph_projects_without_project(self, *, env: dict[str, str]) -> list[str]:
-        self.rootless_graph_projects_calls.append(("", env))
-        return list(self.graph_project_ids)
-
 
 @pytest.mark.asyncio
 async def test_maintenance_purges_indexed_project_after_missing_threshold(

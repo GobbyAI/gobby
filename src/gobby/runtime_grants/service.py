@@ -8,8 +8,6 @@ from dataclasses import dataclass, field
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from falkordb import FalkorDB
-
 from gobby.config.runtime import RuntimeActiveBundle
 from gobby.config.runtime_models import ConfigSnapshot
 from gobby.runtime_grants.revocation import GrantRevocationStore
@@ -21,7 +19,6 @@ from gobby.runtime_grants.schema import (
     BrokeredCapability,
     BrokerOperation,
     FalkorDirect,
-    FalkorNamespaceListing,
     GrantBundle,
     GrantCapabilities,
     GrantDeployment,
@@ -148,44 +145,6 @@ def _falkor_capability(
     return FalkorDirect(host=host, port=config.port, password=password or "")
 
 
-def _namespace_listing_capabilities(snapshot: ConfigSnapshot) -> GrantCapabilities:
-    falkor = _falkor_capability(snapshot)
-    if not isinstance(falkor, FalkorDirect):
-        raise WrongCapabilityGrant("graph namespace listing requires a configured graph store")
-    store = FalkorDB(
-        host=falkor.host,
-        port=falkor.port,
-        password=falkor.password or None,
-        socket_connect_timeout=5,
-        socket_timeout=29,
-    )
-    graph_name = "gobby_code"
-    project_ids: set[str] = set()
-    try:
-        if graph_name in store.list_graphs():
-            result = store.select_graph(graph_name).ro_query(
-                "MATCH (n) WHERE n.project IS NOT NULL RETURN DISTINCT n.project",
-                timeout=25_000,
-            )
-            for (project_id,) in result.result_set:
-                if not isinstance(project_id, str):
-                    raise WrongCapabilityGrant("graph namespace listing returned a non-string id")
-                project_ids.add(project_id)
-    finally:
-        store.close()
-    return GrantCapabilities(
-        postgres=UnavailableCapability(),
-        falkordb=FalkorNamespaceListing(project_ids=tuple(sorted(project_ids))),
-        qdrant=UnavailableCapability(),
-        embed=AIUnavailableCapability(),
-        text_generate=AIUnavailableCapability(),
-        tool_chat=AIUnavailableCapability(),
-        vision_extract=AIUnavailableCapability(),
-        audio_transcribe=AIUnavailableCapability(),
-        broker_operations=(),
-    )
-
-
 def _qdrant_capability(
     snapshot: ConfigSnapshot,
 ) -> QdrantDirect | BrokeredCapability | UnavailableCapability:
@@ -291,26 +250,12 @@ class GrantService:
         self,
         *,
         principal: GrantPrincipal,
-        postgres: PostgresCapability | None,
+        postgres: PostgresCapability,
         now: int | None = None,
         ttl_seconds: int,
     ) -> GrantBundle:
         bundle = self.runtime.capture()
         snapshot = bundle.snapshot
-        if postgres is None:
-            if (
-                principal.kind != "maintenance"
-                or principal.project_id
-                or principal.code_overlay_project_id is not None
-                or principal.session_id is not None
-                or not principal.execution_id
-            ):
-                raise WrongCapabilityGrant("namespace listing requires project-less maintenance")
-            capabilities = _namespace_listing_capabilities(snapshot)
-        else:
-            if not principal.project_id:
-                raise WrongCapabilityGrant("a scoped grant requires a project")
-            capabilities = capabilities_from_snapshot(snapshot, postgres)
         issued_at = self._now(now)
         expires_at = issued_at + ttl_seconds
         if isinstance(postgres, PostgresDirect):
@@ -325,7 +270,7 @@ class GrantService:
             ),
             schema_identity=self._installed_schema_identity,
             principal=principal,
-            capabilities=capabilities,
+            capabilities=capabilities_from_snapshot(snapshot, postgres),
             issued_at=issued_at,
             expires_at=expires_at,
         )
