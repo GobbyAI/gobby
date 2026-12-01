@@ -14,7 +14,12 @@ from httpx import ASGITransport, AsyncClient
 from gobby.config.persistence import DEFAULT_EMBEDDING_DIM
 from gobby.mcp_proxy.client_manager import server_registry as server_registry_mod
 from gobby.mcp_proxy.manager import MCPClientManager
-from gobby.mcp_proxy.models import ConnectionState, MCPConnectionHealth, MCPServerConfig
+from gobby.mcp_proxy.models import (
+    ConnectionState,
+    HealthState,
+    MCPConnectionHealth,
+    MCPServerConfig,
+)
 from gobby.mcp_proxy.schema_hash import SchemaHashManager, compute_schema_hash
 from gobby.mcp_proxy.semantic_search import SemanticToolSearch
 from gobby.mcp_proxy.services.server_mgmt import ServerManagementService
@@ -240,6 +245,7 @@ class TestMCPRegistryRoutes:
         manager.health[config.id] = MCPConnectionHealth(
             name=config.name,
             state=ConnectionState.CONNECTED,
+            health=HealthState.HEALTHY,
             consecutive_failures=2,
         )
         mock_server.mcp_manager = manager

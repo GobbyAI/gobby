@@ -772,7 +772,7 @@ def format_status_message(
         health = info.get("health")
         last_error = _safe_status_text(info.get("last_error"))
         error_suffix = f": {last_error}" if last_error else ""
-        if health and health not in ("healthy", None):
+        if health and health not in ("healthy", "unknown"):
             health_issues.append(f"MCP: {name} — {health}{error_suffix}")
         elif info.get("consecutive_failures", 0) > 0:
             health_issues.append(
