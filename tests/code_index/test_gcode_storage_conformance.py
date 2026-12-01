@@ -93,6 +93,7 @@ def test_real_gcode_writer_matches_python_model_contract(
     tmp_path: Path,
     postgres_database_url: str,
     postgres_schema: str,
+    postgres_db: PostgresHubDatabase,
     request: pytest.FixtureRequest,
 ) -> None:
     """The production Rust writer and Python models share one storage contract."""
@@ -106,9 +107,9 @@ def test_real_gcode_writer_matches_python_model_contract(
     scoped_database_url = (
         postgres_database_url + f"{separator}options=-csearch_path%3D{postgres_schema}"
     )
-    code_db = PostgresHubDatabase(scoped_database_url)
-    code_db.apply_migrations()
-    request.addfinalizer(code_db.close)
+    # The per-test fixture resets the worker schema on entry and exit, so the gcode writes
+    # never reach another test's baseline.
+    code_db = postgres_db
     code_storage = CodeIndexStorage(code_db)
 
     env = os.environ.copy()
