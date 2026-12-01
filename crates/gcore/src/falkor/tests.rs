@@ -492,6 +492,27 @@ mod falkor_store {
     }
 
     #[test]
+    fn rejected_config_restore_keeps_the_saved_key_on_the_store() -> anyhow::Result<()> {
+        let (_, _, mut healer, mut restore) = pending_restore()?;
+        const REJECTED_SCHEDULE: &str = "invalid schedule";
+        let _: () = redis::cmd("SET")
+            .arg(SAVED_KEY)
+            .arg(REJECTED_SCHEDULE)
+            .query(&mut restore.conn)?;
+
+        heal(&mut healer).expect_err("the store rejects the saved schedule");
+
+        assert_eq!(config_get_save(&mut restore.conn), "");
+        let saved: Option<String> = redis::cmd("GET").arg(SAVED_KEY).query(&mut restore.conn)?;
+        assert_eq!(
+            saved.as_deref(),
+            Some(REJECTED_SCHEDULE),
+            "an EXEC command error must leave the saved schedule on the store"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn healer_aborts_when_a_second_connection_publishes_a_holder() -> anyhow::Result<()> {
         let (config, _, mut healer, mut restore) = pending_restore()?;
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));

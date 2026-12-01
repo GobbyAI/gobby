@@ -21,6 +21,7 @@ struct FakeState {
     failed_commands: usize,
     before_restore: Option<Box<dyn FnOnce() + Send>>,
     restorations: usize,
+    reject_restore_config: bool,
 }
 
 impl FakeState {
@@ -151,8 +152,11 @@ impl SuspensionStore for FakeStore {
         }
         let mut state = self.check()?;
         if state.holder_refreshes == generation && state.live(SAVED_KEY) == Some(&saved) {
-            state.save = saved;
             state.keys.remove(SAVED_KEY);
+            if state.reject_restore_config {
+                anyhow::bail!("CONFIG SET save rejected at EXEC");
+            }
+            state.save = saved;
             state.restorations += 1;
         }
         Ok(())
@@ -197,6 +201,28 @@ fn wait_until(store: &FakeStore, done: impl Fn(&FakeState) -> bool) -> bool {
         thread::sleep(Duration::from_millis(1));
     }
     false
+}
+
+#[test]
+fn rejected_config_restore_preserves_the_schedule_for_retry() -> anyhow::Result<()> {
+    let mut store = FakeStore::with_save("");
+    assert!(store.set_nx(SAVED_KEY, SCHEDULE)?);
+    store.lock().reject_restore_config = true;
+
+    let error = heal(&mut store).expect_err("the restore command was rejected");
+    assert_eq!(error.to_string(), "CONFIG SET save rejected at EXEC");
+    assert_eq!(store.save(), "");
+    assert_eq!(
+        store.saved().as_deref(),
+        Some(SCHEDULE),
+        "a rejected CONFIG SET must leave the saved schedule available for retry"
+    );
+
+    store.lock().reject_restore_config = false;
+    heal(&mut store)?;
+    assert_eq!(store.save(), SCHEDULE);
+    assert_eq!(store.saved(), None);
+    Ok(())
 }
 
 #[test]
