@@ -44501,6 +44501,324 @@
           }
         ]
       },
+      "llm_tool_chat_cli_tool": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0
+                }
+              }
+            ]
+          }
+        },
+        "stubs": [
+          {
+            "name": "gcode",
+            "replies": [
+              {
+                "argv": [
+                  "search",
+                  "synthetic-symbol"
+                ],
+                "stdout": "synthetic-hit for synthetic-symbol\nsynthetic/fixture_00.py:1: synthetic-symbol\nsynthetic/fixture_01.py:1: synthetic-symbol\nsynthetic/fixture_02.py:1: synthetic-symbol\nsynthetic/fixture_03.py:1: synthetic-symbol\n",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          },
+          {
+            "name": "claude",
+            "replies": [
+              {
+                "argv": [
+                  "-v"
+                ],
+                "stdout": "2.1.0 (Claude Code)\n"
+              },
+              {
+                "argv": null,
+                "stdio": [
+                  {
+                    "match": {
+                      "type": "control_request",
+                      "subtype": "initialize"
+                    },
+                    "id": "request_id",
+                    "write": [
+                      {
+                        "type": "control_response",
+                        "response": {
+                          "subtype": "success",
+                          "request_id": "@stdio_id@",
+                          "response": {}
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "match": {
+                      "type": "user"
+                    },
+                    "write": [
+                      {
+                        "type": "control_request",
+                        "request_id": "synthetic-mcp-1",
+                        "request": {
+                          "subtype": "mcp_message",
+                          "server_name": "repo",
+                          "message": {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                              "protocolVersion": "2025-06-18",
+                              "capabilities": {},
+                              "clientInfo": {
+                                "name": "synthetic-claude",
+                                "version": "1.0.0"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "match": {
+                      "type": "control_response",
+                      "request_id": "synthetic-mcp-1",
+                      "subtype": "success",
+                      "protocolVersion": "2025-06-18"
+                    },
+                    "write": [
+                      {
+                        "type": "control_request",
+                        "request_id": "synthetic-mcp-2",
+                        "request": {
+                          "subtype": "mcp_message",
+                          "server_name": "repo",
+                          "message": {
+                            "jsonrpc": "2.0",
+                            "method": "notifications/initialized"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "match": {
+                      "type": "control_response",
+                      "request_id": "synthetic-mcp-2",
+                      "subtype": "success"
+                    },
+                    "write": [
+                      {
+                        "type": "control_request",
+                        "request_id": "synthetic-mcp-3",
+                        "request": {
+                          "subtype": "mcp_message",
+                          "server_name": "repo",
+                          "message": {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/list"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "match": {
+                      "type": "control_response",
+                      "request_id": "synthetic-mcp-3",
+                      "subtype": "success",
+                      "name": "gcode_search"
+                    },
+                    "write": [
+                      {
+                        "type": "assistant",
+                        "message": {
+                          "id": "synthetic-message-1",
+                          "type": "message",
+                          "role": "assistant",
+                          "model": "synthetic-claude-model",
+                          "content": [
+                            {
+                              "type": "tool_use",
+                              "id": "synthetic-tool-use",
+                              "name": "mcp__repo__gcode_search",
+                              "input": {
+                                "args": [
+                                  "synthetic-symbol"
+                                ]
+                              }
+                            }
+                          ],
+                          "stop_reason": "tool_use",
+                          "usage": {
+                            "input_tokens": 3,
+                            "output_tokens": 5
+                          }
+                        },
+                        "parent_tool_use_id": null,
+                        "session_id": "synthetic-claude-session"
+                      },
+                      {
+                        "type": "control_request",
+                        "request_id": "synthetic-mcp-4",
+                        "request": {
+                          "subtype": "mcp_message",
+                          "server_name": "repo",
+                          "message": {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                              "name": "gcode_search",
+                              "arguments": {
+                                "args": [
+                                  "synthetic-symbol"
+                                ]
+                              }
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "match": {
+                      "type": "control_response",
+                      "request_id": "synthetic-mcp-4",
+                      "subtype": "success",
+                      "text": "synthetic-hit for synthetic-symbol\nsynthetic/fixture_00.py:1: synthetic-symbol\nsynthetic/fixture_01.py:1: synthetic-symbol\nsynthetic/fixture_02.py:1: synthetic-symbol\nsynthetic/fixture_03.py:1: synthetic-symbol\n"
+                    },
+                    "write": [
+                      {
+                        "type": "user",
+                        "message": {
+                          "role": "user",
+                          "content": [
+                            {
+                              "type": "tool_result",
+                              "tool_use_id": "synthetic-tool-use",
+                              "content": [
+                                {
+                                  "type": "text",
+                                  "text": "synthetic-hit for synthetic-symbol\nsynthetic/fixture_00.py:1: synthetic-symbol\nsynthetic/fixture_01.py:1: synthetic-symbol\nsynthetic/fixture_02.py:1: synthetic-symbol\nsynthetic/fixture_03.py:1: synthetic-symbol\n"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        "parent_tool_use_id": null,
+                        "session_id": "synthetic-claude-session"
+                      },
+                      {
+                        "type": "assistant",
+                        "message": {
+                          "id": "synthetic-message-2",
+                          "type": "message",
+                          "role": "assistant",
+                          "model": "synthetic-claude-model",
+                          "content": [
+                            {
+                              "type": "text",
+                              "text": "The synthetic fixture is ready."
+                            }
+                          ],
+                          "stop_reason": "end_turn",
+                          "usage": {
+                            "input_tokens": 3,
+                            "output_tokens": 5
+                          }
+                        },
+                        "parent_tool_use_id": null,
+                        "session_id": "synthetic-claude-session"
+                      },
+                      {
+                        "type": "result",
+                        "subtype": "success",
+                        "is_error": false,
+                        "duration_ms": 0,
+                        "duration_api_ms": 0,
+                        "num_turns": 2,
+                        "result": "The synthetic fixture is ready.",
+                        "session_id": "synthetic-claude-session",
+                        "total_cost_usd": 0,
+                        "usage": {
+                          "input_tokens": 3,
+                          "output_tokens": 5
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
       "llm_dec_response_version_identity": {
         "config": {
           "databases.qdrant.url": "@loopback:vectors@",
