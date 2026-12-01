@@ -22,6 +22,5 @@
     }
   },
   "seed": [{"project": {}}],
-  "normalizers": {"/response/body/detail": "run_home"},
   "mask": []
 }

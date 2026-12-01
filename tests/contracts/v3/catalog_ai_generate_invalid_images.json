@@ -7,7 +7,7 @@
   "credential": "grant",
   "group": "llm_baseline",
   "tags": [
-    "head:0c54f5a76a1c0c4e34404d01039fb0902d7119a2"
+    "head:523a36d05462354f00c80498e54520d74df207be"
   ],
   "ledger_key": "HTTP POST /api/llm/generate",
   "request": {
@@ -35,11 +35,8 @@
       "content-type": "application/json"
     },
     "body": {
-      "detail": "Image not found: @run@/projects/catalog_ai_generate_invalid_images/absent.png"
+      "detail": "Image not found: @checkout@/absent.png"
     }
-  },
-  "normalizers": {
-    "/response/body/detail": "run_home"
   },
   "mask": []
 }
