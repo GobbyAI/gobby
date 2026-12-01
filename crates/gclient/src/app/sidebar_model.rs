@@ -202,11 +202,7 @@ impl AgentEntry {
     }
 
     pub(crate) fn pane_title(&self, pane: Option<&Pane>) -> String {
-        if self.managed
-            || self.session_ref.is_some()
-            || self.agent_definition_name.is_some()
-            || !self.provider.trim().is_empty()
-        {
+        if self.session_id.is_some() || pane.is_some_and(|pane| pane.session_id.is_some()) {
             return pane
                 .and_then(Pane::display_label)
                 .map_or_else(|| self.definition_label(), Cow::into_owned);

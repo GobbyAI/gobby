@@ -225,11 +225,12 @@ async fn unnamed_terminals_use_distinct_short_ids_without_exposing_uuids() {
 async fn an_attention_row_keyed_by_session_names_the_terminal_that_hosts_it() {
     let mut row = titled_row(AGENT, json!("gobby-codex-d0"), json!("node"));
     row["session_id"] = json!(SESSION);
-    let (rows, _) = sidebar(
+    let (rows, labels) = sidebar(
         vec![row],
         vec![json!({
             "entry_id": format!("session:{SESSION}"),
             "terminal": {"terminal_id": AGENT, "backend": "native"},
+            "definition": "workshop-seat",
             "provider": "codex",
             "attention": {"attention_id": "att-1", "kind": "actionable", "fingerprint": "fp-1"}
         })],
@@ -237,9 +238,10 @@ async fn an_attention_row_keyed_by_session_names_the_terminal_that_hosts_it() {
     .await;
 
     assert_eq!(
-        rows[0].label, "node",
-        "the agent row is named by its terminal's command"
+        rows[0].label, "workshop-seat",
+        "the terminal's bound session uses the agent definition"
     );
+    assert_eq!(labels, ["workshop-seat"]);
     assert!(rows[0].reference.is_empty());
     assert_eq!(
         rows[0].state,

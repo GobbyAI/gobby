@@ -160,6 +160,7 @@ fn build_joins_projects_worktrees_and_agents() {
             PROJECT.to_string(),
             vec![RunRow {
                 run_id: "run-b".to_string(),
+                child_session_id: Some("sess-b".to_string()),
                 agent_name: Some("codex-worker".to_string()),
                 provider: Some("codex".to_string()),
                 model: Some("gpt-5-codex".to_string()),
