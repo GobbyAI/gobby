@@ -183,21 +183,30 @@ async def test_button_tap_addressed_by_hash_ref_reaches_the_live_session() -> No
     assert mailbox.send.await_args.kwargs["content"] == "ship"
 
 
-async def test_inbound_attachment_reaches_the_live_session_with_its_file() -> None:
+@pytest.mark.parametrize(
+    ("filename", "content_type", "media_type"),
+    [
+        pytest.param("notes.txt", "text/plain", "document", id="document"),
+        pytest.param("photo.jpg", "image/jpeg", "photo", id="photo"),
+    ],
+)
+async def test_inbound_attachment_reaches_the_live_session_with_its_file(
+    filename: str, content_type: str, media_type: str
+) -> None:
     """A photo or document is stored on disk. The live session gets that path."""
     controller, manager, sessions, mailbox = _controller()
     sessions.get.return_value = SimpleNamespace(id=SESSION_ID, status="active", source="claude")
     manager.store.list_attachments.return_value = [
         SimpleNamespace(
-            filename="notes.txt",
-            content_type="text/plain",
-            local_path="/files/notes.txt",
+            filename=filename,
+            content_type=content_type,
+            local_path=f"/files/{filename}",
         )
     ]
     message = _message(
-        content="see notes",
+        content="see this",
         content_type="attachment",
-        metadata={"telegram_attachment": {"file_id": "file-1", "media_type": "document"}},
+        metadata={"telegram_attachment": {"file_id": "file-1", "media_type": media_type}},
     )
 
     assert await controller.handle(_channel().name, message) is True
@@ -205,12 +214,12 @@ async def test_inbound_attachment_reaches_the_live_session_with_its_file() -> No
     manager.store.list_attachments.assert_called_once_with(message.id)
     delivery = mailbox.send.await_args.kwargs
     assert delivery["target_id"] == SESSION_ID
-    assert delivery["content"] == "see notes"
+    assert delivery["content"] == "see this"
     assert delivery["metadata"]["attachments"] == [
         {
-            "filename": "notes.txt",
-            "content_type": "text/plain",
-            "local_path": "/files/notes.txt",
+            "filename": filename,
+            "content_type": content_type,
+            "local_path": f"/files/{filename}",
         }
     ]
 
