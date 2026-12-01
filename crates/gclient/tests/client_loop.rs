@@ -258,7 +258,7 @@ async fn settle_live_event() {
 fn show_roster(workspace: &Workspace<LiveDaemon>, chrome: &mut Chrome) {
     for terminal_id in workspace.roster_terminal_ids() {
         if let Some(pane) = workspace.pane_for_terminal(&terminal_id) {
-            chrome.open_pane(pane, workspace.pane(pane).display_name());
+            chrome.open_pane(pane, workspace.pane(pane).display_name().as_ref());
         }
     }
 }
@@ -6685,7 +6685,7 @@ async fn context_menu_dispatches_items_and_closes_outside() {
         let pane = workspace
             .pane_for_terminal(&terminal_id)
             .expect("roster pane");
-        probe.open_pane(pane, workspace.pane(pane).display_name());
+        probe.open_pane(pane, workspace.pane(pane).display_name().as_ref());
     }
     probe.compute_view(&workspace, area);
     // The tab bar's hit areas come from the draw, as in the loop.
@@ -8956,7 +8956,7 @@ async fn assert_daemon_hosted_activation(path: ExplicitActivation) -> usize {
     let shown = workspace.pane_for_terminal(SHOWN).expect("shown pane");
     let area = Rect::new(0, 0, 120, 40);
     let mut probe = pinned_chrome();
-    probe.open_pane(shown, workspace.pane(shown).display_name());
+    probe.open_pane(shown, workspace.pane(shown).display_name().as_ref());
     probe.compute_view(&workspace, area);
     let mut probe_terminal = Terminal::new(TestBackend::new(120, 40)).expect("probe terminal");
     let mut hits = None;
@@ -8975,7 +8975,7 @@ async fn assert_daemon_hosted_activation(path: ExplicitActivation) -> usize {
     let (backend, _, frames) = super::draw::DrawRecorder::new(120, 40);
     let mut terminal = Terminal::new(backend).expect("test terminal");
     let mut chrome = pinned_chrome();
-    chrome.open_pane(shown, workspace.pane(shown).display_name());
+    chrome.open_pane(shown, workspace.pane(shown).display_name().as_ref());
     let (input_tx, input_rx) = mpsc::channel(32);
     let driver = async {
         // The resize follows the loop's first content draw and hit-map update.

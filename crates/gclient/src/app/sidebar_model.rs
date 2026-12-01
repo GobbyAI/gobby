@@ -4,6 +4,7 @@
 //! join; the `Workspace` methods below own the cached inputs and the refetch
 //! bookkeeping around it.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use tokio::time::Instant;
 
 use crate::daemon::{Attention, Daemon, ProjectRow, RosterEntry, SidebarRows};
 use crate::ui::chrome::RowState;
+use crate::ui::text::sanitize_terminal_line;
 
 use super::{short_terminal_id, Backend, Pane, Workspace};
 
@@ -193,8 +195,22 @@ impl AgentEntry {
     /// The agent definition name; a seat the roster names no definition for runs `default`.
     pub fn definition_label(&self) -> String {
         self.agent_definition_name
-            .clone()
-            .unwrap_or_else(|| "default".to_string())
+            .as_deref()
+            .map(sanitize_terminal_line)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| "default".to_owned(), Cow::into_owned)
+    }
+
+    pub(crate) fn pane_title(&self, pane: Option<&Pane>) -> String {
+        if self.session_id.is_some() || pane.is_some_and(|pane| pane.session_id.is_some()) {
+            return pane
+                .and_then(Pane::display_label)
+                .map_or_else(|| self.definition_label(), Cow::into_owned);
+        }
+        pane.map_or_else(
+            || sanitize_terminal_line(&self.name).into_owned(),
+            |pane| pane.display_name().into_owned(),
+        )
     }
 
     /// `claude-fable-5.1-xhigh`: the display name (else the raw model) lowercased,
@@ -342,10 +358,6 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
                 .or_else(|| run.and_then(|(_, run)| run.provider.clone()))
                 .or_else(|| session.and_then(|(_, session)| session.source.clone()))
                 .filter(|provider| !provider.is_empty());
-            // The name ladder: the agent definition, then the
-            // pane's own name, and the short terminal id for a roster entry with
-            // no pane open. The provider is no rung: it rides on the row's second
-            // line with the model.
             let agent_definition_name = entry
                 .definition
                 .clone()
@@ -363,9 +375,8 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
             } else {
                 terminal_id
             };
-            let name = agent_definition_name
-                .clone()
-                .or_else(|| pane.map(|pane| pane.display_name().to_string()))
+            let name = pane
+                .map(|pane| pane.display_name().into_owned())
                 .unwrap_or_else(|| short_terminal_id(anchor).to_string());
             let machine_id = [
                 entry.machine_id.as_deref(),
@@ -378,7 +389,7 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
             .unwrap_or(inputs.local_machine)
             .to_string();
             let managed = entry.run_id.is_some() || entry.entry_id.starts_with("run:");
-            Some(AgentEntry {
+            let mut agent = AgentEntry {
                 entry_id: entry.entry_id.clone(),
                 project_id: project_id.to_string(),
                 machine_id,
@@ -431,7 +442,9 @@ fn build_agents(inputs: &SidebarInputs) -> Vec<AgentEntry> {
                     run.and_then(|(_, run)| run.sandbox.as_ref()?.enforced),
                     managed,
                 ),
-            })
+            };
+            agent.name = agent.pane_title(pane);
+            Some(agent)
         })
         .collect()
 }

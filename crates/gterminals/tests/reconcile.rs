@@ -549,6 +549,18 @@ async fn matching_inventory_promotes_once() -> anyhow::Result<()> {
     let row = terminal();
     hub.insert(&row).await?;
     seed_run(&hub, &row).await?;
+    let last_bound_session_id = Uuid::new_v4().to_string();
+    hub.pool
+        .transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE terminals SET last_bound_session_id = $2::text::uuid \
+                 WHERE id = $1::text::uuid",
+                &[&row.id.to_string(), &last_bound_session_id],
+            )
+            .await?;
+            anyhow::Ok(())
+        })
+        .await?;
     let host = inventory(&row, "committed");
     let runtime = Runtime::default();
     reconcile::reconcile(
@@ -570,6 +582,19 @@ async fn matching_inventory_promotes_once() -> anyhow::Result<()> {
         row.automatic_write_quarantined_at
     );
     assert_eq!(run_status(&hub, &row).await?, "running");
+    let persisted_last_bound_session_id: Option<String> = hub
+        .pool
+        .transaction(None, async |tx| {
+            let row = tx
+                .query_one(
+                    "SELECT last_bound_session_id::text FROM terminals WHERE id = $1::text::uuid",
+                    &[&row.id.to_string()],
+                )
+                .await?;
+            anyhow::Ok(row.try_get(0)?)
+        })
+        .await?;
+    assert_eq!(persisted_last_bound_session_id, Some(last_bound_session_id));
     reconcile::reconcile(
         &hub.pool,
         row.machine_id,

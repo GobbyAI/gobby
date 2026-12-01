@@ -1256,7 +1256,7 @@
     {
       "file": "tests/contracts/v3/grant_encoding.json",
       "pointer": "/header",
-      "sha256": "5315d30e14e8b2c34c807f26146f912b5831fa06859da79671080b3414c4f3f2",
+      "sha256": "aa3451ede2e19ba57149def717deb625a7468853885c7316062d6516879f0941",
       "reason": "the canonical encoding vector of a fixture grant: base64url of public JSON"
     },
     {

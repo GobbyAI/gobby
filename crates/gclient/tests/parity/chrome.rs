@@ -1558,7 +1558,7 @@ fn rendered_hits_match_drawn_cells() {
     let ws = with_projects(ws);
     let mut chrome = chrome_for(&ws, "term-alpha");
     chrome.sidebar.all_projects = true;
-    // Wide enough for the active row's definition once the terminals
+    // Wide enough for the active row's title once the terminals
     // scrollbar lane takes a column.
     chrome.sidebar.width = 28;
     for n in 2..=12 {
@@ -1628,7 +1628,7 @@ fn rendered_hits_match_drawn_cells() {
     let (entry, rect) = view.agent_hit_areas.first().expect("agent row");
     assert_eq!(entry, "run:term-alpha");
     let text = hit_text(&terminal, *rect);
-    assert!(text.contains("default"), "agent row at {rect:?}: {text:?}");
+    assert_eq!(text.trim_end(), " ⍾ term-alpha", "agent row at {rect:?}");
     // The cards and the bare terminal rows overflow their sections;
     // the one agent and machine row do not.
     assert_eq!(

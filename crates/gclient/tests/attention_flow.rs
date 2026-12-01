@@ -313,7 +313,7 @@ async fn agent_row_click_jumps_and_labels_the_session() {
         let pane = workspace
             .pane_for_terminal(&terminal_id)
             .expect("roster pane");
-        chrome.open_pane(pane, workspace.pane(pane).display_name());
+        chrome.open_pane(pane, workspace.pane(pane).display_name().as_ref());
     }
     let (input_tx, input_rx) = mpsc::channel(32);
 
@@ -411,7 +411,10 @@ async fn agent_row_click_jumps_and_labels_the_session() {
         screen.contains("#12217: Architect"),
         "rendered UI: {screen:?}"
     );
-    assert!(screen.contains("  default"), "rendered UI: {screen:?}");
+    assert!(
+        screen.contains("  zsh · Focused"),
+        "rendered UI: {screen:?}"
+    );
     let sidebar: String = terminal
         .backend()
         .buffer()

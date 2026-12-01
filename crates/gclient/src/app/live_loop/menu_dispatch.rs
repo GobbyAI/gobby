@@ -136,7 +136,7 @@ pub async fn apply_live_menu_action(
             if chrome.prefs.confirm_close {
                 chrome.dialog = Some(Dialog::ConfirmClose {
                     target: CloseTarget::Terminal(pane),
-                    title: workspace.pane(pane).display_name().to_owned(),
+                    title: workspace.pane(pane).display_name().into_owned(),
                     scope: CloseScope::Panes(1),
                 });
                 chrome.mode = Mode::ConfirmClose;

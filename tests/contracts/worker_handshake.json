@@ -33,11 +33,11 @@
           "generation": 7,
           "commands": ["handshake", "initialize", "invoke"],
           "schema_identity": {
-            "assets_root_hash": "bc0e3f4573e862926ad80660bd5507f7a524f1f397d601a7245ec9db0cced7a8",
+            "assets_root_hash": "b2b538da036a1c34b2205f7eabd6fc74a5d836a977dc6b9b69fa0680a9853bf8",
             "baseline_checksum": "e5b08e67d3f5df97cfac96b9b12aac1f4f936a9465220f27b95d6e067e207e3a",
             "baseline_version": 420,
             "latest_checksum": "0000000000000000000000000000000000000000000000000000000000000000",
-            "latest_version": 503,
+            "latest_version": 504,
             "runner_protocol": 1
           }
         }
