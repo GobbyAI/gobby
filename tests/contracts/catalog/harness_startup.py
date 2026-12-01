@@ -241,6 +241,11 @@ def harness_startup_problem(entry: Mapping[str, Any]) -> str | None:
         config = entry.get("config")
         if isinstance(config, dict) and QDRANT_URL_KEY in config:
             return f"a {QDRANT_KEY} entry's config names no {QDRANT_URL_KEY}: the harness sets it"
+        engines = entry.get("engines")
+        if isinstance(engines, Mapping) and any(
+            engines.get(switch) is True for switch in ("memory", "code_index")
+        ):
+            return "a qdrant startup fixture cannot be combined with memory or code_index engines"
     if STARTUP_GIT_KEY in entry and (problem := _startup_git_problem(entry)) is not None:
         return problem
     if "loopback_fakes" in entry:

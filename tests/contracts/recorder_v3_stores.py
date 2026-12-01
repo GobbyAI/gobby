@@ -45,7 +45,12 @@ from gobby.config.embedding_keys import (
 )
 from gobby.config.persistence import QdrantConfig
 from gobby.memory.collection_names import CollectionNameResolver
-from gobby.storage.config_mutations import ConfigMutations, ConfigPatch, SecretUpdate
+from gobby.storage.config_mutations import (
+    ConfigMutations,
+    ConfigPatch,
+    SecretUpdate,
+    config_key_to_secret_name,
+)
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
 
@@ -78,7 +83,7 @@ _SWITCH_CONFIG = {
 
 
 class EngineStartupError(ValueError):
-    """An engines block is malformed, or a family's config names a key the engines own."""
+    """An engines block is malformed, or startup names a key the engines own."""
 
 
 def uses_vector_store(switches: Mapping[str, bool]) -> bool:
@@ -86,7 +91,7 @@ def uses_vector_store(switches: Mapping[str, bool]) -> bool:
     return switches.get("memory", False) or switches.get("code_index", False)
 
 
-def refuse_engine_owned_keys(block: Mapping[str, Any]) -> None:
+def refuse_engine_owned_keys(block: Mapping[str, Any], *, seed_dir: Path | None = None) -> None:
     """Refuse a startup block with ``engines`` that also declares what the engines own.
 
     The run-time key and every engine-owned config key come from the harness alone, so a
@@ -106,10 +111,35 @@ def refuse_engine_owned_keys(block: Mapping[str, Any]) -> None:
     if switches.get("completions"):
         prefixes.append(f"ai.generation.endpoints.{EDGE_ENDPOINT}.")
         exact_keys.update(COMPLETION_FEATURE_KEYS)
-    config = block.get("config", {}) or {}
-    owned = sorted(key for key in config if key in exact_keys or key.startswith(tuple(prefixes)))
-    if owned:
-        raise EngineStartupError(f"the family config names {owned[0]!r}, which the engines own")
+    namespaces = tuple(prefixes)
+
+    def owns_key(key: str) -> bool:
+        return key in exact_keys or key.startswith(namespaces)
+
+    for key in sorted(block.get("config") or {}):
+        if owns_key(key):
+            raise EngineStartupError(f"the family config names {key!r}, which the engines own")
+
+    secret_names = (
+        {config_key_to_secret_name(FALKOR_PASSWORD_KEY)} if switches.get("graph") else set()
+    )
+    for name in sorted(block.get("secrets") or []):
+        if name in secret_names or owns_key(name):
+            raise EngineStartupError(f"the family secrets names {name!r}, which the engines own")
+
+    if sql := block.get("sql"):
+        from tests.contracts.corpus_v3 import V3_DIR
+        from tests.contracts.recorder_v3_startup import _startup_sql_paths
+
+        if seed_dir is None or "code_index_project" in block:
+            seed_dir = V3_DIR / "seeds"
+        for name, path in _startup_sql_paths(sql, seed_dir):
+            # Startup SQL may name a key in a SQL literal or inside a JSON value.
+            for key in re.findall(r"[\w.-]+", path.read_text(encoding="utf-8")):
+                if key in secret_names or owns_key(key):
+                    raise EngineStartupError(
+                        f"the startup sql file {name} names {key!r}, which the engines own"
+                    )
 
 
 @dataclass(frozen=True)
