@@ -884,6 +884,7 @@ def _orphan_sweep_context(
                 maintenance_log_file="~/.gobby/logs/code-index-maintenance.log",
             ),
             run_db=run_db,
+            graph_namespace_lister=None,
         ),
     )
 
@@ -1360,19 +1361,63 @@ async def test_graph_discovery_without_an_admitted_target_adopts_unknown_namespa
     code_storage: CodeIndexStorage,
 ) -> None:
     unknown_id = str(uuid.uuid4())
+    _live_registry_row(code_storage)
     gateway = RecordingGcodeGateway(graph_project_ids=[unknown_id])
     factory = _RecordingListingLaunchFactory()
+    lister = _RecordingNamespaceLister([unknown_id])
     context = _orphan_sweep_context(code_storage, gateway)
     context.launch_factory = factory
+    context.graph_namespace_lister = lister
 
     await _run_maintenance(context)
 
-    assert factory.calls[:1] == [("", 60)]
-    assert gateway.rootless_graph_projects_calls == [("", _LAUNCH_ENV)]
+    assert lister.calls == 1, "the daemon lists the namespaces itself"
+    assert all(project_id for project_id, _ in factory.calls), "no project-less gcode launch"
+    assert gateway.rootless_graph_projects_calls == []
     assert gateway.graph_projects_calls == []
     assert gateway.graph_cleared == [unknown_id, f"vector:{unknown_id}"]
     assert gateway.dropped_collections == [unknown_id]
     assert not _hub_row_exists(code_storage, unknown_id)
+
+
+@pytest.mark.asyncio
+async def test_failed_daemon_namespace_listing_adopts_nothing(
+    code_storage: CodeIndexStorage, caplog: pytest.LogCaptureFixture
+) -> None:
+    _live_registry_row(code_storage)
+    gateway = RecordingGcodeGateway(graph_project_ids=[str(uuid.uuid4())])
+    lister = _RecordingNamespaceLister(ConnectionError("graph store down"))
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.graph_namespace_lister = lister
+
+    with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
+        await _run_maintenance(context)
+
+    assert lister.calls == 1
+    assert gateway.graph_cleared == []
+    assert gateway.dropped_collections == []
+    assert "graph store down" in caplog.text
+
+
+class _RecordingNamespaceLister:
+    def __init__(self, outcome: list[str] | Exception) -> None:
+        self.outcome = outcome
+        self.calls = 0
+
+    async def __call__(self) -> list[str]:
+        self.calls += 1
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return list(self.outcome)
+
+
+def _live_registry_row(storage: CodeIndexStorage) -> str:
+    project_id = str(uuid.uuid4())
+    storage.db.execute(
+        "INSERT INTO projects (id, name, created_at) VALUES (%s, %s, NOW())",
+        (project_id, f"registry-{project_id}"),
+    )
+    return project_id
 
 
 class _ListingFailsGcodeGateway(RecordingGcodeGateway):
