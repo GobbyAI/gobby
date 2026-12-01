@@ -181,9 +181,12 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
         ));
     }
     let credential = required_str(value, &name, "credential")?;
+    // Python `corpus_v3.py:292-296`: schema 2 takes the recipe names only; schema 3 takes a
+    // recipe name or a pilot credential form.
+    let recipe = CREDENTIALS.contains(&credential.as_str());
     let known = match schema_version {
-        2 => CREDENTIALS.contains(&credential.as_str()),
-        _ => is_known_credential(&credential),
+        2 => recipe,
+        _ => recipe || is_known_credential(&credential),
     };
     if !known {
         return Err(shape(
