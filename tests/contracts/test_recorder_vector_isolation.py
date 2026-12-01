@@ -19,6 +19,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
+from gobby.storage.config_repository import UnknownStoredConfigKeyError
 from tests.contracts import (
     pilot_teardown,
     recorder_daemon_v3,
@@ -184,6 +185,24 @@ def test_an_unissued_effective_url_is_refused_before_the_spawn(
     assert seen["launches"] == 0
     with pytest.raises(httpx.ConnectError), _client(str(seen["seeded"])) as client:
         client.get("/")
+
+
+def test_a_stored_removed_key_does_not_hide_the_effective_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The daemon's first boot drops a stored key its registry no longer knows, and the read
+    before the spawn happens while the row is still there."""
+
+    class StoredRemovedKey:
+        def __init__(self, _database: Any) -> None: ...
+
+        def read(self, *, unknown_keys: str = "raise", **_options: Any) -> Any:
+            if unknown_keys != "skip":
+                raise UnknownStoredConfigKeyError("synthetic.removed_key")
+            return Mock(values={URL_KEY: "http://127.0.0.1:47001"})
+
+    monkeypatch.setattr(recorder_daemon_v3, "ConfigRepository", StoredRemovedKey)
+    assert recorder_daemon_v3.effective_vector_url(Mock()) == "http://127.0.0.1:47001"
 
 
 def test_a_passed_loopback_url_is_admitted_at_the_spawn(
