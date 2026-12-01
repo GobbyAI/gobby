@@ -5,7 +5,8 @@
 //! over either transport, expands them with [`expand_body_placeholders`] before it sends and
 //! contracts its observed answer with [`contract_body_placeholders`], so no leg can skip one of
 //! the transformations or apply them in another order. The soak, which sends a case as held and
-//! observes no answer, excludes every case [`holds_body_placeholders`] finds.
+//! observes no answer, excludes every case [`holds_body_placeholders`] finds. The ws and cli
+//! legs send a case as held too, so the corpus loader refuses every ws or cli case it finds.
 
 use std::collections::BTreeSet;
 
