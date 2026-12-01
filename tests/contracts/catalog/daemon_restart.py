@@ -40,8 +40,11 @@ def restart_problem(step: object) -> str | None:
 
 @dataclass
 class CaseBinding:
+    """The case being recorded, with the daemon and client its later steps use."""
+
     daemon: Any
     client: httpx.Client
+    case: Mapping[str, Any]
 
 
 @contextmanager
@@ -112,10 +115,9 @@ def case_seed_step(
     if RESTART_KEY not in step:
         return False
     from tests.contracts.catalog.daemon_cases import _fakes_of, qdrant_proxy_of
-    from tests.contracts.pilot_send import transport_of
     from tests.contracts.recorder_v3_case import is_pilot
 
-    case = transport_of(binding.client)._case
+    case = binding.case
     if is_pilot(case):
         raise RecorderError(f"{case['name']}: {RESTART_KEY} cannot run in a pilot-prepared case")
     body = step[RESTART_KEY]

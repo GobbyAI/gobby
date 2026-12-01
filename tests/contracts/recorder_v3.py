@@ -625,7 +625,7 @@ def _run_case(
             pool = open_pool(current)
             return pool.client(case)
 
-        binding = CaseBinding(daemon, pool.client(case))
+        binding = CaseBinding(daemon, pool.client(case), case)
         prepared = prepare_case(
             run, daemon, case, client=binding.client, registry=run_registry, operator=operator
         )
