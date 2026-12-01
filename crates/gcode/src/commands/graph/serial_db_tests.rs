@@ -12,6 +12,47 @@ use crate::visibility::grant_fixture::{MaintenancePrincipal, RegisteredWorktree,
 use crate::visibility::pin_fixture::PinFixture;
 use gobby_core::falkor::GraphClient;
 
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn failed_worktree_registration_preserves_the_existing_parent() -> anyhow::Result<()> {
+    let url = crate::test_env::postgres_test_database_url("worktree registration");
+    let mut owner = db::connect_readwrite(&url)?;
+    let parent_id = uuid::Uuid::new_v4();
+    let parent_name = format!("existing-parent-{parent_id}");
+    owner.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, $2)",
+        &[&parent_id, &parent_name],
+    )?;
+
+    let result = RegisteredWorktree::register(
+        &mut owner,
+        &url,
+        &parent_id.to_string(),
+        &format!("/tmp/duplicate-parent-{parent_id}"),
+    );
+    let surviving_name: Option<String> = owner
+        .query_opt("SELECT name FROM projects WHERE id = $1", &[&parent_id])?
+        .map(|row| row.get(0));
+    owner.execute("DELETE FROM projects WHERE id = $1", &[&parent_id])?;
+
+    let Err(error) = result else {
+        panic!("registration should fail on the duplicate parent id");
+    };
+    assert_eq!(
+        error
+            .downcast_ref::<postgres::Error>()
+            .and_then(postgres::Error::code),
+        Some(&postgres::error::SqlState::UNIQUE_VIOLATION),
+    );
+    assert_eq!(
+        surviving_name.as_deref(),
+        Some(parent_name.as_str()),
+        "the pre-existing parent must survive the failed registration",
+    );
+    Ok(())
+}
+
 /// Drops the uniquely named graph when the test ends, assertion failures included.
 struct LiveGraph(GraphClient);
 
