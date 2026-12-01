@@ -13,7 +13,9 @@
 //! resolved API-key caller, the class the recorded daemon admitted. The self-replay target is a
 //! session stub: it refuses a message without the replay key, issues a session id, refuses a later
 //! message without it, and answers the call with the recording. Its accept and serve errors fail
-//! the observation.
+//! the observation. The call's base64url-JSON and large-body placeholders are expanded before it
+//! is sent and before the stub answers, and its declared answers are contracted, as an HTTP case's
+//! are (`b64_json.rs`, `large_body.rs`).
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -51,7 +53,8 @@ use super::differential::{
 };
 use super::normalize::Window;
 use super::{
-    DriverError, expanded, large_body, recorded_response, self_db_delta, self_side_effects,
+    DriverError, b64_json, expanded, large_body, recorded_response, self_db_delta,
+    self_side_effects,
 };
 
 /// The longest one message may take to answer.
@@ -447,7 +450,10 @@ where
         .ok_or_else(|| DriverError::Shape(format!("{} has no invocation", case.name)))?;
     // A pattern token is answered as its rule's sample, as every other transport answers it.
     let recording = super::with_pattern_samples(case, recorded_response(case)?);
-    let (invocation, recording, lengths) = large_body::expanded_exchange(invocation, recording);
+    // Base64url-JSON placeholders expand before large bodies, as an HTTP case's do.
+    let (invocation, recording) = b64_json::expanded_exchange(invocation, recording)
+        .map_err(|error| DriverError::Shape(format!("{}: {}", case.name, error.0)))?;
+    let (invocation, recording, lengths) = large_body::expanded_exchange(&invocation, recording);
     let mut leg = Leg(Vec::new()); // Stops the case's listener, then its stub, at `stop`.
     let (target, stub) = if let Some(backend) = backend {
         (backend, None)
@@ -469,7 +475,10 @@ where
     leg.stop(stub).await.map_err(DriverError::Io)?; // A stub's accept or serve error fails the leg.
     let response = answered.map_err(DriverError::Differential)?;
     Ok(Observation {
-        response: large_body::contract(response, &lengths),
+        response: b64_json::contracted_response(
+            large_body::contract(response, &lengths),
+            &case.b64json_answers,
+        ),
         db_delta: self_db_delta(case, window)?,
         side_effects: self_side_effects(case, window)?,
     })
