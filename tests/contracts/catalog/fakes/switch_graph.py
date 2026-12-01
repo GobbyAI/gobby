@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from typing import Any
-from uuid import UUID
+from uuid import uuid4
 
 from falkordb import FalkorDB
 
@@ -36,20 +36,15 @@ def switch_graph_store(config: Mapping[str, Any], issued: Sequence[RunStores]) -
     graph_name = config.get("databases.falkordb.graph_name")
     if (host, port) != (TEST_STACK_HOST, FALKOR_TEST_PORT) or not isinstance(graph_name, str):
         raise RecorderError("switch_graph needs an isolated Falkor test endpoint and graph")
-    try:
-        identity = UUID(graph_name)
-    except ValueError as error:
-        raise RecorderError("switch_graph needs a run-issued project UUID") from error
-    if identity.version == 4 and str(identity) == graph_name:
-        for stores in issued:
-            if (
-                stores.has_graph
-                and not stores.has_qdrant
-                and (stores.falkor_host, stores.falkor_port, stores.graph_name)
-                == (host, port, graph_name)
-            ):
-                return stores
-    raise RecorderError("switch_graph needs a run-issued graph-only project UUID")
+    for stores in issued:
+        if (
+            stores.has_graph
+            and not stores.has_qdrant
+            and (stores.falkor_host, stores.falkor_port, stores.graph_name)
+            == (host, port, graph_name)
+        ):
+            return stores
+    raise RecorderError("switch_graph needs a run-issued graph-only store")
 
 
 @dataclass(frozen=True)
@@ -68,12 +63,13 @@ class SwitchGraphCapture:
         )
 
     def seed(self, *, promoted: bool) -> None:
+        project_id = str(uuid4())
         with closing(self._client()) as client:
             graph = client.select_graph(self.store.graph_name)
             for label, target in ACTIVE.items():
                 graph.query(
                     "CREATE (n:_Entity {project_id: $project_id, entity_key: $label})",
-                    {"project_id": self.store.graph_name, "label": label},
+                    {"project_id": project_id, "label": label},
                 )
                 active = target if promoted or label == "current" else OLD
                 if active is not None:

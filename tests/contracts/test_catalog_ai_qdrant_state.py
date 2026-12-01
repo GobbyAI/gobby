@@ -10,7 +10,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
-from uuid import uuid4
 
 import httpx
 import pytest
@@ -312,23 +311,22 @@ def test_loader_refuses_switch_graph_seed_without_a_qdrant_wait(tmp_path: Path) 
 
 
 def test_switch_graph_requires_the_run_issued_falkor_endpoint() -> None:
-    graph_name = str(uuid4())
-    stores = replace(run_stores("run_graph"), graph_name=graph_name, has_qdrant=False)
+    stores = replace(run_stores("run_graph"), has_qdrant=False)
     config = {
         "databases.falkordb.host": "127.0.0.1",
         "databases.falkordb.port": 26379,
-        "databases.falkordb.graph_name": graph_name,
+        "databases.falkordb.graph_name": stores.graph_name,
     }
     assert switch_graph_store(config, [stores]) is stores
     for overrides in (
         {"databases.falkordb.host": "fixture.invalid"},
         {"databases.falkordb.port": 16379},
-        {"databases.falkordb.graph_name": str(uuid4())},
-        {"databases.falkordb.graph_name": "graph-without-uuid"},
+        {"databases.falkordb.graph_name": run_stores("run_other").graph_name},
+        {"databases.falkordb.graph_name": "unrelated_graph"},
     ):
         with pytest.raises(RecorderError, match="switch_graph needs"):
             switch_graph_store({**config, **overrides}, [stores])
-    with pytest.raises(RecorderError, match="graph-only project UUID"):
+    with pytest.raises(RecorderError, match="graph-only store"):
         switch_graph_store(config, [replace(stores, has_qdrant=True)])
 
 

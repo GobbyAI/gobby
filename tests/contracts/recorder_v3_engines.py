@@ -19,7 +19,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import httpx
 from falkordb import FalkorDB
@@ -75,7 +74,6 @@ def issue_stores(switches: Mapping[str, bool]) -> RunStores:
     has_graph = switches.get("graph", False)
     stores = replace(
         names,
-        graph_name=str(uuid4()) if has_graph and not has_qdrant else names.graph_name,
         has_qdrant=has_qdrant,
         has_graph=has_graph,
     )
