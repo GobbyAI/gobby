@@ -22,7 +22,23 @@ pub struct ProjectGraphHashes {
     pub imports: GraphFileHashes,
 }
 
+/// The edge kinds the graph writer gives one version: DEFINES when it has a symbol the writer
+/// keeps, IMPORTS when it has an import the writer keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrittenEdgeKinds {
+    pub defines: bool,
+    pub imports: bool,
+}
+
 impl ProjectGraphHashes {
+    /// Whether the graph holds a complete copy of `path` at `hash`: every edge kind the version
+    /// writes carries that hash. A copy of one kind does not stand in for a lost copy of another.
+    pub fn holds_complete_copy(&self, path: &str, hash: &str, writes: WrittenEdgeKinds) -> bool {
+        let holds =
+            |copies: &GraphFileHashes| copies.get(path).is_some_and(|hashes| hashes.contains(hash));
+        (!writes.defines || holds(&self.defines)) && (!writes.imports || holds(&self.imports))
+    }
+
     /// Every graph version per path, whichever edge type carries it.
     pub fn versions(&self) -> GraphFileHashes {
         let mut versions = self.defines.clone();
@@ -171,6 +187,67 @@ mod tests {
             Some("'project-1'")
         );
         assert_eq!(query.params.get("skip").map(String::as_str), Some("5000"));
+    }
+
+    /// A version's copy is complete only when every kind it writes carries its hash: a version
+    /// with both kinds is incomplete with either copy lost, and a one-kind version is checked
+    /// against that kind alone, which a copy of the other kind does not stand in for.
+    #[test]
+    fn complete_copy_requires_every_kind_the_version_writes() {
+        let both = WrittenEdgeKinds {
+            defines: true,
+            imports: true,
+        };
+        let symbols_only = WrittenEdgeKinds {
+            defines: true,
+            imports: false,
+        };
+        let import_only = WrittenEdgeKinds {
+            defines: false,
+            imports: true,
+        };
+        let hashes = ProjectGraphHashes {
+            defines: GraphFileHashes::from([
+                ("both.rs".to_string(), BTreeSet::from(["h".to_string()])),
+                (
+                    "imports_lost.rs".to_string(),
+                    BTreeSet::from(["h".to_string()]),
+                ),
+                ("symbols.rs".to_string(), BTreeSet::from(["h".to_string()])),
+                (
+                    "defines_only.rs".to_string(),
+                    BTreeSet::from(["h".to_string()]),
+                ),
+            ]),
+            imports: GraphFileHashes::from([
+                ("both.rs".to_string(), BTreeSet::from(["h".to_string()])),
+                (
+                    "defines_lost.rs".to_string(),
+                    BTreeSet::from(["h".to_string()]),
+                ),
+                ("importer.rs".to_string(), BTreeSet::from(["h".to_string()])),
+                (
+                    "imports_only.rs".to_string(),
+                    BTreeSet::from(["h".to_string()]),
+                ),
+            ]),
+        };
+        assert_eq!(
+            [
+                ("both.rs", "h", both),
+                ("both.rs", "other", both),
+                ("defines_lost.rs", "h", both),
+                ("imports_lost.rs", "h", both),
+                ("symbols.rs", "h", symbols_only),
+                ("imports_only.rs", "h", symbols_only),
+                ("importer.rs", "h", import_only),
+                ("defines_only.rs", "h", import_only),
+                ("absent.rs", "h", import_only),
+            ]
+            .map(|(path, hash, writes)| hashes.holds_complete_copy(path, hash, writes)),
+            [true, false, false, false, true, false, true, false, false],
+            "a copy is complete only when each kind the version writes carries its hash"
+        );
     }
 
     #[test]

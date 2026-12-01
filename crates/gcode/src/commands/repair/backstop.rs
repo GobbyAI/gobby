@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::config::Context;
 use crate::db;
-use crate::graph::code_graph::{self, GraphFileHashes};
+use crate::graph::code_graph::{self, GraphFileHashes, ProjectGraphHashes, WrittenEdgeKinds};
 use crate::index::api;
 use crate::index::import_resolution::UNPARSED_IMPORT_PREFIX;
 use crate::projection::retire;
@@ -59,10 +59,12 @@ pub(super) fn plan_backstop(
 }
 
 /// A pin of the repaired overlay on this machine that records a graph projection.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProjectedPin {
     pub(super) file_path: String,
     pub(super) content_hash: String,
+    /// The edge kinds the graph writer gives the pinned source version.
+    pub(super) writes: WrittenEdgeKinds,
 }
 
 /// What repair does with the overlay's projected pins.
@@ -71,17 +73,17 @@ pub(super) enum PinRequeue {
     /// The session does not claim the repaired project as its overlay, so its pins are neither
     /// read nor written.
     Skipped,
-    /// Projected pins whose content the graph lacks, to be marked not projected.
+    /// Projected pins whose copy the graph lacks in full, to be marked not projected.
     Requeue(Vec<ProjectedPin>),
 }
 
 /// Decides the pin requeue for `project` from the session's overlay claim. Only a session that
 /// claims `project` reads its projected pins (through `read_projected_pins`) and requeues the ones
-/// whose content hash `graph` lacks.
+/// whose copy `graph` does not hold in every edge kind the pinned version writes.
 pub(super) fn plan_pin_requeue(
     session_claim: Option<uuid::Uuid>,
     project: uuid::Uuid,
-    graph: &GraphFileHashes,
+    graph: &ProjectGraphHashes,
     read_projected_pins: impl FnOnce() -> anyhow::Result<Vec<ProjectedPin>>,
 ) -> anyhow::Result<PinRequeue> {
     if session_claim != Some(project) {
@@ -90,11 +92,7 @@ pub(super) fn plan_pin_requeue(
     Ok(PinRequeue::Requeue(
         read_projected_pins()?
             .into_iter()
-            .filter(|pin| {
-                graph
-                    .get(&pin.file_path)
-                    .is_none_or(|hashes| !hashes.contains(&pin.content_hash))
-            })
+            .filter(|pin| !graph.holds_complete_copy(&pin.file_path, &pin.content_hash, pin.writes))
             .collect(),
     ))
 }
@@ -112,24 +110,26 @@ pub(super) struct BackstopSummary {
     pub(super) requeued_pins: Option<usize>,
 }
 
-/// Runs the backstop on `graph`, the project's graph versions per path. A registry project
-/// retires up to [`BACKSTOP_RETIRE_LIMIT`] versions nothing references, with no snapshot hold;
-/// a live overlay retires nothing. The caller holds the exclusive project lock, so no selector
-/// moves while the references are read and the versions deleted.
+/// Runs the backstop on `graph`, the project's graph versions per path and edge kind. A registry
+/// project retires up to [`BACKSTOP_RETIRE_LIMIT`] versions nothing references, whichever edge
+/// kind carries them, with no snapshot hold; a live overlay retires nothing. The caller holds the
+/// exclusive project lock, so no selector moves while the references are read and the versions
+/// deleted.
 pub(super) fn run_backstop(
     ctx: &Context,
     conn: &mut impl GenericClient,
-    graph: &GraphFileHashes,
+    graph: &ProjectGraphHashes,
 ) -> anyhow::Result<BackstopSummary> {
     let project = db::id_param(&ctx.project_id)?;
     let mut summary = BackstopSummary::default();
     if !retire::retires_on_events(ctx) {
+        let versions = graph.versions();
         let plan = plan_backstop(
-            graph,
+            &versions,
             &referenced_versions(conn, &project)?,
             BACKSTOP_RETIRE_LIMIT,
         );
-        retire_planned(ctx, conn, &project, graph, &plan.retire)?;
+        retire_planned(ctx, conn, &project, &versions, &plan.retire)?;
         summary.retired_versions = plan.retire.len();
         summary.deferred_versions = plan.deferred;
     }
@@ -219,37 +219,40 @@ fn referenced_versions(
 
 /// The pins of `overlay` on `machine` that record a graph projection of a source version the
 /// graph writer gives a DEFINES or an IMPORTS edge (symbols, or an import it keeps), in path
-/// order. Only those leave an edge the graph read finds; a version with neither leaves none, so
-/// requeueing its pin would repeat on every run.
+/// order, each with the edge kinds its version writes. Only those leave an edge the graph read
+/// finds; a version with neither leaves none, so requeueing its pin would repeat on every run.
 fn read_projected_pins(
     conn: &mut impl GenericClient,
     machine: &uuid::Uuid,
     overlay: &uuid::Uuid,
 ) -> anyhow::Result<Vec<ProjectedPin>> {
-    Ok(conn
-        .query(
-            &format!(
-                "SELECT p.file_path, p.content_hash FROM code_overlay_pins p
+    conn.query(
+        &format!(
+            "SELECT * FROM (
+                 SELECT p.file_path, p.content_hash, {}
+                 FROM code_overlay_pins p
+                 JOIN code_indexed_files f
+                   ON f.project_id = p.source_project_id
+                  AND f.file_path = p.file_path
+                  AND f.content_hash = p.content_hash
                  WHERE p.machine_id = $1 AND p.overlay_project_id = $2 AND p.graph_projected
-                   AND EXISTS (
-                       SELECT 1 FROM code_indexed_files f
-                       WHERE f.project_id = p.source_project_id
-                         AND f.file_path = p.file_path
-                         AND f.content_hash = p.content_hash
-                         AND {}
-                   )
-                 ORDER BY p.file_path",
-                api::writes_graph_edge_condition(3)
-            ),
-            &[machine, overlay, &UNPARSED_IMPORT_PREFIX],
-        )
-        .context("read the overlay's projected pins")?
-        .iter()
-        .map(|row| ProjectedPin {
-            file_path: row.get(0),
-            content_hash: row.get(1),
+             ) v
+             WHERE v.writes_defines OR v.writes_imports
+             ORDER BY v.file_path",
+            api::written_edge_kind_columns(3)
+        ),
+        &[machine, overlay, &UNPARSED_IMPORT_PREFIX],
+    )
+    .context("read the overlay's projected pins")?
+    .iter()
+    .map(|row| {
+        Ok(ProjectedPin {
+            file_path: row.try_get("file_path")?,
+            content_hash: row.try_get("content_hash")?,
+            writes: api::written_edge_kinds(row)?,
         })
-        .collect())
+    })
+    .collect()
 }
 
 /// Marks one projected pin not projected, so the pending-pin worker projects its copy again.

@@ -168,10 +168,10 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
         resolve_project_local_import_inheritance(&mut conn, &ctx.project_id, &ctx.machine_id)?;
     let promotion_owners = promotion_owners(&calls, &inheritance);
     let hub_files = api::graph_synced_files(&mut conn, &machine_id, &ctx.project_id)?;
-    let (drift, graph_versions, mut graph_reconcile) = match read_project_file_hashes(ctx)? {
+    let (drift, graph_files, mut graph_reconcile) = match read_project_file_hashes(ctx)? {
         GraphFileHashRead::Available(graph_files) => (
             graph_drift(&hub_files, &graph_files),
-            Some(graph_files.versions()),
+            Some(graph_files),
             GraphReconcileSummary {
                 checked: hub_files.len(),
                 ..GraphReconcileSummary::default()
@@ -195,8 +195,8 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
         .collect::<Vec<_>>();
     api::mark_graph_unsynced(&mut conn, &machine_id, &ctx.project_id, &paths)?;
     // After the drift marking, so a store failure here cannot cost it.
-    graph_reconcile.backstop = graph_versions
-        .map(|versions| backstop::run_backstop(ctx, &mut conn, &versions))
+    graph_reconcile.backstop = graph_files
+        .map(|graph_files| backstop::run_backstop(ctx, &mut conn, &graph_files))
         .transpose()?;
 
     Ok(RepairOutput {
@@ -239,20 +239,11 @@ fn promotion_owners(
         .collect()
 }
 
-/// The hub files whose version the graph lacks. A version that writes DEFINES edges is checked
-/// against the DEFINES copies alone; any other (import-only) version against the IMPORTS copies.
+/// The hub files whose version the graph does not hold in full: each version is checked against
+/// every edge kind it writes, the same check the pin requeue makes.
 fn graph_drift(hub: &[GraphSyncedFile], graph: &ProjectGraphHashes) -> Vec<String> {
     hub.iter()
-        .filter(|file| {
-            let copies = if file.writes_defines {
-                &graph.defines
-            } else {
-                &graph.imports
-            };
-            copies
-                .get(&file.file_path)
-                .is_none_or(|hashes| !hashes.contains(&file.content_hash))
-        })
+        .filter(|file| !graph.holds_complete_copy(&file.file_path, &file.content_hash, file.writes))
         .map(|file| file.file_path.clone())
         .collect()
 }
@@ -344,23 +335,44 @@ mod tests {
         plan_pin_requeue,
     };
     use super::*;
-    use crate::graph::code_graph::GraphFileHashes;
+    use crate::graph::code_graph::{GraphFileHashes, WrittenEdgeKinds};
     use crate::index::api::IndexOutcome;
     use crate::projection::sync::{ProjectionSyncError, ProjectionSyncReports};
 
-    /// A hub file whose version writes DEFINES edges.
+    const SYMBOLS_ONLY: WrittenEdgeKinds = WrittenEdgeKinds {
+        defines: true,
+        imports: false,
+    };
+    const IMPORT_ONLY: WrittenEdgeKinds = WrittenEdgeKinds {
+        defines: false,
+        imports: true,
+    };
+    const BOTH_KINDS: WrittenEdgeKinds = WrittenEdgeKinds {
+        defines: true,
+        imports: true,
+    };
+
+    /// A hub file whose version writes DEFINES edges only.
     fn hub_file(path: &str, hash: &str) -> GraphSyncedFile {
         GraphSyncedFile {
             file_path: path.to_string(),
             content_hash: hash.to_string(),
-            writes_defines: true,
+            writes: SYMBOLS_ONLY,
         }
     }
 
     /// A hub file whose version writes IMPORTS edges only.
     fn import_only_hub_file(path: &str, hash: &str) -> GraphSyncedFile {
         GraphSyncedFile {
-            writes_defines: false,
+            writes: IMPORT_ONLY,
+            ..hub_file(path, hash)
+        }
+    }
+
+    /// A hub file whose version writes DEFINES and IMPORTS edges.
+    fn both_kinds_hub_file(path: &str, hash: &str) -> GraphSyncedFile {
+        GraphSyncedFile {
+            writes: BOTH_KINDS,
             ..hub_file(path, hash)
         }
     }
@@ -494,22 +506,37 @@ mod tests {
 
     /// A version that writes DEFINES edges is drift when only its IMPORTS copy survives; an
     /// import-only version is checked against its IMPORTS copy, which a DEFINES copy of the same
-    /// hash does not stand in for.
+    /// hash does not stand in for; a version that writes both kinds is drift when either is lost.
     #[test]
     fn graph_drift_checks_each_version_against_the_edges_it_writes() {
         let hub = [
+            both_kinds_hub_file("both_imports_lost.rs", "hash-e"),
+            both_kinds_hub_file("both_kept.rs", "hash-f"),
             hub_file("defines_lost.rs", "hash-a"),
             hub_file("defines_kept.rs", "hash-b"),
             import_only_hub_file("imports_kept.rs", "hash-c"),
             import_only_hub_file("imports_lost.rs", "hash-d"),
         ];
         let graph = ProjectGraphHashes {
-            defines: hashes(&[("defines_kept.rs", "hash-b"), ("imports_lost.rs", "hash-d")]),
-            imports: hashes(&[("defines_lost.rs", "hash-a"), ("imports_kept.rs", "hash-c")]),
+            defines: hashes(&[
+                ("both_imports_lost.rs", "hash-e"),
+                ("both_kept.rs", "hash-f"),
+                ("defines_kept.rs", "hash-b"),
+                ("imports_lost.rs", "hash-d"),
+            ]),
+            imports: hashes(&[
+                ("both_kept.rs", "hash-f"),
+                ("defines_lost.rs", "hash-a"),
+                ("imports_kept.rs", "hash-c"),
+            ]),
         };
         assert_eq!(
             graph_drift(&hub, &graph),
-            vec!["defines_lost.rs".to_string(), "imports_lost.rs".to_string()]
+            vec![
+                "both_imports_lost.rs".to_string(),
+                "defines_lost.rs".to_string(),
+                "imports_lost.rs".to_string()
+            ]
         );
     }
 
@@ -520,10 +547,20 @@ mod tests {
         }
     }
 
+    /// A projected pin whose version writes DEFINES edges only.
     fn pin(path: &str, hash: &str) -> ProjectedPin {
         ProjectedPin {
             file_path: path.to_string(),
             content_hash: hash.to_string(),
+            writes: SYMBOLS_ONLY,
+        }
+    }
+
+    /// A projected pin whose version writes DEFINES and IMPORTS edges.
+    fn both_kinds_pin(path: &str, hash: &str) -> ProjectedPin {
+        ProjectedPin {
+            writes: BOTH_KINDS,
+            ..pin(path, hash)
         }
     }
 
@@ -577,21 +614,26 @@ mod tests {
     }
 
     /// Under the overlay's own claim, repair reads its projected pins and requeues the ones whose
-    /// content hash the graph lacks: a pin whose copy is there stays projected.
+    /// copy the graph does not hold in every kind the version writes: a pin whose copy is there
+    /// stays projected, and one with both kinds whose DEFINES copy is lost is requeued although
+    /// its IMPORTS copy survives.
     #[test]
     fn requeues_projected_pins_missing_from_graph() {
         let overlay = uuid::Uuid::new_v4();
-        let graph = GraphFileHashes::from([
-            (
-                "kept.rs".to_string(),
-                BTreeSet::from(["hash-kept".to_string()]),
-            ),
-            (
-                "moved.rs".to_string(),
-                BTreeSet::from(["hash-overlay-own".to_string()]),
-            ),
-        ]);
+        let graph = ProjectGraphHashes {
+            defines: hashes(&[
+                ("both_kept.rs", "hash-both"),
+                ("kept.rs", "hash-kept"),
+                ("moved.rs", "hash-overlay-own"),
+            ]),
+            imports: hashes(&[
+                ("both_kept.rs", "hash-both"),
+                ("defines_lost.rs", "hash-defines-lost"),
+            ]),
+        };
         let pins = vec![
+            both_kinds_pin("both_kept.rs", "hash-both"),
+            both_kinds_pin("defines_lost.rs", "hash-defines-lost"),
             pin("gone.rs", "hash-gone"),
             pin("kept.rs", "hash-kept"),
             pin("moved.rs", "hash-moved"),
@@ -603,10 +645,11 @@ mod tests {
         assert_eq!(
             requeue,
             PinRequeue::Requeue(vec![
+                both_kinds_pin("defines_lost.rs", "hash-defines-lost"),
                 pin("gone.rs", "hash-gone"),
                 pin("moved.rs", "hash-moved")
             ]),
-            "the pins whose copy the graph lacks are requeued, the one it holds is not"
+            "the pins whose copy the graph lacks in full are requeued, the ones it holds are not"
         );
     }
 
@@ -615,7 +658,7 @@ mod tests {
     #[test]
     fn pin_requeue_is_skipped_without_the_overlay_claim() {
         let project = uuid::Uuid::new_v4();
-        let graph = GraphFileHashes::new();
+        let graph = ProjectGraphHashes::default();
         for claim in [None, Some(uuid::Uuid::new_v4())] {
             let attempted = std::cell::Cell::new(false);
 
