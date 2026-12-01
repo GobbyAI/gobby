@@ -28,7 +28,7 @@
     },
     {
       "item": "Daemon case: catalog_ai_chat_codex_events",
-      "reason": "Recording attempt: Python answered 500 {\"detail\": \"tool_chat failed\"} (src/gobby/servers/routes/llm.py:390-392). The app-server client waits for the reply to its initialize request (src/gobby/adapters/codex_impl/client_lifecycle.py:75) and raises 'Failed to start Codex app-server: Codex app-server process terminated' when the stub exits first (client_lifecycle.py:100; reproduced by starting the client against the same empty stub). The static executable stub cannot read a request before it answers (tests/contracts/catalog/fakes/stubs.py:84-109), and the client numbers its requests at run time (client_rpc.py:20-24). There is no in-process case for the codex tool_chat event path.",
+      "reason": "Recording attempt: Python answered 500 {\"detail\": \"tool_chat failed\"} (src/gobby/servers/routes/llm.py:393-395). The app-server client waits for the reply to its initialize request (src/gobby/adapters/codex_impl/client_lifecycle.py:75) and raises 'Failed to start Codex app-server: Codex app-server process terminated' when the stub exits first (client_lifecycle.py:100; reproduced by starting the client against the same empty stub). The static executable stub cannot read a request before it answers (tests/contracts/catalog/fakes/stubs.py:84-109), and the client numbers its requests at run time (client_rpc.py:20-24). There is no in-process case for the codex tool_chat event path.",
       "owner": "Rust AI chunk"
     },
     {

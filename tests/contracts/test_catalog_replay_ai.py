@@ -107,12 +107,15 @@ def test_referenced_grant_case_holds(key: tuple[str, str]) -> None:
 @pytest.mark.parametrize("key", sorted(REFERENCED_CALLER_CASES))
 def test_referenced_caller_case_holds(key: tuple[str, str]) -> None:
     surface, form = key
-    stem = REFERENCED_CALLER_CASES[key]
+    stem, status, code = REFERENCED_CALLER_CASES[key]
     assert f"{stem}.json" in MANIFEST["cases"], f"{key} references {stem}, which is not listed"
     case = json.loads((V3_CASES / f"{stem}.json").read_text())
     assert case["ledger_key"] == LLM_SURFACES[surface], f"{stem} covers another route"
     assert str(case["credential"]).partition(":")[0] == form, f"{stem} does not send {form}"
     assert not case["request"]["headers"], f"{stem} adds headers to its {form} credential"
+    response = case["response"]
+    assert response["status"] == status, f"{stem} answers {response['status']}, not {status}"
+    assert response["body"].get("code") == code, f"{stem} does not refuse with {code}"
 
 
 def test_replay_targets_partition_whole_groups_in_manifest_order() -> None:

@@ -132,17 +132,39 @@ LLM_SURFACES: dict[str, str] = {
 }
 LLM_MATRIX = (*MATRIX, "api_key")
 # Admission forms the callers family already records on these routes, referenced rather than
-# duplicated: (surface, form) -> that case's file stem under tests/contracts/v3/.
-REFERENCED_CALLER_CASES: dict[tuple[str, str], str] = {
-    ("generate", "session"): "callers_post_llm_generate_session_live",
-    ("generate", "agent_run"): "callers_post_llm_generate_agent_run_live",
-    ("generate", "agent_run_unbound"): "callers_post_llm_generate_agent_run_unbound_live",
-    ("chat", "session"): "callers_post_llm_chat_completions_session_live",
-    ("chat", "agent_run"): "callers_post_llm_chat_completions_agent_run_live",
-    ("chat", "agent_run_unbound"): "callers_post_llm_chat_completions_agent_run_unbound_live",
-    ("status", "session"): "callers_get_llm_status_session_live_case",
-    ("status", "agent_run"): "callers_get_llm_status_agent_run_live",
-    ("status", "agent_run_unbound"): "callers_get_llm_status_agent_run_unbound_live",
+# duplicated: (surface, form) -> that case's file stem under tests/contracts/v3/, and the status
+# and refusal code it records. A bound session or agent run holds no grant for these routes; an
+# unbound agent run is not authenticated at all.
+REFERENCED_CALLER_CASES: dict[tuple[str, str], tuple[str, int, str]] = {
+    ("generate", "session"): ("callers_post_llm_generate_session_live", 401, "missing_grant"),
+    ("generate", "agent_run"): ("callers_post_llm_generate_agent_run_live", 401, "missing_grant"),
+    ("generate", "agent_run_unbound"): (
+        "callers_post_llm_generate_agent_run_unbound_live",
+        401,
+        "missing_auth",
+    ),
+    ("chat", "session"): (
+        "callers_post_llm_chat_completions_session_live",
+        401,
+        "missing_grant",
+    ),
+    ("chat", "agent_run"): (
+        "callers_post_llm_chat_completions_agent_run_live",
+        401,
+        "missing_grant",
+    ),
+    ("chat", "agent_run_unbound"): (
+        "callers_post_llm_chat_completions_agent_run_unbound_live",
+        401,
+        "missing_auth",
+    ),
+    ("status", "session"): ("callers_get_llm_status_session_live_case", 401, "missing_grant"),
+    ("status", "agent_run"): ("callers_get_llm_status_agent_run_live", 401, "missing_grant"),
+    ("status", "agent_run_unbound"): (
+        "callers_get_llm_status_agent_run_unbound_live",
+        401,
+        "missing_auth",
+    ),
 }
 EXPECTED: dict[str, str] = {
     **{
