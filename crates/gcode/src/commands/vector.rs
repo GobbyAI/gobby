@@ -276,6 +276,15 @@ fn print_skipped_sync_file(
 }
 
 pub fn clear(ctx: &Context, drop_collection: bool, format: Format) -> anyhow::Result<()> {
+    clear_with_mode(ctx, drop_collection, format, false)
+}
+
+pub(crate) fn clear_with_mode(
+    ctx: &Context,
+    drop_collection: bool,
+    format: Format,
+    _orphan_only: bool,
+) -> anyhow::Result<()> {
     index_lock::with_exclusive_project_lock(ctx, || {
         let mut lifecycle = lifecycle_from_context(ctx)?;
         let mut conn = db::connect_readwrite(&ctx.database_url)?;

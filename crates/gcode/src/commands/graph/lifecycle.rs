@@ -538,6 +538,14 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
 }
 
 pub fn clear(ctx: &Context, format: Format) -> anyhow::Result<()> {
+    clear_with_mode(ctx, format, false)
+}
+
+pub(super) fn clear_with_mode(
+    ctx: &Context,
+    format: Format,
+    _orphan_only: bool,
+) -> anyhow::Result<()> {
     index_lock::with_exclusive_project_lock(ctx, || {
         run_lifecycle_action_with_backend(
             ctx,

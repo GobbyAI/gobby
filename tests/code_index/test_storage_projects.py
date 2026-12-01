@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import uuid
+from pathlib import Path
+from typing import TypedDict, cast
 from unittest.mock import patch
 
 import pytest
@@ -44,6 +47,40 @@ def _select_on_remote_machine(storage: CodeIndexStorage, project_id: str) -> Non
             IndexedProject(id=project_id, root_path="/remote/worktree"),
             mode=IndexWriteMode.OVERLAY,
         )
+
+
+class OrphanCase(TypedDict):
+    name: str
+    selected: bool
+    registered: bool
+    orphaned: bool
+
+
+_ORPHAN_CASES = cast(
+    list[OrphanCase],
+    json.loads(
+        (
+            Path(__file__).resolve().parents[1] / "fixtures" / "code_index_orphan_cases.json"
+        ).read_text(encoding="utf-8")
+    ),
+)
+
+
+@pytest.mark.parametrize("case", _ORPHAN_CASES, ids=[case["name"] for case in _ORPHAN_CASES])
+def test_orphan_listing_and_purge_agree_with_clear_cases(
+    code_storage: CodeIndexStorage, case: OrphanCase
+) -> None:
+    project_id = str(uuid.uuid4())
+    assert code_storage.adopt_unknown_graph_projects([project_id]) == [project_id]
+    assert project_id in code_storage.list_orphaned_index_projects()
+    if case["selected"]:
+        _select_on_remote_machine(code_storage, project_id)
+    if case["registered"]:
+        _insert_registry_project(code_storage, project_id, deleted=False)
+
+    assert (project_id in code_storage.list_orphaned_index_projects()) is case["orphaned"]
+    assert code_storage.purge_index_project(project_id)["projects"] == int(case["orphaned"])
+    assert bool(_hub_row_ids(code_storage, [project_id])) is not case["orphaned"]
 
 
 def test_adopt_skips_known_ids(code_storage: CodeIndexStorage) -> None:

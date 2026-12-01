@@ -53,6 +53,157 @@ fn failed_worktree_registration_preserves_the_existing_parent() -> anyhow::Resul
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct OrphanCase {
+    name: String,
+    selected: bool,
+    registered: bool,
+    orphaned: bool,
+}
+
+fn exercise_orphan_clear(case_name: &str) -> anyhow::Result<()> {
+    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
+        return Ok(());
+    };
+    let cases: Vec<OrphanCase> = serde_json::from_str(include_str!(
+        "../../../../../tests/fixtures/code_index_orphan_cases.json"
+    ))?;
+    let case = cases
+        .into_iter()
+        .find(|case| case.name == case_name)
+        .expect("fixture contains the requested orphan case");
+    let graph = FalkorConfig {
+        host: store.host,
+        port: store.port,
+        password: Some(store.password),
+        graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_orphan_clear"),
+    };
+    let mut graph_client = LiveGraph(GraphClient::from_config(
+        &graph.connection_config(),
+        &graph.graph_name,
+    )?);
+    let mut target = projected_pin_fixture()?;
+    let project_id = db::id_param(&target.ctx.project_id)?;
+    target.conn.execute(
+        "DELETE FROM code_indexed_project_states WHERE project_id = $1",
+        &[&project_id],
+    )?;
+    graph_client.0.query(
+        &format!("CREATE (:CodeFile {{project: '{project_id}', path: 'pinned.rs'}})"),
+        None,
+    )?;
+    let owner_url = target.ctx.database_url.clone();
+    let principal =
+        MaintenancePrincipal::issue(&mut target.conn, &owner_url, &target.ctx.project_id, None)?;
+
+    // Maintenance selected this id while it had neither a registry row nor a selector.
+    // Publish the revival after issuance to exercise the clear-time decision.
+    let remote = uuid::Uuid::new_v4();
+    if case.selected {
+        crate::test_env::seed_test_machine(&mut target.conn, &remote.to_string())
+            .map_err(anyhow::Error::msg)?;
+        target.conn.execute(
+            "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+             VALUES ($1, $2, '/tmp/foreign-checkout')",
+            &[&remote, &project_id],
+        )?;
+    }
+    if case.registered {
+        target.conn.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, $2)",
+            &[&project_id, &format!("adopted-{project_id}")],
+        )?;
+    }
+    let (qdrant_url, vector_requests) = crate::vector::code_symbols::tests::spawn_http_responses(
+        vec![(200, serde_json::json!({"result": true}))],
+    );
+    let ctx = Context {
+        database_url: principal.database_url.clone(),
+        project_root: PathBuf::new(),
+        falkordb: Some(graph),
+        qdrant: Some(crate::config::QdrantConfig {
+            url: Some(qdrant_url.clone()),
+            api_key: None,
+        }),
+        embedding: Some(crate::config::EmbeddingConfig {
+            api_base: "http://127.0.0.1:9/v1".to_string(),
+            model: "unused".to_string(),
+            api_key: None,
+            query_prefix: None,
+            timeout_seconds: 10,
+        }),
+        index_scope: ProjectIndexScope::Single,
+        ..target.ctx.clone()
+    };
+    let format = crate::output::Format::Json;
+    let (graph_result, _) = observe_holds(|| super::clear_with_mode(&ctx, format, true));
+    let vector_result = crate::commands::vector::clear_with_mode(&ctx, true, format, true);
+    if vector_result.is_err() {
+        // Finish the one-response server after a pre-store refusal. Its recorded method
+        // distinguishes this fixture request from a destructive collection request.
+        reqwest::blocking::get(&qdrant_url)?.error_for_status()?;
+    }
+    let vector_requests = vector_requests
+        .join()
+        .expect("collect vector store requests");
+    let vector_deleted = vector_requests[0].starts_with("DELETE ");
+    let nodes = namespace_node_count(&mut graph_client.0, &ctx.project_id)?;
+    let pins = pin_projection_state(&mut target.conn, &ctx.project_id)?;
+    if case.selected {
+        target.conn.execute(
+            "DELETE FROM code_indexed_project_states WHERE project_id = $1 AND machine_id = $2",
+            &[&project_id, &remote],
+        )?;
+        target
+            .conn
+            .execute("DELETE FROM machines WHERE id = $1", &[&remote])?;
+    }
+    if case.registered {
+        target
+            .conn
+            .execute("DELETE FROM projects WHERE id = $1", &[&project_id])?;
+    }
+    assert_eq!(
+        (nodes, vector_deleted),
+        (i64::from(!case.orphaned), case.orphaned),
+        "{}: orphan-only clear must preserve both projections when the namespace revived",
+        case.name
+    );
+    assert_eq!(
+        pins,
+        vec![(true, false)],
+        "clear must preserve the pin flags"
+    );
+    for result in [graph_result, vector_result] {
+        assert_eq!(result.is_ok(), case.orphaned, "{case_name}: {result:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn orphan_clear_preserves_a_namespace_reselected_on_another_machine() -> anyhow::Result<()> {
+    exercise_orphan_clear("foreign_selection")?;
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn orphan_clear_preserves_an_adopted_namespace_that_gained_a_registry_row() -> anyhow::Result<()> {
+    exercise_orphan_clear("adopted_then_registered")?;
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn orphan_clear_removes_a_namespace_that_stayed_orphaned() -> anyhow::Result<()> {
+    exercise_orphan_clear("still_orphaned")?;
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
