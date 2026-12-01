@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import functools
 import inspect
+import logging
 import re
 import uuid
 from pathlib import Path
 
+import falkordb.asyncio
 import pytest
 from falkordb import FalkorDB
 
@@ -57,6 +59,85 @@ def test_wired_lister_reads_the_code_graph_of_the_configured_store() -> None:
     )
 
 
+class _StubResult:
+    def __init__(self, rows: list[list[object]]) -> None:
+        self.result_set = rows
+
+
+class _StubGraph:
+    def __init__(self, store: _StubStore) -> None:
+        self.store = store
+
+    async def ro_query(self, query: str, *, timeout: int) -> _StubResult:
+        self.store.queries.append(query)
+        if self.store.query_error is not None:
+            raise self.store.query_error
+        label = query.split(":", 1)[1].split(")", 1)[0]
+        return _StubResult(self.store.rows.get(label, []))
+
+
+class _StubStore:
+    """Stands in for the async graph-store client and records what the listing asks of it."""
+
+    def __init__(
+        self,
+        rows: dict[str, list[list[object]]] | None = None,
+        *,
+        graphs: tuple[str, ...] = (CODE_GRAPH_NAME,),
+        query_error: Exception | None = None,
+    ) -> None:
+        self.rows = rows or {}
+        self.graphs = graphs
+        self.query_error = query_error
+        self.connect_kwargs: dict[str, object] = {}
+        self.selected: list[str] = []
+        self.queries: list[str] = []
+        self.closed = False
+
+    def connect(self, **kwargs: object) -> _StubStore:
+        self.connect_kwargs = kwargs
+        return self
+
+    async def list_graphs(self) -> list[str]:
+        return list(self.graphs)
+
+    def select_graph(self, name: str) -> _StubGraph:
+        self.selected.append(name)
+        return _StubGraph(self)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_malformed_namespace_value_is_skipped_and_valid_ids_are_kept(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    valid = sorted(str(uuid.uuid4()) for _ in range(2))
+    store = _StubStore({"CodeSymbol": [[valid[0]], [42]], "CodeFile": [[valid[1]]]})
+    monkeypatch.setattr(falkordb.asyncio, "FalkorDB", store.connect)
+
+    with caplog.at_level(logging.WARNING, logger="gobby.code_index.graph_namespaces"):
+        listed = await list_graph_namespaces(host="127.0.0.1", port=26379, password=None)
+
+    assert listed == valid
+    assert "CodeSymbol" in caplog.text
+    assert "42" in caplog.text
+    assert store.closed
+
+
+@pytest.mark.asyncio
+async def test_failed_namespace_query_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _StubStore(
+        {"CodeSymbol": [[str(uuid.uuid4())]]}, query_error=ConnectionError("graph store down")
+    )
+    monkeypatch.setattr(falkordb.asyncio, "FalkorDB", store.connect)
+
+    with pytest.raises(ConnectionError, match="graph store down"):
+        await list_graph_namespaces(host="127.0.0.1", port=26379, password=None)
+    assert store.closed
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_lists_code_label_namespaces_only_without_creating_the_graph() -> None:
@@ -79,6 +160,7 @@ async def test_lists_code_label_namespaces_only_without_creating_the_graph() -> 
             graph.query(f"CREATE (:{label} {{project: $id}})", {"id": project_id})
         graph.query("CREATE (:MemoryEntity {project: $id})", {"id": str(uuid.uuid4())})
         graph.query("CREATE (:CodeFile {path: 'no-project'})")
+        graph.query("CREATE (:CodeSymbol {project: 42})")
 
         assert await listed() == expected
     finally:
