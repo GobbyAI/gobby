@@ -255,6 +255,7 @@ async def test_maintenance_purges_indexed_project_after_missing_threshold(
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(cast(CodeIndexContext, context))
@@ -306,6 +307,7 @@ async def test_maintenance_leaves_live_worktree_overlay_selectors_alone(
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(cast(CodeIndexContext, context))
@@ -360,6 +362,7 @@ async def test_run_maintenance_offloads_resolve_indexed_project(
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(cast(CodeIndexContext, context))
@@ -443,6 +446,7 @@ async def test_maintenance_retries_pending_vector_projection_cleanup(tmp_path: P
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(cast(CodeIndexContext, context))
@@ -522,6 +526,7 @@ async def test_maintenance_purges_indexed_project_when_gcode_rejects_existing_ro
             maintenance_index_timeout_seconds=30,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
@@ -598,6 +603,7 @@ async def test_maintenance_logs_unexpected_reindex_failure_at_error(
             maintenance_index_timeout_seconds=30,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.ERROR, logger="gobby.code_index.maintenance"):
@@ -666,6 +672,7 @@ async def test_maintenance_lock_busy_is_expected_and_continues_summaries(
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.WARNING):
@@ -735,6 +742,7 @@ async def test_maintenance_rls_failure_is_logged_at_error(
             maintenance_index_timeout_seconds=30,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.ERROR, logger="gobby.code_index.maintenance"):
@@ -793,6 +801,7 @@ async def test_maintenance_daemon_config_failure_opens_shared_breaker_once(
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.WARNING):
@@ -843,6 +852,7 @@ async def test_maintenance_calls_delete_project_index_once_on_unexpected_delete_
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(cast(CodeIndexContext, context))
@@ -1419,7 +1429,9 @@ async def test_every_refused_listing_launch_falls_back_to_the_daemon_listing(
 
     await _run_maintenance(context)
 
-    assert factory.calls == [(first, 60), (second, 60)]
+    assert factory.calls == [(first, 60), (second, 60), (unknown_id, 60)], (
+        "both listing launches are refused, then the adopted orphan is swept"
+    )
     assert gateway.rootless_graph_projects_calls == []
     assert lister.calls == 1, "no launch was admitted, so the daemon lists the namespaces"
     assert gateway.graph_cleared == [unknown_id, f"vector:{unknown_id}"]
@@ -1742,6 +1754,7 @@ async def test_summarize_unsummarized_marks_failures_and_logs_aggregate(
         gcode_gateway=None,
         config=SimpleNamespace(graph_enabled=True, embedding_enabled=True),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
@@ -1776,6 +1789,7 @@ async def test_summary_update_logs_per_symbol_failures(caplog: pytest.LogCapture
         gcode_gateway=None,
         config=SimpleNamespace(graph_enabled=True, embedding_enabled=True),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
@@ -1843,6 +1857,7 @@ async def test_maintenance_labels_unlabeled_communities(tmp_path: Path) -> None:
             maintenance_index_timeout_seconds=900,
         ),
         run_db=run_db,
+        graph_namespace_lister=None,
     )
 
     await _run_maintenance(

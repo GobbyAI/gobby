@@ -277,19 +277,21 @@ async def _list_graph_projects_without_root(
             else:
                 breaker.record_inconclusive()
             if listing_started:
+                # An admitted listing that fails stays fail-closed: no fallback this pass.
                 logger.warning(
                     "Listing code-index graph projects failed; adopting none this pass: %s", error
                 )
-                break
+                return []
             logger.warning("Graph namespace listing launch failed for %s: %s", project_id, error)
         else:
             breaker.record_success()
             return graph_project_ids
-    return []
+    # No launch was admitted this pass, so the daemon reads the namespaces itself.
+    return await _list_graph_namespaces_in_daemon(context)
 
 
 async def _list_graph_namespaces_in_daemon(context: CodeIndexContext) -> list[str]:
-    """With no admitted target to launch gcode under, the daemon reads the namespaces itself."""
+    """With no admitted launch to run gcode under, the daemon reads the namespaces itself."""
     lister = context.graph_namespace_lister
     if lister is None:
         return []
