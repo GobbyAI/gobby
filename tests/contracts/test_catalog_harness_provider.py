@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -103,6 +104,55 @@ def test_a_busy_fixed_port_is_refused_and_a_free_one_is_bound() -> None:
         free = probe.getsockname()[1]
     with LoopbackProvider("synthetic_free", REPLIES, port=free) as fake:
         assert fake.port == free, f"the fake took {fake.port}, not the free fixed port {free}"
+
+
+# GETs argv[1] and writes "<status> <body>" to argv[2], once its parent is no longer argv[3].
+GET_SCRIPT = """
+import os, pathlib, sys, time, urllib.error, urllib.request
+url, answer, parent = sys.argv[1], pathlib.Path(sys.argv[2]), int(sys.argv[3])
+while os.getppid() == parent:
+    time.sleep(0.01)
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    reply = opener.open(url, timeout=10)
+except urllib.error.HTTPError as error:
+    reply = error
+staged = answer.with_suffix(".staged")
+staged.write_text(f"{reply.status} {reply.read().decode()}")
+staged.replace(answer)
+"""
+
+
+def _get_detached(url: str, answer: Path) -> tuple[int, Any]:
+    """GET ``url`` from a process whose parent has exited, so it is no descendant of this one."""
+    shell = '"$0" -c "$1" "$2" "$3" "$$" &'
+    subprocess.run(["/bin/sh", "-c", shell, sys.executable, GET_SCRIPT, url, answer], check=True)
+    deadline = time.monotonic() + 20.0
+    while not answer.exists():
+        assert time.monotonic() < deadline, "the detached process wrote no answer"
+        time.sleep(0.02)
+    status, body = answer.read_text().split(" ", 1)
+    return int(status), json.loads(body)
+
+
+def test_a_fixed_port_fake_serves_only_its_own_process_tree(tmp_path: Path) -> None:
+    replies = [ScriptedReply("GET", "/v1/models", body={"turn": turn}) for turn in (1, 2)]
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((LOOPBACK_HOST, 0))
+        free = probe.getsockname()[1]
+    with LoopbackProvider("synthetic_fixed", replies, port=free) as fake, _client() as client:
+        url = f"{fake.base_url}/v1/models"
+        outside = _get_detached(url, tmp_path / "outside")
+        logged_after_outside = fake.requests()
+        child_answer = tmp_path / "child"
+        subprocess.run([sys.executable, "-c", GET_SCRIPT, url, child_answer, "0"], check=True)
+        own = client.get(url).json()
+        entries = fake.requests()
+    assert outside == (404, UNSCRIPTED_BODY), f"a process outside the tree got {outside}"
+    assert logged_after_outside == [], f"its request is logged: {logged_after_outside}"
+    assert child_answer.read_text() == '200 {"turn": 1}', "the child got another reply"
+    assert own == {"turn": 2}, f"this process got {own}"
+    assert len(entries) == 2, f"the log holds {entries}"
 
 
 def test_the_capture_is_the_listed_fakes_requests_of_the_case_in_arrival_order() -> None:

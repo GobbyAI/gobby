@@ -6,7 +6,9 @@ answers any other request 404 with ``UNSCRIPTED_BODY``. Every request it receive
 not, is logged in arrival order: method, path, query, content type and body (JSON when the body
 is JSON, text otherwise, ``None`` when empty). The ``arrival`` number is shared by every fake in
 the process, so a capture over several fakes keeps their true order. A fixed port is bound only
-when it is free; a busy one raises ``PortBusyError`` and nothing is bound.
+when it is free; a busy one raises ``PortBusyError`` and nothing is bound. Another process on
+the machine can call a fixed port (the live daemon probes 1234), so a fixed-port fake answers a
+client outside this process's tree with the 404, logs nothing and consumes no reply.
 
 A request is logged before its reply is written, so a client that has its answer finds the
 request in the log. A query key given once logs as a string and a repeated key as a list of
@@ -32,11 +34,14 @@ import json
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import parse_qs, urlsplit
+
+import psutil
 
 if TYPE_CHECKING:
     from tests.contracts.catalog.fakes.qdrant import Hold
@@ -79,6 +84,17 @@ class _Server(ThreadingHTTPServer):
     # No SO_REUSEADDR: a port another socket holds must refuse the bind.
     allow_reuse_address = False
     daemon_threads = True
+
+
+def _in_own_tree(client: tuple[str, int], server: tuple[str, int]) -> bool:
+    """Whether this process or a descendant holds the ``client`` end of the connection."""
+    own = psutil.Process()
+    for process in (own, *own.children(recursive=True)):
+        with suppress(psutil.Error):
+            for held in process.net_connections("tcp4"):
+                if (held.laddr, held.raddr) == (client, server):
+                    return True
+    return False
 
 
 def _logged_body(raw: bytes) -> Any:
@@ -356,12 +372,17 @@ class LoopbackProvider:
             def _serve(self) -> None:
                 length = int(self.headers.get("content-length") or 0)
                 raw = self.rfile.read(length) if length else b""
-                arrival, reply, dropped = fake._answer(
-                    self.command, self.path, self.headers.get("content-type"), raw
-                )
-                if dropped:
-                    self.close_connection = True
-                    return
+                arrival: int | None = None
+                reply: ScriptedReply | None = None
+                if not fake._requested_port or _in_own_tree(
+                    self.client_address, self.connection.getsockname()
+                ):
+                    arrival, reply, dropped = fake._answer(
+                        self.command, self.path, self.headers.get("content-type"), raw
+                    )
+                    if dropped:
+                        self.close_connection = True
+                        return
                 if reply is None:
                     status, body, headers = UNSCRIPTED_STATUS, UNSCRIPTED_BODY, {}
                 else:
@@ -382,7 +403,8 @@ class LoopbackProvider:
                     # The client is gone (a held reply's caller gave up): nothing is written.
                     self.close_connection = True
                     return
-                fake._replied(arrival)
+                if arrival is not None:
+                    fake._replied(arrival)
 
             do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _serve
 
