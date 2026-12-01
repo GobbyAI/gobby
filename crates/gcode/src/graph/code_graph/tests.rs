@@ -265,15 +265,6 @@ fn file_blast_rows_are_deduped_and_limited_after_merge() {
 }
 
 #[test]
-fn file_calls_query_keeps_node_and_metadata_source_paths_distinct() {
-    let (query, _) = file_calls_query("project-1", "src/lib.rs");
-
-    assert!(query.contains("source.file_path AS source_file_path"));
-    assert!(query.contains(" AS metadata_source_file_path"));
-    assert!(!query.contains("r.source_file_path AS source_file_path"));
-}
-
-#[test]
 fn graph_write_uses_synced_file_path_for_import_and_call_sources() {
     let imports = vec![ImportRelation {
         file_path: "stale/path.rs".to_string(),

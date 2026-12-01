@@ -1314,6 +1314,245 @@ mod serial_db {
         Ok(())
     }
 
+    /// Replaces the import rows of `(project, path, hash)` with one row naming `module`.
+    fn replace_imports(
+        fixture: &mut PinFixture,
+        project: &str,
+        path: &str,
+        hash: &str,
+        module: &str,
+    ) -> anyhow::Result<()> {
+        fixture.conn.execute(
+            "DELETE FROM code_imports
+             WHERE project_id = $1 AND source_file = $2 AND content_hash = $3",
+            &[&db::id_param(project)?, &path, &hash],
+        )?;
+        api::upsert_imports(
+            &mut fixture.conn,
+            project,
+            path,
+            hash,
+            &[ImportRelation {
+                file_path: path.to_string(),
+                module_name: module.to_string(),
+            }],
+        )?;
+        Ok(())
+    }
+
+    /// Records the versions whose hub rows hold both a symbol and an import while the writer
+    /// keeps only one kind, selected on this machine, as `(path, hash)` with the hash of each.
+    /// `defines_unparsed.rs` and `defines_blank.rs` have a named symbol whose only import is
+    /// unparsed or names an empty module, so they write only DEFINES; `imports_nameless.rs` has a
+    /// symbol with an empty name and a kept import, so it writes only IMPORTS.
+    fn single_kind_versions(
+        fixture: &mut PinFixture,
+        project: &str,
+    ) -> anyhow::Result<[(&'static str, &'static str); 3]> {
+        let unparsed_module = format!("{UNPARSED_IMPORT_PREFIX}use broken::{{");
+        for (path, hash, name, module) in [
+            (
+                "defines_unparsed.rs",
+                "hash-defines-unparsed",
+                "fn_unparsed",
+                unparsed_module.as_str(),
+            ),
+            ("defines_blank.rs", "hash-defines-blank", "fn_blank", ""),
+            (
+                "imports_nameless.rs",
+                "hash-imports-nameless",
+                "",
+                "kept_module",
+            ),
+        ] {
+            fixture.version(project, path, hash, name)?;
+            replace_imports(fixture, project, path, hash, module)?;
+        }
+        Ok([
+            ("defines_unparsed.rs", "hash-defines-unparsed"),
+            ("defines_blank.rs", "hash-defines-blank"),
+            ("imports_nameless.rs", "hash-imports-nameless"),
+        ])
+    }
+
+    /// The copies each single-kind version writes: DEFINES alone for the two named-symbol
+    /// versions, IMPORTS alone for the nameless one.
+    fn single_kind_copies(
+        versions: &[(&str, &str); 3],
+    ) -> Vec<(BTreeSet<String>, BTreeSet<String>)> {
+        let [defines_unparsed, defines_blank, imports_nameless] = versions;
+        vec![
+            (set_of(defines_unparsed.1), BTreeSet::new()),
+            (set_of(defines_blank.1), BTreeSet::new()),
+            (BTreeSet::new(), set_of(imports_nameless.1)),
+        ]
+    }
+
+    /// Healthy pins whose versions write a single edge kind although their hub rows hold both a
+    /// symbol and an import: a named symbol whose only import is unparsed or names an empty module
+    /// (DEFINES only) and a symbol with an empty name beside a kept import (IMPORTS only). Each
+    /// holds every copy it writes, so neither of two consecutive claimed repairs requeues any.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_requeues_no_single_kind_pin_across_two_claimed_runs() -> anyhow::Result<()> {
+        let Some((config, mut live)) = live_graph("gcode_repair_single_kind_pin")? else {
+            return Ok(());
+        };
+        let worktree_path = format!(
+            "/tmp/gcode-repair-single-kind-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut fixture = PinFixture::with_overlay_id(path_overlay_id(&worktree_path))?;
+        let overlay = fixture.ctx.project_id.clone();
+        let parent = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        let versions = single_kind_versions(&mut fixture, &parent)?;
+        for (path, hash) in versions {
+            fixture.pin(&parent, path, hash)?;
+            project_pin(&mut fixture.conn, &mut live.0, &overlay, path)?;
+        }
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &overlay)?;
+        let observed = |conn: &mut postgres::Client, client: &mut GraphClient| {
+            versions
+                .iter()
+                .map(|(path, _)| {
+                    Ok((
+                        copies_by_kind(client, &overlay, path)?,
+                        pin_flags(conn, &overlay, path)?,
+                    ))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        };
+        let healthy = single_kind_copies(&versions)
+            .into_iter()
+            .map(|copies| (copies, (true, false)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            observed(&mut fixture.conn, &mut live.0)?,
+            healthy,
+            "every pin is projected and holds exactly the one kind its version writes"
+        );
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let _worktree = RegisteredWorktree::register(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            &worktree_path,
+        )?;
+        let claimed = MaintenancePrincipal::issue(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            Some(&overlay),
+        )?;
+        let ctx = Context {
+            database_url: claimed.database_url.clone(),
+            falkordb: Some(config),
+            ..fixture.ctx.clone()
+        };
+
+        for run in ["first", "second"] {
+            let output = run_locked(&ctx, Instant::now())
+                .map_err(|error| anyhow::anyhow!("{run} claimed repair failed: {error:#}"))?;
+            assert_eq!(
+                (
+                    output.mode,
+                    output.graph_reconcile.skipped_reason.clone(),
+                    output
+                        .graph_reconcile
+                        .backstop
+                        .as_ref()
+                        .and_then(|backstop| backstop.requeued_pins),
+                    observed(&mut fixture.conn, &mut live.0)?,
+                ),
+                (RepairMode::Repair, None, Some(0), healthy.clone()),
+                "the {run} claimed repair runs the pin requeue and requeues no single-kind pin"
+            );
+        }
+        Ok(())
+    }
+
+    /// Healthy registry files whose versions write a single edge kind although their hub rows
+    /// hold both a symbol and an import: a named symbol whose only import is unparsed or names an
+    /// empty module (DEFINES only) and a symbol with an empty name beside a kept import (IMPORTS
+    /// only). Each holds every copy it writes, so neither of two consecutive repairs reports drift
+    /// for any or resets its projection flag.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_drift_reports_no_single_kind_file_across_two_runs() -> anyhow::Result<()> {
+        let Some((config, mut live)) = live_graph("gcode_repair_single_kind_drift")? else {
+            return Ok(());
+        };
+        let mut fixture = PinFixture::new()?;
+        let registry = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        let versions = single_kind_versions(&mut fixture, &registry)?;
+        for (path, hash) in versions {
+            project_version(
+                &mut fixture.conn,
+                &mut live.0,
+                &registry,
+                &registry,
+                path,
+                hash,
+            )?;
+        }
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &registry)?;
+        let copies = |client: &mut GraphClient| {
+            versions
+                .iter()
+                .map(|(path, _)| copies_by_kind(client, &registry, path))
+                .collect::<anyhow::Result<Vec<_>>>()
+        };
+        let flags = |conn: &mut postgres::Client| {
+            versions
+                .iter()
+                .map(|(path, hash)| sync_flags(conn, &registry, path, hash))
+                .collect::<anyhow::Result<Vec<_>>>()
+        };
+        let healthy = single_kind_copies(&versions);
+        assert_eq!(
+            copies(&mut live.0)?,
+            healthy,
+            "every file holds exactly the one kind its version writes"
+        );
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let principal =
+            MaintenancePrincipal::issue(&mut fixture.conn, &owner_database_url, &registry, None)?;
+        let ctx = Context {
+            database_url: principal.database_url.clone(),
+            project_id: registry.clone(),
+            falkordb: Some(config),
+            index_scope: ProjectIndexScope::Single,
+            ..fixture.ctx.clone()
+        };
+
+        for run in ["first", "second"] {
+            let output = run_locked(&ctx, Instant::now())
+                .map_err(|error| anyhow::anyhow!("{run} repair failed: {error:#}"))?;
+            assert_eq!(
+                (
+                    output.mode,
+                    output.graph_reconcile.skipped_reason.clone(),
+                    output.marked_for_resync.graph_drift,
+                    flags(&mut fixture.conn)?,
+                    copies(&mut live.0)?,
+                ),
+                (
+                    RepairMode::Repair,
+                    None,
+                    0,
+                    vec![(true, false); 3],
+                    healthy.clone()
+                ),
+                "the {run} repair reads the graph and reports no single-kind file as drift"
+            );
+        }
+        Ok(())
+    }
+
     /// Named symbols each timed version holds, every one calling the next.
     const TIMED_SYMBOLS_PER_VERSION: usize = 30;
     /// Paths whose replaced version is stranded while their current version stays selected.
