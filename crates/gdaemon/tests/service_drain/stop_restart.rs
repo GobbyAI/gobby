@@ -4,6 +4,7 @@
 //! reaches a new open generation.
 
 use std::thread;
+use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::pid_alive;
 use gobby_test_support::http_sender::post_json;
@@ -132,10 +133,15 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
         return assert_clean(&failures);
     }
     let worker = drain.daemon.current_worker_pid().expect("a worker");
+    // When each stop phase was reached, from the CLI's start; reported with the CLI's own text
+    // when anything fails, since the CLI names why it left the admin route for a signal.
+    let began = Instant::now();
+    let mut phases: Vec<(&str, Duration)> = Vec::new();
     let stop = cli_thread(&drain, "stop");
     if let Err(failure) = drain.wait_parked("the Stop-hook grace") {
         failures.push(failure);
     } else {
+        phases.push(("parked in the grace", began.elapsed()));
         let admission = drain.admission();
         if admission.as_deref() != Some("open") {
             failures.push(format!(
@@ -143,6 +149,7 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
             ));
         }
         let (status, body) = stop_hook(&drain);
+        phases.push(("stop hook answered", began.elapsed()));
         if status != 200 {
             failures.push(format!(
                 "a Stop hook in the grace is forwarded and served: {status} {body}"
@@ -157,6 +164,7 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
             ));
         }
         let (status, body) = send_message(&drain);
+        phases.push(("write answered", began.elapsed()));
         if status != 200 {
             failures.push(format!(
                 "a write in the grace is forwarded and served: {status} {body}"
@@ -165,10 +173,13 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
         if let Err(failure) = drain.release() {
             failures.push(failure);
         }
+        phases.push(("released", began.elapsed()));
     }
     // Admission is read until gdaemon exits; once the worker has exited, the exit's reset leaves
     // it unbound.
-    match drain.sample_until_exit(worker) {
+    let sampled = drain.sample_until_exit(worker);
+    phases.push(("gdaemon exited", began.elapsed()));
+    match sampled {
         Ok(samples) => {
             let after: Vec<_> = samples
                 .iter()
@@ -183,9 +194,11 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
         }
         Err(failure) => failures.push(failure),
     }
-    if let Err(failure) = join(stop) {
-        failures.push(failure);
-    }
+    let cli = join(stop).unwrap_or_else(|failure| {
+        failures.push("`gobby stop` failed; its text is below".to_owned());
+        failure
+    });
+    phases.push(("gobby stop returned", began.elapsed()));
     let events = drain.events_of(worker);
     if events != ["shutdown", "exit"] {
         failures.push(format!(
@@ -216,7 +229,14 @@ fn gobby_stop_serves_the_stop_hook_grace_and_sends_the_stopping_worker_no_frame(
         }
         Err(failure) => failures.push(failure),
     }
+    let home = drain.home.clone();
     failures.extend(drain.teardown());
+    if !failures.is_empty() {
+        failures.push(format!(
+            "stop phases after `gobby stop` began: {phases:?}; home {}; `gobby stop` said:\n{cli}",
+            home.display()
+        ));
+    }
     assert_clean(&failures);
 }
 
