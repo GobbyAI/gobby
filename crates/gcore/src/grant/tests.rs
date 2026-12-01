@@ -3380,6 +3380,21 @@ fn a_rehandshake_over_a_skewed_cached_grant_handshakes_and_rewrites_it() {
     );
 }
 
+#[test]
+fn a_shared_cache_from_another_deployment_is_not_served() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    let mut foreign = grant.clone();
+    foreign.deployment.token = "another-deployment".into();
+    write_grant_file(&path, &foreign.with_checksum()).expect("write");
+    let ctx = super::AcquireCtx::from_request(&harness.request(None)).expect("ctx");
+    let shared = super::fresh_shared_grant(&ctx, &path).expect("read");
+    assert!(
+        shared.is_none(),
+        "a cache at this deployment's path must carry this deployment's token"
+    );
+}
+
 fn config_retry_with(harness: &Harness, retried: GrantBundle) -> (GrantError, PathBuf) {
     let (grant, path) = cache_rehandshake_fixture(harness);
     let scripted = spawn_scripted(vec![

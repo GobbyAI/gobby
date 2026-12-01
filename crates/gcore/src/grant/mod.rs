@@ -39,7 +39,7 @@ pub use handshake::{
 pub use inspection::{CachedGrantInspection, inspect_cached_grant, inspect_cached_grant_at};
 
 #[cfg(test)]
-use acquisition::{AcquireCtx, refresh_or_fail};
+use acquisition::{AcquireCtx, fresh_shared_grant, refresh_or_fail};
 pub use acquisition::{
     AcquireRequest, acquire, acquire_with, present_bundle_with_single_retry,
     present_with_single_retry, rehandshake,

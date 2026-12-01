@@ -469,7 +469,7 @@ pub fn rehandshake(request: &AcquireRequest<'_>) -> Result<AcquiredGrant, GrantE
     handshake_interactive(&ctx, Some(&token), false)
 }
 
-fn fresh_shared_grant(
+pub(super) fn fresh_shared_grant(
     ctx: &AcquireCtx,
     destination: &Path,
 ) -> Result<Option<AcquiredGrant>, GrantError> {
