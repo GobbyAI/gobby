@@ -13,13 +13,10 @@ CRASH_GAPS = {
     "crash_gc_before_journal_delete": "Python clears the journal in complete_switch before GC.",
 }
 DEFERRED = {f"{FAMILY}_switch_start_{name}": reason for name, reason in CRASH_GAPS.items()}
-# Each cannot_record name maps to its in-process twin, or to None when no in-process case covers it.
-CANNOT_RECORD: dict[str, str | None] = {
+# Each cannot_record name maps to its in-process twin, the evidence its row names.
+CANNOT_RECORD: dict[str, str] = {
     f"{FAMILY}_chat_claude_tool_callback": "chat_claude_tool_callback",
     f"{FAMILY}_chat_droid_tool_callback": "chat_droid_tool_callback",
-    f"{FAMILY}_chat_claude_text": None,
-    f"{FAMILY}_chat_codex_events": None,
-    f"{FAMILY}_chat_droid_text": None,
     f"{FAMILY}_vision_claude_upload": "vision_claude_upload",
     f"{FAMILY}_vision_codex_responses": "vision_codex_responses",
     f"{FAMILY}_vision_hostile_filename": "vision_hostile_filename",
@@ -95,8 +92,5 @@ def test_cannot_record_has_owned_evidence(name: str) -> None:
     assert len(owned) == 1, f"{name} has no single cannot_record row"
     assert owned[0]["owner"]
     evidence = CANNOT_RECORD[name]
-    if evidence is None:
-        assert "no in-process case" in owned[0]["reason"]
-        return
     assert evidence in owned[0]["reason"]
     assert any(case["id"] == evidence for case in corpus.load_family(FAMILY))
