@@ -201,3 +201,98 @@ def test_a_passed_loopback_url_is_admitted_at_the_spawn(
         loopback_urls=("http://127.0.0.1:47003",),
     ):
         assert seen["launches"] == 1
+
+
+def test_a_daemon_carries_its_default_vectors_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _below_the_launch(monkeypatch, tmp_path, None)
+    edge = Mock(spec=FakeEdge)
+    with recorder_daemon_v3.isolated_daemon(
+        "run", "base", None, edge, run_root=tmp_path / "run"
+    ) as daemon:
+        assert daemon.default_vectors_url == seen["seeded"]
+
+
+def test_the_default_vectors_url_is_recorded_as_one_fixed_token() -> None:
+    url = "http://127.0.0.1:47001"
+    token = recorder_daemon_v3.DEFAULT_VECTORS_TOKEN
+    answer = {
+        "status": 200,
+        "body": {
+            "qdrant": {"mode": "direct", "url": url, "api_key": ""},
+            "values": [f"{url}/collections/memories", "http://127.0.0.1:470011", "other"],
+            "fake": "http://127.0.0.1:47002",
+        },
+    }
+    masked = recorder_daemon_v3.default_vectors_as_token(answer, url)
+    assert masked["body"]["qdrant"]["url"] == token
+    assert masked["body"]["values"] == [
+        f"{token}/collections/memories",
+        "http://127.0.0.1:470011",
+        "other",
+    ]
+    # Another loopback URL, and the answer outside its strings, are left as they were.
+    assert masked["body"]["fake"] == "http://127.0.0.1:47002"
+    assert masked["status"] == 200
+    assert answer["body"]["qdrant"]["url"] == url, "the answer itself is not changed"
+
+
+def test_a_replay_on_another_port_reads_the_same_token() -> None:
+    recorded = recorder_daemon_v3.default_vectors_as_token(
+        {"url": "http://127.0.0.1:47001"}, "http://127.0.0.1:47001"
+    )
+    replayed = recorder_daemon_v3.default_vectors_as_token(
+        {"url": "http://127.0.0.1:52002"}, "http://127.0.0.1:52002"
+    )
+    assert recorded == replayed == {"url": recorder_daemon_v3.DEFAULT_VECTORS_TOKEN}
+    # A recorded token read back through the mask stays the token.
+    assert recorder_daemon_v3.default_vectors_as_token(recorded, "http://127.0.0.1:52002") == (
+        recorded
+    )
+
+
+def test_a_daemon_without_a_default_vectors_url_masks_nothing() -> None:
+    answer = {"url": "http://127.0.0.1:47001"}
+    assert recorder_daemon_v3.default_vectors_as_token(answer, "") == answer
+
+
+def _earlier_run_store() -> Any:
+    return run_stores(SYNTHETIC_TOKEN)
+
+
+def test_a_store_an_earlier_run_issued_is_refused_for_a_later_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    earlier = _earlier_run_store()
+    seen = _below_the_launch(monkeypatch, tmp_path, earlier.qdrant_url)
+    # An earlier daemon of this process was issued the store before this run began.
+    monkeypatch.setattr(recorder_v3_engines, "_stores", [earlier])
+    edge = Mock(spec=FakeEdge)
+    with pytest.raises(RecorderError, match="vector store"):
+        with recorder_daemon_v3.isolated_daemon(
+            "run", "base", None, edge, run_root=tmp_path / "run"
+        ):
+            pytest.fail("a daemon on another run's store should never start")
+    assert seen["launches"] == 0
+
+
+def test_a_store_issued_during_this_runs_startup_is_admitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    earlier = _earlier_run_store()
+    own = run_stores("run_00000000beef")
+    seen = _below_the_launch(monkeypatch, tmp_path, own.qdrant_url)
+    monkeypatch.setattr(recorder_v3_engines, "_stores", [earlier])
+
+    def startup_writers(*_args: Any, **_options: Any) -> tuple[dict[str, Any], tuple[str, ...]]:
+        recorder_v3_engines._stores.append(own)
+        return {}, ()
+
+    monkeypatch.setattr(recorder_daemon_v3, "apply_signed_startup", startup_writers)
+    monkeypatch.setattr(recorder_daemon_v3, "serve_issued_keys", lambda _edge: ({}, {}))
+    edge = Mock(spec=FakeEdge)
+    with recorder_daemon_v3.isolated_daemon(
+        "run", "base", {"engines": {"memory": True}}, edge, run_root=tmp_path / "run"
+    ):
+        assert seen["launches"] == 1
