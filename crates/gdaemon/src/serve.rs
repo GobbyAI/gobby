@@ -329,7 +329,8 @@ where
         }
         // One value decides class B for the node admission authority and every listener's front
         // door, so the two cannot name different owners.
-        let browser_testing = crate::front_door::admission::browser::BrowserTesting::default();
+        let browser_testing =
+            browser_testing_for(form, Arc::new(HubAgentAuthority::new(Arc::clone(&pool))));
         crate::nodes::admission_api::install(
             &mut extensions,
             crate::nodes::admission_api::HubNodeAdmission::new(
@@ -572,6 +573,22 @@ pub fn publish_start_outcome(
             supervisor.refuse(reason.clone());
             Err(reason)
         }
+    }
+}
+
+/// Who decides class B cookies for `form`.
+pub fn browser_testing_for(
+    form: StartForm,
+    liveness: Arc<dyn crate::front_door::admission::browser::CapabilityLiveness>,
+) -> crate::front_door::admission::browser::BrowserTesting {
+    use crate::front_door::admission::browser::{BrowserTesting, BrowserTestingRegistry};
+    match form {
+        StartForm::Worker => BrowserTesting::default(),
+        // With no Python worker, nothing else can mint or verify class B cookies.
+        StartForm::NoWorker => BrowserTesting::Native {
+            registry: Arc::new(BrowserTestingRegistry::new()),
+            liveness,
+        },
     }
 }
 

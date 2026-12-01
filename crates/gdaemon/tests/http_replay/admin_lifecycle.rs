@@ -3,13 +3,17 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE};
 use axum::http::{Request, StatusCode};
+use gobby_core::admission::AgentClaims;
 use gobby_core::break_glass;
+use gobby_core::route_family::BoxFut;
 use gobby_daemon::admin_lifecycle::bodies::MANAGED_ACTIVATION_REFUSED;
 use gobby_daemon::admin_lifecycle::ports::ManagedVerdict;
+use gobby_daemon::front_door::admission::browser::{BrowserTesting, CapabilityLiveness};
 use gobby_daemon::front_door::proxy::client_for;
 use gobby_daemon::front_door::registry::FAMILIES;
 use gobby_daemon::lifecycle::stop::control::StopControl;
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
+use gobby_daemon::serve::browser_testing_for;
 use gobby_daemon::startup::StartForm;
 use serde_json::{Value, json};
 
@@ -20,7 +24,50 @@ use crate::admin_lifecycle::{AGENT, browser_cookie, read_break_glass, response_j
 mod restart;
 mod shutdown;
 
-fn replay_request(case: &corpus::Case, recipe: &str, home: &std::path::Path) -> Request<Body> {
+/// Every capability live, so a minted class B cookie is decided by its route alone.
+struct Live;
+
+impl CapabilityLiveness for Live {
+    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+        Box::pin(async { true })
+    }
+}
+
+/// The no-worker form's class B owner, as `serve` selects it.
+fn no_worker_class_b() -> BrowserTesting {
+    browser_testing_for(StartForm::NoWorker, Arc::new(Live))
+}
+
+/// A live class B cookie: minted by the native registry when it owns class B, and the
+/// synthetic one, which a Python owner declines unread, otherwise.
+fn live_class_b(owner: &BrowserTesting) -> String {
+    match owner {
+        BrowserTesting::Native { registry, .. } => format!(
+            "gobby_session={}",
+            registry.mint(
+                "user-1",
+                &AgentClaims {
+                    kind: "agent_run".into(),
+                    session_id: "sess-1".into(),
+                    project_id: "proj-a".into(),
+                    machine_id: "machine-1".into(),
+                    agent_run_id: Some("run-1".into()),
+                    managed_execution_id: None,
+                    iat: 0,
+                    exp: i64::MAX,
+                },
+            )
+        ),
+        BrowserTesting::Python => browser_cookie("live"),
+    }
+}
+
+fn replay_request(
+    case: &corpus::Case,
+    recipe: &str,
+    home: &std::path::Path,
+    class_b: &BrowserTesting,
+) -> Request<Body> {
     let request = case.request.as_ref().unwrap();
     let path_and_query = gobby_test_support::corpus_v2::request_target(request);
     let mut builder = Request::builder()
@@ -40,7 +87,7 @@ fn replay_request(case: &corpus::Case, recipe: &str, home: &std::path::Path) -> 
             read_break_glass(home);
             builder.header(break_glass::HEADER, "wrong")
         }
-        "browser_cookie_live" => builder.header(COOKIE, browser_cookie("live")),
+        "browser_cookie_live" => builder.header(COOKIE, live_class_b(class_b)),
         "cookie_expired" => builder.header(COOKIE, "gobby_session=expired"),
         "cookie_live" => builder.header(COOKIE, "gobby_session=live"),
         "signed_restart" | "signed_restart_bad_mac" => {
@@ -81,7 +128,8 @@ async fn native_admission_refusals_match_python_recordings() {
         let raw = read_value(&dir.join(format!("{}.json", case.name)));
         let recipe = raw["credential"].as_str().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let request = replay_request(&case, recipe, home.path());
+        let class_b = no_worker_class_b();
+        let request = replay_request(&case, recipe, home.path(), &class_b);
         let script = Script {
             managed: Ok(ManagedVerdict::Refused {
                 status: StatusCode::FORBIDDEN,
@@ -100,6 +148,7 @@ async fn native_admission_refusals_match_python_recordings() {
             ),
         );
         state.client = client_for(StartForm::NoWorker);
+        state.browser_testing = class_b;
         let response = native_door(state, FAMILIES)
             .handle(request, peer(), false)
             .await;

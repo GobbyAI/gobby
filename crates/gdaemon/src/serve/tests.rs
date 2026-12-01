@@ -119,6 +119,22 @@ impl crate::front_door::admission::browser::CapabilityLiveness for AlwaysLive {
     }
 }
 
+/// The no-worker form has no Python to mint or verify class B cookies, so the native
+/// registry decides them there; the worker form keeps Python's ownership.
+#[test]
+fn class_b_owner_follows_the_start_form() {
+    use crate::front_door::admission::browser::BrowserTesting;
+
+    let native = |form| {
+        matches!(
+            browser_testing_for(form, Arc::new(AlwaysLive)),
+            BrowserTesting::Native { .. }
+        )
+    };
+    assert!(!native(StartForm::Worker), "the worker form keeps Python");
+    assert!(native(StartForm::NoWorker), "the no-worker form is native");
+}
+
 /// Without a usable Host header, a native class B decision reads the host from the
 /// accepted connection's local address, as Starlette reads the ASGI `server` address. A
 /// loopback connection is admitted, while a remote Host on the same connection is refused.

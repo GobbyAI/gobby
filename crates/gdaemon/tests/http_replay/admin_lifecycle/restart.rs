@@ -12,7 +12,7 @@ use gobby_daemon::startup::StartForm;
 use gobby_test_support::corpus_v2::apply_masks;
 use serde_json::{Value, json};
 
-use super::{corpus, read_value, replay_request, v3_manifest};
+use super::{corpus, no_worker_class_b, read_value, replay_request, v3_manifest};
 use crate::admin_lifecycle::support::{
     Script, context, native_door, peer, ports, state, write_w1_marker,
 };
@@ -61,7 +61,8 @@ pub(super) async fn observe_lifecycle_case(
 ) -> Value {
     let recipe = raw["credential"].as_str().unwrap();
     let home = tempfile::tempdir().unwrap();
-    let request = replay_request(case, recipe, home.path());
+    let class_b = no_worker_class_b();
+    let request = replay_request(case, recipe, home.path(), &class_b);
     let (stop, mut requests) = StopControl::new();
     let bindings = ports(Arc::new(script), stop.clone());
     let _held_ticket = hold_ticket.then(|| bindings.restart_gate.try_take().unwrap());
@@ -70,6 +71,7 @@ pub(super) async fn observe_lifecycle_case(
         context(home.path(), RunnerMode::Rust, Some(bindings)),
     );
     state.client = client_for(StartForm::NoWorker);
+    state.browser_testing = class_b;
     let response = native_door(state, FAMILIES)
         .handle(request, peer(), false)
         .await;
