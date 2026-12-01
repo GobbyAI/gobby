@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from gobby.agents.constants import GOBBY_TERMINAL_ID
@@ -14,7 +16,7 @@ from gobby.storage.terminals import (
     native_attach_locator,
     native_locator_key,
 )
-from gobby.terminals.composer_ledger import ComposerLedger
+from gobby.terminals.composer_ledger import ComposerLedger, write_ledger
 from gobby.terminals.dimensions import validate_dimensions
 from gobby.terminals.frame_client import FrameClient
 from gobby.terminals.host_client import (
@@ -59,6 +61,8 @@ from gobby.terminals.runtime import (
     is_named_key,
 )
 from gobby.terminals.termination import TerminalKillUnprovenError
+
+logger = logging.getLogger(__name__)
 
 MAX_SPAWN_ERROR_CODE_LENGTH = 128
 TEXT_ENTER_DELAY_SECONDS = 1.0
@@ -292,9 +296,11 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
         frame_client: Any | None = None,
         run_manager: Any | None = None,
         composer_ledger: ComposerLedger | None = None,
+        composer_ledger_file: Path | None = None,
     ) -> None:
         self._client = client
         self._composer_ledger = composer_ledger if composer_ledger is not None else ComposerLedger()
+        self._composer_ledger_file = composer_ledger_file
         del frame_host_epoch
         self._terminal_manager = terminal_manager
         self._machine_id = machine_id
@@ -428,6 +434,19 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
         self._composer_ledger.record_spawn(
             str(prepared.terminal_id), expected_epoch or current_epoch
         )
+        # The record is in memory before this await. Writing it now keeps a daemon killed
+        # before the next periodic save from restarting with the new pane unconfirmed.
+        if self._composer_ledger_file is not None:
+            try:
+                await asyncio.to_thread(
+                    write_ledger, self._composer_ledger, self._composer_ledger_file
+                )
+            except OSError as exc:
+                logger.warning(
+                    "Composer ledger write after spawn %s failed; the periodic save retries: %s",
+                    prepared.terminal_id,
+                    exc,
+                )
         return TerminalHandle(terminal_id=prepared.terminal_id, locator=locator)
 
     async def is_live(self, terminal: Terminal) -> bool:
