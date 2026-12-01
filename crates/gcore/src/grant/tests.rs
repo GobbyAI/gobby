@@ -3487,12 +3487,18 @@ fn refresh_or_fail_reread_names_cached_grant_source() {
     }
 }
 
-#[test]
-fn a_replaced_interactive_cache_for_another_project_is_not_served_by_a_refresh() {
+/// A refresh rereads a cache file that now holds a checksummed grant for
+/// another project. With a higher generation than the daemon's reply, the
+/// handshake would not overwrite it, so the reply must still win.
+fn assert_refresh_never_serves_a_foreign_cache(higher_generation: bool) {
     let harness = Harness::new();
     let (grant, path) = cache_rehandshake_fixture(&harness);
     let mut foreign = grant.clone();
     foreign.principal.project_id = "another-project".into();
+    if higher_generation {
+        foreign.capabilities.postgres = PostgresCapability::Unavailable {};
+        foreign.deployment.fencing_epoch = grant.deployment.fencing_epoch + 10;
+    }
     write_grant_file(&path, &foreign.with_checksum()).expect("write");
     let scripted = spawn_scripted(vec![
         Step::Challenge {
@@ -3520,6 +3526,18 @@ fn a_replaced_interactive_cache_for_another_project_is_not_served_by_a_refresh()
     assert_eq!(acquired.bundle.principal.project_id, PROJECT);
     assert_eq!(acquired.source, GrantSource::Handshake);
     let _ = join(scripted);
+    let cached = load_grant_file(&path).expect("the handshake grant is cached");
+    assert_eq!(cached.principal.project_id, PROJECT);
+}
+
+#[test]
+fn a_replaced_interactive_cache_for_another_project_is_not_served_by_a_refresh() {
+    assert_refresh_never_serves_a_foreign_cache(false);
+}
+
+#[test]
+fn a_foreign_cache_with_a_higher_generation_is_not_served_by_a_refresh() {
+    assert_refresh_never_serves_a_foreign_cache(true);
 }
 
 #[test]
