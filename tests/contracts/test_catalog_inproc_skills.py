@@ -167,7 +167,10 @@ def test_named_fault_case_is_recorded(name: str) -> None:
         assert not injected, f"{name} injects a failure into a case that must not fail"
 
 
-@pytest.mark.parametrize("scenario", sorted(INPROC_ONLY))
+@pytest.mark.parametrize(
+    "scenario",
+    [*sorted(INPROC_ONLY), *(f"http_{route}_traversal" for route in TRAVERSAL_HTTP)],
+)
 def test_source_scenario_has_a_wire_policy_row(scenario: str) -> None:
     case_id = _case_id(f"{FAMILY}_inproc_{scenario}")
     assert case_id in CASES, f"{case_id} is not recorded"
