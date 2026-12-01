@@ -180,8 +180,19 @@ impl StopControl {
         })
     }
 
-    /// Reserves a signal's stop at `t0`, its arrival, and commits it at once with no marker.
-    pub(crate) fn commit_signal(&self, _t0: Instant) {}
+    /// Reserves a signal's stop at `t0`, its arrival, and commits it at once with no marker. A
+    /// stop another caller reserved is that caller's, and without a supervisor there is none
+    /// to commit, so either drops the signal's.
+    pub(crate) fn commit_signal(&self, t0: Instant) {
+        if let Ok(reservation) = self.begin(t0) {
+            drop(reservation.hand_off(StopRequest {
+                intent: StopIntent::Stop,
+                drain_terminals: false,
+                source: "signal",
+                marker: None,
+            }));
+        }
+    }
 
     /// Some(budget) from a committed stop until its generation finishes.
     pub fn exit_intent(&self) -> watch::Receiver<Option<StopBudget>> {

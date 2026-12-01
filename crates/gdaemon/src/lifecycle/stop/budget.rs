@@ -4,8 +4,9 @@
 //! follows it, so a stop ends half a second inside the CLI's SIGKILL escalation. The tests
 //! re-read the Python constants at test time.
 
+use std::future::Future;
 use std::time::Duration;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
 /// `runner_lifecycle_shutdown.py` `_OVERALL_SHUTDOWN_DEADLINE_SECONDS`.
 pub const OVERALL: Duration = Duration::from_secs(10);
@@ -96,6 +97,14 @@ impl StopBudget {
 /// SIGTERM.
 pub fn from_sigterm(sigterm_at: Instant) -> Instant {
     sigterm_at + WORKER_WAIT
+}
+
+/// Runs `work` to `end`: None when `end` cut it. Without an end it runs to its own.
+pub(crate) async fn by_end<T>(end: Option<Instant>, work: impl Future<Output = T>) -> Option<T> {
+    match end {
+        Some(end) => timeout_at(end, work).await.ok(),
+        None => Some(work.await),
+    }
 }
 
 #[cfg(test)]

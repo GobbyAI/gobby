@@ -453,9 +453,7 @@ impl BackendSupervisor {
             if let Some(stop) = gate_stop {
                 let mut pulse = Pulse::new(self);
                 let exit = self.stop_without_worker(stop, &mut pulse).await;
-                if let Err(error) = pulse.settle().await {
-                    tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");
-                }
+                self.settle_pulse(&mut pulse).await;
                 Ok(exit.unwrap_or(SupervisorExit::Stopped))
             } else {
                 result
@@ -474,11 +472,7 @@ impl BackendSupervisor {
             // The lease keeps its heartbeat through the end, so a loss during the end is published.
             // The drivers drain and join before the scoped end.
             pulse.through(exit, self.end_lease_work(exit)).await;
-            pulse.through(exit, scoped.end(exit)).await;
-            // No heartbeat is left in flight past this point, on any exit.
-            if let Err(error) = pulse.settle().await {
-                tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");
-            }
+            self.end_scoped(&mut pulse, scoped, exit).await;
             result
         };
         if let Some(driver) = self.recovery_driver() {
@@ -503,13 +497,9 @@ impl BackendSupervisor {
             self.pid_claim.take();
             self.state.send_replace(BackendStatus::Stopped);
         }
-        let release = match &self.lease {
-            _ if matches!(result, Ok(SupervisorExit::RestartTerminals)) => Ok(()),
-            Some(lease) => match self.lock_lease(lease, self.config.lease_lock_limit).await {
-                Ok(mut guard) => guard.release().await,
-                Err(error) => Err(error),
-            },
-            None => Ok(()),
+        let release = match result {
+            Ok(SupervisorExit::RestartTerminals) => Ok(()),
+            _ => self.release_lease().await,
         };
         self.release_parked_handoff_guard().await;
         match result {

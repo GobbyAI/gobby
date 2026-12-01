@@ -229,7 +229,7 @@ impl BackendSupervisor {
             };
             if !finished {
                 tracing::warn!(target: "gobby.daemon", "stop marker still pending; not respawning");
-                return Ok(StopEnd::Exit(SupervisorExit::Stopped));
+                return Ok(StopEnd::Exit(stopped(&request)));
             }
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
@@ -285,8 +285,7 @@ impl BackendSupervisor {
             .await;
         match request.intent {
             StopIntent::Restart if !pending => None,
-            StopIntent::Stop if request.drain_terminals => Some(SupervisorExit::StopTerminals),
-            _ => Some(SupervisorExit::Stopped),
+            _ => Some(stopped(&request)),
         }
     }
 
@@ -372,28 +371,22 @@ impl BackendSupervisor {
         self.last_drain.send_replace(Some(outcome));
     }
 
-    /// The interim Rust-mode signal path: reserves a stop where the signal is seen and commits
-    /// it with no marker. A stop another caller reserved is that caller's: this waits for its
-    /// commit, or for its release and then reserves again.
+    /// A signal's stop where the supervisor sees the signal. The signal task committed it at
+    /// the signal's arrival unless another caller held the reservation; that stop is the
+    /// caller's, and this waits for its commit, or for its release and then commits the
+    /// signal's own.
     pub(super) async fn signal_stop(&self, requests: &mut StopRequests) -> CommittedStop {
         loop {
             if let Some(stop) = requests.try_recv() {
                 return stop;
             }
-            match self.stop.begin(Instant::now()) {
-                // The supervisor holds the receiver and the reservation is the only one, so the
-                // send succeeds and the next pass receives it.
-                Ok(reservation) => drop(reservation.hand_off(StopRequest {
-                    intent: StopIntent::Stop,
-                    drain_terminals: false,
-                    source: "signal",
-                    marker: None,
-                })),
-                Err(_) => {
-                    if let Some(stop) = self.reserved_stop(requests).await {
-                        return stop;
-                    }
-                }
+            // The supervisor holds the receiver, so a commit that reserved is received here.
+            self.stop.commit_signal(Instant::now());
+            if let Some(stop) = requests.try_recv() {
+                return stop;
+            }
+            if let Some(stop) = self.reserved_stop(requests).await {
+                return stop;
             }
         }
     }
@@ -635,7 +628,16 @@ fn stop_end(
             requests.finish_generation();
             StopEnd::Respawn
         }
-        StopIntent::Stop if request.drain_terminals => StopEnd::Exit(SupervisorExit::StopTerminals),
-        StopIntent::Stop => StopEnd::Exit(SupervisorExit::Stopped),
+        StopIntent::Stop => StopEnd::Exit(stopped(request)),
+    }
+}
+
+/// The exit of a committed stop that does not respawn: its request's terminal drain, whatever
+/// became of its marker.
+fn stopped(request: &StopRequest) -> SupervisorExit {
+    if request.drain_terminals {
+        SupervisorExit::StopTerminals
+    } else {
+        SupervisorExit::Stopped
     }
 }

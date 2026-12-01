@@ -9,6 +9,7 @@ use crate::front_door::FrontDoorState;
 use crate::heartbeat::HeartbeatHost;
 use crate::lease::LeaseState;
 use crate::lifecycle::backend::{LeaseScoped, SupervisorExit};
+use crate::lifecycle::stop::budget::by_end;
 use anyhow::{Context, Result};
 use gobby_core::bootstrap::HubDatabaseBootstrap;
 use gobby_core::family::FamilyContext;
@@ -141,11 +142,17 @@ impl ActiveServices {
     /// Stops the lease's services in order: the jobs (unless [`ActiveServices::end_jobs`]
     /// already ended them), so none calls a deactivated family; the families, sharing one
     /// stop deadline; the terminal host, drained or left running; then retention. A drain
-    /// fails on the first family that could not deactivate.
-    pub(crate) async fn stop(mut self, drain: bool, _end: Option<Instant>) -> Result<()> {
+    /// fails on the first family that could not deactivate. `end`, a committed stop's T4, cuts
+    /// each step still running: a cut drain is an error, and any other cut step is logged and
+    /// aborted.
+    pub(crate) async fn stop(mut self, drain: bool, end: Option<Instant>) -> Result<()> {
         let jobs = match self.jobs_ended.take() {
             Some(ended) => ended,
-            None => self.jobs.stop().await,
+            None => by_end(end, self.jobs.stop()).await.unwrap_or_else(|| {
+                // Dropping the cut host aborts its jobs.
+                self.jobs = HeartbeatHost::new();
+                left("the lease's family jobs")
+            }),
         };
         let mode = if drain {
             StopMode::Drain
@@ -153,6 +160,7 @@ impl ActiveServices {
             StopMode::Stop
         };
         let deadline = Instant::now() + FAMILY_STOP_BUDGET;
+        let deadline = end.map_or(deadline, |end| deadline.min(end));
         let failures = deactivate_families(&self.activated, mode, deadline).await;
         for failure in &failures {
             tracing::warn!(
@@ -163,20 +171,26 @@ impl ActiveServices {
             );
         }
         let terminals = match self.terminals {
-            Some(family) if drain => family
-                .drain()
+            Some(family) if drain => by_end(end, family.drain())
                 .await
+                .context("the drain exceeded its teardown allocation")
+                .and_then(|drained| Ok(drained?))
                 .context("explicit terminal drain failed"),
-            Some(family) => {
-                family.stop().await;
-                Ok(())
-            }
+            Some(family) => by_end(end, family.stop())
+                .await
+                .map_or_else(|| left("the terminal host"), Ok),
             None => Ok(()),
         };
         // A failed drain still stops and joins retention before it is reported.
         self.retention_stop.send_replace(true);
         let retention = match self.retention {
-            Some(task) => task.await.context("token-event retention task failed"),
+            Some(mut task) => match by_end(end, &mut task).await {
+                Some(joined) => joined.context("token-event retention task failed"),
+                None => {
+                    task.abort();
+                    left("the token-event retention task")
+                }
+            },
             None => Ok(()),
         };
         terminals?;
@@ -191,6 +205,12 @@ impl ActiveServices {
         }
         Ok(())
     }
+}
+
+/// Logs a step that T4's end cut; the stop goes on without it.
+fn left(step: &str) -> Result<()> {
+    tracing::warn!(target: "gobby.daemon", "{step} exceeded the teardown allocation");
+    Ok(())
 }
 
 impl LeaseScoped for ActiveServices {
@@ -387,6 +407,8 @@ mod tests {
             .context("a hanging retention task held T4 past its allocation")?;
         result.context("a stop left its hanging retention task behind")?;
         assert_at_t4(took);
+        // The stop does not join the task it aborts; the runtime ends it on its next pass.
+        tokio::task::yield_now().await;
         assert!(
             abort.0.is_finished(),
             "the hanging retention task was aborted"
