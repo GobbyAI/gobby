@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_chat_managed_lease_overlay_mismatch",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant_for:seat",
+  "group": "llm_tool_chat",
+  "tags": [
+    "head:75a77fd71f0833ff610a28ee234f69df6790c283"
+  ],
+  "ledger_key": "HTTP POST /api/llm/chat/completions",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/chat/completions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Inspect the synthetic fixture."
+        }
+      ],
+      "project_path": "/",
+      "tool_policy": {
+        "cli": "gcode",
+        "tools": [
+          "search"
+        ],
+        "allow_mutation": false
+      },
+      "caller": "synthetic-tester",
+      "request_id": "11335577-1133-4133-8133-113355771133",
+      "provider": "endpoint:synthetic-tool",
+      "model": "synthetic-tool-model"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "authenticated session project path mismatch"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "gobby_agent_auth.principal_bindings",
+      "key": [
+        "managed_execution_id",
+        "credential_generation"
+      ],
+      "order_by": [
+        "owner_kind",
+        "credential_generation",
+        "managed_execution_id"
+      ],
+      "columns": [
+        "managed_execution_id",
+        "role_name",
+        "owner_kind",
+        "credential_generation"
+      ],
+      "normalizers": {
+        "managed_execution_id": "uuid_ordinal",
+        "role_name": "alias"
+      },
+      "order": "as_recorded",
+      "recorded": {
+        "added": [
+          {
+            "managed_execution_id": "@uuid:1@",
+            "role_name": "@alias:1@",
+            "owner_kind": "agent_run",
+            "credential_generation": 1
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "gobby_agent_auth.principal_audit_events",
+      "key": [
+        "id"
+      ],
+      "order_by": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "event_type",
+        "managed_execution_id",
+        "role_name",
+        "credential_generation"
+      ],
+      "normalizers": {
+        "id": "monotonic",
+        "managed_execution_id": "uuid_ordinal",
+        "role_name": "alias"
+      },
+      "order": "as_recorded",
+      "recorded": {
+        "added": [
+          {
+            "id": "@seq@",
+            "event_type": "issue",
+            "managed_execution_id": "@uuid:1@",
+            "role_name": "@alias:1@",
+            "credential_generation": 1
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "tool"
+        ]
+      },
+      "recorded": []
+    }
+  ],
+  "mask": []
+}

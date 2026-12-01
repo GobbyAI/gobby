@@ -22,6 +22,21 @@
       "owner": "Rust AI chunk"
     },
     {
+      "item": "Daemon case: catalog_ai_chat_claude_text",
+      "reason": "Recording attempt: the request got no answer and the recorder's client raised httpx.ReadTimeout after its 30 s send timeout (tests/contracts/pilot_send.py:193). The Agent SDK sends an initialize control request and waits up to 60 s for its reply (claude_agent_sdk/_internal/query.py:124), and the static executable stub prints fixed stdout and exits without reading stdin (tests/contracts/catalog/fakes/stubs.py:84-109), so the reply never comes. There is no in-process case for the claude tool_chat text path.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_chat_codex_events",
+      "reason": "Recording attempt: Python answered 500 {\"detail\": \"tool_chat failed\"} (src/gobby/servers/routes/llm.py:393-395). The app-server client waits for the reply to its initialize request (src/gobby/adapters/codex_impl/client_lifecycle.py:75) and raises 'Failed to start Codex app-server: Codex app-server process terminated' when the stub exits first (client_lifecycle.py:100; reproduced by starting the client against the same empty stub). The static executable stub cannot read a request before it answers (tests/contracts/catalog/fakes/stubs.py:84-109), and the client numbers its requests at run time (client_rpc.py:20-24). There is no in-process case for the codex tool_chat event path.",
+      "owner": "Rust AI chunk"
+    },
+    {
+      "item": "Daemon case: catalog_ai_chat_droid_text",
+      "reason": "Recording attempt: Python answered 400 capability_unavailable with the reason 'Droid stream-JSON-RPC contract unavailable: Droid JSON-RPC stream closed unexpectedly' (src/gobby/ai/_tool_chat_droid.py:208, 309). Each request carries a fresh uuid4 id (_tool_chat_droid.py:145), which a static executable stub cannot echo in its reply (tests/contracts/catalog/fakes/stubs.py:84-109). There is no in-process case for the droid tool_chat text path.",
+      "owner": "Rust AI chunk"
+    },
+    {
       "item": "Daemon case: catalog_ai_vision_claude_upload",
       "reason": "The vision adapter uses a stateful SDK exchange (src/gobby/ai/vision.py:117–129), while executable stubs print fixed argv-selected stdout and exit (tests/contracts/catalog/fakes/stubs.py:84–109). The in-process case vision_claude_upload records the SDK image message and returned description.",
       "owner": "Rust AI chunk"

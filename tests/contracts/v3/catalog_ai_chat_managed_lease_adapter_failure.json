@@ -1,0 +1,210 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_chat_managed_lease_adapter_failure",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant_for:seat",
+  "group": "llm_tool_chat",
+  "tags": [
+    "head:75a77fd71f0833ff610a28ee234f69df6790c283"
+  ],
+  "ledger_key": "HTTP POST /api/llm/chat/completions",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/chat/completions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Inspect the synthetic fixture."
+        }
+      ],
+      "project_path": "@checkout@",
+      "tool_policy": {
+        "cli": "gcode",
+        "tools": [
+          "search"
+        ],
+        "allow_mutation": false
+      },
+      "caller": "synthetic-tester",
+      "request_id": "11335577-1133-4133-8133-113355771133",
+      "provider": "endpoint:synthetic-fail",
+      "model": "synthetic-fail-model"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "tool_chat failed"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "gobby_agent_auth.principal_bindings",
+      "key": [
+        "managed_execution_id",
+        "credential_generation"
+      ],
+      "order_by": [
+        "owner_kind",
+        "credential_generation",
+        "managed_execution_id"
+      ],
+      "columns": [
+        "managed_execution_id",
+        "role_name",
+        "owner_kind",
+        "credential_generation"
+      ],
+      "normalizers": {
+        "managed_execution_id": "uuid_ordinal",
+        "role_name": "alias"
+      },
+      "order": "as_recorded",
+      "recorded": {
+        "added": [
+          {
+            "managed_execution_id": "@uuid:1@",
+            "role_name": "@alias:1@",
+            "owner_kind": "agent_run",
+            "credential_generation": 1
+          },
+          {
+            "managed_execution_id": "@uuid:2@",
+            "role_name": "@alias:2@",
+            "owner_kind": "tool_chat",
+            "credential_generation": 1
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "gobby_agent_auth.principal_audit_events",
+      "key": [
+        "id"
+      ],
+      "order_by": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "event_type",
+        "managed_execution_id",
+        "role_name",
+        "credential_generation"
+      ],
+      "normalizers": {
+        "id": "monotonic",
+        "managed_execution_id": "uuid_ordinal",
+        "role_name": "alias"
+      },
+      "order": "as_recorded",
+      "recorded": {
+        "added": [
+          {
+            "id": "@seq@",
+            "event_type": "issue",
+            "managed_execution_id": "@uuid:1@",
+            "role_name": "@alias:1@",
+            "credential_generation": 1
+          },
+          {
+            "id": "@seq@",
+            "event_type": "issue",
+            "managed_execution_id": "@uuid:2@",
+            "role_name": "@alias:2@",
+            "credential_generation": 1
+          },
+          {
+            "id": "@seq@",
+            "event_type": "revoke",
+            "managed_execution_id": "@uuid:2@",
+            "role_name": "@alias:2@",
+            "credential_generation": 1
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "fail"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "fail",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": "User:\nInspect the synthetic fixture."
+              }
+            ],
+            "model": "synthetic-fail-model",
+            "max_tokens": 8000,
+            "tool_choice": "auto",
+            "tools": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "gcode_search",
+                  "description": "Hybrid code search (BM25 + semantic + graph). Best for fuzzy concepts or natural-language queries. args: [\"query\", optional path filters].",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "args": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Arguments for `gcode search` (flags and positionals)."
+                      }
+                    },
+                    "required": [],
+                    "additionalProperties": false
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

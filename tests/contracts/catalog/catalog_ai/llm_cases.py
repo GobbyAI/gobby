@@ -61,6 +61,9 @@ BEHAVIOUR = {
         "profile_unavailable",
         "claude_tool_callback",
         "droid_tool_callback",
+        "managed_lease_success",
+        "managed_lease_adapter_failure",
+        "managed_lease_overlay_mismatch",
     ),
     "vision": (
         "claude_upload",

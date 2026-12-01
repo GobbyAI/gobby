@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_status_auth_bootstrap_key",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:75a77fd71f0833ff610a28ee234f69df6790c283"
+  ],
+  "ledger_key": "HTTP GET /api/llm/status",
+  "request": {
+    "method": "GET",
+    "path": "/api/llm/status",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Request rejected",
+      "code": "missing_grant"
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_embeddings_grant_stale_epoch",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:grant_stale_epoch",
+  "ledger_key": "HTTP POST /api/embeddings",
+  "request": {
+    "method": "POST",
+    "path": "/api/embeddings",
+    "query": {},
+    "headers": {},
+    "body": {
+      "input": [
+        "hi"
+      ]
+    }
+  },
+  "mask": []
+}

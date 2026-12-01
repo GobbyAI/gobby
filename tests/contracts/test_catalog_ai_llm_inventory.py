@@ -10,26 +10,16 @@ from tests.contracts.catalog.catalog_ai import llm_cases
 from tests.contracts.catalog.catalog_ai.replay import CASES, FAMILY, recorded_name
 
 CRASH_GAPS = {
-    "crash_promote_staged_vectors": "The recorder has no isolated graph store or graph hold.",
     "crash_gc_before_journal_delete": "Python clears the journal in complete_switch before GC.",
 }
-DEFERRED = {
-    **{f"{FAMILY}_switch_start_{name}": reason for name, reason in CRASH_GAPS.items()},
-    **{
-        f"{FAMILY}_chat_{name}": "Session-bound grant seeding is credential work for a Claude seat."
-        for name in llm_cases.BEHAVIOUR["chat"]
-        if name
-        not in (
-            "missing_session",
-            "invalid_request_id",
-            "claude_tool_callback",
-            "droid_tool_callback",
-        )
-    },
-}
-CANNOT_RECORD = {
+DEFERRED = {f"{FAMILY}_switch_start_{name}": reason for name, reason in CRASH_GAPS.items()}
+# Each cannot_record name maps to its in-process twin, or to None when no in-process case covers it.
+CANNOT_RECORD: dict[str, str | None] = {
     f"{FAMILY}_chat_claude_tool_callback": "chat_claude_tool_callback",
     f"{FAMILY}_chat_droid_tool_callback": "chat_droid_tool_callback",
+    f"{FAMILY}_chat_claude_text": None,
+    f"{FAMILY}_chat_codex_events": None,
+    f"{FAMILY}_chat_droid_text": None,
     f"{FAMILY}_vision_claude_upload": "vision_claude_upload",
     f"{FAMILY}_vision_codex_responses": "vision_codex_responses",
     f"{FAMILY}_vision_hostile_filename": "vision_hostile_filename",
@@ -105,5 +95,8 @@ def test_cannot_record_has_owned_evidence(name: str) -> None:
     assert len(owned) == 1, f"{name} has no single cannot_record row"
     assert owned[0]["owner"]
     evidence = CANNOT_RECORD[name]
+    if evidence is None:
+        assert "no in-process case" in owned[0]["reason"]
+        return
     assert evidence in owned[0]["reason"]
     assert any(case["id"] == evidence for case in corpus.load_family(FAMILY))

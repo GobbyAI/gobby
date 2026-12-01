@@ -80,7 +80,7 @@ pub const CREDENTIAL_KINDS: [&str; 16] = [
 ];
 
 /// The `<form>` of an `invalid:<form>` credential.
-pub const INVALID_FORMS: [&str; 19] = [
+pub const INVALID_FORMS: [&str; 20] = [
     "bearer_garbage",
     "bearer_empty",
     "basic",
@@ -100,6 +100,7 @@ pub const INVALID_FORMS: [&str; 19] = [
     "grant_stale_epoch",
     "grant_expired",
     "grant_revoked",
+    "grant_wrong_capability",
 ];
 
 /// The per-case seed step kinds (Python `SEED_KINDS`).

@@ -1668,6 +1668,56 @@
     "catalog_ai_embeddings_doctor_no_config.json",
     "catalog_ai_embeddings_status_grant_missing_grant.json",
     "catalog_ai_embeddings_status_grant_forged_identity.json",
+    "catalog_ai_generate_auth_none.json",
+    "catalog_ai_generate_auth_bootstrap_key.json",
+    "catalog_ai_generate_auth_api_key.json",
+    "catalog_ai_generate_auth_cookie.json",
+    "catalog_ai_generate_auth_cookie_revoked.json",
+    "catalog_ai_generate_auth_browser.json",
+    "catalog_ai_generate_auth_invalid_bearer_garbage.json",
+    "catalog_ai_generate_auth_session_mismatched_case.json",
+    "catalog_ai_generate_auth_session_unbound.json",
+    "catalog_ai_generate_auth_agent_expired_bound.json",
+    "catalog_ai_generate_auth_agent_expired_unbound.json",
+    "catalog_ai_generate_grant_missing_grant.json",
+    "catalog_ai_generate_grant_forged_identity.json",
+    "catalog_ai_generate_grant_stale_epoch.json",
+    "catalog_ai_generate_grant_insufficient_capability.json",
+    "catalog_ai_chat_auth_none.json",
+    "catalog_ai_chat_auth_bootstrap_key.json",
+    "catalog_ai_chat_auth_api_key.json",
+    "catalog_ai_chat_auth_cookie.json",
+    "catalog_ai_chat_auth_cookie_revoked.json",
+    "catalog_ai_chat_auth_browser.json",
+    "catalog_ai_chat_auth_invalid_bearer_garbage_case.json",
+    "catalog_ai_chat_auth_session_mismatched.json",
+    "catalog_ai_chat_auth_session_unbound.json",
+    "catalog_ai_chat_auth_agent_expired_bound.json",
+    "catalog_ai_chat_auth_agent_expired_unbound.json",
+    "catalog_ai_chat_grant_missing_grant.json",
+    "catalog_ai_chat_grant_forged_identity.json",
+    "catalog_ai_chat_grant_stale_epoch.json",
+    "catalog_ai_chat_grant_insufficient_capability.json",
+    "catalog_ai_status_auth_none.json",
+    "catalog_ai_status_auth_bootstrap_key.json",
+    "catalog_ai_status_auth_api_key.json",
+    "catalog_ai_status_auth_cookie.json",
+    "catalog_ai_status_auth_cookie_revoked.json",
+    "catalog_ai_status_auth_browser.json",
+    "catalog_ai_status_auth_invalid_bearer_garbage.json",
+    "catalog_ai_status_auth_session_mismatched.json",
+    "catalog_ai_status_auth_session_unbound.json",
+    "catalog_ai_status_auth_agent_expired_bound.json",
+    "catalog_ai_status_auth_agent_expired_unbound.json",
+    "catalog_ai_status_grant_missing_grant.json",
+    "catalog_ai_status_grant_forged_identity.json",
+    "catalog_ai_status_grant_stale_epoch.json",
+    "catalog_ai_status_grant_insufficient_capability.json",
+    "catalog_ai_embeddings_grant_stale_epoch.json",
+    "catalog_ai_embeddings_status_grant_stale_epoch.json",
+    "catalog_ai_embeddings_doctor_grant_stale_epoch.json",
+    "catalog_ai_status_grant_for_seat.json",
+    "catalog_ai_chat_profile_unavailable.json",
     "catalog_ai_embeddings_status_grant_insufficient_capability.json",
     "catalog_ai_embeddings_doctor_grant_missing_grant.json",
     "catalog_ai_embeddings_doctor_grant_forged_identity.json",
@@ -1713,6 +1763,22 @@
     "catalog_ai_generate_provider_failure.json",
     "catalog_ai_generate_usage.json",
     "catalog_ai_generate_timeout_caps.json",
+    "catalog_ai_chat_read_only_tool_call.json",
+    "catalog_ai_chat_max_turns.json",
+    "catalog_ai_chat_max_tool_calls.json",
+    "catalog_ai_chat_tool_result_cap.json",
+    "catalog_ai_chat_tool_timeout.json",
+    "catalog_ai_chat_invalid_tool_policy.json",
+    "catalog_ai_chat_missing_message_content.json",
+    "catalog_ai_chat_limits.json",
+    "catalog_ai_chat_explicit_routing.json",
+    "catalog_ai_chat_provider_errors.json",
+    "catalog_ai_chat_error_mapping.json",
+    "catalog_ai_chat_grok_stop_reason.json",
+    "catalog_ai_chat_managed_lease_success.json",
+    "catalog_ai_chat_managed_lease_adapter_failure.json",
+    "catalog_ai_chat_managed_lease_overlay_mismatch.json",
+    "catalog_ai_chat_loop_timeout.json",
     "catalog_ai_decisions_response_version_identity.json",
     "catalog_ai_decisions_openrouter_choice.json",
     "catalog_ai_decisions_retry_429.json",
@@ -43485,6 +43551,406 @@
           "mcp.tool_embeddings.scoped_payload_version": 4,
           "ai.generation.endpoints.synthetic-held.api_base": "@loopback:held@/v1",
           "ai.generation.endpoints.synthetic-held.model": "synthetic-held-model"
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0
+                }
+              }
+            ]
+          },
+          "held": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/v1/models",
+                "body": {
+                  "object": "list",
+                  "data": [
+                    {
+                      "id": "synthetic-held-model",
+                      "object": "model",
+                      "owned_by": "synthetic"
+                    }
+                  ]
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "hold": true,
+                "body": {
+                  "id": "synthetic-completion",
+                  "object": "chat.completion",
+                  "model": "synthetic-held-model",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "message": {
+                        "role": "assistant",
+                        "content": "The synthetic fixture is ready."
+                      },
+                      "finish_reason": "stop"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      "llm_tool_chat": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.generation.endpoints.synthetic-tool.api_base": "@loopback:tool@/v1",
+          "ai.generation.endpoints.synthetic-tool.model": "synthetic-tool-model",
+          "ai.generation.endpoints.synthetic-tool.tool_chat": true,
+          "ai.generation.endpoints.synthetic-loop.api_base": "@loopback:loop@/v1",
+          "ai.generation.endpoints.synthetic-loop.model": "synthetic-loop-model",
+          "ai.generation.endpoints.synthetic-loop.tool_chat": true,
+          "ai.generation.endpoints.synthetic-text.api_base": "@loopback:text@/v1",
+          "ai.generation.endpoints.synthetic-text.model": "synthetic-text-model",
+          "ai.generation.endpoints.synthetic-text.tool_chat": true,
+          "ai.generation.endpoints.synthetic-fail.api_base": "@loopback:fail@/v1",
+          "ai.generation.endpoints.synthetic-fail.model": "synthetic-fail-model",
+          "ai.generation.endpoints.synthetic-fail.tool_chat": true
+        },
+        "loopback_fakes": {
+          "vectors": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/",
+                "body": {
+                  "title": "qdrant",
+                  "version": "1.19.0"
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/memories/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/memories",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "GET",
+                "path": "/collections/tool_embeddings/exists",
+                "body": {
+                  "result": {
+                    "exists": false
+                  },
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "PUT",
+                "path": "/collections/tool_embeddings",
+                "body": {
+                  "result": true,
+                  "status": "ok",
+                  "time": 0
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/collections/memories/points/count",
+                "body": {
+                  "result": {
+                    "count": 0
+                  },
+                  "status": "ok",
+                  "time": 0
+                }
+              }
+            ]
+          },
+          "tool": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/v1/models",
+                "body": {
+                  "object": "list",
+                  "data": [
+                    {
+                      "id": "synthetic-tool-model",
+                      "object": "model",
+                      "owned_by": "synthetic"
+                    }
+                  ]
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "body": {
+                  "id": "synthetic-completion",
+                  "object": "chat.completion",
+                  "model": "synthetic-tool-model",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                          {
+                            "id": "call_synthetic_1",
+                            "type": "function",
+                            "function": {
+                              "name": "gcode_search",
+                              "arguments": "{\"args\": [\"synthetic-symbol\"]}"
+                            }
+                          }
+                        ]
+                      },
+                      "finish_reason": "tool_calls"
+                    }
+                  ]
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "body": {
+                  "id": "synthetic-completion",
+                  "object": "chat.completion",
+                  "model": "synthetic-tool-model",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "message": {
+                        "role": "assistant",
+                        "content": "The synthetic fixture is ready."
+                      },
+                      "finish_reason": "stop"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "loop": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/v1/models",
+                "body": {
+                  "object": "list",
+                  "data": [
+                    {
+                      "id": "synthetic-loop-model",
+                      "object": "model",
+                      "owned_by": "synthetic"
+                    }
+                  ]
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "body": {
+                  "id": "synthetic-completion",
+                  "object": "chat.completion",
+                  "model": "synthetic-loop-model",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                          {
+                            "id": "call_synthetic_1",
+                            "type": "function",
+                            "function": {
+                              "name": "gcode_search",
+                              "arguments": "{\"args\": [\"synthetic-symbol\"]}"
+                            }
+                          }
+                        ]
+                      },
+                      "finish_reason": "tool_calls"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "text": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/v1/models",
+                "body": {
+                  "object": "list",
+                  "data": [
+                    {
+                      "id": "synthetic-text-model",
+                      "object": "model",
+                      "owned_by": "synthetic"
+                    }
+                  ]
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "body": {
+                  "id": "synthetic-completion",
+                  "object": "chat.completion",
+                  "model": "synthetic-text-model",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "message": {
+                        "role": "assistant",
+                        "content": "The synthetic fixture is ready."
+                      },
+                      "finish_reason": "stop"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "fail": {
+            "replies": [
+              {
+                "method": "GET",
+                "path": "/v1/models",
+                "body": {
+                  "object": "list",
+                  "data": [
+                    {
+                      "id": "synthetic-fail-model",
+                      "object": "model",
+                      "owned_by": "synthetic"
+                    }
+                  ]
+                }
+              },
+              {
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "status": 500,
+                "body": {
+                  "error": {
+                    "message": "synthetic failure"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "stubs": [
+          {
+            "name": "gcode",
+            "replies": [
+              {
+                "argv": [
+                  "search",
+                  "synthetic-symbol"
+                ],
+                "stdout": "synthetic-hit for synthetic-symbol\nsynthetic/fixture_00.py:1: synthetic-symbol\nsynthetic/fixture_01.py:1: synthetic-symbol\nsynthetic/fixture_02.py:1: synthetic-symbol\nsynthetic/fixture_03.py:1: synthetic-symbol\n",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          },
+          {
+            "name": "grok",
+            "replies": [
+              {
+                "argv": null,
+                "stdout": "{\"text\": \"The synthetic fixture is ready.\", \"stopReason\": \"MaxTurnRequests\", \"sessionId\": \"synthetic-grok-session\"}",
+                "stderr": "",
+                "exit_code": 0
+              }
+            ]
+          }
+        ]
+      },
+      "llm_tool_chat_held": {
+        "config": {
+          "databases.qdrant.url": "@loopback:vectors@",
+          "mcp.tool_embeddings.scoped_payload_version": 4,
+          "ai.generation.endpoints.synthetic-held.api_base": "@loopback:held@/v1",
+          "ai.generation.endpoints.synthetic-held.model": "synthetic-held-model",
+          "ai.generation.endpoints.synthetic-held.tool_chat": true
         },
         "loopback_fakes": {
           "vectors": {

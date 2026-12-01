@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_chat_error_mapping",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant_for:seat",
+  "group": "llm_tool_chat",
+  "tags": [
+    "head:75a77fd71f0833ff610a28ee234f69df6790c283"
+  ],
+  "ledger_key": "HTTP POST /api/llm/chat/completions",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/chat/completions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Inspect the synthetic fixture."
+        }
+      ],
+      "project_path": "@checkout@",
+      "tool_policy": {
+        "cli": "gcode",
+        "tools": [
+          "search"
+        ],
+        "allow_mutation": false
+      },
+      "caller": "synthetic-tester",
+      "request_id": "11335577-1133-4133-8133-113355771133",
+      "provider": "endpoint:synthetic-absent",
+      "model": "synthetic-absent-model"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "code": "capability_unavailable",
+      "capability": "tool_chat",
+      "provider": null,
+      "model": null,
+      "reason": "All tool_chat candidates unavailable: endpoint:synthetic-absent/synthetic-absent-model: CapabilityUnavailableError: No tool_chat binding registered for provider 'endpoint:synthetic-absent'. (provider=endpoint:synthetic-absent) (model=synthetic-absent-model)"
+    }
+  },
+  "mask": []
+}

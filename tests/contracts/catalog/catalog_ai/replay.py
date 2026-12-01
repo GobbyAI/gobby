@@ -123,6 +123,49 @@ REFERENCED_GRANT_CASES: dict[tuple[str, str], tuple[str, str, str, str]] = {
         "forged_identity",
     ),
 }
+# The generation, chat and status routes record the same admission matrix, an API key caller and
+# every grant refusal. Their own behaviour cases are inventoried in ``llm_cases``.
+LLM_SURFACES: dict[str, str] = {
+    "generate": "HTTP POST /api/llm/generate",
+    "chat": "HTTP POST /api/llm/chat/completions",
+    "status": "HTTP GET /api/llm/status",
+}
+LLM_MATRIX = (*MATRIX, "api_key")
+# Admission forms the callers family already records on these routes, referenced rather than
+# duplicated: (surface, form) -> that case's file stem under tests/contracts/v3/, and the status
+# and refusal code it records. A bound session or agent run holds no grant for these routes; an
+# unbound agent run is not authenticated at all.
+REFERENCED_CALLER_CASES: dict[tuple[str, str], tuple[str, int, str]] = {
+    ("generate", "session"): ("callers_post_llm_generate_session_live", 401, "missing_grant"),
+    ("generate", "agent_run"): ("callers_post_llm_generate_agent_run_live", 401, "missing_grant"),
+    ("generate", "agent_run_unbound"): (
+        "callers_post_llm_generate_agent_run_unbound_live",
+        401,
+        "missing_auth",
+    ),
+    ("chat", "session"): (
+        "callers_post_llm_chat_completions_session_live",
+        401,
+        "missing_grant",
+    ),
+    ("chat", "agent_run"): (
+        "callers_post_llm_chat_completions_agent_run_live",
+        401,
+        "missing_grant",
+    ),
+    ("chat", "agent_run_unbound"): (
+        "callers_post_llm_chat_completions_agent_run_unbound_live",
+        401,
+        "missing_auth",
+    ),
+    ("status", "session"): ("callers_get_llm_status_session_live_case", 401, "missing_grant"),
+    ("status", "agent_run"): ("callers_get_llm_status_agent_run_live", 401, "missing_grant"),
+    ("status", "agent_run_unbound"): (
+        "callers_get_llm_status_agent_run_unbound_live",
+        401,
+        "missing_auth",
+    ),
+}
 EXPECTED: dict[str, str] = {
     **{
         f"{FAMILY}_{surface}_{case}": SURFACES[surface]
@@ -140,20 +183,25 @@ EXPECTED: dict[str, str] = {
         for form in GRANT_FORMS
         if (surface, form) not in REFERENCED_GRANT_CASES
     },
+    **{
+        f"{FAMILY}_{surface}_auth_{form}": key
+        for surface, key in LLM_SURFACES.items()
+        for form in LLM_MATRIX
+        if (surface, form) not in REFERENCED_CALLER_CASES
+    },
+    **{
+        f"{FAMILY}_{surface}_grant_{form}": key
+        for surface, key in LLM_SURFACES.items()
+        for form in GRANT_FORMS
+    },
+    # The status route answered for an agent run that presents its own handshake grant.
+    f"{FAMILY}_status_grant_for_seat": LLM_SURFACES["status"],
 }
 
 
-STALE_EPOCH_REASON = (
-    "harness pair 6w/6x: the invalid:stale_epoch credential form (mint a grant, bump the fencing"
-    " epoch, present the earlier grant) is not built yet"
-)
 # Named cases that cannot be recorded until their harness pair lands, each with its reason. A
 # case leaves this mapping in the commit that records it.
-DEFERRED: dict[str, str] = {
-    f"{FAMILY}_embeddings_grant_stale_epoch": STALE_EPOCH_REASON,
-    f"{FAMILY}_embeddings_status_grant_stale_epoch": STALE_EPOCH_REASON,
-    f"{FAMILY}_embeddings_doctor_grant_stale_epoch": STALE_EPOCH_REASON,
-}
+DEFERRED: dict[str, str] = {}
 # Named cases the daemon recorder cannot express; each is a cannot_record row with an owner in
 # tests/contracts/family_policy/catalog_ai.json, and its in-process twin is the evidence.
 CANNOT_RECORD: dict[str, str] = {
