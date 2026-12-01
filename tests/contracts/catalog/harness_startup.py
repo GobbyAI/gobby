@@ -29,6 +29,8 @@ from collections.abc import Mapping
 from sys import float_info
 from typing import Any
 
+from tests.contracts.catalog.fakes.qdrant import FORBIDDEN_PORTS
+
 QDRANT_KEY = "qdrant"
 # The daemon config key the harness points at the disposable Qdrant's proxy.
 QDRANT_URL_KEY = "databases.qdrant.url"
@@ -40,6 +42,7 @@ _QDRANT_NAME = re.compile(r"[A-Za-z0-9_-]+(?:@[A-Za-z0-9_-]+)?")
 SWITCH_GRAPH_STATES = ("staged", "promoted")
 _STUB_REPLY_KEYS = frozenset({"argv", "stdout", "stderr", "exit_code"})
 _FAKE_KEYS = frozenset({"port", "replies", "down_until_stub"})
+_RESERVED_LOOPBACK_PORTS = FORBIDDEN_PORTS | {11434, 26379}
 _FAKE_REPLY_KEYS = frozenset({"method", "path", "status", "body", "headers", "hold", "before_case"})
 
 
@@ -198,6 +201,8 @@ def _fakes_problem(fakes: Any) -> str | None:
         port = fake.get("port", 0)
         if not _is_int(port) or not 0 <= port <= 65535:
             return f"loopback fake {name} port is an integer port number"
+        if port in _RESERVED_LOOPBACK_PORTS:
+            return f"loopback fake {name} port {port} is reserved for a service"
         if not isinstance(fake["replies"], list):
             return f"loopback fake {name} replies must be a list"
         for reply in fake["replies"]:
