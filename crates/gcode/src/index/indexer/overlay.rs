@@ -493,6 +493,7 @@ fn sync_parent_projections(
         &parent_outcome.vector_file_paths,
         sync::DEFAULT_PROJECTION_SYNC_STALL_TIMEOUT,
         &mut SilentProjectionProgress,
+        None,
     );
     [
         (ProjectionTarget::Graph, reports.graph),

@@ -105,27 +105,17 @@ impl SuspensionStore for FakeStore {
     }
 
     fn config_set_save(&mut self, value: &str) -> anyhow::Result<()> {
-        if !value.is_empty() {
-            let before_restore = self.check()?.before_restore.take();
-            if let Some(before_restore) = before_restore {
-                before_restore();
-            }
-        }
-        let mut state = self.check()?;
-        state.save = value.to_string();
-        state.restorations += usize::from(!value.is_empty());
+        self.check()?.save = value.to_string();
         Ok(())
     }
 
-    fn set_px(&mut self, key: &str, ms: u64) -> anyhow::Result<()> {
+    fn publish_holder(&mut self, key: &str, ms: u64) -> anyhow::Result<()> {
         let mut state = self.check()?;
         let expiry = state.now_ms + ms;
-        if key.starts_with(HOLDER_KEY_PREFIX) {
-            state.holder_refreshes += 1;
-        }
         state
             .keys
             .insert(key.to_string(), ("1".to_string(), Some(expiry)));
+        state.holder_refreshes += 1;
         Ok(())
     }
 
@@ -140,28 +130,32 @@ impl SuspensionStore for FakeStore {
         Ok(true)
     }
 
-    fn get(&mut self, key: &str) -> anyhow::Result<Option<String>> {
-        Ok(self.check()?.live(key).cloned())
-    }
-
-    fn del(&mut self, key: &str) -> anyhow::Result<()> {
+    fn delete_holder(&mut self, key: &str) -> anyhow::Result<()> {
         self.check()?.keys.remove(key);
         Ok(())
     }
 
-    fn exists(&mut self, key: &str) -> anyhow::Result<bool> {
-        Ok(self.check()?.live(key).is_some())
-    }
-
-    fn any_matching(&mut self, pattern: &str) -> anyhow::Result<bool> {
-        let state = self.check()?;
-        let prefix = pattern
-            .strip_suffix('*')
-            .expect("suspension patterns end in a wildcard");
-        Ok(state
-            .keys
-            .keys()
-            .any(|key| key.starts_with(prefix) && state.live(key).is_some()))
+    fn restore_if_unheld(&mut self) -> anyhow::Result<()> {
+        let (saved, generation, before_restore) = {
+            let mut state = self.check()?;
+            let Some(saved) = state.live(SAVED_KEY).cloned() else {
+                return Ok(());
+            };
+            if !state.live_holders().is_empty() {
+                return Ok(());
+            }
+            (saved, state.holder_refreshes, state.before_restore.take())
+        };
+        if let Some(before_restore) = before_restore {
+            before_restore();
+        }
+        let mut state = self.check()?;
+        if state.holder_refreshes == generation && state.live(SAVED_KEY) == Some(&saved) {
+            state.save = saved;
+            state.keys.remove(SAVED_KEY);
+            state.restorations += 1;
+        }
+        Ok(())
     }
 
     fn bgsave_in_progress(&mut self) -> anyhow::Result<bool> {

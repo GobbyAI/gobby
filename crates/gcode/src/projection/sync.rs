@@ -7,7 +7,7 @@ use anyhow::Context as _;
 use super::{reconcile_deleted_file, retire};
 use crate::config::Context;
 use crate::db;
-use crate::graph::code_graph::{self, GraphReadError};
+use crate::graph::code_graph::{self, BatchGate, GraphReadError, SnapshotHold};
 use crate::vector::code_symbols::{
     self, CodeSymbolVectorLifecycle, VectorLifecycleError, embedding_source_from_context,
 };
@@ -186,13 +186,24 @@ pub fn pending_after_code_fact_write(request: ProjectionSyncRequest) -> Projecti
     }
 }
 
+#[cfg(test)]
 pub fn sync_after_index(
     ctx: &Context,
     graph_file_paths: &[String],
     vector_file_paths: &[String],
     progress: &mut dyn ProjectionProgressSink,
 ) -> anyhow::Result<ProjectionSyncReports> {
-    let graph = sync_graph_files(ctx, graph_file_paths, Some(progress))?;
+    sync_after_index_with_hold(ctx, graph_file_paths, vector_file_paths, progress, None)
+}
+
+fn sync_after_index_with_hold(
+    ctx: &Context,
+    graph_file_paths: &[String],
+    vector_file_paths: &[String],
+    progress: &mut dyn ProjectionProgressSink,
+    hold: Option<SnapshotHold>,
+) -> anyhow::Result<ProjectionSyncReports> {
+    let graph = sync_graph_files(ctx, graph_file_paths, Some(progress), hold)?;
     let vector = sync_vector_files(ctx, vector_file_paths, Some(progress))?;
     Ok(ProjectionSyncReports { graph, vector })
 }
@@ -276,18 +287,19 @@ impl ProjectionProgressSink for ChannelProgressSink {
 /// lock. Every failure mode folds into degraded reports rather than an error:
 /// the PostgreSQL index already succeeded, and best-effort projections must
 /// never fail the index command or hold the lock (#17711).
-pub fn sync_after_index_bounded(
+pub(crate) fn sync_after_index_bounded(
     ctx: &Context,
     graph_file_paths: &[String],
     vector_file_paths: &[String],
     stall_timeout: Duration,
     progress: &mut dyn ProjectionProgressSink,
+    hold: Option<SnapshotHold>,
 ) -> ProjectionSyncReports {
     let worker_ctx = ctx.clone();
     let worker_graph = graph_file_paths.to_vec();
     let worker_vectors = vector_file_paths.to_vec();
     run_projection_phase_bounded(stall_timeout, progress, move |sink| {
-        sync_after_index(&worker_ctx, &worker_graph, &worker_vectors, sink)
+        sync_after_index_with_hold(&worker_ctx, &worker_graph, &worker_vectors, sink, hold)
     })
 }
 
@@ -456,6 +468,7 @@ fn sync_graph_files(
     ctx: &Context,
     file_paths: &[String],
     progress: Option<&mut dyn ProjectionProgressSink>,
+    mut hold: Option<SnapshotHold>,
 ) -> anyhow::Result<ProjectionSyncReport> {
     if file_paths.is_empty() {
         return Ok(ProjectionSyncReport::ok(0, 0));
@@ -476,6 +489,9 @@ fn sync_graph_files(
         let mut error_kind = None;
 
         for file_path in file_paths {
+            if let Some(hold) = &mut hold {
+                hold.ensure(None)?;
+            }
             match sync_graph_file(ctx, &mut conn, graph, file_path) {
                 Ok(ProjectionFileSyncOutcome::Synced { symbols }) => {
                     synced_files += 1;
@@ -535,17 +551,22 @@ fn sync_graph_files(
         }
         Err(error) => return Err(error),
     };
-    if report.synced_files > 0
-        && report.error.is_none()
-        && let Err(error) = code_graph::cleanup_orphans(ctx)
-    {
-        return Ok(ProjectionSyncReport::degraded_from_error_with_counts(
-            &error,
-            report.synced_files,
-            report.synced_symbols,
-            report.skipped_files,
-            report.failed_files,
-        ));
+    if report.synced_files > 0 && report.error.is_none() {
+        let cleanup = match &mut hold {
+            Some(hold) => code_graph::cleanup_orphans_gated(ctx, hold, None)
+                .and_then(code_graph::BatchOutcome::require_done)
+                .map(|_| ()),
+            None => code_graph::cleanup_orphans(ctx),
+        };
+        if let Err(error) = cleanup {
+            return Ok(ProjectionSyncReport::degraded_from_error_with_counts(
+                &error,
+                report.synced_files,
+                report.synced_symbols,
+                report.skipped_files,
+                report.failed_files,
+            ));
+        }
     }
     Ok(report)
 }

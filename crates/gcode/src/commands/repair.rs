@@ -128,12 +128,12 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
         drop(conn);
         // The full re-projection rewrites the whole namespace: snapshots stay suspended for the
         // run (its heartbeat keeps the hold alive), released when this branch returns or fails.
-        let _hold = ctx
+        let hold = ctx
             .falkordb
             .is_some()
             .then(|| SnapshotHold::acquire(ctx, None))
             .transpose()?;
-        let full_reindex = match index::run_index_locked(
+        let full_reindex = match index::run_index_locked_with_hold(
             ctx,
             IndexRequest {
                 project_root: ctx.project_root.clone(),
@@ -143,6 +143,7 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
                 require_cpp_semantics: false,
                 sync_projections: true,
             },
+            hold,
         )? {
             RunIndexLockedOutput::Projections(payload) => payload,
             RunIndexLockedOutput::IndexOnly(_) => {

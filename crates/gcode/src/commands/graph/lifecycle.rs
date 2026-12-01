@@ -1,6 +1,8 @@
 use crate::config::Context;
 use crate::db;
-use crate::graph::code_graph::{self, GraphLifecycleAction, GraphLifecycleOutput, SnapshotHold};
+use crate::graph::code_graph::{
+    self, BatchGate, GraphLifecycleAction, GraphLifecycleOutput, SnapshotHold,
+};
 use crate::index_lock::{self, IndexLockPolicy, ProjectFileLockSet};
 use crate::output::{self, Format};
 use crate::projection::{
@@ -414,6 +416,7 @@ fn rebuild_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> 
     let mut error_kind = None;
     code_graph::with_code_graph(ctx, |graph| {
         for file_path in &file_paths {
+            hold.ensure(None)?;
             let attempt = match db::mark_graph_sync_attempted(&mut conn, &ctx.project_id, file_path)
             {
                 Ok(Some(attempt)) => attempt,

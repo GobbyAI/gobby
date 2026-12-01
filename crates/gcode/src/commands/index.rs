@@ -1,6 +1,7 @@
 use crate::commands::vector::reconcile as vector_reconcile;
 use crate::config::Context;
 use crate::db;
+use crate::graph::code_graph::{BatchGate, SnapshotHold};
 use crate::graph::report::hotspot_snapshot;
 use crate::index::api::{
     self, IndexDegradation, IndexOutcome, IndexProgressSink, IndexRequest, UnsupportedFileType,
@@ -427,6 +428,17 @@ pub(crate) fn run_index_locked(
     ctx: &Context,
     request: IndexRequest,
 ) -> anyhow::Result<RunIndexLockedOutput> {
+    run_index_locked_with_hold(ctx, request, None)
+}
+
+pub(crate) fn run_index_locked_with_hold(
+    ctx: &Context,
+    request: IndexRequest,
+    mut hold: Option<SnapshotHold>,
+) -> anyhow::Result<RunIndexLockedOutput> {
+    if let Some(hold) = &mut hold {
+        hold.ensure(None)?;
+    }
     let sync_projections = request.sync_projections;
     // An explicit-file run repairs only its own files; any other run repairs the whole
     // collection. Both reset versions that lost symbol points for the pending-sync worker.
@@ -444,6 +456,11 @@ pub(crate) fn run_index_locked(
     )?;
     // The index pass committed its selector deletes on its own connection, and this run still
     // holds the lock that keeps every selector of those paths where the pass left it.
+    if !outcome.deselected_paths.is_empty()
+        && let Some(hold) = &mut hold
+    {
+        hold.ensure(None)?;
+    }
     if let Err(failure) =
         retire::retire_overlay_paths(ctx, &outcome.deselected_paths, db::connect_readwrite)
     {
@@ -466,6 +483,9 @@ pub(crate) fn run_index_locked(
         return Ok(RunIndexLockedOutput::IndexOnly(outcome));
     }
 
+    if let Some(hold) = &mut hold {
+        hold.ensure(None)?;
+    }
     let mut projection_progress = StderrProjectionProgress::new(ctx.quiet);
     // Bound the projection phase so a wedged FalkorDB/Qdrant/embedding backend
     // cannot pin the project lock. Failures fold into degraded reports.
@@ -475,6 +495,7 @@ pub(crate) fn run_index_locked(
         &outcome.vector_file_paths,
         sync::DEFAULT_PROJECTION_SYNC_STALL_TIMEOUT,
         &mut projection_progress,
+        hold,
     );
     outcome
         .degraded
