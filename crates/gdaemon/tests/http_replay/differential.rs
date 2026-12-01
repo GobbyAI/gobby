@@ -9,8 +9,8 @@
 //! Scope of a leg: the response is observed over HTTP. The `db_delta` and side-effect values of
 //! each leg come from the caller (`Extras`), because their observers need a database or a
 //! listener that only the full-daemon leg has. No native family writes yet. Each leg expands the
-//! request's base64url-JSON placeholders before it is sent and contracts the case's declared
-//! answers in what it observes, as a self-replay does (`b64_json.rs`).
+//! request's base64url-JSON and large-body placeholders before it is sent and contracts what it
+//! observes through the same pair a self-replay uses (`body_placeholders.rs`).
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
@@ -38,10 +38,10 @@ use tokio::task::JoinHandle;
 
 use crate::common::{close_read_client, serve_http1};
 
-use super::b64_json;
 use super::backend::{
     Backends, Leg, NO_NATIVE_BACKEND, native_family, start_listener_task, stub_target_task,
 };
+use super::body_placeholders::{contract_body_placeholders, expand_body_placeholders};
 use super::compare::{first_difference, normalized_document};
 use super::corpus::{Case, Kind};
 use super::corpus_pilot::{MULTIPART_KEY, multipart_body};
@@ -185,14 +185,15 @@ pub async fn run_leg(
         .as_ref()
         .ok_or_else(|| shape(format!("{} has no request", case.name)))?;
     // A leg serves no recording, so only the request's placeholders expand.
-    let (request, _) = b64_json::expanded_exchange(request, Value::Null)
+    let (request, _, lengths) = expand_body_placeholders(request, Value::Null)
         .map_err(|error| shape(format!("{}: {}", case.name, error.0)))?;
     let backends = Backends::new([(case.family.as_str(), backend)]);
     let (addr, listener) = start_listener_task(families, &backends, target, home).await;
     let _listener = Leg(vec![listener]);
     Ok(Observation {
-        response: b64_json::contracted_response(
+        response: contract_body_placeholders(
             super::platform_http::send_case(addr, &request, case).await?,
+            &lengths,
             &case.b64json_answers,
         ),
         db_delta: extras.db_delta,

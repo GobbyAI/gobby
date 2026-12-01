@@ -1,0 +1,36 @@
+//! The one pair every replay leg sends and observes a case through.
+//!
+//! A case holds its base64url-JSON values (`b64_json.rs`) and its large texts (`large_body.rs`) as
+//! placeholders. Every leg that puts a case on a wire, the self-replay and both differential legs
+//! over either transport, expands them with [`expand_body_placeholders`] before it sends and
+//! contracts its observed answer with [`contract_body_placeholders`], so no leg can skip one of
+//! the transformations or apply them in another order.
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+
+use super::b64_json::{self, PlaceholderError};
+use super::large_body;
+
+/// A case's request and the recording its stub answers with every placeholder expanded, and the
+/// large-body sizes its observed answer is contracted with. Base64url-JSON placeholders expand
+/// first, then large bodies. A leg that serves no recording passes `Value::Null`.
+pub(super) fn expand_body_placeholders(
+    request: &Value,
+    recording: Value,
+) -> Result<(Value, Value, BTreeSet<usize>), PlaceholderError> {
+    let (request, recording) = b64_json::expanded_exchange(request, recording)?;
+    Ok(large_body::expanded_exchange(&request, recording))
+}
+
+/// An observed `response` with each generated text of `lengths` made its placeholder again, then
+/// the base64url-JSON answers at `answers` contracted outermost: the reverse of
+/// [`expand_body_placeholders`].
+pub(super) fn contract_body_placeholders(
+    response: Value,
+    lengths: &BTreeSet<usize>,
+    answers: &[String],
+) -> Value {
+    b64_json::contracted_response(large_body::contract(response, lengths), answers)
+}

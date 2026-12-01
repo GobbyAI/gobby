@@ -12,7 +12,7 @@
 //! session transport produces: the three paths and bodies, the session headers, and the call
 //! message from a reply that also carries another message.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+use super::body_placeholders::contract_body_placeholders;
 use super::corpus::{Case, Kind};
 use super::differential::{
     DifferentialError, Extras, FailingAccept, Verdict, run_differential, run_leg,
@@ -780,7 +781,7 @@ async fn a_b64json_mcp_case_sends_the_encoded_value_and_observes_its_clear_form(
     let pointers = [B64_ANSWER_POINTER.to_owned()];
     assert_eq!(
         observed.response,
-        super::b64_json::contracted_response(answered, &pointers),
+        contract_body_placeholders(answered, &BTreeSet::new(), &pointers),
         "the MCP answer is not contracted as the REST path contracts it"
     );
     assert_eq!(
@@ -870,7 +871,7 @@ async fn a_b64json_mcp_differential_leg_sends_the_encoded_value_and_observes_its
     let pointers = [B64_ANSWER_POINTER.to_owned()];
     assert_eq!(
         leg.response,
-        super::b64_json::contracted_response(answered, &pointers),
+        contract_body_placeholders(answered, &BTreeSet::new(), &pointers),
         "the leg's MCP answer is not contracted as the self-replay contracts it"
     );
     assert_eq!(
