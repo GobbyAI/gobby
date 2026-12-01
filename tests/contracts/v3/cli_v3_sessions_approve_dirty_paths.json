@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "name": "cli_v3_sessions_approve_dirty_paths",
+  "kind": "cli",
+  "family": "cli_v3",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
+  ],
+  "ledger_key": "CLI gobby sessions approve-dirty-paths",
+  "invocation": {
+    "argv": [
+      "sessions",
+      "approve-dirty-paths",
+      "a3110000-0000-4000-8000-000000000001",
+      "--checkout",
+      "@root:cwd@",
+      "--reason",
+      "Synthetic approval.",
+      "README.md"
+    ],
+    "stdin": "",
+    "cwd": "git"
+  },
+  "seed": [
+    {
+      "sql": "cli_v3_reset.sql"
+    },
+    {
+      "sql": "cli_v3_state.sql"
+    }
+  ],
+  "response": {
+    "exit": 0,
+    "stdout": "Approved for session @uuid:1@ in @root:cwd@:\n  README.md (@sha:1@)\n",
+    "stderr": ""
+  },
+  "db_delta": [
+    {
+      "table": "session_variables",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id"
+      ],
+      "order": "set",
+      "recorded": {
+        "added": [
+          {
+            "session_id": "a3110000-0000-4000-8000-000000000001"
+          }
+        ],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

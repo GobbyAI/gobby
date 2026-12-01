@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:96d63e1d0fa16d97cfaf357bf0f08073f11e0408"
+    "head:35345e9be4f0a8bed30e26e5f091f4c26f24744a"
   ],
   "ledger_key": "CLI gobby worktrees stale",
   "invocation": {

@@ -155,4 +155,5 @@ CLI_V3: tuple[str, ...] = (
     "cli_v3_worktrees_sync_own_machine.json",
     "cli_v3_sessions_restore_archived.json",
     "cli_v3_build_sweep_apply_aged.json",
+    "cli_v3_sessions_approve_dirty_paths.json",
 )
