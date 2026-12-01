@@ -904,9 +904,8 @@ fn move_parent(tree: &Worktree) -> anyhow::Result<String> {
     file_hash(&tree.parent_root, KEPT)
 }
 
-/// `gcode pin` against a parent that moved on deletes from the overlay's namespace the copies
-/// its new pins no longer name: the moved pin's old version, and every node of the path whose
-/// pin it removed. The copy of a pin it left unchanged stays.
+/// A claimed re-pin keeps the overlay's graph copy of a version another machine still pins: the
+/// pin lookup reads every machine's pins for the claimed overlay only, and refuses any other id.
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
@@ -980,6 +979,9 @@ fn claimed_repin_preserves_the_version_another_machine_pins() -> anyhow::Result<
     Ok(())
 }
 
+/// `gcode pin` against a parent that moved on deletes from the overlay's namespace the copies
+/// its new pins no longer name: the moved pin's old version, and every node of the path whose
+/// pin it removed. The copy of a pin it left unchanged stays.
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
