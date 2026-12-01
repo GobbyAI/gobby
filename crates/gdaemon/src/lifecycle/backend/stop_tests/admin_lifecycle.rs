@@ -13,6 +13,7 @@ use crate::admin_lifecycle::tests::support::{
     Script, context_with_backend, key, native_door, peer, ports, request, state,
 };
 
+mod reexec;
 mod supervisor_races;
 
 /// Waits for spawn `spawn` to boot and run its readiness op within the boot ceiling, then for its

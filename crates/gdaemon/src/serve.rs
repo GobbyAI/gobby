@@ -46,6 +46,7 @@ use crate::front_door::{FrontDoor, FrontDoorState};
 use crate::lifecycle::backend::BackendConfig;
 #[cfg(unix)]
 use crate::lifecycle::recovery::{RECOVERY_ORDER, driver::RecoveryDriver};
+use crate::lifecycle::stop::control::StopControl;
 #[cfg(unix)]
 use crate::lifecycle::worker_handshake::{RUNNER_DEFAULT, RunnerMode};
 use crate::nodes::NativeRoutes;
@@ -110,6 +111,20 @@ pub struct PublicListener {
     pub listener: TcpListener,
     pub backend: SocketAddr,
     pub ws_listener: bool,
+}
+
+/// What the process does once serve has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeExit {
+    Exit,
+    ReExec,
+}
+
+impl ServeExit {
+    /// The end `stop` asked for. A signal `signalled` first ends the process.
+    pub fn of(_stop: Option<&StopControl>, _signalled: bool) -> Self {
+        Self::Exit
+    }
 }
 
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.

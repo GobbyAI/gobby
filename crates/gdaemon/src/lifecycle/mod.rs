@@ -5,6 +5,8 @@ pub mod pid_file;
 
 pub mod recovery;
 
+pub mod reexec;
+
 pub mod shutdown_intent;
 
 pub mod stop;
