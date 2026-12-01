@@ -10,12 +10,13 @@ policy rows it reads, so none passes on an absent corpus.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
 import pytest
 
-from tests.contracts import pilot_family, pilot_policy
+from tests.contracts import corpus_v3, pilot_family, pilot_policy
 
 FAMILY = "catalog_plans"
 PREFIX = f"{FAMILY}_mcp_"
@@ -172,6 +173,21 @@ def test_contract_plan_start_records_the_settled_run_and_manifest(
     plan_file = ".gobby/plans/task-1-synthetic.md"
     assert files["after"][plan_file] == manifest_hash
     assert files["before"][plan_file] != manifest_hash
+
+
+@pytest.mark.parametrize("name", START_ACCEPTED_CASES)
+def test_start_accepted_case_records_its_template_wait_and_settled_run(name: str) -> None:
+    template_path = corpus_v3.V3_DIR / "templates" / f"{name}.json"
+    assert template_path.is_file(), f"{name} has no template"
+    wait = json.loads(template_path.read_text(encoding="utf-8")).get("post_answer_wait")
+    assert wait, f"{name}'s template does not wait for the settled run"
+    case = _recorded()[name]
+    assert case.get("post_answer_wait") == wait, (
+        f"{name} was recorded without its template's post_answer_wait; re-record it"
+    )
+    [run_delta] = [item for item in case["db_delta"] if item["table"] == RUN_TABLE]
+    [run] = run_delta["recorded"]["added"]
+    assert run.get("status") in wait["row"]["in"], f"{name} records an unsettled run"
 
 
 def _recorded() -> dict[str, dict[str, Any]]:

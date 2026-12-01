@@ -28,6 +28,9 @@
       }
     },
     {
+      "git": "synthetic-plan"
+    },
+    {
       "file": {
         "path": ".gobby/plans/task-1-synthetic.md",
         "mtime": "2026-01-01T00:00:00+00:00",
@@ -57,7 +60,9 @@
         "input_source",
         "plan_file",
         "options_json",
-        "triggering_session_id"
+        "triggering_session_id",
+        "status",
+        "error"
       ],
       "normalizers": {
         "id": "uuid_ordinal",
@@ -67,7 +72,21 @@
       "order": "set"
     }
   ],
-  "side_effects": [],
+  "post_answer_wait": {
+    "row": {
+      "table": "expansion_runs",
+      "where": {"project_id": "72660235-491a-5bdf-988a-5542aa63b328"},
+      "column": "status",
+      "in": ["completed", "failed", "cancelled"]
+    },
+    "deadline_seconds": 30
+  },
+  "side_effects": [
+    {
+      "channel": "git_delta",
+      "match": {"repos": ["checkout"], "paths": [".gobby/plans/task-1-synthetic.md"]}
+    }
+  ],
   "normalizers": {
     "/response/result/run_id": "uuid_ordinal",
     "/response/result/run/id": "uuid_ordinal",
