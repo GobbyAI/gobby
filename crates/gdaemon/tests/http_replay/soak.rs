@@ -27,6 +27,7 @@ use tokio::net::TcpStream;
 use crate::common::close_read_client;
 
 use super::backend::{Backends, Leg, native_family, read_records, start_listener_task};
+use super::body_placeholders::holds_body_placeholders;
 use super::corpus::{Case, Kind, parse_case};
 use super::differential::recorded_target_task;
 
@@ -294,8 +295,11 @@ fn exclusion(
     if !claimed {
         return Some(REASON_NO_NATIVE);
     }
-    if case.response.is_none() {
+    let (Some(request), Some(recording)) = (&case.request, &case.response) else {
         return Some(REASON_NO_RECORDING);
+    };
+    if holds_body_placeholders(request, recording) {
+        return Some(REASON_BODY_PLACEHOLDER);
     }
     None
 }

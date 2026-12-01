@@ -4,7 +4,8 @@
 //! placeholders. Every leg that puts a case on a wire, the self-replay and both differential legs
 //! over either transport, expands them with [`expand_body_placeholders`] before it sends and
 //! contracts its observed answer with [`contract_body_placeholders`], so no leg can skip one of
-//! the transformations or apply them in another order.
+//! the transformations or apply them in another order. The soak, which sends a case as held and
+//! observes no answer, excludes every case [`holds_body_placeholders`] finds.
 
 use std::collections::BTreeSet;
 
@@ -22,6 +23,15 @@ pub(super) fn expand_body_placeholders(
 ) -> Result<(Value, Value, BTreeSet<usize>), PlaceholderError> {
     let (request, recording) = b64_json::expanded_exchange(request, recording)?;
     Ok(large_body::expanded_exchange(&request, recording))
+}
+
+/// Whether [`expand_body_placeholders`] would change `request` or `recording`, or refuse them. A
+/// leg that sends a case as held, outside the pair, never runs such a case.
+pub(super) fn holds_body_placeholders(request: &Value, recording: &Value) -> bool {
+    match expand_body_placeholders(request, recording.clone()) {
+        Ok((sent, served, _)) => sent != *request || served != *recording,
+        Err(_) => true,
+    }
 }
 
 /// An observed `response` with each generated text of `lengths` made its placeholder again, then
