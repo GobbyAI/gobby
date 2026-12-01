@@ -3388,7 +3388,7 @@ fn a_shared_cache_from_another_deployment_is_not_served() {
     foreign.deployment.token = "another-deployment".into();
     write_grant_file(&path, &foreign.with_checksum()).expect("write");
     let ctx = super::AcquireCtx::from_request(&harness.request(None)).expect("ctx");
-    let shared = super::fresh_shared_grant(&ctx, &path).expect("read");
+    let shared = super::fresh_shared_grant(&ctx, &path, &grant.deployment.token).expect("read");
     assert!(
         shared.is_none(),
         "a cache at this deployment's path must carry this deployment's token"

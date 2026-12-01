@@ -454,7 +454,7 @@ pub fn rehandshake(request: &AcquireRequest<'_>) -> Result<AcquiredGrant, GrantE
     let observed = load_grant_file(&destination).ok();
     let lock_path = grant_lock_path(&destination);
     let _lock = lock_with_deadline(&lock_path, ctx.stale_lock_after, ctx.deadline)?;
-    if let Some(shared) = fresh_shared_grant(&ctx, &destination)? {
+    if let Some(shared) = fresh_shared_grant(&ctx, &destination, &token)? {
         let replaced = match observed.as_ref() {
             None => true,
             Some(previous) => {
@@ -472,6 +472,7 @@ pub fn rehandshake(request: &AcquireRequest<'_>) -> Result<AcquiredGrant, GrantE
 pub(super) fn fresh_shared_grant(
     ctx: &AcquireCtx,
     destination: &Path,
+    token: &str,
 ) -> Result<Option<AcquiredGrant>, GrantError> {
     let grant = match load_grant_file(destination) {
         Ok(grant) => grant,
@@ -497,7 +498,7 @@ pub(super) fn fresh_shared_grant(
         &grant,
         &ctx.project_id,
         &ctx.machine_id,
-        Some(grant.deployment.token.as_str()),
+        Some(token),
         ctx.code_overlay_project_id.as_deref(),
         false,
     )
