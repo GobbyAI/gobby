@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "none",
   "tags": [
-    "head:914bb11acf8ca6bd4edb56ffc777ce8ff3259984"
+    "head:4d3ff9a7efd47a416e31bdced34bf67d8780df55"
   ],
   "ledger_key": "CLI gobby install",
   "invocation": {
@@ -14,12 +14,13 @@
       "install",
       "git-hooks"
     ],
-    "stdin": null
+    "stdin": null,
+    "uninstalled_home": true
   },
   "response": {
     "exit": 2,
     "stdout": "",
-    "stderr": "Usage: gobby install [OPTIONS] [COMPONENT]...\nTry 'gobby install --help' for help.\n\nError: @root:cwd@ is not a git repository\n"
+    "stderr": "Usage: gobby install [OPTIONS] [COMPONENT]...\nTry 'gobby install --help' for help.\n\nError: Gobby is not installed; run `gobby install` first.\n"
   },
   "mask": []
 }
