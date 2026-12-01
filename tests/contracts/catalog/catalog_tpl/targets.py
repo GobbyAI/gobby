@@ -30,7 +30,7 @@ from gobby.hooks.events import HookEvent, HookEventType, SessionSource
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.workflows.rule_validation import validate_rule
 from gobby.workflows.rule_validation_yaml import validate_rule_yaml
-from tests.contracts.catalog.catalog_tpl import dryrun, sync_run
+from tests.contracts.catalog.catalog_tpl import dryrun, fixture_tree, sync_run
 from tests.contracts.catalog.corpus import jsonable
 
 
@@ -92,10 +92,8 @@ def _rule_body(
 def _rule_sync(text: str, relative: str = "group/rule.yaml") -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="catalog-tpl-rule-") as scratch:
         root = Path(scratch)
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        return dryrun.rule_file_output(root, path, digests=False)
+        fixture_tree.write_tree(root, {relative: text})
+        return dryrun.rule_file_output(root, root / relative, digests=False)
 
 
 def _agent(text: str, mcp: Mapping[str, Any] | None = None) -> dict[str, Any]:
