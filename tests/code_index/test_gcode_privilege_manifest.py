@@ -156,7 +156,16 @@ def test_manifest_privileges_match_the_managed_relation_set() -> None:
                 "active rootless maintenance binding for the requested project; "
                 "checks selectors on every machine"
             ),
-        }
+        },
+        {
+            "function": "gobby_agent_auth.code_overlay_retirement_pin_hashes(uuid, text)",
+            "operations": ["EXECUTE"],
+            "result": "setof text",
+            "scope_note": (
+                "active binding for the requested overlay; "
+                "returns only the requested path's pinned hashes across machines"
+            ),
+        },
     ]
     sequences = {entry["sequence"]: entry["operations"] for entry in manifest["sequences"]}
     assert sequences == {

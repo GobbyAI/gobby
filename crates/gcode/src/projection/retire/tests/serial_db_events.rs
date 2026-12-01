@@ -965,6 +965,18 @@ fn claimed_repin_preserves_the_version_another_machine_pins() -> anyhow::Result<
         set(&[&inherited_hash]),
         "the graph copy of the registry version still selected by the other machine must survive",
     );
+    let mut managed = db::connect_readwrite(&claimed.database_url)?;
+    let other_overlay = uuid::Uuid::new_v4();
+    let denied = managed
+        .query(
+            "SELECT * FROM gobby_agent_auth.code_overlay_retirement_pin_hashes($1, $2)",
+            &[&other_overlay, &KEPT],
+        )
+        .expect_err("the pin lookup refuses an id outside the overlay claim");
+    assert_eq!(
+        denied.code(),
+        Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+    );
     Ok(())
 }
 

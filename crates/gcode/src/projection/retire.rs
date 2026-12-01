@@ -243,15 +243,23 @@ fn referenced_hashes(
     project: &uuid::Uuid,
     path: &str,
 ) -> anyhow::Result<BTreeSet<String>> {
+    let query = if db::session_overlay_claim(conn)? == Some(*project) {
+        "SELECT content_hash FROM code_indexed_file_states
+         WHERE project_id = $1 AND file_path = $2
+         UNION
+         SELECT content_hash FROM code_overlay_pins
+         WHERE source_project_id = $1 AND file_path = $2
+         UNION
+         SELECT * FROM gobby_agent_auth.code_overlay_retirement_pin_hashes($1, $2)"
+    } else {
+        "SELECT content_hash FROM code_indexed_file_states
+         WHERE project_id = $1 AND file_path = $2
+         UNION
+         SELECT content_hash FROM code_overlay_pins
+         WHERE (source_project_id = $1 OR overlay_project_id = $1) AND file_path = $2"
+    };
     Ok(conn
-        .query(
-            "SELECT content_hash FROM code_indexed_file_states
-             WHERE project_id = $1 AND file_path = $2
-             UNION
-             SELECT content_hash FROM code_overlay_pins
-             WHERE (source_project_id = $1 OR overlay_project_id = $1) AND file_path = $2",
-            &[project, &path],
-        )
+        .query(query, &[project, &path])
         .with_context(|| format!("read the references of {path}"))?
         .iter()
         .filter_map(|row| row.get::<_, Option<String>>(0))
