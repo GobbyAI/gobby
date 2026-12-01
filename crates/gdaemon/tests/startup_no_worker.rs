@@ -1071,8 +1071,9 @@ mod in_process {
 
     use axum::body::Body;
     use bytes::Bytes;
+    use gobby_core::api_key_format;
     use gobby_core::bootstrap::RouteBackend;
-    use gobby_daemon::front_door::auth::AuthState;
+    use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
     use gobby_daemon::front_door::health::BackendState;
     use gobby_daemon::front_door::proxy::{self, ProxyClient};
     use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
@@ -1250,6 +1251,62 @@ mod in_process {
             !line.contains("query-secret") && !line.contains("token="),
             "the query is never logged: {line}"
         );
+        assert_never_dialed(&dialed, Duration::from_millis(200)).await;
+    }
+
+    /// Resolves every API key to one identity.
+    struct AnyKey;
+
+    impl KeyResolver for AnyKey {
+        fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
+            Box::pin(async {
+                Ok(Some(KeyIdentity {
+                    user_id: "user-1".into(),
+                    machine_id: "machine-1".into(),
+                    key_id: "key-1".into(),
+                }))
+            })
+        }
+    }
+
+    /// A request no family claims answers 404 in the no-worker form unless it presents a
+    /// credential admission refuses on a protected path, which answers that refusal first.
+    /// A resolved key, no credential, or a refused credential off the protected prefixes
+    /// all reach the 404.
+    #[tokio::test]
+    async fn no_worker_refuses_a_presented_credential_before_its_404() {
+        let (target, dialed) = stub_backend().await;
+        let resolver: Arc<dyn KeyResolver> = Arc::new(AnyKey);
+        let auth =
+            AuthState::new("boot-secret".into(), Some(resolver), Default::default()).expect("auth");
+        let mut state = FrontDoorState::new(target, BackendState::Down, Arc::new(auth));
+        state.client = proxy::client_for(StartForm::NoWorker);
+        let routes = BTreeMap::from([("health".to_owned(), RouteBackend::Native)]);
+        let table = RouteTable::new(FAMILIES, &routes, &state);
+        let door = FrontDoor::new(state, table);
+
+        let (status, _, body) =
+            answer(&door, request(UNCLAIMED, false, Some("Bearer not-a-key"))).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a refused bearer answers 401: {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        let key = format!("Bearer {}", api_key_format::generate());
+        assert_not_found(
+            &door,
+            request(UNCLAIMED, false, Some(&key)),
+            "a resolved key",
+        )
+        .await;
+        assert_not_found(&door, request(UNCLAIMED, false, None), "no credential").await;
+        assert_not_found(
+            &door,
+            request("/unprotected-probe", false, Some("Bearer not-a-key")),
+            "a refused bearer off the protected prefixes",
+        )
+        .await;
         assert_never_dialed(&dialed, Duration::from_millis(200)).await;
     }
 

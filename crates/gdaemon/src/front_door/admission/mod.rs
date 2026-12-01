@@ -164,7 +164,41 @@ struct AdmissionRequest<'a> {
     extensions: &'a Extensions,
 }
 
+/// The refusal of a credential the request presents, or `None` when it presents none or
+/// admission does not refuse it. The no-worker form answers a request no route claims
+/// with this refusal before its 404, so a refused credential is refused there as Python
+/// would refuse it, while a request with no credential still meets the 404. It reads the
+/// request only, and takes it as `&mut`, as [`attach`] does, so that a request whose body
+/// is not `Sync` can be held across the lookup's awaits.
+pub async fn presented_refusal<B>(
+    state: &FrontDoorState,
+    request: &mut Request<B>,
+) -> Option<Refusal> {
+    let path = request_path::of(request);
+    let request = AdmissionRequest {
+        method: request.method(),
+        path: &path,
+        headers: request.headers(),
+        extensions: request.extensions(),
+    };
+    match presented(state, &request).await {
+        Some(Admission::Rejected(refusal)) => Some(refusal),
+        _ => None,
+    }
+}
+
 async fn admission(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Admission {
+    match presented(state, request).await {
+        Some(decision) => decision,
+        None if is_protected(request.path) => {
+            Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
+        }
+        None => Admission::Unauthenticated,
+    }
+}
+
+/// The admission of the credential the request presents, or `None` when it presents none.
+async fn presented(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Option<Admission> {
     let AdmissionRequest {
         method,
         path,
@@ -172,32 +206,26 @@ async fn admission(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Ad
         extensions,
     } = *request;
     if let Some(decided) = decided_confinement(extensions) {
-        return match decided {
+        return Some(match decided {
             Some(confinement) => Admission::Admitted(Caller::BrowserConfined(confinement.clone())),
             None => Admission::Unauthenticated,
-        };
+        });
     }
     let candidate = class_b_candidate(headers, path);
     if !candidate && is_public(path) {
-        return Admission::Unauthenticated;
+        return Some(Admission::Unauthenticated);
     }
     // Python admits a signed restart with `admit_signed_request` in place of `authenticate`
     // (middleware/auth.py:106-115). The claim verifies it and refuses it when it does not
     // verify, so admission defers it unread.
     if !candidate && is_signed_restart(method, path, headers) {
-        return Admission::Unauthenticated;
+        return Some(Admission::Unauthenticated);
     }
-    let Some(decision) = credential(state, request, candidate).await else {
-        return if is_protected(path) {
-            Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
-        } else {
-            Admission::Unauthenticated
-        };
-    };
-    match decision {
+    let decision = credential(state, request, candidate).await?;
+    Some(match decision {
         Admission::Rejected(_) if !is_protected(path) => Admission::Unauthenticated,
         decision => decision,
-    }
+    })
 }
 
 /// The decision for the credential the request presents, or `None` when it presents none.

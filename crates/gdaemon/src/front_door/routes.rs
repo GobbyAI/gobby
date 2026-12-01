@@ -351,10 +351,13 @@ async fn proxy_fallback(State(state): State<FrontDoorState>, request: Request) -
 }
 
 /// A request no route claims: the worker form proxies it, and the no-worker form, which has
-/// no backend to dial, answers Python's 404.
-async fn unclaimed(state: &FrontDoorState, request: Request) -> Response<Body> {
+/// no backend to dial, answers Python's 404, after refusing a credential the request
+/// presents that admission refuses, as Python's middleware refuses it before routing.
+async fn unclaimed(state: &FrontDoorState, mut request: Request) -> Response<Body> {
     if state.client.forwards() {
         proxy::forward(state, request).await
+    } else if let Some(refusal) = admission::presented_refusal(state, &mut request).await {
+        refusal.into_response()
     } else {
         super::health::not_found(&request)
     }
