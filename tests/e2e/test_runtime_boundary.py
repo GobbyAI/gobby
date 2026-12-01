@@ -205,13 +205,7 @@ _MODALITY_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/embeddings"),
     ("POST", "/api/llm/generate"),
     ("POST", "/api/llm/chat/completions"),
-    ("POST", "/api/llm/vision/extract"),
     ("POST", "/api/voice/transcribe"),
-)
-_TINY_PNG = (
-    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-    b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
-    b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
 )
 _HANDSHAKE_PATH = "/api/runtime/handshake"
 _COLLECTIONS_PATH = "/collections"
@@ -925,13 +919,6 @@ def _modality_request(
                     "loop_timeout_seconds": 2,
                 },
             },
-        )
-    if path == "/api/llm/vision/extract":
-        return client.request(
-            method,
-            path,
-            headers=headers,
-            files={"file": ("pixel.png", _TINY_PNG, "image/png")},
         )
     return client.request(
         method,

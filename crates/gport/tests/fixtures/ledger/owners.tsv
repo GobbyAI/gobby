@@ -430,7 +430,6 @@ HTTP GET /api/files/tree	PROJ-2
 HTTP GET /api/files/user-md	PROJ-2
 HTTP GET /api/health	OBS
 HTTP GET /api/llm/status	AI-1A
-HTTP GET /api/llm/vision/status	AI-1A
 HTTP GET /api/mcp/bridge/tool-timeouts	MUX-1
 HTTP GET /api/mcp/servers	MUX-2
 HTTP GET /api/mcp/status	MUX-1
@@ -571,7 +570,6 @@ HTTP POST /api/hooks/codex-thread-credential	HOOK-3
 HTTP POST /api/hooks/execute	HOOK-3
 HTTP POST /api/llm/chat/completions	AI-1B
 HTTP POST /api/llm/generate	AI-1B
-HTTP POST /api/llm/vision/extract	AI-1B
 HTTP POST /api/mcp/bridge/ready	MUX-1
 HTTP POST /api/mcp/refresh	MUX-1
 HTTP POST /api/mcp/servers	MUX-2

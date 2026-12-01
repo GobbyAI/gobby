@@ -904,6 +904,15 @@ def test_dead_run_server_removed() -> None:
     assert not hasattr(http_module, "run_server")
 
 
+def test_agent_capability_matrix_carries_no_image_extraction_route() -> None:
+    routes = [
+        entry.route
+        for entry in auth_service_module._AGENT_CAPABILITY_MATRIX
+        if "/vision/" in entry.route
+    ]
+    assert routes == []
+
+
 _GRANT_NOW = 1_700_000_000
 _GRANT_HEADER = "X-Gobby-Runtime-Grant"
 _MACHINE_HEADER = "X-Gobby-Machine-Id"
@@ -912,7 +921,6 @@ _MODALITY_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/embeddings"),
     ("POST", "/api/llm/generate"),
     ("POST", "/api/llm/chat/completions"),
-    ("POST", "/api/llm/vision/extract"),
     ("POST", "/api/voice/transcribe"),
     ("GET", "/api/embeddings/doctor"),
 )

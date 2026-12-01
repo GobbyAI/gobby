@@ -62,9 +62,9 @@ PROOF_SHAPE_PINS = {
 ROUTE_COUNTS = {
     "tasks_http": 17,
     "gateway": 9,
-    "matrix_get": 18,
+    "matrix_get": 17,
     "matrix_post_safe": 11,
-    "matrix_post_refusal_only": 8,
+    "matrix_post_refusal_only": 7,
     "activation": 2,
     "hooks": 1,
     "recipes": 3,

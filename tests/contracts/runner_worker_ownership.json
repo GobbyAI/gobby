@@ -633,15 +633,6 @@
       "cut": "CP-PREDELETE-CUT"
     },
     {
-      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:258",
-      "owner_kind": "lifespan",
-      "note": "the vision temp sweep",
-      "lifespan_entry": "vision_temp_sweep",
-      "loop_list_id": "vision-temp-sweep",
-      "successor": "AI-1B",
-      "cut": "CP-WAVE1-CUT"
-    },
-    {
       "id": "lifespan:src/gobby/servers/_app_lifecycle.py:289",
       "owner_kind": "lifespan",
       "note": "the existing Codex session sync",

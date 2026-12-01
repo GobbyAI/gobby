@@ -172,11 +172,11 @@ def test_every_matrix_row_has_session_cases() -> None:
     assert not missing, f"matrix rows without their session cases: {missing}"
 
 
-def test_matrix_counts_18_get_21_post() -> None:
+def test_matrix_counts_17_get_20_post() -> None:
     rows = list(_AGENT_CAPABILITY_MATRIX)
     methods = [entry.method for entry in rows]
     unbound = [entry for entry in rows if not entry.bind_identity]
-    assert (len(rows), methods.count("GET"), methods.count("POST")) == (39, 18, 21), (
+    assert (len(rows), methods.count("GET"), methods.count("POST")) == (37, 17, 20), (
         f"the agent matrix has {len(rows)} rows: {methods.count('GET')} GET, "
         f"{methods.count('POST')} POST"
     )
@@ -188,15 +188,15 @@ def test_matrix_counts_18_get_21_post() -> None:
     ]
     get = sum(1 for row in covered if matrix[row].method == "GET")
     post = sum(1 for row in covered if matrix[row].method == "POST")
-    assert (get, post) == (18, 21), (
-        f"{get} of 18 GET and {post} of 21 POST rows have a session case"
+    assert (get, post) == (17, 20), (
+        f"{get} of 17 GET and {post} of 20 POST rows have a session case"
     )
     activation = set(_activation_rows(_policy()))
     binding = {row for row, entry in matrix.items() if entry.bind_identity} - activation
     with_unbound = {
         row for row, cases in by_row.items() if any(_kind(c) == AGENT_UNBOUND for c in cases)
     }
-    assert len(binding) == 29, f"{len(binding)} identity-binding rows lie outside activation"
+    assert len(binding) == 27, f"{len(binding)} identity-binding rows lie outside activation"
     assert with_unbound == binding, (
         f"unbound agent-run cases on {sorted(with_unbound - binding)}; "
         f"missing on {sorted(binding - with_unbound)}"
@@ -384,7 +384,7 @@ def test_sentinel_sign_in_link_token_redacted() -> None:
 
 def test_grant_status_rows_follow_policy_block() -> None:
     rows = _policy()["grant_status"]
-    assert len(rows) == 5, f"the grant_status block has {len(rows)} rows"
+    assert len(rows) == 4, f"the grant_status block has {len(rows)} rows"
     cases = pilot_family.family_cases(FAMILY)
     on_row = {
         f"{row['method']} {row['route']}": [

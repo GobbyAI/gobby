@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 import base64
-import os
-import stat
-import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
@@ -25,51 +22,17 @@ from gobby.ai import (
     ToolChatRequest,
     ToolChatResult,
     ToolLoopLimits,
-    VisionExtractRequest,
-    VisionExtractResult,
-    VisionExtractService,
 )
 from gobby.config.ai import AIConfig, GenerationConfig
 from gobby.config.app import DaemonConfig
 from gobby.config.feature_base import FeatureCandidateConfig
-from gobby.llm.base import LLMTextResult, VisionInputError, VisionProviderError
+from gobby.llm.base import LLMTextResult
 from gobby.llm.image_payloads import MAX_IMAGE_BYTES
 from gobby.runner_init.services import AIServiceBundle
 from gobby.servers.http import HTTPServer
 from gobby.servers.routes.llm import _server_operation, create_llm_router
 
 pytestmark = pytest.mark.unit
-
-
-class _FakeVisionService:
-    def __init__(
-        self,
-        *,
-        text: str = "Screen text",
-        ocr_text: str | None = "Button label",
-    ) -> None:
-        self.request: VisionExtractRequest | None = None
-        self.text = text
-        self.ocr_text = ocr_text
-
-    async def extract(self, request: VisionExtractRequest) -> VisionExtractResult:
-        assert Path(request.image_path).exists()
-        self.request = request
-        return VisionExtractResult(
-            text=self.text,
-            capability=AICapability.VISION_EXTRACT,
-            provider=request.provider or "endpoint:lm-studio",
-            model=request.model or "llava",
-            ocr_text=self.ocr_text,
-        )
-
-
-class _FailingVisionService:
-    def __init__(self, error: Exception) -> None:
-        self.error = error
-
-    async def extract(self, request: VisionExtractRequest) -> VisionExtractResult:
-        raise self.error
 
 
 class _FakeTextAdapter:
@@ -153,27 +116,30 @@ def test_llm_status_returns_registry_snapshot(client: TestClient) -> None:
     data = response.json()
     assert "capabilities" in data
     assert "text_generate" in data["capabilities"]
-    assert "vision_extract" in data["capabilities"]
-    assert data["capabilities"]["vision_extract"]["capability"] == "vision_extract"
-    for capability in ("text_generate", "vision_extract"):
-        providers = {
-            binding["provider"] for binding in data["capabilities"][capability]["bindings"]
-        }
-        assert "endpoint:lm-studio" in providers
+    assert "vision_extract" not in data["capabilities"]
+    providers = {
+        binding["provider"] for binding in data["capabilities"]["text_generate"]["bindings"]
+    }
+    assert "endpoint:lm-studio" in providers
 
 
-def test_create_llm_router_does_not_run_vision_temp_cleanup(
-    monkeypatch: pytest.MonkeyPatch,
-    server_with_llm: MagicMock,
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/llm/vision/status"),
+        ("POST", "/api/llm/vision/extract"),
+    ],
+)
+def test_llm_router_serves_no_image_extraction_routes(
+    client: TestClient,
+    method: str,
+    path: str,
 ) -> None:
-    cleanup = MagicMock()
-    monkeypatch.setattr(llm_module, "_run_vision_temp_cleanup_once", cleanup)
+    # No upload body: a served extract route answers 422 for the missing file
+    # without reaching any provider.
+    response = client.request(method, path)
 
-    router = create_llm_router(server_with_llm)
-
-    assert router.prefix == "/api/llm"
-    assert any(getattr(route, "path", "").endswith("/status") for route in router.routes)
-    cleanup.assert_not_called()
+    assert response.status_code == 404
 
 
 def test_generate_selects_explicit_provider_model(
@@ -1128,361 +1094,6 @@ def test_generate_returns_aggregated_unavailable_error_for_profile_candidates(
     assert body["reason"].startswith("All text generation candidates unavailable:")
     assert "provider=claude" in body["reason"]
     assert "provider=codex" in body["reason"]
-
-
-def test_vision_status_lists_only_proven_providers_as_available(
-    client: TestClient,
-) -> None:
-    response = client.get("/api/llm/vision/status")
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["capability"] == "vision_extract"
-    assert data["available"] is True
-
-    available_providers = {
-        binding["provider"] for binding in data["bindings"] if binding["available"]
-    }
-    providers = {binding["provider"] for binding in data["bindings"]}
-    assert "endpoint:lm-studio" in available_providers
-    assert "local" not in providers
-    assert not {"codex", "droid", "grok"} & available_providers
-
-
-def test_vision_extract_upload_executes_service(
-    client: TestClient,
-    server_with_llm: MagicMock,
-) -> None:
-    service = _FakeVisionService()
-
-    with patch(
-        "gobby.servers.routes.llm.build_daemon_vision_extract_service",
-        return_value=service,
-    ) as build_service:
-        response = client.post(
-            "/api/llm/vision/extract",
-            data={
-                "provider": "endpoint:lm-studio",
-                "model": "llava",
-                "context": "settings screenshot",
-            },
-            files={"file": ("screen.png", b"image bytes", "image/png")},
-        )
-
-    assert response.status_code == 200
-    build_service.assert_called_once_with(server_with_llm.config)
-    data = response.json()
-    assert data == {
-        "text": "Screen text",
-        "description": "Screen text",
-        "ocr_text": "Button label",
-        "bytes": len(b"image bytes"),
-        "content_type": "image/png",
-        "capability": "vision_extract",
-        "provider": "endpoint:lm-studio",
-        "model": "llava",
-    }
-
-    assert service.request is not None
-    assert service.request.provider == "endpoint:lm-studio"
-    assert service.request.model == "llava"
-    assert service.request.context == "settings screenshot"
-    assert Path(service.request.image_path).exists() is False
-
-
-def test_vision_extract_upload_preserves_missing_ocr_text(
-    client: TestClient,
-) -> None:
-    service = _FakeVisionService(ocr_text=None)
-
-    with patch(
-        "gobby.servers.routes.llm.build_daemon_vision_extract_service",
-        return_value=service,
-    ):
-        response = client.post(
-            "/api/llm/vision/extract",
-            data={
-                "provider": "endpoint:lm-studio",
-                "model": "llava",
-                "context": "no visible text",
-            },
-            files={"file": ("screen.png", b"image bytes", "image/png")},
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["description"] == "Screen text"
-    assert data["ocr_text"] is None
-    assert data["ocr_text"] != data["description"]
-
-
-@pytest.mark.asyncio
-async def test_bounded_vision_upload_read_accepts_exact_limit() -> None:
-    remaining = bytearray(b"x" * MAX_IMAGE_BYTES)
-
-    async def read(size: int) -> bytes:
-        chunk = bytes(remaining[:size])
-        del remaining[:size]
-        return chunk
-
-    upload = MagicMock()
-    upload.read = AsyncMock(side_effect=read)
-
-    image_bytes = await llm_module._read_bounded_image_upload(upload)
-
-    assert len(image_bytes) == MAX_IMAGE_BYTES
-    assert upload.read.await_count > 1
-    assert max(call.args[0] for call in upload.read.await_args_list) <= 1024 * 1024
-
-
-def test_vision_extract_rejects_oversize_before_temp_write(client: TestClient) -> None:
-    with patch.object(llm_module, "_write_temp_image") as write_temp_image:
-        response = client.post(
-            "/api/llm/vision/extract",
-            files={
-                "file": (
-                    "oversize.png",
-                    b"x" * (MAX_IMAGE_BYTES + 1),
-                    "image/png",
-                )
-            },
-        )
-
-    assert response.status_code == 413
-    assert response.json() == {"detail": f"Image exceeds {MAX_IMAGE_BYTES} byte limit"}
-    write_temp_image.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("error", "status_code", "detail"),
-    [
-        (VisionInputError("Image not found"), 400, "Image not found"),
-        (VisionProviderError("provider crashed"), 500, "Vision extraction failed"),
-    ],
-)
-def test_vision_extract_maps_structured_provider_errors(
-    client: TestClient,
-    error: Exception,
-    status_code: int,
-    detail: str,
-) -> None:
-    with patch(
-        "gobby.servers.routes.llm.build_daemon_vision_extract_service",
-        return_value=_FailingVisionService(error),
-    ):
-        response = client.post(
-            "/api/llm/vision/extract",
-            files={"file": ("screen.png", b"image bytes", "image/png")},
-        )
-
-    assert response.status_code == status_code
-    assert response.json() == {"detail": detail}
-    assert "description" not in response.json()
-
-
-def test_vision_extract_never_returns_error_sentinel_as_200(client: TestClient) -> None:
-    service = _FakeVisionService(text="Image description failed: provider crashed")
-
-    with patch(
-        "gobby.servers.routes.llm.build_daemon_vision_extract_service",
-        return_value=service,
-    ):
-        response = client.post(
-            "/api/llm/vision/extract",
-            files={"file": ("screen.png", b"image bytes", "image/png")},
-        )
-
-    assert response.status_code == 500
-    assert response.json() == {"detail": "Vision extraction failed"}
-    assert "Image description failed" not in response.text
-
-
-def test_vision_extract_rejects_unproven_provider(client: TestClient) -> None:
-    registry = AICapabilityRegistry(
-        [
-            CapabilityBinding.unavailable(
-                AICapability.VISION_EXTRACT,
-                "droid",
-                adapter_style=AIAdapterStyle.CLI,
-                reason=(
-                    "No daemon vision_extract adapter has proven image payload support for Droid."
-                ),
-            )
-        ]
-    )
-    service = VisionExtractService(registry, {})
-
-    with patch(
-        "gobby.servers.routes.llm.build_daemon_vision_extract_service",
-        return_value=service,
-    ):
-        response = client.post(
-            "/api/llm/vision/extract",
-            data={"provider": "droid"},
-            files={"file": ("screen.png", b"image bytes", "image/png")},
-        )
-
-    assert response.status_code == 400
-    assert response.json() == {
-        "code": "capability_unavailable",
-        "capability": "vision_extract",
-        "provider": "droid",
-        "model": None,
-        "reason": "No daemon vision_extract adapter has proven image payload support for Droid.",
-    }
-
-
-def test_vision_extract_temp_write_failure_returns_500(client: TestClient) -> None:
-    with patch.object(llm_module, "_write_temp_image", side_effect=RuntimeError("temp failed")):
-        response = client.post(
-            "/api/llm/vision/extract",
-            files={"file": ("screen.png", b"fake image", "image/png")},
-        )
-
-    assert response.status_code == 500
-    assert response.json()["detail"] == "Vision upload failed"
-
-
-def test_write_temp_image_uses_dedicated_restrictive_dir(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-
-    image_path = llm_module._write_temp_image(b"image bytes", "screen.jpg")
-    try:
-        assert image_path.parent == tmp_path / "gobby-vision"
-        assert image_path.name.startswith("vision-")
-        assert image_path.suffix == ".jpg"
-        assert image_path.read_bytes() == b"image bytes"
-        assert stat.S_IMODE(image_path.stat().st_mode) == 0o600
-    finally:
-        image_path.unlink(missing_ok=True)
-
-
-def test_vision_temp_dir_enforces_restrictive_mode_on_existing_dir(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    temp_dir = tmp_path / "gobby-vision"
-    temp_dir.mkdir(mode=0o755)
-    temp_dir.chmod(0o755)
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-
-    assert llm_module._vision_temp_dir() == temp_dir
-    assert stat.S_IMODE(temp_dir.stat().st_mode) == 0o700
-
-
-def test_vision_temp_cleanup_task_skips_without_running_loop(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    app = FastAPI()
-
-    llm_module.start_vision_temp_cleanup_task(app)
-
-    assert getattr(app.state, "vision_temp_cleanup_task", None) is None
-
-
-def test_write_temp_image_raises_contextual_error_on_temp_dir_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fail_gettempdir() -> str:
-        raise OSError("no temp")
-
-    monkeypatch.setattr(tempfile, "gettempdir", fail_gettempdir)
-
-    with pytest.raises(RuntimeError, match="gobby-vision"):
-        llm_module._write_temp_image(b"image bytes", "screen.jpg")
-
-
-def test_write_temp_image_wraps_temp_file_write_failure(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    monkeypatch.setattr(
-        llm_module,
-        "NamedTemporaryFile",
-        MagicMock(side_effect=OSError("disk full")),
-    )
-
-    with pytest.raises(RuntimeError, match="Failed to write vision temp image"):
-        llm_module._write_temp_image(b"image bytes", "screen.jpg")
-
-
-def test_cleanup_stale_vision_temp_files(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    temp_dir = tmp_path / "gobby-vision"
-    temp_dir.mkdir()
-    old_file = temp_dir / "old.png"
-    new_file = temp_dir / "new.png"
-    old_file.write_bytes(b"old")
-    new_file.write_bytes(b"new")
-    now = 10_000.0
-    old_timestamp = now - llm_module._VISION_TEMP_MAX_AGE_SECONDS - 1
-    os.utime(old_file, (old_timestamp, old_timestamp))
-    os.utime(new_file, (now, now))
-
-    llm_module._cleanup_stale_vision_temp_files(now=now)
-
-    assert not old_file.exists()
-    assert new_file.exists()
-
-
-@pytest.mark.asyncio
-async def test_vision_temp_cleanup_task_cancels_on_shutdown(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    app = FastAPI()
-
-    llm_module.start_vision_temp_cleanup_task(app)
-    task = app.state.vision_temp_cleanup_task
-
-    assert not task.done()
-
-    await llm_module.stop_vision_temp_cleanup_task(app)
-
-    assert app.state.vision_temp_cleanup_task is None
-    assert task.cancelled()
-
-
-@pytest.mark.asyncio
-async def test_vision_temp_cleanup_task_replaces_stale_loop_task(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    class _StaleTask:
-        cancelled = False
-
-        def done(self) -> bool:
-            return False
-
-        def get_loop(self) -> object:
-            return object()
-
-        def cancel(self) -> None:
-            self.cancelled = True
-
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    old_task = _StaleTask()
-    app = FastAPI()
-    app.state.vision_temp_cleanup_task = old_task
-
-    llm_module.start_vision_temp_cleanup_task(app)
-    new_task = app.state.vision_temp_cleanup_task
-
-    assert old_task.cancelled is True
-    assert new_task is not old_task
-    assert not new_task.done()
-
-    await llm_module.stop_vision_temp_cleanup_task(app)
 
 
 class _FakeToolChatService:

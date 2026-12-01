@@ -10,6 +10,7 @@ import pytest
 from gobby.runtime_grants import RequiredCapability
 from gobby.runtime_grants.schema import GrantBundle, GrantPrincipal
 from gobby.servers.grant_auth import (
+    _GRANT_ROUTES,
     AuthDecision,
     bearer_matches_grant,
     match_grant_route,
@@ -115,6 +116,12 @@ def test_removed_savings_route_has_no_grant_entry() -> None:
     # gcode's savings POST had no daemon handler; the reporting and its grant
     # entry are removed together (#25704), so the table names only served routes.
     assert match_grant_route("POST", "/api/admin/savings/record") is None
+
+
+def test_grant_routes_carry_no_image_extraction_route() -> None:
+    assert [entry.route for entry in _GRANT_ROUTES if "/vision/" in entry.route] == []
+    assert match_grant_route("GET", "/api/llm/vision/status") is None
+    assert match_grant_route("POST", "/api/llm/vision/extract") is None
 
 
 def test_interactive_grant_through_forwarded_machine_is_refused(
