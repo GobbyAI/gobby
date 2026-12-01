@@ -15,6 +15,7 @@ use std::path::Path;
 use gobby_daemon::front_door::waivers::is_native_extension;
 use serde_json::{Map, Value, json};
 
+use super::body_placeholders::holds_body_placeholders;
 use super::corpus_pilot::check_multipart;
 use super::corpus_pilot::{AFTER_NORMALIZERS, FIELD_NORMALIZERS, V3_KEY_ORDER};
 use super::corpus_pilot::{
@@ -250,6 +251,7 @@ pub fn parse_case(value: &Value) -> Result<Case, CorpusError> {
     {
         check_response(&name, kind, response)?;
     }
+    check_held_transport(&name, kind, invocation.as_ref(), response.as_ref())?;
     if schema_version == 3 {
         check_pilot_keys(value)?;
         check_v3_optional(value, &name)?;
@@ -943,6 +945,32 @@ fn check_response(case: &str, kind: Kind, response: &Value) -> Result<(), Corpus
     }
 }
 
+/// A ws or cli case without a body placeholder: those legs send the invocation and compare the
+/// response as held, outside the body-placeholder pair, so a placeholder there would reach the
+/// wire unexpanded.
+fn check_held_transport(
+    case: &str,
+    kind: Kind,
+    invocation: Option<&Value>,
+    response: Option<&Value>,
+) -> Result<(), CorpusError> {
+    if !matches!(kind, Kind::Ws | Kind::Cli) {
+        return Ok(());
+    }
+    let invocation = invocation.unwrap_or(&Value::Null);
+    let response = response.unwrap_or(&Value::Null);
+    if holds_body_placeholders(invocation, response) {
+        return Err(shape(
+            case,
+            format!(
+                "a body placeholder is not admitted on kind {}: its leg sends the case as held",
+                kind_label(kind)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A kind mcp case on the REST transport: its answer is the tool's JSON body, which is any value.
 fn is_rest_call(kind: Kind, invocation: Option<&Value>) -> bool {
     kind == Kind::Mcp
@@ -1598,6 +1626,40 @@ mod loader_rule_tests {
         );
         let error = refused(&value);
         assert!(error.to_string().contains("frame type"), "{error}");
+    }
+
+    #[test]
+    fn a_ws_case_refuses_a_body_placeholder() {
+        // The ws leg sends its frames as held, outside the body-placeholder pair.
+        let value = kind_case(
+            "ws",
+            "WS message terminal_list",
+            json!({"frames": ["{\"type\": \"terminal_list\", \"text\": \"@large_body:64@\"}"]}),
+            json!(["{\"type\": \"terminal_list\"}"]),
+        );
+        let error = refused(&value);
+        assert!(error.to_string().contains("body placeholder"), "{error}");
+    }
+
+    #[test]
+    fn a_cli_case_refuses_a_body_placeholder() {
+        // The cli leg runs its argv and stdin as held, outside the body-placeholder pair.
+        let large = kind_case(
+            "cli",
+            "CLI gobby schema",
+            json!({"argv": ["schema", "--help"], "stdin": "@large_body:64@"}),
+            json!({"exit": 0, "stdout": "", "stderr": ""}),
+        );
+        let error = refused(&large);
+        assert!(error.to_string().contains("body placeholder"), "{error}");
+        let encoded = kind_case(
+            "cli",
+            "CLI gobby schema",
+            json!({"argv": ["schema", "--help"], "stdin": null}),
+            json!({"exit": 0, "stdout": "", "stderr": "", "probe": {"@b64json": {"k": 1}}}),
+        );
+        let error = refused(&encoded);
+        assert!(error.to_string().contains("body placeholder"), "{error}");
     }
 
     #[test]

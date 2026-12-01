@@ -12,7 +12,7 @@
 //! session transport produces: the three paths and bodies, the session headers, and the call
 //! message from a reply that also carries another message.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -35,11 +35,13 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+use super::body_placeholders::contract_body_placeholders;
 use super::corpus::{Case, Kind};
 use super::differential::{
     DifferentialError, Extras, FailingAccept, Verdict, run_differential, run_leg,
     spawn_listener_target,
 };
+use super::large_body::{LARGE_BODY_BYTES, expand, placeholder};
 use super::{
     DriverError, Replay, Transports, classify, expanded, mcp_session, no_waivers, observe,
     open_window, v3_case,
@@ -68,6 +70,8 @@ struct Received {
     path: String,
     headers: BTreeMap<String, String>,
     body: Value,
+    /// The body bytes as read, before parsing.
+    raw: Vec<u8>,
 }
 
 type Log = Arc<Mutex<Vec<Received>>>;
@@ -178,6 +182,7 @@ async fn session_backend(call_reply: Value, framing: Framing) -> (SocketAddr, Lo
                                 })
                                 .collect(),
                             body: message.clone(),
+                            raw: bytes.to_vec(),
                         });
                         let (status, headers, text) =
                             session_answer(&message, &call_reply, framing);
@@ -692,5 +697,248 @@ async fn the_session_stub_refuses_a_message_without_the_replay_key() {
         statuses,
         [401, 401, 200],
         "the stub answers initialize only for the replay key's bearer credential"
+    );
+}
+
+/// The answer pointer the base64url-JSON MCP case declares.
+const B64_ANSWER_POINTER: &str = "/response/result/structuredContent/next";
+/// The answer pointer the base64url-JSON MCP case masks and leaves undeclared.
+const B64_UNDECLARED_POINTER: &str = "/response/result/structuredContent/note";
+
+/// The shared base64url-JSON vector `id` (`tests/contracts/b64json_vectors.json`).
+fn b64json_vector(id: &str) -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/contracts/b64json_vectors.json");
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read vectors")).expect("json");
+    file["vectors"]
+        .as_array()
+        .expect("vectors")
+        .iter()
+        .find(|vector| vector["id"] == id)
+        .cloned()
+        .expect("the vector is present")
+}
+
+/// A call answer carrying `next` and `note` as structured content.
+fn b64json_reply(next: &Value, note: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "content": [{"type": "text", "text": "answered-by-the-session"}],
+            "structuredContent": {"next": next.clone(), "note": note.clone()},
+        },
+    })
+}
+
+/// A synthetic http MCP case whose call sends `cursor` as a placeholder and whose recorded answer
+/// holds `next` (declared) and `note` (masked, undeclared) as placeholders.
+fn b64json_case(cursor: &Value, next: &Value, note: &Value) -> Case {
+    let mut case = synthetic_case("mcp_http_b64json_probe", "mcp", Kind::Mcp, "http");
+    if let Some(invocation) = case.invocation.as_mut() {
+        invocation["arguments"]["cursor"] = cursor.clone();
+    }
+    case.response = Some(b64json_reply(next, note));
+    case.b64json_answers = vec![B64_ANSWER_POINTER.to_owned()];
+    case.mask = json!([B64_UNDECLARED_POINTER]);
+    case
+}
+
+#[tokio::test]
+async fn a_b64json_mcp_case_sends_the_encoded_value_and_observes_its_clear_form() {
+    // The backend answers the encoded value, so the observation holds the clear form only if the
+    // MCP path contracts the declared answer as the REST path does.
+    let sent_vector = b64json_vector("RT_PREFIX");
+    let answer_vector = b64json_vector("RT_CURSOR");
+    let note = json!("synthetic note");
+    let case = b64json_case(
+        &sent_vector["placeholder"],
+        &answer_vector["placeholder"],
+        &note,
+    );
+    let window = open_window();
+    let answered = b64json_reply(&answer_vector["encoded"], &note);
+    let (backend, log, task) = session_backend(answered.clone(), Framing::EventStream).await;
+    let mut transports = Transports::recorded();
+    transports.http_backend = Some(backend);
+    let home = tempfile::tempdir().expect("home");
+
+    let observed = observe(&case, home.path(), &window, &transports).await;
+    task.abort();
+    let received = log.lock().expect("session log").clone();
+    let call = received
+        .iter()
+        .find(|request| request.body["method"] == "tools/call")
+        .map(|request| request.body["params"]["arguments"]["cursor"].clone());
+
+    assert_eq!(
+        call,
+        Some(sent_vector["encoded"].clone()),
+        "the tools/call message did not carry the encoded cursor"
+    );
+    let observed = observed.expect("observe");
+    let pointers = [B64_ANSWER_POINTER.to_owned()];
+    assert_eq!(
+        observed.response,
+        contract_body_placeholders(answered, &BTreeSet::new(), &pointers),
+        "the MCP answer is not contracted as the REST path contracts it"
+    );
+    assert_eq!(
+        observed.response["result"]["structuredContent"]["next"], answer_vector["placeholder"],
+        "the observed answer is not its clear form"
+    );
+    let replay = classify(&case, &no_waivers(), &observed, &window);
+    assert!(
+        matches!(replay, Ok(Replay::Match)),
+        "the case replays: {replay:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_b64json_mcp_case_self_replays_through_the_session_stub() {
+    // The stub answers the recording with every placeholder expanded: the undeclared, masked note
+    // is observed encoded, and the declared answer holds its clear form again.
+    let sent_vector = b64json_vector("RT_PREFIX");
+    let answer_vector = b64json_vector("RT_CURSOR");
+    let undeclared = b64json_vector("RT_KEY_ORDER");
+    let case = b64json_case(
+        &sent_vector["placeholder"],
+        &answer_vector["placeholder"],
+        &undeclared["placeholder"],
+    );
+    let window = open_window();
+    let home = tempfile::tempdir().expect("home");
+
+    let observed = observe(&case, home.path(), &window, &Transports::recorded())
+        .await
+        .expect("observe");
+    let replay = classify(&case, &no_waivers(), &observed, &window);
+
+    assert_eq!(
+        observed.response["result"]["structuredContent"]["note"], undeclared["encoded"],
+        "the session stub did not answer the expanded recording"
+    );
+    assert_eq!(
+        observed.response["result"]["structuredContent"]["next"], answer_vector["placeholder"],
+        "the self-replayed answer is not its clear form"
+    );
+    assert!(
+        matches!(replay, Ok(Replay::Match)),
+        "the case self-replays: {replay:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_b64json_mcp_differential_leg_sends_the_encoded_value_and_observes_its_clear_form() {
+    // A differential leg sends the invocation the case holds, so the session reads the encoded
+    // cursor only if the leg expands the placeholder, and the leg observes the clear form only if
+    // it contracts the declared answer as the self-replay does.
+    let sent_vector = b64json_vector("RT_PREFIX");
+    let answer_vector = b64json_vector("RT_CURSOR");
+    let note = json!("synthetic note");
+    let case = b64json_case(
+        &sent_vector["placeholder"],
+        &answer_vector["placeholder"],
+        &note,
+    );
+    let answered = b64json_reply(&answer_vector["encoded"], &note);
+    let (backend, log, task) = session_backend(answered.clone(), Framing::EventStream).await;
+    let home = tempfile::tempdir().expect("home");
+
+    let leg = run_leg(
+        &case,
+        FAMILIES,
+        RouteBackend::Proxy,
+        backend,
+        home.path(),
+        Extras::default(),
+    )
+    .await;
+    task.abort();
+    let received = log.lock().expect("session log").clone();
+    let call = received
+        .iter()
+        .find(|request| request.body["method"] == "tools/call")
+        .map(|request| request.body["params"]["arguments"]["cursor"].clone());
+
+    assert_eq!(
+        call,
+        Some(sent_vector["encoded"].clone()),
+        "the leg's tools/call message did not carry the encoded cursor"
+    );
+    let leg = leg.expect("the proxy leg");
+    let pointers = [B64_ANSWER_POINTER.to_owned()];
+    assert_eq!(
+        leg.response,
+        contract_body_placeholders(answered, &BTreeSet::new(), &pointers),
+        "the leg's MCP answer is not contracted as the self-replay contracts it"
+    );
+    assert_eq!(
+        leg.response["result"]["structuredContent"]["next"], answer_vector["placeholder"],
+        "the leg's observed answer is not its clear form"
+    );
+}
+
+/// A call answer echoing `text` as its text content.
+fn echo_reply(text: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {"content": [{"type": "text", "text": text}]},
+    })
+}
+
+#[tokio::test]
+async fn a_large_body_mcp_differential_leg_sends_the_generated_text_and_observes_its_placeholder() {
+    // A differential leg sends the invocation the case holds, so the session reads the generated
+    // text only if the leg expands the placeholder, and the leg observes the placeholder again
+    // only if it contracts the echoed text as the self-replay does.
+    let held = placeholder(LARGE_BODY_BYTES);
+    let mut case = synthetic_case("mcp_http_large_body_probe", "mcp", Kind::Mcp, "http");
+    let invocation = case.invocation.as_mut().expect("an invocation");
+    invocation["arguments"]["text"] = Value::String(held.clone());
+    let sent = serde_json::to_vec(&recorder_messages(&expand(invocation.clone()))[2])
+        .expect("serialize the expanded call");
+    case.response = Some(echo_reply(&held));
+    let answered = expand(echo_reply(&held));
+    let (backend, log, task) = session_backend(answered, Framing::EventStream).await;
+    let home = tempfile::tempdir().expect("home");
+
+    let leg = run_leg(
+        &case,
+        FAMILIES,
+        RouteBackend::Proxy,
+        backend,
+        home.path(),
+        Extras::default(),
+    )
+    .await;
+    task.abort();
+    let received = log.lock().expect("session log").clone();
+    let call = received
+        .iter()
+        .find(|request| request.body["method"] == "tools/call")
+        .map(|request| request.raw.clone());
+    let shown = call
+        .as_deref()
+        .map(|bytes| String::from_utf8_lossy(&bytes[..bytes.len().min(160)]).into_owned());
+
+    assert!(
+        call.as_deref() == Some(sent.as_slice()),
+        "the leg's tools/call message was {:?} bytes beginning {shown:?}; the expanded call is {} \
+         bytes",
+        call.as_ref().map(Vec::len),
+        sent.len()
+    );
+    let leg = leg.expect("the proxy leg");
+    let text = leg.response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        leg.response == echo_reply(&held),
+        "the leg's observed text is {} characters, not its placeholder",
+        text.len()
     );
 }
