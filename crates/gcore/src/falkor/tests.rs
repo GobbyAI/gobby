@@ -406,7 +406,9 @@ fn live_falkor_fixture_from(
 /// Live tests against the isolated store; they run in the `falkor-store` nextest group.
 mod falkor_store {
     use super::*;
-    use crate::falkor::suspension::{SAVED_KEY, SnapshotSuspension};
+    use crate::falkor::suspension::{
+        SAVED_KEY, SnapshotSuspension, SuspensionStore, before_restore_exec, heal,
+    };
 
     const SCHEDULE: &str = "3600 1 300 100";
 
@@ -466,6 +468,81 @@ mod falkor_store {
                     redis::cmd("DEL").arg(SAVED_KEY).query(&mut self.conn);
             }
         }
+    }
+
+    fn pending_restore() -> anyhow::Result<(FalkorConfig, String, GraphClient, RestoreStore)> {
+        let (config, graph_name) = live_falkor_fixture()?
+            .expect("isolated FalkorDB is required for the live restore interleaving");
+        let mut conn = raw_connection(&config);
+        let found_save = config_get_save(&mut conn);
+        let saved_key_existed = exists(&mut conn, SAVED_KEY);
+        assert!(
+            !saved_key_existed,
+            "the isolated store already has a pending restore"
+        );
+        let mut restore = RestoreStore {
+            conn,
+            found_save,
+            saved_key_existed,
+        };
+        let mut healer = GraphClient::from_config(&config, &graph_name)?;
+        config_set_save(&mut restore.conn, "")?;
+        assert!(healer.set_nx(SAVED_KEY, SCHEDULE)?);
+        Ok((config, graph_name, healer, restore))
+    }
+
+    #[test]
+    fn healer_aborts_when_a_second_connection_publishes_a_holder() -> anyhow::Result<()> {
+        let (config, _, mut healer, mut restore) = pending_restore()?;
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let published = std::rc::Rc::clone(&holder);
+        before_restore_exec(move || {
+            *published.borrow_mut() =
+                Some(SnapshotSuspension::acquire(&config, None).expect("publish a second holder"));
+        });
+
+        heal(&mut healer)?;
+
+        assert!(
+            holder.borrow().is_some(),
+            "the second connection published a live holder"
+        );
+        assert_eq!(
+            config_get_save(&mut restore.conn),
+            "",
+            "a holder published after WATCH must keep snapshots suspended"
+        );
+        let saved: Option<String> = redis::cmd("GET").arg(SAVED_KEY).query(&mut restore.conn)?;
+        assert_eq!(saved.as_deref(), Some(SCHEDULE));
+        Ok(())
+    }
+
+    #[test]
+    fn competing_healer_aborts_cleanly_after_the_first_healer_restores() -> anyhow::Result<()> {
+        let (config, graph_name, mut second, mut restore) = pending_restore()?;
+        let mut first = GraphClient::from_config(&config, &graph_name)?;
+        const AFTER_FIRST: &str = "7200 2";
+        before_restore_exec(move || {
+            heal(&mut first).expect("the first healer restores the schedule");
+            assert_eq!(
+                first.config_get_save().expect("read restored schedule"),
+                SCHEDULE
+            );
+            // Any CONFIG SET by the losing healer would overwrite this schedule.
+            first
+                .config_set_save(AFTER_FIRST)
+                .expect("change the schedule after the first restore");
+        });
+
+        heal(&mut second)?;
+
+        assert_eq!(
+            config_get_save(&mut restore.conn),
+            AFTER_FIRST,
+            "the losing healer must abort without resetting the schedule again"
+        );
+        assert!(!exists(&mut restore.conn, SAVED_KEY));
+        Ok(())
     }
 
     #[test]

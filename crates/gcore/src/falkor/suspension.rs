@@ -28,6 +28,22 @@ pub const HOLDER_KEY_PREFIX: &str = "gobby:snapshot-suspend:holder:";
 pub const HOLDER_KEY_PATTERN: &str = "gobby:snapshot-suspend:holder:*";
 const GENERATION_KEY: &str = "gobby:snapshot-suspend:generation";
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RESTORE_EXEC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn before_restore_exec(run: impl FnOnce() + 'static) {
+    assert!(
+        BEFORE_RESTORE_EXEC
+            .with(|hook| hook.replace(Some(Box::new(run))))
+            .is_none(),
+        "only one restore interleaving may be armed"
+    );
+}
+
 fn suspension_holder_exists(conn: &mut redis::Connection) -> anyhow::Result<bool> {
     let mut cursor: u64 = 0;
     loop {
@@ -142,6 +158,10 @@ impl SuspensionStore for GraphClient {
         })();
         match candidate {
             Ok(Some(saved)) => {
+                #[cfg(test)]
+                if let Some(run) = BEFORE_RESTORE_EXEC.with(std::cell::RefCell::take) {
+                    run();
+                }
                 // EXEC returns nil when a holder published or another healer restored first.
                 redis::pipe()
                     .atomic()
