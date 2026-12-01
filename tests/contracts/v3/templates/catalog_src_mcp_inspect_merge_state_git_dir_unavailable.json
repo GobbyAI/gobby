@@ -22,13 +22,6 @@
       "sql": "catalog_src_mcp_inspect_merge_state_git_dir_unavailable.sql"
     }
   ],
-  "normalizers": {
-    "/response/error": {
-      "name": "pattern",
-      "pattern": "/(?:[^/'\\s]+/)+\\.gobby-home/projects/catalog_src_mcp_inspect_merge_state_git_dir_unavailable/synthetic-absent",
-      "sample": "/tmp/synthetic-run/.gobby-home/projects/catalog_src_mcp_inspect_merge_state_git_dir_unavailable/synthetic-absent"
-    }
-  },
   "tags": ["scope:python_observed"],
   "mask": []
 }
