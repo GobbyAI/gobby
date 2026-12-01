@@ -764,7 +764,7 @@ fn handshake_interactive_once(
     persist_interactive(ctx, grant, &token)
 }
 
-fn persist_interactive(
+pub(super) fn persist_interactive(
     ctx: &AcquireCtx,
     grant: GrantBundle,
     bearer: &str,

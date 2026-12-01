@@ -3381,6 +3381,22 @@ fn a_rehandshake_over_a_skewed_cached_grant_handshakes_and_rewrites_it() {
 }
 
 #[test]
+fn a_valid_higher_generation_cache_from_a_concurrent_acquire_is_kept() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    let mut newer = grant.clone();
+    newer.capabilities.postgres = PostgresCapability::Unavailable {};
+    newer.deployment.fencing_epoch = grant.deployment.fencing_epoch + 10;
+    let newer = newer.with_checksum();
+    write_grant_file(&path, &newer).expect("write");
+    let ctx = super::AcquireCtx::from_request(&harness.request(None)).expect("ctx");
+    let acquired = super::persist_interactive(&ctx, grant, TOKEN).expect("keep");
+    assert_eq!(acquired.source, GrantSource::Cache);
+    assert_eq!(acquired.bundle, newer);
+    assert_eq!(load_grant_file(&path).expect("cache"), newer);
+}
+
+#[test]
 fn a_shared_cache_from_another_deployment_is_not_served() {
     let harness = Harness::new();
     let (grant, path) = cache_rehandshake_fixture(&harness);
