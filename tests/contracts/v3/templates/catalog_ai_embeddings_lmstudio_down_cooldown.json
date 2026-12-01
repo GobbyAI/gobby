@@ -26,7 +26,8 @@
     }
   ],
   "side_effects": [
-    {"channel": "provider_loopback", "match": {"fakes": ["embedding"]}}
+    {"channel": "provider_loopback", "match": {"fakes": ["embedding"]}},
+    {"channel": "stub_calls", "match": {"stubs": ["lms"]}}
   ],
   "mask": []
 }

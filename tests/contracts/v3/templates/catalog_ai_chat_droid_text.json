@@ -45,5 +45,15 @@
       }
     }
   ],
+  "side_effects": [
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "droid"
+        ]
+      }
+    }
+  ],
   "mask": []
 }
