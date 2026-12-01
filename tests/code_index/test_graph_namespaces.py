@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import re
 import uuid
 from pathlib import Path
@@ -12,8 +14,10 @@ from falkordb import FalkorDB
 from gobby.code_index.graph_namespaces import (
     CODE_GRAPH_NAME,
     CODE_GRAPH_NODE_LABELS,
+    graph_namespace_lister,
     list_graph_namespaces,
 )
+from gobby.config.persistence import DatabasesConfig, FalkorConfig
 from tests.fixtures.falkor_store import isolated_falkor_or_skip
 
 pytestmark = pytest.mark.unit
@@ -36,6 +40,21 @@ def test_graph_name_matches_the_rust_code_graph_name() -> None:
     match = re.search(r'pub const CODE_GRAPH_NAME: &str = "([^"]+)";', source)
     assert match is not None, "the Rust CODE_GRAPH_NAME declaration moved"
     assert CODE_GRAPH_NAME == match[1]
+
+
+def test_wired_lister_reads_the_code_graph_of_the_configured_store() -> None:
+    assert graph_namespace_lister(DatabasesConfig()) is None, "FalkorDB off lists nothing"
+
+    databases = DatabasesConfig(
+        falkordb=FalkorConfig(host="127.0.0.1", port=26379, password="secret")
+    )
+    lister = graph_namespace_lister(databases)
+    assert isinstance(lister, functools.partial)
+    assert lister.func is list_graph_namespaces
+    assert lister.keywords == {"host": "127.0.0.1", "port": 26379, "password": "secret"}
+    assert inspect.signature(list_graph_namespaces).parameters["graph_name"].default == (
+        CODE_GRAPH_NAME
+    )
 
 
 @pytest.mark.integration
