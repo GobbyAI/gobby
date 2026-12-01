@@ -29,7 +29,6 @@ from gobby.config.secret_mask import MASKED_SECRET
 from gobby.config.values import ConfigValuesError, ConfigValuesService
 from gobby.llm.base import LLMTextResult
 from gobby.llm.local_provider_adapters import create_local_provider_adapter
-from gobby.runtime_grants.service import _vision_extract_enabled
 from gobby.storage.config_mutations import ConfigMutationResult, ConfigPatch
 from gobby.storage.config_repository import ConfigRepository
 from gobby.storage.secrets import SecretStore
@@ -1220,19 +1219,6 @@ async def test_responses_path_evidence_migration(monkeypatch: pytest.MonkeyPatch
         provider_installed=lambda _entry: True,
     )
     assert registry.binding(AICapability.VISION_EXTRACT, "endpoint:openrouter") is None
-    snapshot = ConfigSnapshot(
-        revision=1,
-        desired=DaemonConfig(ai={"generation": {"endpoints": {"openrouter": unknown}}}),
-        active=DaemonConfig(ai={"generation": {"endpoints": {"openrouter": unknown}}}),
-        row_revisions={},
-        pending_restart_keys=frozenset(),
-        failed_live_keys={},
-        desired_values={},
-        active_values={},
-        desired_bindings={},
-        active_bindings={},
-    )
-    assert _vision_extract_enabled(snapshot) is False
 
 
 def test_vision_extract_field_stripped_on_load() -> None:
@@ -1253,19 +1239,6 @@ def test_vision_extract_field_stripped_on_load() -> None:
         provider_installed=lambda _entry: True,
     )
     assert registry.binding(AICapability.VISION_EXTRACT, "endpoint:legacy") is None
-    snapshot = ConfigSnapshot(
-        revision=1,
-        desired=DaemonConfig(ai={"generation": {"endpoints": {"legacy": endpoint}}}),
-        active=DaemonConfig(ai={"generation": {"endpoints": {"legacy": endpoint}}}),
-        row_revisions={},
-        pending_restart_keys=frozenset(),
-        failed_live_keys={},
-        desired_values={},
-        active_values={},
-        desired_bindings={},
-        active_bindings={},
-    )
-    assert _vision_extract_enabled(snapshot) is False
 
 
 def test_activate_request_accepts_chat_completions_protocols() -> None:

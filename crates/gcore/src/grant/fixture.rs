@@ -105,7 +105,6 @@ pub fn managed_direct_grant(
             embed: AiCapability::Unavailable {},
             text_generate: AiCapability::Unavailable {},
             tool_chat: AiCapability::Unavailable {},
-            vision_extract: AiCapability::Unavailable {},
             audio_transcribe: AiCapability::Unavailable {},
             broker_operations: Vec::new(),
         },

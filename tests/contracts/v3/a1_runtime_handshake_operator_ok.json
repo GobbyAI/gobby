@@ -81,9 +81,6 @@
           "tool_chat": {
             "mode": "daemon"
           },
-          "vision_extract": {
-            "mode": "unavailable"
-          },
           "audio_transcribe": {
             "mode": "unavailable"
           },

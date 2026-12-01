@@ -131,7 +131,6 @@ pub struct GrantCapabilities {
     pub embed: AiCapability,
     pub text_generate: AiCapability,
     pub tool_chat: AiCapability,
-    pub vision_extract: AiCapability,
     pub audio_transcribe: AiCapability,
     pub broker_operations: Vec<BrokerOperation>,
 }

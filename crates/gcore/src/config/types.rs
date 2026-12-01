@@ -86,7 +86,6 @@ pub enum AiCapability {
     Embed,
     AudioTranscribe,
     AudioTranslate,
-    VisionExtract,
     TextGenerate,
     /// Tool-calling chat completions. A distinct capability so the
     /// daemon can advertise tool-call support separately (`feature_high` proving
@@ -104,7 +103,6 @@ impl AiCapability {
             Self::Embed => "embed",
             Self::AudioTranscribe => "audio_transcribe",
             Self::AudioTranslate => "audio_translate",
-            Self::VisionExtract => "vision_extract",
             Self::TextGenerate => "text_generate",
             Self::ToolChat => "tool_chat",
         }
@@ -115,7 +113,6 @@ impl AiCapability {
             Self::Embed => ai_keys::EMBEDDINGS_NAMESPACE,
             Self::AudioTranscribe => ai_keys::AUDIO_TRANSCRIBE_NAMESPACE,
             Self::AudioTranslate => ai_keys::AUDIO_TRANSLATE_NAMESPACE,
-            Self::VisionExtract => ai_keys::VISION_EXTRACT_NAMESPACE,
             // ToolChat reuses the text_generate config namespace.
             Self::TextGenerate | Self::ToolChat => ai_keys::TEXT_GENERATE_NAMESPACE,
         }
@@ -126,7 +123,6 @@ impl AiCapability {
             Self::Embed => ai_keys::EMBEDDINGS_ROUTING,
             Self::AudioTranscribe => ai_keys::AUDIO_TRANSCRIBE_ROUTING,
             Self::AudioTranslate => ai_keys::AUDIO_TRANSLATE_ROUTING,
-            Self::VisionExtract => ai_keys::VISION_EXTRACT_ROUTING,
             Self::TextGenerate | Self::ToolChat => ai_keys::TEXT_GENERATE_ROUTING,
         }
     }
@@ -136,7 +132,6 @@ impl AiCapability {
             Self::Embed => ai_keys::EMBEDDINGS_TRANSPORT,
             Self::AudioTranscribe => ai_keys::AUDIO_TRANSCRIBE_TRANSPORT,
             Self::AudioTranslate => ai_keys::AUDIO_TRANSLATE_TRANSPORT,
-            Self::VisionExtract => ai_keys::VISION_EXTRACT_TRANSPORT,
             Self::TextGenerate | Self::ToolChat => ai_keys::TEXT_GENERATE_TRANSPORT,
         }
     }
@@ -146,7 +141,6 @@ impl AiCapability {
             Self::Embed => ai_keys::EMBEDDINGS_API_BASE,
             Self::AudioTranscribe => ai_keys::AUDIO_TRANSCRIBE_API_BASE,
             Self::AudioTranslate => ai_keys::AUDIO_TRANSLATE_API_BASE,
-            Self::VisionExtract => ai_keys::VISION_EXTRACT_API_BASE,
             Self::TextGenerate | Self::ToolChat => ai_keys::TEXT_GENERATE_API_BASE,
         }
     }
@@ -156,7 +150,6 @@ impl AiCapability {
             Self::Embed => ai_keys::EMBEDDINGS_API_KEY,
             Self::AudioTranscribe => ai_keys::AUDIO_TRANSCRIBE_API_KEY,
             Self::AudioTranslate => ai_keys::AUDIO_TRANSLATE_API_KEY,
-            Self::VisionExtract => ai_keys::VISION_EXTRACT_API_KEY,
             Self::TextGenerate | Self::ToolChat => ai_keys::TEXT_GENERATE_API_KEY,
         }
     }
@@ -166,7 +159,6 @@ impl AiCapability {
             Self::Embed => ai_keys::EMBEDDINGS_MODEL,
             Self::AudioTranscribe => ai_keys::AUDIO_TRANSCRIBE_MODEL,
             Self::AudioTranslate => ai_keys::AUDIO_TRANSLATE_MODEL,
-            Self::VisionExtract => ai_keys::VISION_EXTRACT_MODEL,
             Self::TextGenerate | Self::ToolChat => ai_keys::TEXT_GENERATE_MODEL,
         }
     }
@@ -176,7 +168,6 @@ impl AiCapability {
             Self::Embed => ai_keys::EMBEDDINGS_PROVIDER,
             Self::AudioTranscribe => ai_keys::AUDIO_TRANSCRIBE_PROVIDER,
             Self::AudioTranslate => ai_keys::AUDIO_TRANSLATE_PROVIDER,
-            Self::VisionExtract => ai_keys::VISION_EXTRACT_PROVIDER,
             Self::TextGenerate | Self::ToolChat => ai_keys::TEXT_GENERATE_PROVIDER,
         }
     }
@@ -190,7 +181,6 @@ impl std::str::FromStr for AiCapability {
             "embed" | "embeddings" => Ok(Self::Embed),
             "audio_transcribe" => Ok(Self::AudioTranscribe),
             "audio_translate" => Ok(Self::AudioTranslate),
-            "vision_extract" => Ok(Self::VisionExtract),
             "text_generate" => Ok(Self::TextGenerate),
             "tool_chat" => Ok(Self::ToolChat),
             value => Err(ParseAiCapabilityError {
@@ -405,14 +395,6 @@ pub mod ai_keys {
     pub const AUDIO_TRANSLATE_PROVIDER: &str = "ai.audio_translate.provider";
     pub const AUDIO_TRANSLATE_TARGET_LANG: &str = "ai.audio_translate.target_lang";
 
-    pub const VISION_EXTRACT_NAMESPACE: &str = "ai.vision_extract";
-    pub const VISION_EXTRACT_ROUTING: &str = "ai.vision_extract.routing";
-    pub const VISION_EXTRACT_TRANSPORT: &str = "ai.vision_extract.transport";
-    pub const VISION_EXTRACT_API_BASE: &str = "ai.vision_extract.api_base";
-    pub const VISION_EXTRACT_API_KEY: &str = "ai.vision_extract.api_key";
-    pub const VISION_EXTRACT_MODEL: &str = "ai.vision_extract.model";
-    pub const VISION_EXTRACT_PROVIDER: &str = "ai.vision_extract.provider";
-
     pub const TEXT_GENERATE_NAMESPACE: &str = "ai.text_generate";
     pub const TEXT_GENERATE_ROUTING: &str = "ai.text_generate.routing";
     pub const TEXT_GENERATE_TRANSPORT: &str = "ai.text_generate.transport";
@@ -475,12 +457,6 @@ pub mod ai_keys {
         AUDIO_TRANSLATE_MODEL,
         AUDIO_TRANSLATE_PROVIDER,
         AUDIO_TRANSLATE_TARGET_LANG,
-        VISION_EXTRACT_ROUTING,
-        VISION_EXTRACT_TRANSPORT,
-        VISION_EXTRACT_API_BASE,
-        VISION_EXTRACT_API_KEY,
-        VISION_EXTRACT_MODEL,
-        VISION_EXTRACT_PROVIDER,
         TEXT_GENERATE_ROUTING,
         TEXT_GENERATE_TRANSPORT,
         TEXT_GENERATE_API_BASE,

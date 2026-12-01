@@ -63,7 +63,6 @@ REQUIRED_MODES: dict[str, frozenset[str]] = {
     "embed": frozenset({"daemon", "unavailable"}),
     "text_generate": frozenset({"daemon", "unavailable"}),
     "tool_chat": frozenset({"daemon", "unavailable"}),
-    "vision_extract": frozenset({"daemon", "unavailable"}),
     "audio_transcribe": frozenset({"daemon", "unavailable"}),
 }
 
@@ -97,7 +96,6 @@ def test_grant_vectors_round_trip() -> None:
         found["embed"].add(grant.capabilities.embed.mode)
         found["text_generate"].add(grant.capabilities.text_generate.mode)
         found["tool_chat"].add(grant.capabilities.tool_chat.mode)
-        found["vision_extract"].add(grant.capabilities.vision_extract.mode)
         found["audio_transcribe"].add(grant.capabilities.audio_transcribe.mode)
 
     for name, required in REQUIRED_MODES.items():

@@ -16,7 +16,7 @@ fn ai_routing_per_capability_precedence() {
 
     let mut source = TestSource::with_values([(ai_keys::ROUTING, "off")]);
     assert_eq!(
-        resolve_capability_routing(&mut source, AiCapability::VisionExtract),
+        resolve_capability_routing(&mut source, AiCapability::AudioTranslate),
         AiRouting::Off
     );
 
