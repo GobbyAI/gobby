@@ -12,7 +12,7 @@ use gobby_daemon::startup::StartForm;
 use gobby_test_support::corpus_v2::apply_masks;
 use serde_json::{Value, json};
 
-use super::{corpus, no_worker_class_b, read_value, replay_request, v3_manifest};
+use super::{Replay, corpus, no_worker_class_b, read_value, replay_request, v3_manifest};
 use crate::admin_lifecycle::support::{
     Script, context, native_door, peer, ports, state, write_w1_marker,
 };
@@ -53,7 +53,23 @@ fn restart_script(case: &corpus::Case) -> Script {
     script
 }
 
-pub(super) async fn observe_lifecycle_case(
+/// The case's observed answer, or `None` when its recipe cannot be sent here.
+pub(super) fn observe_lifecycle_case(
+    replay: &mut Replay,
+    case: &corpus::Case,
+    raw: &Value,
+    script: Script,
+    hold_ticket: bool,
+) -> Option<Value> {
+    if !replay.prepare(raw["credential"].as_str().unwrap()) {
+        return None;
+    }
+    let observed = send_lifecycle_case(replay, case, raw, script, hold_ticket);
+    Some(replay.runtime.block_on(observed))
+}
+
+async fn send_lifecycle_case(
+    replay: &Replay,
     case: &corpus::Case,
     raw: &Value,
     script: Script,
@@ -72,6 +88,7 @@ pub(super) async fn observe_lifecycle_case(
     );
     state.client = client_for(StartForm::NoWorker);
     state.browser_testing = class_b;
+    let state = replay.credentials(state, home.path());
     let response = native_door(state, FAMILIES)
         .handle(request, peer(), false)
         .await;
@@ -119,10 +136,11 @@ pub(super) async fn observe_lifecycle_case(
     observed
 }
 
-#[tokio::test]
-async fn native_restart_recordings_match_python_response_and_w1() {
+#[test]
+fn native_restart_recordings_match_python_response_and_w1() {
     let manifest = v3_manifest();
     let dir = manifest.parent().unwrap();
+    let mut replay = Replay::new();
     let mut restart_cases = 0;
     let mut admitted_cases = Vec::new();
     let mut mismatches = Vec::new();
@@ -135,13 +153,15 @@ async fn native_restart_recordings_match_python_response_and_w1() {
             continue;
         }
         let raw = read_value(&dir.join(format!("{}.json", case.name)));
-        let observed = observe_lifecycle_case(
+        let Some(observed) = observe_lifecycle_case(
+            &mut replay,
             &case,
             &raw,
             restart_script(&case),
             case.name == "admin_restart_already_restarting",
-        )
-        .await;
+        ) else {
+            continue;
+        };
         let expected = json!({
             "response": raw["response"],
             "side_effects": raw["side_effects"]

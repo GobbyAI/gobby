@@ -1240,7 +1240,8 @@ async fn a_signed_restart_is_deferred_to_its_claim_and_nothing_else_is() {
     let restart = "/api/admin/restart";
     let protected_runs = "/api/admin/cron/protected-runs";
     let other = "/api/wiring/after-authenticated";
-    let rows: Vec<(&str, Method, &str, Vec<(&'static str, &str)>)> = vec![
+    type Headers<'a> = Vec<(&'static str, &'a str)>;
+    let rows: Vec<(&str, Method, &str, Headers<'_>)> = vec![
         (
             "restart, payload",
             Method::POST,

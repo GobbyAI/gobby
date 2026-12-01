@@ -4,8 +4,9 @@ use gobby_daemon::lifecycle::stop::control::StopIntent;
 
 use super::marker_oracle::{marker_pair, marker_values};
 use super::restart::{Restart, key_request, typed_unavailable};
-use super::support::{Failure, Script, peer, write_w1_marker};
-use super::{AGENT, LEASE_HANDOFF_PATH, RESTART_PATH, RESTART_SUPERVISOR, bearer, response_json};
+use super::seat::seat_bearer;
+use super::support::{Failure, Script, peer, request, write_w1_marker};
+use super::{LEASE_HANDOFF_PATH, RESTART_PATH, RESTART_SUPERVISOR, response_json};
 
 const FORCE_SHUTDOWN: &str = "/api/admin/shutdown?force=true";
 
@@ -48,7 +49,7 @@ async fn request_during_running_stop_answers_shutdown_in_progress_and_keeps_inte
 #[tokio::test]
 async fn holder_bearer_restart_supervisor_commits_stop_through_port() {
     let (fixture, mut requests) = Restart::new(Script::default());
-    let request = bearer(RESTART_SUPERVISOR, AGENT, "Bearer")
+    let request = seat_bearer(request(RESTART_SUPERVISOR))
         .body(Body::empty())
         .unwrap();
     assert_eq!(

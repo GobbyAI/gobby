@@ -259,7 +259,7 @@ pub(super) fn run_database() -> Option<(RunDatabase, postgres::Client)> {
 }
 
 /// Insert a session row for `token` that expires `offset` from now, as Python stores it.
-fn insert_session(client: &mut postgres::Client, token: &str, offset: &str) {
+pub(super) fn insert_session(client: &mut postgres::Client, token: &str, offset: &str) {
     client
         .execute(
             "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at) \

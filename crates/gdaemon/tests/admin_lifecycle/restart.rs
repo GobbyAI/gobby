@@ -12,6 +12,7 @@ use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::startup::StartForm;
 use serde_json::{Value, json};
 
+use super::seat::{seat_bearer, with_credentials};
 use super::support::{
     Failure, Script, context, key, native_door, peer, ports, request, state, write_w1_marker,
 };
@@ -46,6 +47,7 @@ impl Restart {
             context(home.path(), RunnerMode::Rust, Some(bindings)),
         );
         state.client = client_for(StartForm::NoWorker);
+        let state = with_credentials(state, home.path());
         let door = native_door(state, FAMILIES);
         (
             Self {
@@ -301,7 +303,7 @@ async fn dropped_request_after_commit_still_stops() {
 
 pub(super) async fn assert_holder_bearer_stop() {
     let (fixture, mut requests) = Restart::new(Script::default());
-    let bearer = super::bearer(RESTART_PATH, super::AGENT, "Bearer")
+    let bearer = seat_bearer(request(RESTART_PATH))
         .body(Body::empty())
         .unwrap();
     assert_eq!(

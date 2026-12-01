@@ -2,7 +2,7 @@ use gobby_daemon::admin_lifecycle::ports::Blockers;
 use serde_json::{Value, json};
 
 use super::restart::observe_lifecycle_case;
-use super::{corpus, read_value, v3_manifest};
+use super::{Replay, corpus, read_value, v3_manifest};
 use crate::admin_lifecycle::support::Script;
 
 const ADMITTED: [&str; 6] = [
@@ -44,10 +44,11 @@ fn shutdown_script(case: &corpus::Case) -> Script {
     script
 }
 
-#[tokio::test]
-async fn native_shutdown_and_lease_recordings_match_python_response_and_w1() {
+#[test]
+fn native_shutdown_and_lease_recordings_match_python_response_and_w1() {
     let manifest = v3_manifest();
     let dir = manifest.parent().unwrap();
+    let mut replay = Replay::new();
     let mut shutdown_cases = 0;
     let mut lease_cases = 0;
     let mut admitted_cases = Vec::new();
@@ -63,7 +64,11 @@ async fn native_shutdown_and_lease_recordings_match_python_response_and_w1() {
             continue;
         }
         let raw = read_value(&dir.join(format!("{}.json", case.name)));
-        let observed = observe_lifecycle_case(&case, &raw, shutdown_script(&case), false).await;
+        let Some(observed) =
+            observe_lifecycle_case(&mut replay, &case, &raw, shutdown_script(&case), false)
+        else {
+            continue;
+        };
         let expected = json!({
             "response": raw["response"],
             "side_effects": raw["side_effects"]

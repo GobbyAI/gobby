@@ -19,6 +19,7 @@ mod admission_fixes;
 mod blockers;
 mod marker_oracle;
 mod restart;
+pub(crate) mod seat;
 mod shutdown;
 pub(crate) mod support;
 use support::{Failure, Script, context, key, peer, ports, request, state};
