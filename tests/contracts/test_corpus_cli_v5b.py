@@ -85,6 +85,8 @@ LEAF_ROWS = (
 )
 ROWS = tuple(sorted((*GROUP_ROWS, *LEAF_ROWS)))
 SUCCESS_SUFFIX = " success path"
+# The rows whose success path the family policy file lists, with its reason, as unrecordable.
+UNRECORDABLE = frozenset({"CLI gobby mcp-proxy auth", "CLI gobby mcp-proxy recommend-tools"})
 PENDING_OWNER = "pending"
 FAMILY_NAME_PREFIX = "cli-v5b-"
 RUN_DATABASE_URL = "postgresql://cli:cli@127.0.0.1:5432/cli_v5b_probe"

@@ -6,8 +6,16 @@ the v3 manifest owns the CLI rows its selectors match; together those chunks own
 has a recorded case in its owner's family and in no other cli family. A leaf row also has a
 success golden: a run of the verb that exits 0, or one tagged as a known-bad candidate that
 records the Python flaw on that path. Otherwise the family policy file lists the row's success
-path as one the sandbox cannot record, with its reason and an owner. A family test module that
-declares its deferred successes declares exactly that list.
+path as one the sandbox cannot record, with its reason and an owner.
+
+Each family's deferred successes are declared by its family pin test module,
+``tests/contracts/test_corpus_cli_<chunk>.py``, as ``DEFERRED_ROWS`` (``<row> success path``
+items) or ``UNRECORDABLE`` (row keys). The ``v3_pins`` modules carry only the case file list the
+recorder's ``--pins`` rewrites, so they cannot hold it. Every cli family declares one, an empty
+set included, and it equals the family policy file's ``cannot_record`` list.
+
+This pin spans the port map and every cli family, so it sits beside the family pin modules
+rather than in ``test_corpus_cli.py``, which holds the loader rules of a single cli case.
 
 Each test first requires the recorded cases, so none passes on an absent corpus.
 """
@@ -104,7 +112,7 @@ def _is_success_golden(case: Mapping[str, Any]) -> bool:
 
 
 def _declared_deferrals(family: str) -> frozenset[str] | None:
-    """The deferred successes a family test module declares, or None when it reads its policy."""
+    """The deferred successes a family pin test module declares, or None when it declares none."""
     module = importlib.import_module(TEST_MODULE.format(family=family))
     deferred = getattr(module, "DEFERRED_ROWS", None)
     if deferred is not None:
@@ -194,6 +202,7 @@ def test_each_cli_family_declares_its_cannot_record_list_as_its_deferred_rows() 
     for family in sorted(by_family):
         declared = _declared_deferrals(family)
         if declared is None:
+            differing.append(f"{family}: its pin test module declares no deferred rows")
             continue
         listed = frozenset(str(entry.get("item")) for entry in _cannot_record(family))
         if listed != declared:

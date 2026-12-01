@@ -36,6 +36,9 @@ SELECTOR = re.compile(r"^CLI gobby (tasks|plan|plans)( |$)")
 KEY_PREFIX = "CLI gobby "
 HELP_FLAG = "--help"
 USAGE_EXIT = 2
+# The rows whose success path the family policy file lists as unrecordable: none, every leaf
+# records its success.
+UNRECORDABLE: frozenset[str] = frozenset()
 HUB = "postgresql://gobby_test:gobby_test@127.0.0.1:60892"
 ROWS: tuple[str, ...] = (
     "CLI gobby plan",

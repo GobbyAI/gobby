@@ -84,6 +84,29 @@ LEAF_ROWS = (
 RUNNABLE_GROUPS = ("CLI gobby hub-backup", "CLI gobby rollback pin")
 ROWS = tuple(sorted((*GROUP_ROWS, *LEAF_ROWS)))
 SUCCESS_SUFFIX = " success path"
+# The rows whose success path the family policy file lists, with its reason, as unrecordable.
+UNRECORDABLE = frozenset(
+    {
+        "CLI gobby cutover",
+        "CLI gobby datastores expose",
+        "CLI gobby datastores rotate-password",
+        "CLI gobby health",
+        "CLI gobby hub-backup",
+        "CLI gobby hub-backup restore",
+        "CLI gobby postgres backup",
+        "CLI gobby postgres install",
+        "CLI gobby postgres restore",
+        "CLI gobby qdrant install",
+        "CLI gobby restart",
+        "CLI gobby rollback burn",
+        "CLI gobby rollback hold extend",
+        "CLI gobby rollback pin",
+        "CLI gobby rollback pin extend",
+        "CLI gobby rollback restore",
+        "CLI gobby rollback unpin",
+        "CLI gobby start",
+    }
+)
 RUN_DATABASE_URL = "postgresql://cli:cli@127.0.0.1:5432/cli_v1a_probe"
 
 

@@ -94,6 +94,8 @@ LEAF_ROWS = (
 )
 ROWS = tuple(sorted((*GROUP_ROWS, *LEAF_ROWS)))
 SUCCESS_SUFFIX = " success path"
+# The rows whose success path the family policy file lists, with its reason, as unrecordable.
+UNRECORDABLE = frozenset({"CLI gobby hooks test", "CLI gobby webhooks list"})
 KNOWN_BAD_PREFIX = "known_bad_candidate:"
 PENDING_OWNER = "pending"
 SEED = "cli_v5a_fixtures.sql"
