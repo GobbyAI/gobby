@@ -3488,6 +3488,41 @@ fn refresh_or_fail_reread_names_cached_grant_source() {
 }
 
 #[test]
+fn a_replaced_interactive_cache_for_another_project_is_not_served_by_a_refresh() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    let mut foreign = grant.clone();
+    foreign.principal.project_id = "another-project".into();
+    write_grant_file(&path, &foreign.with_checksum()).expect("write");
+    let scripted = spawn_scripted(vec![
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Handshake {
+            grant: Box::new(grant.clone()),
+        },
+        Step::Config { revision: 2 },
+    ]);
+    write_binding_for(&harness, &scripted.url, &grant.deployment.token);
+    let ctx =
+        super::AcquireCtx::from_request(&harness.request(Some(scripted.url.clone()))).expect("ctx");
+    let acquired = super::refresh_or_fail(
+        &ctx,
+        Some(&grant),
+        GrantSource::Cache,
+        path.clone(),
+        false,
+        true,
+        None,
+    )
+    .expect("refresh");
+    assert_eq!(acquired.bundle.principal.project_id, PROJECT);
+    assert_eq!(acquired.source, GrantSource::Handshake);
+    let _ = join(scripted);
+}
+
+#[test]
 fn envelope_cache_with_skewed_grant_reports_inner_typed_error() {
     let harness = Harness::new();
     let grant = fixture_grant(PrincipalKind::Interactive);
