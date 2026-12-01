@@ -78,45 +78,74 @@ pub(crate) fn path_overlay_id(worktree_path: &str) -> String {
     .to_string()
 }
 
-/// A `projects` row for `parent_id` and a worktree of it at `worktree_path` on this machine, so
-/// the issuance function admits the worktree's overlay as a claim. Deleted on drop.
+/// A worktree of `parent_id` at `worktree_path` on this machine, so the issuance function admits
+/// the worktree's overlay as a claim. The rows this registration wrote are deleted on drop.
 pub(crate) struct RegisteredWorktree {
     owner_database_url: String,
     worktree_id: uuid::Uuid,
-    parent_id: uuid::Uuid,
+    /// The parent's `projects` row, when this registration wrote it.
+    parent_row: Option<uuid::Uuid>,
 }
 
 impl RegisteredWorktree {
+    /// Writes a `projects` row for `parent_id` and the worktree row under it.
     pub(crate) fn register(
         owner: &mut postgres::Client,
         owner_database_url: &str,
         parent_id: &str,
         worktree_path: &str,
     ) -> anyhow::Result<Self> {
-        let machine_id = db::id_param(&gobby_core::machine::read_local_machine_id()?)?;
         let parent_id = db::id_param(parent_id)?;
-        let worktree_id = uuid::Uuid::new_v4();
         let registered = Self {
             owner_database_url: owner_database_url.to_string(),
-            worktree_id,
-            parent_id,
+            worktree_id: uuid::Uuid::new_v4(),
+            parent_row: Some(parent_id),
         };
         owner.execute(
             "INSERT INTO projects (id, name) VALUES ($1, $2)",
             &[&parent_id, &format!("gcode-clear-claim-{parent_id}")],
         )?;
+        registered.insert_worktree(owner, parent_id, worktree_path)?;
+        Ok(registered)
+    }
+
+    /// Writes only the worktree row, under a parent whose `projects` row already exists.
+    #[cfg(gcode_postgres_tests)]
+    pub(crate) fn register_under_existing_parent(
+        owner: &mut postgres::Client,
+        owner_database_url: &str,
+        parent_id: &str,
+        worktree_path: &str,
+    ) -> anyhow::Result<Self> {
+        let parent_id = db::id_param(parent_id)?;
+        let registered = Self {
+            owner_database_url: owner_database_url.to_string(),
+            worktree_id: uuid::Uuid::new_v4(),
+            parent_row: None,
+        };
+        registered.insert_worktree(owner, parent_id, worktree_path)?;
+        Ok(registered)
+    }
+
+    fn insert_worktree(
+        &self,
+        owner: &mut postgres::Client,
+        parent_id: uuid::Uuid,
+        worktree_path: &str,
+    ) -> anyhow::Result<()> {
+        let machine_id = db::id_param(&gobby_core::machine::read_local_machine_id()?)?;
         owner.execute(
             "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path)
              VALUES ($1, $2, $3, $4, $5)",
             &[
-                &worktree_id,
+                &self.worktree_id,
                 &parent_id,
                 &machine_id,
-                &format!("gcode-clear-claim-{worktree_id}"),
+                &format!("gcode-clear-claim-{}", self.worktree_id),
                 &worktree_path,
             ],
         )?;
-        Ok(registered)
+        Ok(())
     }
 }
 
@@ -124,19 +153,20 @@ impl Drop for RegisteredWorktree {
     fn drop(&mut self) {
         match db::connect_readwrite(&self.owner_database_url) {
             Ok(mut owner) => {
-                for (statement, id) in [
-                    ("DELETE FROM worktrees WHERE id = $1", self.worktree_id),
-                    ("DELETE FROM projects WHERE id = $1", self.parent_id),
-                ] {
+                let rows =
+                    std::iter::once(("DELETE FROM worktrees WHERE id = $1", self.worktree_id))
+                        .chain(
+                            self.parent_row
+                                .map(|id| ("DELETE FROM projects WHERE id = $1", id)),
+                        );
+                for (statement, id) in rows {
                     if let Err(error) = owner.execute(statement, &[&id]) {
-                        eprintln!("could not remove the graph clear test registration: {error}");
+                        eprintln!("could not remove the test worktree registration: {error}");
                     }
                 }
             }
             Err(error) => {
-                eprintln!(
-                    "could not connect to remove the graph clear test registration: {error:#}"
-                );
+                eprintln!("could not connect to remove the test worktree registration: {error:#}");
             }
         }
     }

@@ -2,9 +2,9 @@
 //! paths against the PostgreSQL test hub and the isolated graph store. Each overlay event
 //! (a deleted file, a file that matches its parent again, an edit, a deselected path handed to a
 //! sync) deletes the versions it unreferences from the overlay's graph namespace. A registry
-//! project's edits and deletions delete nothing: content GC owns those versions. A pin copy that
-//! an event leaves behind (a busy path, a failed retirement) is removed by repair under the
-//! overlay's claim.
+//! project's edits and deletions delete nothing: content GC owns those versions. Two tests
+//! require repair under the overlay's claim to remove a pin copy that an event leaves behind (a
+//! busy path, a failed retirement); repair does not do that yet.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use crate::index::{api, hasher};
 use crate::index_lock::{self, IndexLockPolicy};
 use crate::output::Format;
 use crate::projection::sync::{SilentProjectionProgress, sync_after_index};
-use crate::visibility::grant_fixture::{MaintenancePrincipal, path_overlay_id};
+use crate::visibility::grant_fixture::{MaintenancePrincipal, RegisteredWorktree, path_overlay_id};
 use crate::visibility::pin_fixture::PinFixture;
 use gobby_core::falkor::GraphClient;
 
@@ -874,48 +874,6 @@ fn pinned_sync_retires_the_copy_a_busy_repin_left() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A `worktrees` row naming the overlay's checkout under its parent on this machine, so the
-/// issuance function admits the overlay as a claim of a binding issued for the parent, whose
-/// `projects` row the worktree's checkout seed already wrote. Deleted on drop.
-struct OverlayRegistration {
-    database_url: String,
-    worktree_id: uuid::Uuid,
-}
-
-impl OverlayRegistration {
-    fn register(tree: &Worktree) -> anyhow::Result<Self> {
-        let worktree_id = uuid::Uuid::new_v4();
-        let registration = Self {
-            database_url: tree.parent.database_url.clone(),
-            worktree_id,
-        };
-        tree.conn()?.execute(
-            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path)
-             VALUES ($1, $2, $3, $4, $5)",
-            &[
-                &worktree_id,
-                &db::id_param(&tree.parent.project_id)?,
-                &db::id_param(&tree.overlay.machine_id)?,
-                &format!("gcode-stranded-copy-{worktree_id}"),
-                &tree.overlay_root.to_string_lossy().into_owned(),
-            ],
-        )?;
-        Ok(registration)
-    }
-}
-
-impl Drop for OverlayRegistration {
-    fn drop(&mut self) {
-        let result = db::connect_readwrite(&self.database_url).and_then(|mut conn| {
-            conn.execute("DELETE FROM worktrees WHERE id = $1", &[&self.worktree_id])?;
-            Ok(())
-        });
-        if let Err(error) = result {
-            eprintln!("could not remove the stranded copy test's worktree row: {error:#}");
-        }
-    }
-}
-
 /// Pins and projects the parent's `GONE` and `STAY`, moves the parent on so that `GONE` is
 /// deleted, and runs `unpin`, the re-pin that removes `GONE`'s pin but leaves its copy. Checks
 /// that the pin row is gone and the copy is still in the overlay's namespace, and returns the
@@ -952,9 +910,11 @@ fn strand_removed_pin_copy(
     Ok((gone, stay))
 }
 
-/// Runs `gcode repair` on the overlay under a maintenance binding that claims it. The overlay's
-/// state row first gets this binary's indexer version, as an earlier repair's full run leaves it,
-/// so the run takes its incremental branch and reads the graph.
+/// Runs `gcode repair` on the overlay under a maintenance binding that claims it, once the
+/// overlay's checkout is registered as a worktree of the parent (whose `projects` row the
+/// checkout seed already wrote). The overlay's state row first gets this binary's indexer
+/// version, as an earlier repair's full run leaves it, so the run takes its incremental branch
+/// and reads the graph.
 fn repair_under_overlay_claim(tree: &Worktree) -> anyhow::Result<()> {
     let mut conn = tree.conn()?;
     let stamped = conn.execute(
@@ -977,7 +937,12 @@ fn repair_under_overlay_claim(tree: &Worktree) -> anyhow::Result<()> {
         Some(env!("CARGO_PKG_VERSION")),
         "the overlay's state row carries this binary's indexer version"
     );
-    let _registration = OverlayRegistration::register(tree)?;
+    let _registration = RegisteredWorktree::register_under_existing_parent(
+        &mut conn,
+        &tree.parent.database_url,
+        &tree.parent.project_id,
+        &tree.overlay_root.to_string_lossy(),
+    )?;
     let claimed = MaintenancePrincipal::issue(
         &mut conn,
         &tree.parent.database_url,
