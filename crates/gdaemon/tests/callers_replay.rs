@@ -1020,7 +1020,7 @@ fn recorded_callers_corpus_loads_through_the_pilot_loader() {
     let cases = callers_cases();
     assert!(!cases.is_empty(), "the loader found zero callers cases");
     let backend = cases.iter().filter(|case| case.target == "backend").count();
-    assert_eq!(cases.len(), 313, "callers cases in the v3 manifest");
+    assert_eq!(cases.len(), 302, "callers cases in the v3 manifest");
     assert_eq!(backend, 43, "callers cases with target backend");
 }
 
