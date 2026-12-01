@@ -1,0 +1,130 @@
+{
+  "version": 1,
+  "about": "Corpus cases for the cron groups and the cron startup reconcile. The tick and cleanup cases seed the same rows into two fresh migrated schemas, record the original scheduler loop on one retained scheduler in the first and replay the group through the worker facade in the second, observed live. The startup reconcile cases seed one schema, run Python's startup reconcile in a transaction that is rolled back, then run the worker op on the same rows, and compare each seeded run's outcome.",
+  "seed": {
+    "user": "c4a00000-0000-4000-8000-000000000001",
+    "machine": "c4a00000-0000-4000-8000-000000000002",
+    "foreign_machine": "c4a00000-0000-4000-8000-000000000003",
+    "project": "c4a00000-0000-4000-8000-000000000004",
+    "other_project": "c4a00000-0000-4000-8000-000000000005"
+  },
+  "tick": {
+    "group": "cron-tick",
+    "watches": [
+      {"table": "cron_runs", "key": ["id"], "columns": ["id", "cron_job_id", "machine_id"], "order": "set", "normalizers": {"id": "uuid_ordinal"}},
+      {"table": "cron_jobs", "key": ["id"], "columns": ["id", "next_run_at", "enabled"], "order": "set"}
+    ],
+    "job": {"id": "c4a00000-0000-4000-8000-0000000000a1", "run_at": "2026-01-01T00:00:00+00:00"},
+    "cases": [
+      {
+        "name": "one-dispatch-per-occurrence",
+        "about": "A due one-shot job is claimed and dispatched once in the first iteration, which adds its run and clears the job's next run and enabled flag; the second iteration finds nothing due.",
+        "iterations": 2,
+        "enabled": true,
+        "fault": null,
+        "effects": [
+          {"cron_runs": 1, "cron_jobs": 2},
+          {"cron_runs": 0, "cron_jobs": 0}
+        ],
+        "control": null
+      },
+      {
+        "name": "due-query-failure",
+        "about": "The due query raises in the first iteration, which the loop logs and survives with nothing dispatched; the second iteration claims and dispatches the job once.",
+        "iterations": 2,
+        "enabled": true,
+        "fault": "get_due_jobs",
+        "effects": [
+          {"cron_runs": 0, "cron_jobs": 0},
+          {"cron_runs": 1, "cron_jobs": 2}
+        ],
+        "control": null
+      },
+      {
+        "name": "cron-disabled",
+        "about": "cron.enabled false: no iteration checks due jobs. The control replays one enabled iteration on the same seed.",
+        "iterations": 2,
+        "enabled": false,
+        "fault": null,
+        "effects": [
+          {"cron_runs": 0, "cron_jobs": 0},
+          {"cron_runs": 0, "cron_jobs": 0}
+        ],
+        "control": {"effects": {"cron_runs": 1, "cron_jobs": 2}}
+      }
+    ]
+  },
+  "cleanup": {
+    "group": "cron-cleanup",
+    "first_run_ms": 21600000,
+    "watches": [
+      {"table": "cron_runs", "key": ["id"], "columns": ["id", "status"], "order": "set"}
+    ],
+    "job": {"id": "c4a00000-0000-4000-8000-0000000000b1"},
+    "runs": [
+      {"id": "c4a00000-0000-4000-8000-0000000000b2", "status": "completed", "created_at": "2025-01-01T00:00:00+00:00"},
+      {"id": "c4a00000-0000-4000-8000-0000000000b3", "status": "completed", "created_at": null}
+    ],
+    "cases": [
+      {
+        "name": "aged-run-pruned",
+        "about": "The first iteration deletes the run older than the retention and keeps the fresh one; the second deletes nothing.",
+        "iterations": 2,
+        "enabled": true,
+        "fault": null,
+        "effects": [{"cron_runs": 1}, {"cron_runs": 0}],
+        "control": null
+      },
+      {
+        "name": "prune-failure",
+        "about": "The prune raises in the first iteration, which the loop logs and survives with nothing deleted; the second iteration deletes the aged run.",
+        "iterations": 2,
+        "enabled": true,
+        "fault": "cleanup_old_runs",
+        "effects": [{"cron_runs": 0}, {"cron_runs": 1}],
+        "control": null
+      },
+      {
+        "name": "cron-disabled",
+        "about": "cron.enabled false: no iteration deletes anything. The control replays one enabled iteration on the same seed.",
+        "iterations": 2,
+        "enabled": false,
+        "fault": null,
+        "effects": [{"cron_runs": 0}, {"cron_runs": 0}],
+        "control": {"effects": {"cron_runs": 1}}
+      }
+    ]
+  },
+  "startup_reconcile": {
+    "cases": [
+      {
+        "name": "no-candidate",
+        "about": "An unlinked running agent spawn row with its cron session and no agent run under it: both interrupt and requeue it.",
+        "seed": "no_candidate",
+        "difference": null
+      },
+      {
+        "name": "ended-candidate",
+        "about": "The only agent run under the cron session already ended: nothing active, so both interrupt and requeue the row.",
+        "seed": "ended_candidate",
+        "difference": null
+      },
+      {
+        "name": "foreign-machine-row",
+        "about": "Another machine's unlinked row with a verified candidate on that machine: neither touches it, while both interrupt and requeue this machine's unlinked row that has no candidate.",
+        "seed": "foreign_machine",
+        "difference": null
+      },
+      {
+        "name": "one-verified-candidate",
+        "about": "A live agent run launched under the cron session before the row was linked. Python interrupts the row and requeues the job, which spawns a duplicate; the worker op links the row and marks it dispatched.",
+        "seed": "verified",
+        "difference": {
+          "label": "known-difference: cron-spawn-identity-link",
+          "python": {"status": "interrupted", "linked": false, "requeued": true},
+          "worker": {"status": "dispatched", "linked": true, "requeued": false}
+        }
+      }
+    ]
+  }
+}

@@ -125,6 +125,91 @@ def test_fetch_protected_runs_reports_a_known_empty_answer_as_no_runs() -> None:
         assert fetch_protected_runs(60887) == []
 
 
+def _gated(
+    state: str, *, opened_worker_live: object, status_code: int = 503, generation: int = 2
+) -> MagicMock:
+    """The front door's admission refusal, as health.rs's unavailable_with_admission writes it."""
+    admission: dict[str, object] = {
+        "generation": generation,
+        "state": state,
+        "failing_slot": None,
+        "incomplete_generations": 0,
+    }
+    if opened_worker_live is not None:
+        admission["opened_worker_live"] = opened_worker_live
+    return _response(
+        status_code,
+        {
+            "status": "unavailable",
+            "backend": {"state": "starting", "target": "127.0.0.1:60888", "admission": admission},
+        },
+    )
+
+
+FETCHES = [
+    pytest.param(fetch_protected_runs, id="operator"),
+    pytest.param(fetch_signed_protected_runs, id="signed"),
+]
+
+
+@pytest.mark.parametrize("fetch", FETCHES)
+@pytest.mark.parametrize("state", ["unbound", "sealed"])
+def test_a_never_opened_generation_with_no_opened_worker_live_has_no_protected_run(
+    fetch: Callable[[int], list[dict[str, Any]]], state: str
+) -> None:
+    """Cron starts only at Open, so a gate that never opened, with no opened worker live, holds
+    no protected-run lease."""
+    with (
+        patch(
+            "gobby.cli._daemon_protected_runs.signed_daemon_headers",
+            return_value=dict(SIGNED_HEADERS),
+        ),
+        patch(
+            "gobby.cli._daemon_protected_runs.httpx.get",
+            return_value=_gated(state, opened_worker_live=False),
+        ),
+    ):
+        assert fetch(60887) == []
+
+
+GATED_UNKNOWN = [
+    pytest.param(lambda: _gated("unbound", opened_worker_live=True), id="unbound-live"),
+    pytest.param(lambda: _gated("sealed", opened_worker_live=True), id="sealed-live"),
+    pytest.param(
+        lambda: _gated("unbound", opened_worker_live=True, generation=1),
+        id="fresh-supervisor-before-proof",
+    ),
+    pytest.param(lambda: _gated("unbound", opened_worker_live=None), id="no-live-flag"),
+    pytest.param(lambda: _gated("unbound", opened_worker_live=0), id="live-flag-not-a-bool"),
+    pytest.param(lambda: _gated("pending", opened_worker_live=False), id="pending"),
+    pytest.param(lambda: _gated("open", opened_worker_live=False), id="open"),
+    pytest.param(
+        lambda: _gated("unbound", opened_worker_live=False, status_code=401), id="unauthorized"
+    ),
+    pytest.param(
+        lambda: _response(503, {"status": "unavailable", "backend": {"state": "down"}}),
+        id="no-admission-report",
+    ),
+    pytest.param(lambda: _response(503, bad_json=True), id="503-not-json"),
+]
+
+
+@pytest.mark.parametrize("fetch", FETCHES)
+@pytest.mark.parametrize("outcome", GATED_UNKNOWN)
+def test_a_gated_answer_that_may_hide_an_opened_worker_stays_unknown(
+    fetch: Callable[[int], list[dict[str, Any]]], outcome: Callable[[], MagicMock]
+) -> None:
+    with (
+        patch(
+            "gobby.cli._daemon_protected_runs.signed_daemon_headers",
+            return_value=dict(SIGNED_HEADERS),
+        ),
+        patch("gobby.cli._daemon_protected_runs.httpx.get", side_effect=lambda *a, **k: outcome()),
+        pytest.raises(_unknown_answer_error()),
+    ):
+        fetch(60887)
+
+
 def test_fetch_signed_protected_runs_sends_the_signed_request_and_returns_the_runs() -> None:
     with (
         patch(
@@ -311,6 +396,33 @@ def test_clear_protected_runs_reports_an_unknown_answer_and_refuses_without_forc
 
     assert proceed is False
     assert any("unknown" in message for message in steps.errors)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param(lambda: _gated("unbound", opened_worker_live=True), id="unbound-live"),
+        pytest.param(lambda: _gated("sealed", opened_worker_live=True), id="sealed-live"),
+    ],
+)
+def test_a_gated_refusal_explains_the_possible_earlier_worker_and_names_force(
+    state: Callable[[], MagicMock],
+) -> None:
+    """The stop refusal says why: the supervisor has not seen its own worker exit, so a worker
+    from an earlier supervisor cannot be ruled out. The text the probe raises carries that, so
+    each caller that quotes it (stop, restart, cutover) shows it."""
+    steps = _Steps()
+    with patch("gobby.cli._daemon_protected_runs.httpx.get", side_effect=lambda *a, **k: state()):
+        proceed = clear_protected_runs(60887, force=False, wait=False, step=steps)
+        with pytest.raises(_unknown_answer_error()) as raised:
+            fetch_protected_runs(60887)
+
+    assert proceed is False
+    refusal = " ".join(steps.errors)
+    for text in (refusal, str(raised.value)):
+        assert "earlier supervisor" in text, text
+        assert "exit" in text, text
+    assert "--force" in refusal
 
 
 def test_clear_protected_runs_unknown_answer_with_wait_refuses_without_sleeping() -> None:

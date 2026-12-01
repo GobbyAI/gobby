@@ -563,6 +563,9 @@ fn success_failure_kind(response_body: &str) -> diagnostics::FailureKind {
 }
 
 #[cfg(test)]
+mod tests_host_outcome;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

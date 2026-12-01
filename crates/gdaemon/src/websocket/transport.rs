@@ -36,7 +36,8 @@ use super::transport_support::{
     canonical, close_after_upgrade, close_frame, close_leg, close_unregistered, handshake,
     is_loopback, same_bytes, send_leg,
 };
-use crate::front_door::health::{BackendState, unavailable};
+use crate::front_door::health::{BackendState, unavailable, unavailable_with_admission};
+use crate::front_door::worker_admission::{self, AdmissionHandle, LegFence};
 use crate::lifecycle::backend::BackendStatus;
 
 /// Connect, handshake and the first private frame share this budget.
@@ -199,6 +200,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct NativeWs {
     inner: Arc<Inner>,
+    admission: Option<AdmissionHandle>,
 }
 
 impl NativeWs {
@@ -209,6 +211,7 @@ impl NativeWs {
         backend: SocketAddr,
     ) -> Self {
         Self {
+            admission: None,
             inner: Arc::new(Inner {
                 broker,
                 secret,
@@ -221,6 +224,11 @@ impl NativeWs {
         }
     }
 
+    pub(crate) fn with_admission(mut self, admission: Option<AdmissionHandle>) -> Self {
+        self.admission = admission;
+        self
+    }
+
     /// Admits one public upgrade on `entry`.
     pub async fn accept(
         &self,
@@ -228,12 +236,45 @@ impl NativeWs {
         entry: EntryMode,
         peer: SocketAddr,
     ) -> Response<Body> {
+        self.accept_with_backend_state(request, entry, peer, BackendState::Down)
+            .await
+    }
+
+    pub(crate) async fn accept_with_backend_state(
+        &self,
+        request: Request<Body>,
+        entry: EntryMode,
+        peer: SocketAddr,
+        backend_state: BackendState,
+    ) -> Response<Body> {
+        let (fence, refusal) = match worker_admission::admit(
+            self.admission.as_ref(),
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+        ) {
+            Ok(fence) => (fence, None),
+            Err(snapshot) => (None, Some(snapshot)),
+        };
+        if let Some(snapshot) = refusal
+            && entry == EntryMode::Direct
+        {
+            return unavailable_with_admission(
+                self.inner.backend,
+                backend_state,
+                None,
+                Some(snapshot),
+            );
+        }
         let mut request = request;
         let response = match handshake(&request) {
             Ok(response) => response,
             Err(refusal) => return *refusal,
         };
         let upgrade = hyper::upgrade::on(&mut request);
+        if refusal.is_some() {
+            return self.unavailable_for(entry, response, upgrade);
+        }
         let Some(captured) = self.captured() else {
             return self.unavailable_for(entry, response, upgrade);
         };
@@ -243,7 +284,11 @@ impl NativeWs {
         let Some(leg_request) = self.leg_request(&request, entry, peer, &captured, id) else {
             return self.unavailable_for(entry, response, upgrade);
         };
-        let opened = timeout(READY_TIMEOUT, self.open_leg(leg_request, &captured)).await;
+        let opened = timeout(
+            READY_TIMEOUT,
+            self.open_leg(leg_request, &captured, fence.as_ref()),
+        )
+        .await;
         let Ok(Some((leg, ready))) = opened else {
             return self.unavailable_for(entry, response, upgrade);
         };
@@ -539,13 +584,17 @@ impl NativeWs {
 
     /// Opens the private leg and reads its first frame. `None` fails closed:
     /// a missing or late first frame, or one that is not `bridge_ready` for
-    /// version 1 and the captured generation.
+    /// version 1 and the captured generation. A leg connected after its admitted worker
+    /// generation ended fails closed too.
     async fn open_leg(
         &self,
         leg_request: Request<()>,
         captured: &Captured,
+        fence: Option<&LegFence>,
     ) -> Option<(Bridge, Ready)> {
-        let stream = TcpStream::connect(self.inner.backend).await.ok()?;
+        let stream = worker_admission::connect_leg(self.inner.backend, fence)
+            .await
+            .ok()?;
         let (mut leg, _) =
             tokio_tungstenite::client_async_with_config(leg_request, stream, Some(leg_config()))
                 .await

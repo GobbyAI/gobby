@@ -291,11 +291,25 @@ def create_cron_router(server: "HTTPServer") -> APIRouter:
     @router.post("/jobs/{job_id}/run", response_model=None)
     async def run_job_now(job_id: str) -> dict[str, Any]:
         """Trigger immediate execution of a cron job."""
+        # At call time, so a process that never runs a manual job loads no worker module.
+        from gobby.worker.periodic.cron import (
+            RETRY_AFTER_SECONDS,
+            CronReconciliationPending,
+            refuse_unless_reconciled,
+        )
+
         try:
             scheduler = server.services.cron_scheduler
             if scheduler is not None:
                 try:
+                    refuse_unless_reconciled()
                     run = await scheduler.run_now(job_id)
+                except CronReconciliationPending as exc:
+                    raise HTTPException(
+                        status_code=503,
+                        detail={"code": exc.code, "message": str(exc), "retryable": True},
+                        headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+                    ) from exc
                 except CronRunRejected as exc:
                     status_code = 409 if exc.code == "cron_job_already_running" else 429
                     raise HTTPException(

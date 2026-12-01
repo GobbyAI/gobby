@@ -123,7 +123,7 @@ fn wait_exited_unreaped(pid: i32) -> io::Result<bool> {
 }
 
 /// Whether `pid` is still this process's child, running or exited but not yet reaped.
-fn leader_unreaped(pid: i32) -> io::Result<bool> {
+pub(super) fn leader_unreaped(pid: i32) -> io::Result<bool> {
     loop {
         // SAFETY: siginfo_t is a C POD struct; waitid writes only into it.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
