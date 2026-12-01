@@ -62,7 +62,7 @@ from tests.contracts.recorder_v3_isolation import (
 )
 from tests.contracts.recorder_v3_mcp_fixtures import stop_mcp_fixtures
 from tests.contracts.recorder_v3_startup import daemon_variables
-from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID
+from tests.contracts.recorder_v3_support import CAPTURE_QUIET_SECONDS, E2E_MACHINE_ID, RecorderError
 from tests.e2e import conftest as e2e
 from tests.fixtures.gdaemon_binary import stable_checkout_gdaemon
 from tests.fixtures.hub_guard import guard_worktree_override
@@ -372,6 +372,18 @@ def default_vectors_fake() -> LoopbackProvider:
     return LoopbackProvider(DEFAULT_VECTORS_FAKE, DEFAULT_VECTOR_REPLIES)
 
 
+def require_five_digit_port(port: int) -> int:
+    """Return ``port`` when it has five digits; refuse any other.
+
+    A recorded size counts the characters of a config answer, the default vectors URL's port
+    among them, so a port of another length would move the size. The kernel's default ephemeral
+    ranges have only five-digit ports.
+    """
+    if not 10_000 <= port <= 65_535:
+        raise RecorderError(f"the default vectors fake needs a five-digit port, not {port}")
+    return port
+
+
 def default_vectors_as_token(value: Any, url: str) -> Any:
     """Return a copy of ``value`` with each occurrence of ``url`` in its strings written as
     ``DEFAULT_VECTORS_TOKEN``; an empty ``url`` masks nothing.
@@ -603,6 +615,7 @@ def isolated_daemon(
         password_hash = hash_password(password)
         _seed_rows(database, password_hash)
         vectors = vectors_scope.enter_context(default_vectors_fake())
+        require_five_digit_port(vectors.port)
         seed_runtime_config(database, root, socket_dir, vectors_url=vectors.base_url)
         ensure_local_api_key(database, E2E_MACHINE_ID, home / "bootstrap.yaml")
         # The persistent capability key exists before the start, so it is registered before the
