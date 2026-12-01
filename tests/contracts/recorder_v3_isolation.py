@@ -103,6 +103,19 @@ def issued_vector_urls(stores: Iterable[RunStores], loopback_urls: Iterable[str]
     return frozenset((*(store.qdrant_url for store in stores if store.has_qdrant), *loopback_urls))
 
 
+def stores_issued_since(
+    before: Sequence[RunStores], after: Sequence[RunStores]
+) -> tuple[RunStores, ...]:
+    """The stores issued between two reads of the process's issue log: one run's own.
+
+    The log only grows, so ``before`` must be its prefix. Daemons start one at a time in a
+    recording process; a concurrent start would add its stores to this run's tail.
+    """
+    if tuple(after[: len(before)]) != tuple(before):
+        raise RecorderError("the process's store issue log changed other than by appending")
+    return tuple(after[len(before) :])
+
+
 def refuse_unissued_vector_url(url: object, issued: Collection[str]) -> str:
     """Return ``url`` when it is exactly one the run issued; refuse anything else.
 

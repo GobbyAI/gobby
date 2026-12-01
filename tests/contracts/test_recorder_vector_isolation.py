@@ -217,7 +217,7 @@ def test_a_daemon_carries_its_default_vectors_url(
 def test_the_default_vectors_url_is_recorded_as_one_fixed_token() -> None:
     url = "http://127.0.0.1:47001"
     token = recorder_daemon_v3.DEFAULT_VECTORS_TOKEN
-    answer = {
+    answer: dict[str, Any] = {
         "status": 200,
         "body": {
             "qdrant": {"mode": "direct", "url": url, "api_key": ""},

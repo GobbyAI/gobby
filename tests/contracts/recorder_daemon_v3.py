@@ -11,6 +11,7 @@ database.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -57,6 +58,7 @@ from tests.contracts.recorder_v3_isolation import (
     refuse_unissued_vector_url,
     require_provider_edge,
     start_isolated_daemon,
+    stores_issued_since,
 )
 from tests.contracts.recorder_v3_mcp_fixtures import stop_mcp_fixtures
 from tests.contracts.recorder_v3_startup import daemon_variables
@@ -94,6 +96,9 @@ QUIET_RUN_CONFIG: dict[str, object] = {
 }
 # The name of the run-owned loopback fake a home's vector store URL defaults to.
 DEFAULT_VECTORS_FAKE = "vectors"
+# The one token a recorded or replayed answer holds in place of the default vectors fake's base
+# URL, whose port differs on every run.
+DEFAULT_VECTORS_TOKEN = "@default_vectors_url@"
 _QDRANT_OK = {"status": "ok", "time": 0.0}
 # The vector client's start calls, answered at once, so a daemon whose startup names no vector
 # store neither reaches another Qdrant nor waits on unscripted replies. The same set the
@@ -145,6 +150,8 @@ class RecorderDaemon:
     # public half this daemon's provider edge serves as the declared key set.
     issued_tokens: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     issued_keys: Mapping[str, pilot_key_set.RunKey] = field(default_factory=dict, repr=False)
+    # The base URL of the run-owned loopback vectors fake the home's seed patch names.
+    default_vectors_url: str = ""
 
     def operator_headers(self) -> dict[str, str]:
         """Bearer headers for the bootstrap key, read from the isolated home."""
@@ -365,6 +372,28 @@ def default_vectors_fake() -> LoopbackProvider:
     return LoopbackProvider(DEFAULT_VECTORS_FAKE, DEFAULT_VECTOR_REPLIES)
 
 
+def default_vectors_as_token(value: Any, url: str) -> Any:
+    """Return a copy of ``value`` with each occurrence of ``url`` in its strings written as
+    ``DEFAULT_VECTORS_TOKEN``; an empty ``url`` masks nothing.
+
+    A match ends where no further port digit follows, so a longer port is never cut short.
+    """
+    if not url:
+        return value
+    pattern = re.compile(re.escape(url) + r"(?![0-9])")
+
+    def rewrite(node: Any) -> Any:
+        if isinstance(node, str):
+            return pattern.sub(DEFAULT_VECTORS_TOKEN, node)
+        if isinstance(node, Mapping):
+            return {key: rewrite(item) for key, item in node.items()}
+        if isinstance(node, list):
+            return [rewrite(item) for item in node]
+        return node
+
+    return rewrite(value)
+
+
 def effective_vector_url(database: PostgresHubDatabase) -> object:
     """The vector store URL the daemon will resolve from the run database's config rows."""
     snapshot = ConfigRepository(database).read(resolve_secrets=False)
@@ -580,6 +609,9 @@ def isolated_daemon(
         written: tuple[str, ...] = ()
         issued_tokens: dict[str, Mapping[str, Any]] = {}
         issued_keys: dict[str, pilot_key_set.RunKey] = {}
+        # The process-wide issue log before this run's startup writers: only what they add is
+        # this run's own.
+        stores_before = recorder_v3_engines.issued_stores()
         if startup is not None:
             signer_keys, written = apply_signed_startup(
                 startup, database=database, home=home, project_root=root
@@ -587,9 +619,8 @@ def isolated_daemon(
             # Served before the start, so the daemon's first key-set fetch reads this run's.
             issued_tokens, issued_keys = serve_issued_keys(present_edge)
         # Every startup writer has run: the URL the daemon will resolve is now in the rows.
-        issued = issued_vector_urls(
-            recorder_v3_engines.issued_stores(), (*loopback_urls, vectors.base_url)
-        )
+        own_stores = stores_issued_since(stores_before, recorder_v3_engines.issued_stores())
+        issued = issued_vector_urls(own_stores, (*loopback_urls, vectors.base_url))
         refuse_unissued_vector_url(effective_vector_url(database), issued)
         # The seeding pool is closed before the start: a daemon a replay module shares across
         # its tests holds no pool of this process open past the test that started it.
@@ -625,6 +656,7 @@ def isolated_daemon(
                     signer_keys=signer_keys,
                     issued_tokens=issued_tokens,
                     issued_keys=issued_keys,
+                    default_vectors_url=vectors.base_url,
                 )
                 if startup is not None and startup.get("channels"):
                     _await_live_channel(daemon, present_edge)

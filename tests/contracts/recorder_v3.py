@@ -593,6 +593,7 @@ def _run_case(
     timestamps the window ranks; its request then resolves against what they produced.
     """
     from tests.contracts.catalog.daemon_restart import CaseBinding, case_seed_step
+    from tests.contracts.recorder_daemon_v3 import default_vectors_as_token
     from tests.contracts.recorder_v3_case import prepare_case, resolve_step
     from tests.contracts.recorder_v3_minted import attachment_ids_as_placeholders as minted_as
     from tests.contracts.recorder_v3_minted import minted_attachment_ids
@@ -734,7 +735,15 @@ def _run_case(
                     answer, seeded=prepared.seeded, run_root=daemon.home.parent
                 )
 
-            sender = _CaseSender(run_home=daemon.home, registry=run_registry, deliver=deliver)
+            def deliver_masked(sent: Mapping[str, Any]) -> Any:
+                # The default vectors fake's port differs per run, so record and replay alike
+                # read its base URL as one token.
+                url = getattr(daemon, "default_vectors_url", "")
+                return default_vectors_as_token(deliver(sent), url)
+
+            sender = _CaseSender(
+                run_home=daemon.home, registry=run_registry, deliver=deliver_masked
+            )
             collected = pilot_replay.collect_redact_normalize(
                 case,
                 daemon=sender,
