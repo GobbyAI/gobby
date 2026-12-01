@@ -54,6 +54,23 @@ fn plan_deletes_bare_file_node() {
     );
 }
 
+/// A selected version that writes no DEFINES or IMPORTS edge has no graph hash, so retiring every
+/// version the graph holds leaves no graph version, and the bare file node is deleted although a
+/// selector still names the path.
+#[test]
+fn plan_deletes_file_node_when_the_referenced_version_writes_no_edge() {
+    let plan = plan_retirement(&hashes(&["hash-old"]), &referenced(&["hash-edge-less"]));
+
+    assert_eq!(
+        plan,
+        RetirePlan {
+            retired_hashes: hashes(&["hash-old"]),
+            delete_file_node: true,
+        },
+        "a referenced version with no graph edge keeps no graph version, so the file node goes"
+    );
+}
+
 /// A hub connection that refuses before any path is retired.
 fn refused_hub_connection(_database_url: &str) -> anyhow::Result<postgres::Client> {
     anyhow::bail!("connection refused")

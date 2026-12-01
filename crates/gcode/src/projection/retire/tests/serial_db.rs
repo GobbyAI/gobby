@@ -291,6 +291,80 @@ fn retire_drops_the_bare_file_node_of_an_edge_less_path() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// A path whose selected version writes no DEFINES or IMPORTS edge, beside an older version that
+/// did, loses its bare file node when the retire deletes the older version: no graph version of
+/// the path survives, as after the writer's sync of a fact-less version. The selected edge-less
+/// version's row keeps its projection flag, since the retire never reaches a version that has no
+/// graph copy to delete.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn retire_drops_the_file_node_when_the_surviving_version_writes_no_edge() -> anyhow::Result<()> {
+    let Some((_config, mut live)) = live_graph("gcode_retire_edge_less_survivor")? else {
+        return Ok(());
+    };
+    let mut fixture = PinFixture::new()?;
+    let overlay = seed_overlay_versions(&mut fixture, &mut live.0, &["hash-old"])?;
+    let edge_less = IndexedFile {
+        id: IndexedFile::make_id(&overlay, PATH, "hash-edge-less"),
+        project_id: overlay.clone(),
+        file_path: PATH.to_string(),
+        language: "rust".to_string(),
+        content_hash: "hash-edge-less".to_string(),
+        symbol_count: 0,
+        byte_size: 1,
+        indexed_at: String::new(),
+    };
+    api::upsert_file(&mut fixture.conn, &edge_less)?;
+    api::file_state::upsert_file_state(
+        &mut fixture.conn,
+        &fixture.ctx.machine_id,
+        &edge_less,
+        &fixture.ctx.project_root,
+        api::IndexWriteMode::Overlay,
+    )?;
+    project_version(
+        &mut fixture.conn,
+        &mut live.0,
+        &overlay,
+        &overlay,
+        "hash-edge-less",
+    )?;
+    mark_projected(&mut fixture.conn, &overlay)?;
+    assert_eq!(
+        graph_hashes(&mut live.0, &overlay, PATH)?,
+        set(&["hash-old"]),
+        "the selected edge-less version adds no graph version beside the older one"
+    );
+
+    let report = retire_unreferenced_path_versions(
+        &mut CodeGraph::new(&overlay, &mut live.0),
+        &mut fixture.conn,
+        &overlay,
+        PATH,
+    )?;
+
+    assert_eq!(
+        report,
+        RetireReport {
+            retired_hashes: vec!["hash-old".to_string()],
+            file_node_deleted: true,
+        },
+        "the older version is retired and the file node goes, since no graph version survives"
+    );
+    assert_eq!(
+        path_node_count(&mut live.0, &overlay, PATH)?,
+        0,
+        "no file node or symbol of the path is left in the graph"
+    );
+    assert_eq!(
+        sync_flags(&mut fixture.conn, &overlay, PATH, "hash-edge-less")?,
+        (true, false),
+        "the selected edge-less version keeps its projection flag"
+    );
+    Ok(())
+}
+
 /// A retire whose project and graph session name different namespaces is refused with a typed
 /// error before any delete. The overlay's rows still claim projected versions but nothing
 /// references them; the parent's namespace holds the parent's selected copy of the same hash. A

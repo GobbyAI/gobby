@@ -391,6 +391,74 @@ fn freshness_refresh_degrades_on_a_retire_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An index run whose retirement of a deselected overlay file fails before it reaches any path
+/// (the graph store refuses the credentials, so no graph session opens) records the cleanup
+/// degradation without a path, and the run's JSON omits the `file_path` key for it rather than
+/// printing an empty path. The index pass still deselects the file.
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
+fn index_run_cleanup_degradation_omits_the_path_it_never_reached() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_retire_event_pathless_degradation")? else {
+        return Ok(());
+    };
+    let tree = Worktree::new(config.clone())?;
+    let mut conn = tree.conn()?;
+    let first_hash = hasher::content_hash(FIRST);
+    let overlay = &tree.overlay.project_id;
+    write_and_sync(&tree.overlay, &tree.overlay_root, PATH, FIRST)?;
+    assert!(
+        graph_hashes(&mut live.0, overlay, PATH)?.contains(&first_hash),
+        "the overlay file is projected before it is deleted"
+    );
+    std::fs::remove_file(tree.overlay_root.join(PATH))?;
+    let refused = Context {
+        falkordb: Some(FalkorConfig {
+            password: Some("not-the-store-password".to_string()),
+            ..config
+        }),
+        ..tree.overlay.clone()
+    };
+
+    let request = IndexRequest {
+        sync_projections: false,
+        ..whole_tree_sync_request(&tree.overlay_root)
+    };
+    let RunIndexLockedOutput::IndexOnly(outcome) = run_index_locked(&refused, request)? else {
+        panic!("a run that does not sync projections returns the index outcome alone");
+    };
+
+    assert_eq!(
+        selector_count(&mut conn, overlay, PATH)?,
+        0,
+        "the index pass still deselected the deleted file"
+    );
+    let json = serde_json::to_value(&outcome)?;
+    let cleanup: Vec<&serde_json::Value> = json["degraded"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["kind"] == "projection_cleanup_failed")
+        .collect();
+    let [entry] = cleanup.as_slice() else {
+        panic!("the failed retirement records one cleanup degradation: {json}");
+    };
+    let keys: std::collections::BTreeSet<&str> = entry
+        .as_object()
+        .map(|object| object.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        keys,
+        std::collections::BTreeSet::from(["kind", "message", "target"]),
+        "the degradation of a failure that reached no path carries no file_path key: {entry}"
+    );
+    assert_eq!(
+        entry["target"], "graph",
+        "the degradation names the graph as the cleanup's target: {entry}"
+    );
+    Ok(())
+}
+
 /// A registry project's edit and deletion leave every version in its namespace. An overlay file
 /// deleted from the worktree has its versions deleted from the overlay's namespace by the index
 /// run that deselects it, and their rows no longer claim a graph copy.
