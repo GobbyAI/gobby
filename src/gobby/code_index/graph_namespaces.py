@@ -9,9 +9,12 @@ store are never listed, and read-only, so it never creates the graph.
 from __future__ import annotations
 
 import functools
+import logging
 from collections.abc import Awaitable, Callable
 
 from gobby.config.persistence import DatabasesConfig, is_falkordb_enabled
+
+logger = logging.getLogger(__name__)
 
 CODE_GRAPH_NAME = "gobby_code"
 """The code-index graph key. The Rust twin is ``gobby_core::config::CODE_GRAPH_NAME``."""
@@ -37,7 +40,8 @@ async def list_graph_namespaces(
 ) -> list[str]:
     """The distinct project ids on code-index nodes in ``graph_name``, sorted.
 
-    A store without the graph has no namespaces; the graph is not created.
+    A store without the graph has no namespaces; the graph is not created. A value that is not
+    a string is logged and skipped; connection and query failures raise.
     """
     from falkordb.asyncio import FalkorDB
 
@@ -60,7 +64,12 @@ async def list_graph_namespaces(
             )
             for (project_id,) in result.result_set:
                 if not isinstance(project_id, str):
-                    raise TypeError(f"graph namespace on {label} is not a string: {project_id!r}")
+                    logger.warning(
+                        "Skipping graph namespace on %s that is not a string: %r",
+                        label,
+                        project_id,
+                    )
+                    continue
                 project_ids.add(project_id)
     finally:
         await store.aclose()
