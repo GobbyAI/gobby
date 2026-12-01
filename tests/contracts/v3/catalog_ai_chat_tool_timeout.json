@@ -1,0 +1,209 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_chat_tool_timeout",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "grant_for:seat",
+  "group": "llm_tool_chat",
+  "tags": [
+    "head:75a77fd71f0833ff610a28ee234f69df6790c283"
+  ],
+  "ledger_key": "HTTP POST /api/llm/chat/completions",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/chat/completions",
+    "query": {},
+    "headers": {},
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Inspect the synthetic fixture."
+        }
+      ],
+      "project_path": "@checkout@",
+      "tool_policy": {
+        "cli": "gcode",
+        "tools": [
+          "search"
+        ],
+        "allow_mutation": false
+      },
+      "caller": "synthetic-tester",
+      "request_id": "11335577-1133-4133-8133-113355771133",
+      "provider": "endpoint:synthetic-tool",
+      "model": "synthetic-tool-model",
+      "limits": {
+        "max_turns": 4,
+        "max_tool_calls": 2,
+        "max_bytes_per_tool_result": 4096,
+        "tool_timeout_seconds": 0.001,
+        "loop_timeout_seconds": 60
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "agent_run",
+        "label": "seat",
+        "agent": "synthetic-ai-caller"
+      }
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "choices": [
+        {
+          "message": {
+            "role": "assistant",
+            "content": "The synthetic fixture is ready."
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "model": "synthetic-tool-model",
+      "investigation": {
+        "caller": "synthetic-tester",
+        "request_id": "11335577-1133-4133-8133-113355771133",
+        "tool_use_count": 1,
+        "turns": 2,
+        "tools": {
+          "gcode_search": 1
+        },
+        "adapter_style": "openai_compatible",
+        "stop_reason": "completed"
+      }
+    }
+  },
+  "side_effects": [
+    {
+      "channel": "provider_loopback",
+      "match": {
+        "fakes": [
+          "tool"
+        ]
+      },
+      "recorded": [
+        {
+          "fake": "tool",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": "User:\nInspect the synthetic fixture."
+              }
+            ],
+            "model": "synthetic-tool-model",
+            "max_tokens": 8000,
+            "tool_choice": "auto",
+            "tools": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "gcode_search",
+                  "description": "Hybrid code search (BM25 + semantic + graph). Best for fuzzy concepts or natural-language queries. args: [\"query\", optional path filters].",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "args": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Arguments for `gcode search` (flags and positionals)."
+                      }
+                    },
+                    "required": [],
+                    "additionalProperties": false
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "fake": "tool",
+          "method": "POST",
+          "path": "/v1/chat/completions",
+          "query": {},
+          "content_type": "application/json",
+          "body": {
+            "messages": [
+              {
+                "role": "system",
+                "content": "You are a helpful assistant."
+              },
+              {
+                "role": "user",
+                "content": "User:\nInspect the synthetic fixture."
+              },
+              {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                  {
+                    "id": "call_synthetic_1",
+                    "type": "function",
+                    "function": {
+                      "name": "gcode_search",
+                      "arguments": "{\"args\": [\"synthetic-symbol\"]}"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "tool",
+                "tool_call_id": "call_synthetic_1",
+                "content": "[error: tool timed out after 0.001s]"
+              }
+            ],
+            "model": "synthetic-tool-model",
+            "max_tokens": 8000,
+            "tool_choice": "auto",
+            "tools": [
+              {
+                "type": "function",
+                "function": {
+                  "name": "gcode_search",
+                  "description": "Hybrid code search (BM25 + semantic + graph). Best for fuzzy concepts or natural-language queries. args: [\"query\", optional path filters].",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "args": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Arguments for `gcode search` (flags and positionals)."
+                      }
+                    },
+                    "required": [],
+                    "additionalProperties": false
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "mask": []
+}

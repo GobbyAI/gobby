@@ -1,0 +1,26 @@
+{
+  "schema_version": 3,
+  "name": "catalog_ai_generate_auth_agent_expired_bound",
+  "kind": "http",
+  "family": "catalog_ai",
+  "backend": "up",
+  "credential": "invalid:agent_expired",
+  "ledger_key": "HTTP POST /api/llm/generate",
+  "request": {
+    "method": "POST",
+    "path": "/api/llm/generate",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "e65f8cce-c9d3-5046-a6f5-9f218bf59b53"
+    },
+    "body": {
+      "prompt": "Describe the synthetic fixture."
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}
