@@ -12,6 +12,8 @@ fn main() -> anyhow::Result<()> {
     serve::run_form_with_runner(StartForm::Worker, RunnerMode::Rust, |_pool| {
         probes::PassingProbes
     })
+    // A fixture never re-executes.
+    .map(|_| ())
 }
 
 #[cfg(unix)]

@@ -289,6 +289,21 @@ impl BackendSupervisor {
         }
     }
 
+    /// [`Self::stop_without_worker`] where no spawn can follow: a restart asks for the process to
+    /// re-execute. The reservation stays held, so no later stop is admitted to an exiting
+    /// supervisor.
+    pub(super) async fn end_without_worker(
+        &self,
+        stop: CommittedStop,
+        pulse: &mut Pulse<'_>,
+    ) -> SupervisorExit {
+        let exit = stopped(&stop.request);
+        if self.stop_without_worker(stop, pulse).await.is_none() {
+            self.stop.request_reexec();
+        }
+        exit
+    }
+
     async fn finish_handoff_guard(
         &self,
         intent: StopIntent,

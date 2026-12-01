@@ -452,9 +452,9 @@ impl BackendSupervisor {
         let result = if let Some(result) = gated {
             if let Some(stop) = gate_stop {
                 let mut pulse = Pulse::new(self);
-                let exit = self.stop_without_worker(stop, &mut pulse).await;
+                let exit = self.end_without_worker(stop, &mut pulse).await;
                 self.settle_pulse(&mut pulse).await;
-                Ok(exit.unwrap_or(SupervisorExit::Stopped))
+                Ok(exit)
             } else {
                 result
             }

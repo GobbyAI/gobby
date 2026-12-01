@@ -67,11 +67,7 @@ impl BackendSupervisor {
         loop {
             tokio::select! { biased;
                 Some(stop) = requests.recv(), if self.mode == RunnerMode::Rust => {
-                    // A childless lifetime has no worker to respawn, so a restart stops it too.
-                    // The reservation stays held, so no later stop is admitted to an exiting
-                    // supervisor.
-                    let exit = self.stop_without_worker(stop, pulse).await;
-                    return Ok(exit.unwrap_or(SupervisorExit::Stopped));
+                    return Ok(self.end_without_worker(stop, pulse).await);
                 }
                 _ = shutdown_signal(shutdown) => return Ok(SupervisorExit::Stopped),
                 beaten = pulse.next() => {

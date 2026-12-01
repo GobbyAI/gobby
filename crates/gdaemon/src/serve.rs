@@ -4,12 +4,16 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+#[cfg(unix)]
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+#[cfg(unix)]
+use futures_util::FutureExt as _;
 use gobby_core::bootstrap::{
     DEFAULT_BIND_HOST, DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT, FrontDoorBootstrap,
     HubDatabaseBootstrap, RouteBackend, read_hub_database_bootstrap_file,
@@ -121,15 +125,18 @@ pub enum ServeExit {
 }
 
 impl ServeExit {
-    /// The end `stop` asked for. A signal `signalled` first ends the process.
-    pub fn of(_stop: Option<&StopControl>, _signalled: bool) -> Self {
-        Self::Exit
+    /// The end `stop` asked for. A signal before the end, `signalled`, ends the process.
+    pub fn of(stop: Option<&StopControl>, signalled: bool) -> Self {
+        match stop {
+            Some(stop) if stop.reexec_requested() && !signalled => Self::ReExec,
+            _ => Self::Exit,
+        }
     }
 }
 
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
 #[cfg(unix)]
-pub fn run() -> Result<()> {
+pub fn run() -> Result<ServeExit> {
     run_form(
         crate::startup::START_FORM,
         crate::startup::readiness::ProductionProbes::new,
@@ -138,7 +145,7 @@ pub fn run() -> Result<()> {
 
 /// `gdaemon serve` in `form`, with readiness probes that `probes` builds over the serve pool.
 #[cfg(unix)]
-pub fn run_form<P, F>(form: StartForm, probes: F) -> Result<()>
+pub fn run_form<P, F>(form: StartForm, probes: F) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
@@ -148,7 +155,11 @@ where
 
 /// `gdaemon serve` in `form` with a backend supervisor that serves `runner`.
 #[cfg(unix)]
-pub fn run_form_with_runner<P, F>(form: StartForm, runner: RunnerMode, probes: F) -> Result<()>
+pub fn run_form_with_runner<P, F>(
+    form: StartForm,
+    runner: RunnerMode,
+    probes: F,
+) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
@@ -218,7 +229,7 @@ where
         let Some((secret, auth, (backend_http, _), pool, terminals, families)) = native else {
             let Some((node, claim)) = crate::state::NodeServices::prepare(&bootstrap, &path, home)?
             else {
-                return Ok(());
+                return Ok(ServeExit::Exit);
             };
             // A node has no configuration epoch and no backend worker: compiled defaults,
             // and gdaemon rotates its own files.
@@ -286,7 +297,7 @@ where
             // Stop supervision only; live terminal processes survive a daemon restart.
             drop(terminal_host);
             drop(claim);
-            return result;
+            return result.map(|()| ServeExit::Exit);
         };
         let Some((state, mut supervisor)) = crate::state::RuntimeState::prepare_with_runner(
             &bootstrap,
@@ -302,7 +313,7 @@ where
                  (another owner or live service reservation): {}",
                 home.join("gobby.pid").display()
             );
-            return Ok(());
+            return Ok(ServeExit::Exit);
         };
         // The recovery order runs only for a worker served by the Rust runner.
         let (writer, admission) = crate::state::worker_admission(form, runner).unzip();
@@ -523,7 +534,8 @@ where
             ),
         };
         let mut owner_result = None;
-        let shutdown = signal_stop(shutdown_signal(runner), stop_control);
+        let mut signalled = false;
+        let mut signal = pin!(signal_stop(shutdown_signal(runner), stop_control.clone()));
         let result = serve_with_runtime(
             listeners,
             &bootstrap.front_door.routes,
@@ -545,7 +557,7 @@ where
             },
             async {
                 tokio::select! {
-                    () = shutdown => {},
+                    () = &mut signal => { signalled = true; },
                     finished = &mut lifecycle => { owner_result = Some(finished); },
                 }
             },
@@ -562,7 +574,9 @@ where
             None => lifecycle.await,
         }
         .context("runtime owner task failed")??;
-        result
+        // A signal during the teardown counts too.
+        signalled = signalled || signal.now_or_never().is_some();
+        result.map(|()| ServeExit::of(stop_control.as_ref(), signalled))
     });
     drop(runtime);
     exit_on_readiness_failure(&result);
@@ -573,7 +587,7 @@ where
 /// stderr and exit 1 (runner_lifecycle.py:342-348), when readiness ended it. Every other error
 /// returns to the caller.
 #[cfg(unix)]
-fn exit_on_readiness_failure(result: &Result<()>) {
+fn exit_on_readiness_failure(result: &Result<ServeExit>) {
     if let Err(error) = result
         && let Some(failure) = error.downcast_ref::<crate::startup::readiness::ReadinessFailure>()
     {
@@ -583,7 +597,7 @@ fn exit_on_readiness_failure(result: &Result<()>) {
 }
 
 #[cfg(not(unix))]
-pub fn run() -> Result<()> {
+pub fn run() -> Result<ServeExit> {
     anyhow::bail!(
         "gdaemon serve is unsupported on Windows; launch the Python daemon with gobby start"
     )

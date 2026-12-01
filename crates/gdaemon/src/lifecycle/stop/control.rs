@@ -7,7 +7,7 @@
 //! commit releases and writes nothing. A restart's last phase reopens admission through
 //! [`StopRequests::finish_generation`].
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -82,6 +82,7 @@ struct Inner {
     handoff_guard: Mutex<Option<HandoffGuard>>,
     marker_slot: Arc<MarkerSlot>,
     stop_ids: AtomicU64,
+    reexec: AtomicBool,
     /// Each budget's worker wait from SIGTERM.
     worker_wait: Duration,
 }
@@ -126,6 +127,7 @@ impl StopControl {
             handoff_guard: Mutex::new(None),
             marker_slot: Arc::new(MarkerSlot::new()),
             stop_ids: AtomicU64::new(0),
+            reexec: AtomicBool::new(false),
             worker_wait,
         }));
         let requests = StopRequests {
@@ -205,6 +207,15 @@ impl StopControl {
 
     pub(crate) fn take_handoff_guard(&self) -> Option<HandoffGuard> {
         lock(&self.0.handoff_guard).take()
+    }
+
+    /// Asks for the process to re-execute once serve has ended.
+    pub(crate) fn request_reexec(&self) {
+        self.0.reexec.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn reexec_requested(&self) -> bool {
+        self.0.reexec.load(Ordering::Acquire)
     }
 
     /// The marker slot W1 writes through.

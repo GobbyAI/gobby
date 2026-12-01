@@ -229,20 +229,24 @@ async fn childless_restart_reexecs_and_keeps_its_terminal_drain() {
 
 /// Passes at red: nothing re-executes yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plain_stop_and_pending_marker_restart_do_not_reexec() {
-    for (publish, stop) in [
-        (None, http_stop()),
-        (Some(TestPublish::new(Write::HoldLock)), http_restart(false)),
-    ] {
-        let source = stop.source;
-        let (exit, control) = childless_end(publish, stop).await;
-        assert_eq!(
-            (exit, ServeExit::of(Some(&control), false)),
-            (SupervisorExit::Stopped, ServeExit::Exit),
-            "{source}"
-        );
-    }
+async fn plain_stop_does_not_reexec() {
+    let (exit, control) = childless_end(None, http_stop()).await;
+    assert_eq!(
+        (exit, ServeExit::of(Some(&control), false)),
+        (SupervisorExit::Stopped, ServeExit::Exit)
+    );
     assert_eq!(ServeExit::of(None, false), ServeExit::Exit);
+}
+
+/// Passes at red: nothing re-executes yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_marker_restart_does_not_reexec() {
+    let publish = TestPublish::new(Write::HoldLock);
+    let (exit, control) = childless_end(Some(publish), http_restart(false)).await;
+    assert_eq!(
+        (exit, ServeExit::of(Some(&control), false)),
+        (SupervisorExit::Stopped, ServeExit::Exit)
+    );
 }
 
 /// A gate that reports its entry and never finishes.
