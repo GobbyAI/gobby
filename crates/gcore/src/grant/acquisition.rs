@@ -339,11 +339,17 @@ fn acquire_interactive_unlocked(ctx: &AcquireCtx) -> Result<AcquiredGrant, Grant
         );
         let inspected = match inspect_cache_pair(&path) {
             Ok(inspected) => inspected,
-            // A cache entry that fails its checksum or no longer
-            // deserializes is not a credential source: drop it and fall
-            // through to the fresh-handshake path, the same as no cache.
-            // Contract-level errors (payload skew, API mismatch) stay loud.
-            Err(GrantError::Malformed(_)) => {
+            // A cache entry that fails its checksum, no longer
+            // deserializes, or carries a grant shape or API contract this
+            // binary does not read (written before a daemon or binary
+            // upgrade) is not a credential source: drop it and fall through
+            // to one fresh handshake, the same as no cache. A skew in that
+            // handshake's reply stays loud; it is never retried.
+            Err(
+                GrantError::Malformed(_)
+                | GrantError::PayloadSkew { .. }
+                | GrantError::ApiContractMismatch { .. },
+            ) => {
                 discard_cache_pair(&path);
                 None
             }
