@@ -387,7 +387,7 @@ def test_endpoint_activation_uses_typed_mutation(monkeypatch: pytest.MonkeyPatch
         endpoint: GenerationEndpointConfig,
         _config: DaemonConfig,
     ) -> EndpointActivationResult:
-        return EndpointActivationResult(endpoint=endpoint, vision_enabled=True)
+        return EndpointActivationResult(endpoint=endpoint)
 
     monkeypatch.setattr(
         "gobby.servers.routes.configuration_generation_endpoints.probe_responses_endpoint",
@@ -426,7 +426,7 @@ def test_endpoint_activation_omits_unchanged_secret(monkeypatch: pytest.MonkeyPa
         endpoint: GenerationEndpointConfig,
         _config: DaemonConfig,
     ) -> EndpointActivationResult:
-        return EndpointActivationResult(endpoint=endpoint, vision_enabled=True)
+        return EndpointActivationResult(endpoint=endpoint)
 
     monkeypatch.setattr(
         "gobby.servers.routes.configuration_generation_endpoints.probe_responses_endpoint",
@@ -474,7 +474,6 @@ def test_endpoint_activation_response_reports_probe_evidence(
         )
         return EndpointActivationResult(
             endpoint=probed,
-            vision_enabled=False,
             diagnostics={"tools": "400: tools request rejected"},
         )
 

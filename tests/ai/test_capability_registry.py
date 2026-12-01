@@ -147,7 +147,7 @@ def test_select_reports_unavailable_provider_reason() -> None:
     registry = AICapabilityRegistry(
         [
             CapabilityBinding.unavailable(
-                AICapability.VISION_EXTRACT,
+                AICapability.TOOL_CHAT,
                 "agy",
                 reason=_TEST_UNAVAILABLE_REASON,
             )
@@ -155,7 +155,7 @@ def test_select_reports_unavailable_provider_reason() -> None:
     )
 
     with pytest.raises(CapabilityUnavailableError, match="AGY has no documented"):
-        registry.select(AICapability.VISION_EXTRACT, provider="agy")
+        registry.select(AICapability.TOOL_CHAT, provider="agy")
 
 
 def _local_family_registry() -> AICapabilityRegistry:
@@ -460,64 +460,14 @@ def test_daemon_registry_applies_feature_models_to_provider_capabilities() -> No
         provider_installed=lambda _entry: True,
     )
 
-    vision = registry.binding(AICapability.VISION_EXTRACT, "claude")
     agent = registry.binding(AICapability.AGENT_SPAWN, "claude")
     web = registry.binding(AICapability.WEB_CHAT, "claude")
 
-    assert vision is not None
     assert agent is not None
     assert web is not None
-    assert vision.models == ("haiku", "opus", "sonnet")
     assert agent.models == ("haiku", "opus", "sonnet")
     assert web.models == ("haiku", "opus", "sonnet")
-    assert "fable" not in vision.models
-
-
-def test_daemon_registry_reports_only_proven_vision_extract_bindings_available() -> None:
-    registry = build_daemon_ai_capability_registry(
-        DaemonConfig(
-            ai=AIConfig(
-                generation=GenerationConfig(
-                    endpoints={
-                        "lm-studio": {
-                            "api_base": "http://localhost:1234/v1",
-                            "model": "llava",
-                            "probed_model": "llava",
-                            "input_modalities": ["text", "image"],
-                        }
-                    }
-                )
-            ),
-        ),
-        provider_installed=lambda _entry: True,
-    )
-
-    status = registry.status(AICapability.VISION_EXTRACT)
-    available_providers = {binding.provider for binding in status.bindings if binding.available}
-
-    assert available_providers == {"claude", "endpoint:lm-studio"}
-
-    assert registry.binding(AICapability.VISION_EXTRACT, "endpoint") is None
-
-    lm_studio = registry.binding(AICapability.VISION_EXTRACT, "endpoint:lm-studio")
-    assert lm_studio is not None
-    assert lm_studio.available is True
-    assert lm_studio.adapter_style == AIAdapterStyle.OPENAI_COMPATIBLE
-    assert lm_studio.models == ("llava",)
-
-    codex = registry.binding(AICapability.VISION_EXTRACT, "codex")
-    assert codex is not None
-    assert codex.available is False
-    assert codex.adapter_style == AIAdapterStyle.DAEMON
-    assert codex.reason is not None
-    assert "proven image payload support" in codex.reason
-
-    for provider in ("droid", "grok"):
-        binding = registry.binding(AICapability.VISION_EXTRACT, provider)
-        assert binding is not None
-        assert binding.available is False
-        assert binding.reason is not None
-        assert "proven image payload support" in binding.reason
+    assert "fable" not in agent.models
 
 
 def test_daemon_registry_scopes_agy_to_strict_text_generation_when_installed(
@@ -557,13 +507,6 @@ def test_daemon_registry_scopes_agy_to_strict_text_generation_when_installed(
         assert binding.available is False
         assert binding.reason == AGY_UNPUBLISHED_REASON
         assert binding.metadata["agy_supported"] is False
-
-    vision = registry.binding(AICapability.VISION_EXTRACT, "agy")
-    assert vision is not None
-    assert vision.available is False
-    assert vision.reason == (
-        "Antigravity accepts no image input; vision requires the model to open a file path itself"
-    )
 
     tool_chat = registry.binding(AICapability.TOOL_CHAT, "agy")
     assert tool_chat is not None
@@ -990,37 +933,6 @@ def test_daemon_registry_reprobes_provider_installation_after_startup(
     )
     assert route_binding["available"] is True
     assert "codex" in service.enabled_providers
-
-
-def test_text_bindings_drop_vision_extract_metadata() -> None:
-    registry = build_daemon_ai_capability_registry(
-        DaemonConfig(
-            ai=AIConfig(
-                generation=GenerationConfig(
-                    endpoints={
-                        "lm-studio": {
-                            "api_base": "http://localhost:1234/v1",
-                            "model": "llava",
-                            "probed_model": "llava",
-                            "input_modalities": ["text", "image"],
-                            "probed_json": True,
-                            "probed_tools": False,
-                        }
-                    }
-                )
-            ),
-        ),
-        provider_installed=lambda _entry: True,
-    )
-
-    text = registry.binding(AICapability.TEXT_GENERATE, "endpoint:lm-studio")
-    vision = registry.binding(AICapability.VISION_EXTRACT, "endpoint:lm-studio")
-
-    assert text is not None
-    assert "vision_extract" not in text.metadata
-    assert vision is not None
-    assert vision.available is True
-    assert "vision_extract" not in vision.metadata
 
 
 def test_tool_chat_clientless_unavailable() -> None:

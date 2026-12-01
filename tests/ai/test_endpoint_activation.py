@@ -100,7 +100,6 @@ async def test_vision_only_failure_activates_text_only(
 
     result = await probe_responses_endpoint("openrouter", _endpoint(), DaemonConfig())
 
-    assert result.vision_enabled is False
     assert result.endpoint.input_modalities == ["text"]
     assert result.endpoint.probed_json is True
     assert result.endpoint.tool_chat is True
@@ -462,7 +461,6 @@ async def test_vision_probe_degrades_to_text(monkeypatch: pytest.MonkeyPatch) ->
 
     result = await probe_chat_completions_endpoint("local", _chat_endpoint(), DaemonConfig())
 
-    assert result.vision_enabled is False
     assert result.endpoint.input_modalities == ["text"]
     assert result.endpoint.probed_model == "vision-vlm"
     assert "image" not in (result.endpoint.input_modalities or [])
@@ -1112,7 +1110,6 @@ async def test_vision_probe_bootstrap(monkeypatch: pytest.MonkeyPatch) -> None:
     image_capable = await probe_chat_completions_endpoint("local", unknown, DaemonConfig())
     assert any(call.get("images") for call in image_adapter.generate_calls)
     assert image_capable.endpoint.input_modalities == ["text", "image"]
-    assert image_capable.vision_enabled is True
 
     text_adapter = _FakeChatAdapter()
     text_adapter.vision_error = RuntimeError("no vision")
@@ -1129,7 +1126,6 @@ async def test_vision_probe_bootstrap(monkeypatch: pytest.MonkeyPatch) -> None:
         DaemonConfig(),
     )
     assert text_only.endpoint.input_modalities == ["text"]
-    assert text_only.vision_enabled is False
 
 
 @pytest.mark.asyncio
@@ -1164,7 +1160,6 @@ async def test_vision_probe_requires_the_shown_color(
 
     result = await probe_chat_completions_endpoint("local", _chat_endpoint(), DaemonConfig())
 
-    assert result.vision_enabled is expect_image
     assert ("image" in (result.endpoint.input_modalities or [])) is expect_image
     vision_call = next(call for call in adapter.generate_calls if call.get("images"))
     assert "red, green, or blue" in str(vision_call["prompt"])
@@ -1207,19 +1202,6 @@ async def test_responses_path_evidence_migration(monkeypatch: pytest.MonkeyPatch
     assert result.endpoint.probed_json is True
     assert result.endpoint.probed_tools is True
     assert not hasattr(result.endpoint, "vision_extract")
-
-    unknown = GenerationEndpointConfig(
-        wire_api="responses",
-        api_base="https://openrouter.ai/api/v1",
-        api_key="super-secret-key",
-        model="moonshotai/kimi-k3",
-        tool_chat=True,
-    )
-    registry = build_daemon_ai_capability_registry(
-        DaemonConfig(ai={"generation": {"endpoints": {"openrouter": unknown}}}),
-        provider_installed=lambda _entry: True,
-    )
-    assert registry.binding(AICapability.VISION_EXTRACT, "endpoint:openrouter") is None
 
 
 def test_endpoint_image_extraction_flag_is_rejected_on_load() -> None:
