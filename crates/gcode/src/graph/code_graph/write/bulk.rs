@@ -208,6 +208,8 @@ pub(crate) struct SnapshotHold {
     suspension: Option<SnapshotSuspension>,
     /// The store (`host`, `port`) this hold suspends.
     store: (String, u16),
+    #[cfg(test)]
+    ensures_before_failure: Option<usize>,
 }
 
 impl SnapshotHold {
@@ -222,6 +224,7 @@ impl SnapshotHold {
             return Ok(Self {
                 suspension: None,
                 store,
+                ensures_before_failure: hold_observer::failure_after(),
             });
         }
         let suspension = SnapshotSuspension::acquire(&config.connection_config(), deadline)
@@ -229,6 +232,8 @@ impl SnapshotHold {
         Ok(Self {
             suspension: Some(suspension),
             store,
+            #[cfg(test)]
+            ensures_before_failure: hold_observer::failure_after(),
         })
     }
 
@@ -242,7 +247,13 @@ impl SnapshotHold {
 impl BatchGate for SnapshotHold {
     fn ensure(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
         #[cfg(test)]
-        hold_observer::check_ensure()?;
+        if let Some(remaining) = &mut self.ensures_before_failure {
+            anyhow::ensure!(
+                *remaining > 0,
+                "snapshot suspension heartbeat failed: test connection lost"
+            );
+            *remaining -= 1;
+        }
         match self.suspension.as_mut() {
             Some(suspension) => suspension.ensure(deadline),
             None => Ok(()),
@@ -316,22 +327,13 @@ pub(crate) mod hold_observer {
     ) -> T {
         let previous =
             FAIL_AFTER_ENSURES.with(|remaining| remaining.replace(Some(successful_ensures)));
-        let (result, _) = observe_holds(f);
+        let result = f();
         FAIL_AFTER_ENSURES.with(|remaining| remaining.set(previous));
         result
     }
 
-    pub(super) fn check_ensure() -> anyhow::Result<()> {
-        FAIL_AFTER_ENSURES.with(|remaining| {
-            if let Some(count) = remaining.get() {
-                anyhow::ensure!(
-                    count > 0,
-                    "snapshot suspension heartbeat failed: test connection lost"
-                );
-                remaining.set(Some(count - 1));
-            }
-            Ok(())
-        })
+    pub(super) fn failure_after() -> Option<usize> {
+        FAIL_AFTER_ENSURES.with(std::cell::Cell::get)
     }
 
     /// Run `f` under [`observe_holds`], returning its value and the deadline each acquired hold

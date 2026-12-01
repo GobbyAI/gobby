@@ -7,7 +7,9 @@ mod serial_db {
     use super::super::{RepairMode, run_locked};
     use crate::config::{Context, FalkorConfig};
     use crate::db;
-    use crate::graph::code_graph::hold_observer::{HoldEvent, observe_holds};
+    use crate::graph::code_graph::hold_observer::{
+        HoldEvent, observe_holds, with_ensure_failure_after,
+    };
 
     /// Deletes the test project's hub rows when the test ends, assertion failures included.
     struct ProjectCleanup {
@@ -33,6 +35,8 @@ mod serial_db {
             "DELETE FROM code_symbols WHERE project_id = $1",
             "DELETE FROM code_indexed_files WHERE project_id = $1",
             "DELETE FROM code_indexed_projects WHERE id = $1",
+            "DELETE FROM project_checkouts WHERE project_id = $1",
+            "DELETE FROM projects WHERE id = $1",
         ] {
             conn.execute(statement, &[&project_id])?;
         }
@@ -104,6 +108,55 @@ mod serial_db {
             events.is_empty(),
             "with no graph store configured there is nothing to suspend: {events:?}"
         );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn repair_retries_full_reindex_after_worker_loses_snapshot_hold() -> anyhow::Result<()> {
+        let store = gobby_test_support::falkor_store::isolated_falkor()?
+            .expect("isolated FalkorDB is required for the repair projection worker");
+        let database_url = crate::test_env::postgres_test_database_url("repair hold tests");
+        let (project_id, _cleanup) = fresh_project(&database_url);
+        let root = tempfile::tempdir()?;
+        let mut ctx = repair_ctx(&database_url, &project_id);
+        ctx.project_root = root.path().canonicalize()?;
+        std::fs::write(ctx.project_root.join("lib.rs"), "pub fn projected() {}\n")?;
+        let mut conn = db::connect_readwrite(&database_url)?;
+        crate::test_env::seed_test_checkout(&mut conn, &project_id, &ctx.project_root)
+            .map_err(anyhow::Error::msg)?;
+        let graph = FalkorConfig {
+            host: store.host,
+            port: store.port,
+            password: Some(store.password),
+            graph_name: gobby_test_support::falkor_store::unique_graph_name("gcode_repair_hold"),
+        };
+        let mut graph_client = gobby_core::falkor::GraphClient::from_config(
+            &graph.connection_config(),
+            &graph.graph_name,
+        )?;
+        ctx.falkordb = Some(graph);
+
+        // The index-pass and pre-sync ensures succeed. The worker's first refresh fails.
+        let first = with_ensure_failure_after(2, || run_locked(&ctx, Instant::now()));
+        let second = run_locked(&ctx, Instant::now());
+        graph_client.delete_graph()?;
+
+        assert_eq!(
+            (
+                first.as_ref().err().map(|error| format!("{error:#}")),
+                second?.mode,
+            ),
+            (
+                Some("snapshot suspension heartbeat failed: test connection lost".to_string()),
+                RepairMode::FullReindex,
+            ),
+            "repair must surface the worker's hold failure and retry the full reindex",
+        );
+        Ok(())
     }
 
     #[test]
