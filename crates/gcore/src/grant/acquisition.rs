@@ -645,7 +645,22 @@ pub(super) fn refresh_or_fail(
         }
     };
     match load_grant_file(&destination) {
-        Ok(current) if !current.is_expired(ctx.now) && !current.past_half_ttl(ctx.now) => {
+        // A replaced interactive cache is served only when it passes the
+        // checks a handshake grant passes; otherwise the handshake below runs.
+        Ok(current)
+            if !current.is_expired(ctx.now)
+                && !current.past_half_ttl(ctx.now)
+                && (managed
+                    || validate_grant(
+                        &current,
+                        &ctx.project_id,
+                        &ctx.machine_id,
+                        existing.map(|grant| grant.deployment.token.as_str()),
+                        ctx.code_overlay_project_id.as_deref(),
+                        false,
+                    )
+                    .is_ok()) =>
+        {
             if managed {
                 let (_, claims) = managed_envelope(ctx, existing)?;
                 match validate_managed_refresh(ctx, &current, &claims, existing) {
