@@ -923,6 +923,52 @@ fn case_with_side_effects(name: &str, side_effects: Value) -> Value {
 }
 
 #[test]
+fn a_catalog_case_validates_qdrant_state_captures() {
+    let valid_wait = json!({"collection": "tools@retired", "deadline_seconds": 0.5});
+    for matched in [
+        json!({}),
+        json!({"wait_for_absent": valid_wait}),
+        json!({"wait_for_absent": valid_wait, "switch_graph": "promoted"}),
+    ] {
+        let value = case_with_side_effects(
+            "catalog_probe_qdrant_state",
+            json!([{"channel": "qdrant_state", "match": matched}]),
+        );
+        parse_case(&value).expect("the loader accepts a valid Qdrant capture");
+    }
+    for (matched, detail) in [
+        (json!({"extra": true}), "has unknown match keys"),
+        (
+            json!({"switch_graph": "promoted"}),
+            "switch_graph requires wait_for_absent",
+        ),
+        (
+            json!({"switch_graph": "retired", "wait_for_absent": valid_wait}),
+            "switch_graph must be staged or promoted",
+        ),
+        (
+            json!({"wait_for_absent": {"collection": "tools"}}),
+            "needs exactly collection and deadline_seconds",
+        ),
+        (
+            json!({"wait_for_absent": {"collection": "tools@", "deadline_seconds": 1}}),
+            "needs a valid collection name",
+        ),
+        (
+            json!({"wait_for_absent": {"collection": "tools", "deadline_seconds": true}}),
+            "must be a finite positive number",
+        ),
+    ] {
+        let value = case_with_side_effects(
+            "catalog_probe_qdrant_state",
+            json!([{"channel": "qdrant_state", "match": matched}]),
+        );
+        let error = parse_case(&value).expect_err("the loader refuses an invalid Qdrant capture");
+        assert!(error.to_string().contains(detail), "{error}");
+    }
+}
+
+#[test]
 fn a_catalog_case_may_name_the_provider_loopback_channel() {
     // A loopback provider fake's request log is a case side effect (Python `corpus_v3.CHANNELS`).
     let listed = case_with_side_effects(
@@ -1062,6 +1108,91 @@ fn seeded_case(name: &str, seeds: Value) -> Value {
         .clone();
     object.insert("seed".into(), seeds);
     reorder_seed(object)
+}
+
+#[test]
+fn a_catalog_case_validates_qdrant_holds() {
+    let hold =
+        |args: Value| seeded_case("catalog_probe_qdrant_hold", json!([{"hold_qdrant": args}]));
+    let valid = json!({"method": "DELETE", "path_prefix": "/collections/tools", "nth": 1});
+    parse_case(&hold(valid)).expect("the loader accepts a valid Qdrant hold");
+    for (args, detail) in [
+        (json!([]), "must be an object"),
+        (
+            json!({"method": "GET"}),
+            "needs exactly method, path_prefix and nth",
+        ),
+        (
+            json!({"method": "get", "path_prefix": "/collections", "nth": 1}),
+            "supported uppercase HTTP method",
+        ),
+        (
+            json!({"method": "GET", "path_prefix": "collections", "nth": 1}),
+            "path_prefix must start with '/'",
+        ),
+        (
+            json!({"method": "GET", "path_prefix": "/collections", "nth": 1.5}),
+            "nth must be a positive integer",
+        ),
+    ] {
+        let error = parse_case(&hold(args)).expect_err("the loader refuses an invalid Qdrant hold");
+        assert!(error.to_string().contains(detail), "{error}");
+    }
+}
+
+#[test]
+fn a_catalog_case_validates_daemon_restarts() {
+    let restart =
+        |args: Value| seeded_case("catalog_probe_restart", json!([{"restart_daemon": args}]));
+    let own_restart = |args: Value| {
+        let mut case = restart(args);
+        let object = case.as_object_mut().expect("case object");
+        object.insert("daemon".into(), json!("own"));
+        Value::Object(
+            super::corpus_pilot::V3_KEY_ORDER
+                .into_iter()
+                .filter_map(|key| object.remove(key).map(|value| (key.to_owned(), value)))
+                .collect(),
+        )
+    };
+    let qdrant = json!({"qdrant": true, "timeout_seconds": 30});
+    parse_case(&own_restart(qdrant.clone())).expect("the loader accepts restarting a Qdrant case");
+    let fake = json!({"fake": "synthetic-llm", "count": 2, "timeout_seconds": 0.5});
+    parse_case(&own_restart(fake)).expect("the loader accepts restarting a loopback case");
+
+    let error = parse_case(&restart(qdrant)).expect_err("a restart requires an owned daemon");
+    assert!(
+        error
+            .to_string()
+            .contains("restart_daemon requires \"daemon\": \"own\""),
+        "{error}"
+    );
+    for (args, detail) in [
+        (
+            json!({"qdrant": true}),
+            "needs fake, count and timeout_seconds, or qdrant and timeout_seconds",
+        ),
+        (
+            json!({"qdrant": true, "timeout_seconds": 31}),
+            "timeout_seconds must be greater than 0 and at most 30",
+        ),
+        (
+            json!({"qdrant": false, "timeout_seconds": 30}),
+            "qdrant must be true",
+        ),
+        (
+            json!({"fake": "", "count": 1, "timeout_seconds": 30}),
+            "fake must be a nonempty name",
+        ),
+        (
+            json!({"fake": "synthetic-llm", "count": true, "timeout_seconds": 30}),
+            "count must be a positive integer",
+        ),
+    ] {
+        let error =
+            parse_case(&own_restart(args)).expect_err("the loader refuses an invalid restart");
+        assert!(error.to_string().contains(detail), "{error}");
+    }
 }
 
 #[test]
