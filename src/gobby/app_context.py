@@ -158,6 +158,9 @@ class ServiceContainer:
     restart_recovery_ready: bool = False
     shutdown_in_progress: bool = False
     http_admission_closed: bool = False
+    # The lifespan starts a marked worker's http_serve switched on. None means an
+    # unmarked start, where every lifespan start runs.
+    worker_start_list: frozenset[str] | None = None
     # The daemon's long-lived event loop, captured at run_daemon startup.
     # Fire-and-forget work spawned from short-lived loops (e.g. the HTTP build
     # route's worker-thread tick) must be scheduled here to survive the caller.

@@ -282,10 +282,10 @@
         "default": null,
         "param": null,
         "seconds": null,
-        "source": "src/gobby/servers/_app_lifecycle.py:183",
+        "source": "src/gobby/servers/_app_lifecycle.py:194",
         "wake": "event"
       },
-      "cite": "src/gobby/servers/_app_lifecycle.py:183",
+      "cite": "src/gobby/servers/_app_lifecycle.py:194",
       "creator": "gobby.servers._app_lifecycle:create_lifespan.<locals>.lifespan.<locals>._broadcast_session_change.<locals>._schedule",
       "debt": null,
       "key": null,
@@ -295,7 +295,7 @@
     },
     {
       "cadence": null,
-      "cite": "src/gobby/servers/_app_lifecycle.py:246",
+      "cite": "src/gobby/servers/_app_lifecycle.py:258",
       "creator": "gobby.servers.routes.llm:start_vision_temp_cleanup_task",
       "debt": null,
       "key": "task|gobby.servers.routes.llm:start_vision_temp_cleanup_task|gobby.servers.routes.llm:_vision_temp_cleanup_loop",
@@ -305,7 +305,7 @@
     },
     {
       "cadence": null,
-      "cite": "src/gobby/servers/_app_lifecycle.py:277",
+      "cite": "src/gobby/servers/_app_lifecycle.py:289",
       "creator": "gobby.servers._app_lifecycle:create_lifespan.<locals>.lifespan",
       "debt": null,
       "key": null,
@@ -315,7 +315,7 @@
     },
     {
       "cadence": null,
-      "cite": "src/gobby/servers/_app_lifecycle.py:307",
+      "cite": "src/gobby/servers/_app_lifecycle.py:326",
       "creator": "gobby.agents.interactive_attention_monitor:InteractiveAttentionMonitor.start",
       "debt": null,
       "key": "task|gobby.agents.interactive_attention_monitor:InteractiveAttentionMonitor.start|gobby.agents.interactive_attention_monitor:InteractiveAttentionMonitor._poll_loop",
@@ -325,7 +325,7 @@
     },
     {
       "cadence": null,
-      "cite": "src/gobby/servers/_app_lifecycle.py:332",
+      "cite": "src/gobby/servers/_app_lifecycle.py:354",
       "creator": "gobby.sessions.liveness_monitor:SessionLivenessMonitor.start",
       "debt": null,
       "key": "task|gobby.sessions.liveness_monitor:SessionLivenessMonitor.start|gobby.sessions.liveness_monitor:SessionLivenessMonitor._poll_loop",
@@ -335,7 +335,7 @@
     },
     {
       "cadence": null,
-      "cite": "src/gobby/servers/_app_lifecycle.py:98",
+      "cite": "src/gobby/servers/_app_lifecycle.py:108",
       "creator": "gobby.workflows.evaluation_runtime:WorkflowEvaluationRuntime.__init__",
       "debt": null,
       "key": "thread|gobby.workflows.evaluation_runtime:WorkflowEvaluationRuntime.__init__|gobby.workflows.evaluation_runtime:WorkflowEvaluationRuntime._run_loop",
