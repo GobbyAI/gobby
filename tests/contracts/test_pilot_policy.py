@@ -837,6 +837,7 @@ GRANT_FORMS = (
     "grant_stale_epoch",
     "grant_expired",
     "grant_revoked",
+    "grant_wrong_capability",
 )
 GRANT_CONFIG_ROUTE = "/api/runtime/config"
 

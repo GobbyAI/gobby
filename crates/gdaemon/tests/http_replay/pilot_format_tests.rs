@@ -153,7 +153,7 @@ fn the_expired_run_credential_is_a_known_kind() {
 }
 
 /// The invalid runtime-grant forms, in the order the recipe lists them.
-const GRANT_FORMS: [&str; 7] = [
+const GRANT_FORMS: [&str; 8] = [
     "grant_tampered",
     "grant_wrong_deployment",
     "grant_wrong_schema",
@@ -161,6 +161,7 @@ const GRANT_FORMS: [&str; 7] = [
     "grant_stale_epoch",
     "grant_expired",
     "grant_revoked",
+    "grant_wrong_capability",
 ];
 
 /// Each invalid grant form is a known form, a case declaring it loads, and the form list ends

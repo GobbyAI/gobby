@@ -2,8 +2,9 @@
 
 Each form presents the operator bearer with a grant that the daemon refuses with one
 grant_error_response code: a minted grant whose signature is tampered, a minted grant re-signed
-under the run's grant signing secret with one field wrong, and a minted grant revoked after it
-was minted. The signing secret lives in the run database the run home's bootstrap names, in a
+under the run's grant signing secret with one field wrong, a minted grant re-signed with the
+capability its route requires withdrawn, and a minted grant revoked after it was minted. The
+signing secret lives in the run database the run home's bootstrap names, in a
 deployment row on the isolated test hub; the handshake is a mock that issues through the
 product's GrantService under that row, and the same service is the oracle for each refusal.
 """
@@ -23,9 +24,22 @@ import psycopg
 import pytest
 
 from gobby.runtime_grants.handshake import decode_grant_header
-from gobby.runtime_grants.schema import GrantPrincipal, PostgresDirect
-from gobby.runtime_grants.service import DeploymentGrantContext, GrantRejection, GrantService
+from gobby.runtime_grants.schema import (
+    AIDaemonCapability,
+    AIUnavailableCapability,
+    BrokerOperation,
+    GrantBundle,
+    GrantPrincipal,
+    PostgresDirect,
+)
+from gobby.runtime_grants.service import (
+    DeploymentGrantContext,
+    GrantRejection,
+    GrantService,
+    RequiredCapability,
+)
 from gobby.runtime_grants.signing import signature_matches
+from gobby.servers.grant_auth import match_grant_route
 from tests.contracts import recorder_v3, recorder_v3_credentials
 from tests.contracts.recorder_v3_credentials import (
     AUTHORIZATION,
@@ -47,9 +61,30 @@ GRANT_FORM_CODES = {
     "grant_stale_epoch": "stale_epoch",
     "grant_expired": "expired",
     "grant_revoked": "revoked",
+    "grant_wrong_capability": "wrong_capability",
 }
-# The forms a recipe builds by changing a minted grant, each refused before revocation is read.
-CHANGED_FORMS = [form for form in GRANT_FORM_CODES if form != "grant_revoked"]
+WRONG_CAPABILITY = "grant_wrong_capability"
+# The forms a recipe builds by changing a minted grant, each refused before revocation is read
+# and with no request to target: the wrong-capability form is refused only on a grant route.
+CHANGED_FORMS = [
+    form for form in GRANT_FORM_CODES if form not in ("grant_revoked", WRONG_CAPABILITY)
+]
+# Grant routes whose required capability the mock handshake issues, each as (method, path).
+CAPABILITY_ROUTES = [
+    ("POST", "/api/llm/generate"),
+    ("POST", "/api/llm/chat/completions"),
+    ("GET", "/api/llm/status"),
+    ("POST", "/api/code-index/graph/clear"),
+]
+# Requests the wrong-capability form cannot target: none, a route outside the grant route table,
+# and a grant route whose required capability the mock handshake issues as unavailable.
+UNTARGETABLE_REQUESTS = {
+    "no_request": None,
+    "not_a_grant_route": {"method": "GET", "path": "/api/runtime/config"},
+    "capability_not_issued": {"method": "GET", "path": "/api/llm/vision/status"},
+}
+# A broker operation no minted grant lists.
+EXTRA_OPERATION = BrokerOperation(name="synthetic_operation", method="POST", path="/synthetic")
 FENCING_EPOCH = 4
 GRANT_TTL_SECONDS = 3600
 
@@ -101,8 +136,13 @@ def _service(run: SigningRun) -> GrantService:
     )
 
 
-def _handshake(service: GrantService) -> httpx.MockTransport:
-    """A handshake that issues an interactive grant through the product's service."""
+def _handshake(
+    service: GrantService, issued: list[GrantBundle] | None = None
+) -> httpx.MockTransport:
+    """A handshake that issues an interactive grant through the product's service.
+
+    Each grant it issues is appended to ``issued`` when a list is given.
+    """
 
     def answer(request: httpx.Request) -> httpx.Response:
         if request.method != "POST" or request.url.path != HANDSHAKE_PATH:
@@ -126,30 +166,39 @@ def _handshake(service: GrantService) -> httpx.MockTransport:
             now=now,
             ttl_seconds=GRANT_TTL_SECONDS,
         )
+        if issued is not None:
+            issued.append(grant)
         return httpx.Response(200, json={"grant": grant.model_dump(mode="json")})
 
     return httpx.MockTransport(answer)
 
 
-def _context(run: SigningRun, tmp_path: Path, service: GrantService) -> RecipeContext:
+def _context(
+    run: SigningRun,
+    tmp_path: Path,
+    service: GrantService,
+    issued: list[GrantBundle] | None = None,
+) -> RecipeContext:
     home = tmp_path / "run" / ".gobby-home"
     home.mkdir(parents=True)
     operator = "gobby_" + secrets.token_hex(24)
     bootstrap = home / "bootstrap.yaml"
     bootstrap.write_text(f"api_key: {operator}\ndatabase_url: {run.url}\n")
     bootstrap.chmod(0o600)
-    client = httpx.Client(transport=_handshake(service), base_url="http://127.0.0.1:47302")
+    client = httpx.Client(transport=_handshake(service, issued), base_url="http://127.0.0.1:47302")
     return RecipeContext(run_home=home, client=client, operator=operator, registry=SecretRegistry())
 
 
-def _code(service: GrantService, header: str) -> str | None:
+def _code(
+    service: GrantService, header: str, required: RequiredCapability | None = None
+) -> str | None:
     """The rejection code the service answers the presented header with, or None."""
     try:
         grant = decode_grant_header(header)
     except ValueError:
         return "malformed"
     try:
-        service.present(grant, now=int(time.time()))
+        service.present(grant, now=int(time.time()), required=required)
     except GrantRejection as error:
         return error.code
     return None
@@ -203,3 +252,117 @@ def test_an_invalid_grant_form_is_refused_with_its_code(
         signing_run.secret in value for value in headers.values()
     )
     assert not leaked, f"invalid:{form} logs or sends the run's grant signing secret"
+
+
+def _wrong_capability(
+    context: RecipeContext, sent: dict[str, str] | None
+) -> tuple[dict[str, str], str | None]:
+    """The wrong-capability form's headers for the request ``sent``, or the recipe's refusal."""
+    try:
+        headers = recorder_v3_credentials.credential_headers(
+            f"invalid:{WRONG_CAPABILITY}", context=context, request=sent
+        )
+    except CredentialError as error:
+        return {}, str(error)
+    return headers, None
+
+
+@pytest.mark.parametrize(("method", "path"), CAPABILITY_ROUTES)
+def test_the_wrong_capability_form_withdraws_the_capability_its_route_requires(
+    signing_run: SigningRun, tmp_path: Path, method: str, path: str
+) -> None:
+    route = match_grant_route(method, path)
+    assert route is not None, f"{method} {path} is not a grant route"
+    service = _service(signing_run)
+    issued: list[GrantBundle] = []
+    context = _context(signing_run, tmp_path, service, issued)
+    headers, refusal = _wrong_capability(context, {"method": method, "path": path})
+    assert refusal is None, f"the wrong-capability recipe is refused on {method} {path}: {refusal}"
+    assert len(issued) == 1, f"the recipe minted {len(issued)} grants, not one"
+    minted = issued[0]
+    # Each comparison is made before its assert, so a failure prints no run-generated value.
+    is_operator = headers.get(AUTHORIZATION) == f"Bearer {context.operator}"
+    assert is_operator, "the wrong-capability form does not present the operator bearer"
+    header = headers.get(GRANT_HEADER, "")
+    code = _code(service, header, route.required)
+    assert code == "wrong_capability", f"{method} {path} answers the form {code}"
+    unrequired = _code(service, header)
+    assert unrequired is None, (
+        f"the form's grant is refused {unrequired} with no capability required"
+    )
+    presented = decode_grant_header(header)
+    resigned = signature_matches(presented, signing_run.secret)
+    assert resigned, "the form's grant is not signed under the run's grant signing secret"
+    before = minted.capabilities.model_dump(mode="json")
+    after = presented.capabilities.model_dump(mode="json")
+    changed = sorted(name for name in before if before[name] != after[name])
+    assert changed == [route.required.name], f"the form changes the capabilities {changed}"
+    withdrawn = after[route.required.name].get("mode")
+    assert withdrawn == "unavailable", f"the withdrawn capability's mode is {withdrawn}"
+    unsigned = {"capabilities", "payload_checksum", "signature"}
+    same_rest = minted.model_dump(mode="json", exclude=unsigned) == presented.model_dump(
+        mode="json", exclude=unsigned
+    )
+    assert same_rest, "the form changes a grant field outside its capabilities"
+    values = {entry.value for entry in context.registry.entries()}
+    is_registered = header in values and signing_run.secret in values
+    assert is_registered, "the form leaves its grant or the signing secret unregistered"
+
+
+@pytest.mark.parametrize("sent_name", list(UNTARGETABLE_REQUESTS))
+def test_the_wrong_capability_form_refuses_a_request_it_cannot_target(
+    signing_run: SigningRun, tmp_path: Path, sent_name: str
+) -> None:
+    _credential, parse_refusal = _parsed(f"invalid:{WRONG_CAPABILITY}")
+    assert parse_refusal is None, f"invalid:{WRONG_CAPABILITY} is refused: {parse_refusal}"
+    issued: list[GrantBundle] = []
+    context = _context(signing_run, tmp_path, _service(signing_run), issued)
+    _headers, refusal = _wrong_capability(context, UNTARGETABLE_REQUESTS[sent_name])
+    assert refusal is not None, f"the wrong-capability form is built for {sent_name}"
+    if sent_name != "capability_not_issued":
+        assert not issued, f"the form minted a grant before refusing {sent_name}"
+
+
+def test_a_capability_change_that_withdraws_nothing_or_adds_one_is_refused(
+    signing_run: SigningRun, tmp_path: Path
+) -> None:
+    check = getattr(recorder_v3_credentials, "check_capability_removal", None)
+    assert check is not None, "the recipe module has no capability removal check"
+    issued: list[GrantBundle] = []
+    context = _context(signing_run, tmp_path, _service(signing_run), issued)
+    recorder_v3_credentials.credential_headers("grant", context=context)
+    assert len(issued) == 1, f"the grant recipe minted {len(issued)} grants, not one"
+    minted = issued[0]
+    issued_vision = minted.capabilities.vision_extract.mode
+    assert issued_vision == "unavailable", "the mock handshake issues the vision capability"
+
+    def changed(grant: GrantBundle, **capabilities: object) -> GrantBundle:
+        return grant.model_copy(
+            update={"capabilities": grant.capabilities.model_copy(update=capabilities)}
+        )
+
+    withdrawn = changed(minted, text_generate=AIUnavailableCapability())
+    refused_changes = {
+        "unchanged": minted,
+        "adds": changed(minted, vision_extract=AIDaemonCapability()),
+        "withdraws_and_adds": changed(withdrawn, vision_extract=AIDaemonCapability()),
+        "adds_an_operation": changed(
+            withdrawn,
+            broker_operations=(*minted.capabilities.broker_operations, EXTRA_OPERATION),
+        ),
+        "changes_another_field": withdrawn.model_copy(
+            update={"api_contract": minted.api_contract + 1}
+        ),
+    }
+    built: list[str] = []
+    for name, presented in refused_changes.items():
+        try:
+            check(minted, presented)
+        except CredentialError:
+            continue
+        built.append(name)
+    assert not built, f"the capability removal check accepts {built}"
+    try:
+        check(minted, withdrawn)
+    except CredentialError as error:
+        pytest.fail(f"the check refuses a grant with one capability withdrawn: {error}")
