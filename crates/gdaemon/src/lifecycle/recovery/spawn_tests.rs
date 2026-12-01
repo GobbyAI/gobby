@@ -42,6 +42,7 @@ use crate::lifecycle::backend::{
     BackendConfig, BackendStatus, BackendSupervisor, LeaseScoped, SupervisorExit,
 };
 use crate::lifecycle::pid_file::{Role, claim_pid_file};
+use crate::lifecycle::services::{SERVICE_START_ORDER, StartEntry};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::startup::progress::shared;
 
@@ -57,10 +58,27 @@ const SANDBOX: &str = "recovery.sandbox_reaping";
 const COMPLETION: &str = "recovery.completion_subscriber_recovery";
 const MONITOR: &str = "recovery.agent_lifecycle_monitor";
 const PIPELINE: &str = "recovery.pipeline_recovery";
+const COMMUNICATIONS: &str = "services.communications_start";
+/// The cron slot's op, sent past a complete barrier and a succeeded agent run step.
+const CRON: &str = super::cron::CRON_RECONCILE_OP;
 /// The worker ops of the order at this head, in order.
-const ORDER_OPS: [&str; 14] = [
-    FEEDBACK, DREAM, WORKTREE, DRAIN, CLASSIFY, SESSION, HANDOFF, WAKE, AGENT_RUN, SANDBOX,
-    COMPLETION, MONITOR, PIPELINE, READY,
+const ORDER_OPS: [&str; 16] = [
+    FEEDBACK,
+    DREAM,
+    WORKTREE,
+    COMMUNICATIONS,
+    DRAIN,
+    CLASSIFY,
+    SESSION,
+    HANDOFF,
+    WAKE,
+    AGENT_RUN,
+    SANDBOX,
+    COMPLETION,
+    MONITOR,
+    CRON,
+    PIPELINE,
+    READY,
 ];
 /// The five initialize phases, in order, as the fixture records them.
 const PHASES: [&str; 5] = [
@@ -727,7 +745,8 @@ async fn python_mode_runs_no_recovery_step() {
     assert_eq!(progress.current().spawn, 0, "no attempt began");
 }
 
-/// A Rust-mode supervisor runs the order's worker ops after the five phases.
+/// A Rust-mode supervisor runs the compiled start list after the five phases, then the order's
+/// worker ops. The fixture's index is not ready, so the code index tasks are not started.
 #[tokio::test]
 async fn rust_mode_runs_the_order_after_the_phases() {
     let mut rig = Rig::rust(json!({}));
@@ -738,15 +757,20 @@ async fn rust_mode_runs_the_order_after_the_phases() {
     )
     .await;
     assert!(phases_ran(&home, 1), "spawn 1 ran its five phases");
+    let starts = SERVICE_START_ORDER
+        .iter()
+        .filter(|entry| **entry != StartEntry::CodeIndexTasks)
+        .map(|entry| format!("services.start.{}", entry.name()));
     let expected: Vec<String> = PHASES
         .iter()
-        .chain(&ORDER_OPS)
         .map(|name| (*name).to_owned())
+        .chain(starts)
+        .chain(ORDER_OPS.iter().map(|name| (*name).to_owned()))
         .collect();
     assert_eq!(
         spawn_sequence(&home, 1),
         expected,
-        "the order's ops follow the runtime_services phase"
+        "the start list follows the runtime_services phase, and the order follows the list"
     );
 }
 
@@ -831,8 +855,18 @@ async fn a_failed_drain_reaches_readiness_with_the_failure_and_replaces_the_work
     assert_eq!(
         spawn_ops(&home, 1),
         [
-            FEEDBACK, DREAM, WORKTREE, DRAIN, SESSION, HANDOFF, AGENT_RUN, SANDBOX, MONITOR,
-            PIPELINE, READY,
+            FEEDBACK,
+            DREAM,
+            WORKTREE,
+            COMMUNICATIONS,
+            DRAIN,
+            SESSION,
+            HANDOFF,
+            AGENT_RUN,
+            SANDBOX,
+            MONITOR,
+            PIPELINE,
+            READY,
         ],
         "spawn 1 skips the classification and withholds the wake and completion steps after \
          the failed drain, and still reaches readiness"
@@ -1605,10 +1639,12 @@ async fn a_job_gated_on_a_failed_slot_does_not_start_case() {
     );
 }
 
-/// A job gated on a reserved slot, which no spawn of this order succeeds, does not start.
+/// A job gated on a slot the driver withholds, publishing it with no call, does not start: the
+/// cron slot, after this spawn's agent run reconciliation failed. Every slot of the merged order
+/// has an op or no work, so no reserved slot stays unpublished.
 #[tokio::test]
-async fn a_job_gated_on_an_unpublished_slot_does_not_start() {
-    let mut rig = Rig::rust(json!({}));
+async fn a_job_gated_on_a_withheld_slot_does_not_start() {
+    let mut rig = Rig::rust(json!({(AGENT_RUN): {"op_failed": "probe agent run failure"}}));
     let home = rig.home.path().to_path_buf();
     let job = gated_job(&rig.progress, &[RecoverySlot::CronScheduler], &home);
     let (reached, warnings) = capturing(supervise_past_readiness(&mut rig, NO_START_WATCH)).await;
@@ -1622,7 +1658,7 @@ async fn a_job_gated_on_an_unpublished_slot_does_not_start() {
                 "recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started"
             ),
         )),
-        "the released job names the reserved slot and does not start"
+        "the released job names the withheld slot and does not start"
     );
     let logged =
         format!("recovery prerequisite cron_scheduler did not succeed; {GATED_JOB} not started");

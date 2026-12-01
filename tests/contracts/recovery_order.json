@@ -5,7 +5,7 @@
     {"slot": "feedback_orphan_mark", "phase": "worker", "op": "recovery.feedback_orphan_mark", "filled": true, "owner": "R3", "census": [], "hub_only": false, "node_only": false},
     {"slot": "memory_dream_reconcile", "phase": "worker", "op": "recovery.memory_dream_reconcile", "filled": true, "owner": "R3", "census": [], "hub_only": false, "node_only": false},
     {"slot": "worktree_delete_recovery", "phase": "worker", "op": "recovery.worktree_delete_recovery", "filled": true, "owner": "R3", "census": ["task:worktree-delete-recovery"], "hub_only": false, "node_only": false},
-    {"slot": "communications_start", "phase": "worker", "op": null, "filled": false, "owner": "R5", "census": ["phase:communications_start"], "hub_only": true, "node_only": false},
+    {"slot": "communications_start", "phase": "worker", "op": "services.communications_start", "filled": true, "owner": "R5", "census": ["phase:communications_start"], "hub_only": true, "node_only": false},
     {"slot": "hook_inbox_drain", "phase": "worker", "op": "recovery.hook_inbox_drain", "filled": true, "owner": "R3", "census": ["phase:hook_replay_barrier"], "hub_only": false, "node_only": false},
     {"slot": "hook_barrier_classification", "phase": "worker", "op": "recovery.hook_barrier_classification", "filled": true, "owner": "R3", "census": ["phase:hook_replay_barrier"], "hub_only": false, "node_only": false},
     {"slot": "restart_session_reconciliation", "phase": "worker", "op": "recovery.restart_session_reconciliation", "filled": true, "owner": "R3", "census": ["phase:restart_session_reconciliation"], "hub_only": false, "node_only": false},

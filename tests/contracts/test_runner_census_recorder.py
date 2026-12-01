@@ -50,12 +50,12 @@ ISOLATED_HUB_URL = (
 LIVE_LOOKING_URL = "postgresql://gobby:live-secret@127.0.0.1:5432/gobby"
 CENSUS_PATH = REPO / "tests" / "contracts" / "runner_census.json"
 LIFESPAN_CITES = {
-    "src/gobby/servers/_app_lifecycle.py:98",
-    "src/gobby/servers/_app_lifecycle.py:183",
-    "src/gobby/servers/_app_lifecycle.py:246",
-    "src/gobby/servers/_app_lifecycle.py:277",
-    "src/gobby/servers/_app_lifecycle.py:307",
-    "src/gobby/servers/_app_lifecycle.py:332",
+    "src/gobby/servers/_app_lifecycle.py:108",
+    "src/gobby/servers/_app_lifecycle.py:194",
+    "src/gobby/servers/_app_lifecycle.py:258",
+    "src/gobby/servers/_app_lifecycle.py:289",
+    "src/gobby/servers/_app_lifecycle.py:326",
+    "src/gobby/servers/_app_lifecycle.py:354",
 }
 
 

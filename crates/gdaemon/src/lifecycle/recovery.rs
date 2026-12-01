@@ -7,6 +7,9 @@
 use gobby_core::recovery_step::RecoverySlot;
 
 pub mod carry;
+pub mod cron;
+#[cfg(all(test, unix))]
+mod cron_tests;
 #[cfg(unix)]
 pub mod driver;
 #[cfg(all(test, unix))]
@@ -94,13 +97,14 @@ pub static RECOVERY_ORDER: &[SlotSpec] = &[
         Some("recovery.worktree_delete_recovery"),
         &["task:worktree-delete-recovery"],
     ),
-    reserved(
-        RecoverySlot::CommunicationsStart,
-        "R5",
-        &["phase:communications_start"],
-        true,
-        false,
-    ),
+    SlotSpec {
+        slot: RecoverySlot::CommunicationsStart,
+        python_op: Some("services.communications_start"),
+        owner: SlotOwner::Reserved("R5"),
+        census: &["phase:communications_start"],
+        hub_only: true,
+        node_only: false,
+    },
     r3(
         RecoverySlot::HookInboxDrain,
         Some("recovery.hook_inbox_drain"),
@@ -163,6 +167,8 @@ pub static RECOVERY_ORDER: &[SlotSpec] = &[
             "service:agent_lifecycle_monitor",
         ],
     ),
+    // No Python op of the table: the driver sends the cron startup reconcile here by slot
+    // name, only past a complete barrier and a succeeded agent run reconciliation.
     reserved(
         RecoverySlot::CronScheduler,
         "R4",

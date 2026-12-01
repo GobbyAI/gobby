@@ -1,0 +1,330 @@
+{
+  "version": 1,
+  "about": "Corpus cases for the session lifecycle groups. Each case is recorded by running the original loop body on one retained manager, then replayed through the worker's periodic ops on a fresh database. Seeded times are ages before the database clock (NOW() minus the age), so the SQL-clock steps see aged rows. '@machine' is this machine's id. 'expected' holds each iteration's recorded table deltas, so a seed that stops discriminating fails the case.",
+  "fixture": {
+    "user": {"id": "5e550000-0000-4000-8000-000000000001", "email": "periodic-case@example.invalid", "name": "periodic case", "password_hash": "x"},
+    "machine": "@machine",
+    "project": {"id": "5e550000-0000-4000-8000-000000000002", "name": "periodic-case-project"}
+  },
+  "row_defaults": {
+    "sessions": {"machine_id": "@machine", "project_id": "5e550000-0000-4000-8000-000000000002", "source": "claude"},
+    "memories": {"project_id": "5e550000-0000-4000-8000-000000000002"}
+  },
+  "watches": {
+    "sessions": {"table": "sessions", "key": ["id"], "columns": ["id", "status"], "order": "set"},
+    "transcript_queue": {"table": "sessions", "key": ["id"], "columns": ["id", "transcript_processed", "transcript_processing_failure_count"], "order": "set"},
+    "agent_step_instances": {"table": "agent_step_instances", "key": ["id"], "columns": ["id", "session_id"], "order": "set"},
+    "pending_interactions": {"table": "pending_interactions", "key": ["id"], "columns": ["id", "status", "decision"], "order": "set"},
+    "session_variables": {"table": "session_variables", "key": ["session_id"], "columns": ["session_id"], "order": "set"},
+    "rule_definitions": {"table": "rule_definitions", "key": ["id"], "columns": ["id", "name"], "order": "set"},
+    "memory_dream_runs": {"table": "memory_dream_runs", "key": ["id"], "columns": ["id", "status"], "order": "set"},
+    "memories": {"table": "memories", "key": ["id"], "columns": ["id", "graph_processed", "graph_status", "graph_attempts"], "order": "set"}
+  },
+  "seeds": {
+    "empty": [],
+    "expire": [
+      {"table": "sessions", "rows": [
+        {"id": "5e550000-0000-4000-8000-0000000000a1", "external_id": "periodic-case-a1", "status": "active", "message_count": 5, "ages": {"last_activity": "2 hours", "updated_at": "2 hours"}},
+        {"id": "5e550000-0000-4000-8000-0000000000a2", "external_id": "periodic-case-a2", "status": "awaiting_handoff", "message_count": 5, "ages": {"last_activity": "2 hours", "updated_at": "2 hours"}},
+        {"id": "5e550000-0000-4000-8000-0000000000a3", "external_id": "periodic-case-a3", "status": "expired", "message_count": 5, "ages": {"last_activity": "48 hours", "updated_at": "48 hours"}},
+        {"id": "5e550000-0000-4000-8000-0000000000a4", "external_id": "periodic-case-a4", "status": "idle", "message_count": 3, "ages": {"last_activity": "48 hours", "updated_at": "48 hours"}},
+        {"id": "5e550000-0000-4000-8000-0000000000a5", "external_id": "periodic-case-a5", "status": "idle", "message_count": 0, "ages": {"last_activity": "3 hours", "updated_at": "3 hours"}},
+        {"id": "5e550000-0000-4000-8000-0000000000a6", "external_id": "periodic-case-a6", "status": "expired", "message_count": 0, "ages": {"last_activity": "2 hours", "updated_at": "2 hours"}},
+        {"id": "5e550000-0000-4000-8000-0000000000a7", "external_id": "periodic-case-a7", "status": "active", "message_count": 5, "ages": {}},
+        {"id": "5e550000-0000-4000-8000-0000000000a8", "external_id": "periodic-case-a8", "status": "expired", "message_count": 5, "ages": {"last_activity": "48 hours", "updated_at": "48 hours"}}
+      ]},
+      {"table": "session_variables", "rows": [
+        {"session_id": "5e550000-0000-4000-8000-0000000000a3", "variables": {"handoff_source": "compact"}, "ages": {}}
+      ]},
+      {"table": "agent_step_instances", "rows": [
+        {"id": "5e550000-0000-4000-8000-0000000000b3", "session_id": "5e550000-0000-4000-8000-0000000000a3", "agent_name": "periodic-case-agent", "snapshot_json": {}, "ages": {}},
+        {"id": "5e550000-0000-4000-8000-0000000000b8", "session_id": "5e550000-0000-4000-8000-0000000000a8", "agent_name": "periodic-case-agent", "snapshot_json": {}, "ages": {}}
+      ]},
+      {"table": "pending_interactions", "rows": [
+        {"id": "5e550000-0000-4000-8000-0000000000c3", "session_id": "5e550000-0000-4000-8000-0000000000a3", "kind": "approval", "provider": "periodic-case", "payload_json": {}, "status": "pending", "ages": {}}
+      ]},
+      {"table": "rule_definitions", "rows": [
+        {"id": "5e550000-0000-4000-8000-0000000000d1", "name": "periodic-case-purged", "definition_json": {}, "ages": {"deleted_at": "31 days"}},
+        {"id": "5e550000-0000-4000-8000-0000000000d2", "name": "periodic-case-kept", "definition_json": {}, "ages": {"deleted_at": "5 days"}}
+      ]},
+      {"table": "memory_dream_runs", "rows": [
+        {"id": "5e550000-0000-4000-8000-0000000000e1", "status": "completed", "ages": {"created_at": "40 days"}},
+        {"id": "5e550000-0000-4000-8000-0000000000e2", "status": "completed", "ages": {"created_at": "5 days"}}
+      ]}
+    ],
+    "process": [
+      {"table": "sessions", "rows": [
+        {"id": "5e550000-0000-4000-8000-0000000000f1", "external_id": "periodic-case-f1", "status": "expired", "message_count": 5, "transcript": "corrupt", "ages": {"created_at": "3 hours", "last_activity": "3 hours", "updated_at": "3 hours"}},
+        {"id": "5e550000-0000-4000-8000-0000000000f2", "external_id": "periodic-case-f2", "status": "expired", "message_count": 5, "transcript": "corrupt", "ages": {"created_at": "2 hours", "last_activity": "2 hours", "updated_at": "2 hours"}}
+      ]}
+    ],
+    "kg": [
+      {"table": "memories", "rows": [
+        {"id": "5e550000-0000-4000-8000-000000000101", "content": "periodic case memory one", "graph_processed": false, "graph_status": "pending", "ages": {"created_at": "2 hours"}},
+        {"id": "5e550000-0000-4000-8000-000000000102", "content": "periodic case memory two", "graph_processed": false, "graph_status": "pending", "ages": {"created_at": "1 hour"}}
+      ]}
+    ]
+  },
+  "cases": [
+    {
+      "name": "expire-pass-in-loop-order",
+      "group": "session-expire",
+      "seed": "expire",
+      "iterations": 2,
+      "watches": ["sessions", "agent_step_instances", "pending_interactions", "session_variables", "rule_definitions", "memory_dream_runs"],
+      "prompt_files": [{"name": "old.prompt", "age_seconds": 7200}, {"name": "young.prompt", "age_seconds": 1800}],
+      "prompt_clock_advance_seconds": [0, 3600],
+      "note": "a3 is expired past the revival horizon and still carries the handoff_source variable, so the compact prune deletes its instance b3 before the state cleanup deletes the variable. In the other order b3 would stay. a8 carries no marker, so its instance b8 stays. a7 is fresh and stays active. The second iteration's clock read is an hour later, so the young prompt file goes then.",
+      "expected": {
+        "iterations": [
+          {
+            "sessions": {"added": [], "removed": [{"id": "5e550000-0000-4000-8000-0000000000a6", "status": "expired"}], "changed": [
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000a1"}, "column": "status", "before": "active", "after": "idle"},
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000a2"}, "column": "status", "before": "awaiting_handoff", "after": "expired"},
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000a4"}, "column": "status", "before": "idle", "after": "expired"},
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000a5"}, "column": "status", "before": "idle", "after": "expired"}
+            ]},
+            "agent_step_instances": {"added": [], "removed": [{"id": "5e550000-0000-4000-8000-0000000000b3", "session_id": "5e550000-0000-4000-8000-0000000000a3"}], "changed": []},
+            "pending_interactions": {"added": [], "removed": [], "changed": [
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000c3"}, "column": "decision", "before": null, "after": "timeout"},
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000c3"}, "column": "status", "before": "pending", "after": "expired"}
+            ]},
+            "session_variables": {"added": [], "removed": [{"session_id": "5e550000-0000-4000-8000-0000000000a3"}], "changed": []},
+            "rule_definitions": {"added": [], "removed": [{"id": "5e550000-0000-4000-8000-0000000000d1", "name": "periodic-case-purged"}], "changed": []},
+            "memory_dream_runs": {"added": [], "removed": [{"id": "5e550000-0000-4000-8000-0000000000e1", "status": "completed"}], "changed": []}
+          },
+          {
+            "sessions": {"added": [], "removed": [], "changed": []},
+            "agent_step_instances": {"added": [], "removed": [], "changed": []},
+            "pending_interactions": {"added": [], "removed": [], "changed": []},
+            "session_variables": {"added": [], "removed": [], "changed": []},
+            "rule_definitions": {"added": [], "removed": [], "changed": []},
+            "memory_dream_runs": {"added": [], "removed": [], "changed": []}
+          }
+        ],
+        "prompt_files": [["old.prompt", "young.prompt"], ["young.prompt"], []]
+      }
+    },
+    {
+      "name": "expire-pass-failure-skips-the-rest-of-the-pass",
+      "group": "session-expire",
+      "seed": "expire",
+      "iterations": 1,
+      "fail_callee": "SessionManager.expire_orphaned_handoff_sessions",
+      "watches": ["sessions", "agent_step_instances", "pending_interactions", "session_variables", "rule_definitions", "memory_dream_runs"],
+      "prompt_files": [{"name": "old.prompt", "age_seconds": 7200}, {"name": "young.prompt", "age_seconds": 1800}],
+      "prompt_clock_advance_seconds": [0],
+      "note": "The orphaned-handoff expiry raises, so the idle step before it has run and every later step of the expiry pass is skipped. The definition purge, the dream purge and the prompt cleanup are outside the pass and still run.",
+      "expected": {
+        "iterations": [
+          {
+            "sessions": {"added": [], "removed": [], "changed": [
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000a1"}, "column": "status", "before": "active", "after": "idle"}
+            ]},
+            "agent_step_instances": {"added": [], "removed": [], "changed": []},
+            "pending_interactions": {"added": [], "removed": [], "changed": []},
+            "session_variables": {"added": [], "removed": [], "changed": []},
+            "rule_definitions": {"added": [], "removed": [{"id": "5e550000-0000-4000-8000-0000000000d1", "name": "periodic-case-purged"}], "changed": []},
+            "memory_dream_runs": {"added": [], "removed": [{"id": "5e550000-0000-4000-8000-0000000000e1", "status": "completed"}], "changed": []}
+          }
+        ],
+        "prompt_files": [["old.prompt", "young.prompt"], ["young.prompt"]],
+        "ok": [false]
+      }
+    },
+    {
+      "name": "expire-pass-on-a-node",
+      "group": "session-expire",
+      "seed": "expire",
+      "mode": "node",
+      "iterations": 2,
+      "watches": ["sessions", "agent_step_instances", "pending_interactions", "session_variables", "rule_definitions", "memory_dream_runs"],
+      "prompt_files": [{"name": "old.prompt", "age_seconds": 7200}, {"name": "young.prompt", "age_seconds": 1800}],
+      "prompt_clock_advance_seconds": [0, 3600],
+      "note": "A node starts the lifecycle manager machine-local only, so every shared-row step is skipped and only the prompt-file cleanup runs. The seed is the one expire-pass-in-loop-order changes, which is the positive control.",
+      "expected": {
+        "iterations": [
+          {
+            "sessions": {"added": [], "removed": [], "changed": []},
+            "agent_step_instances": {"added": [], "removed": [], "changed": []},
+            "pending_interactions": {"added": [], "removed": [], "changed": []},
+            "session_variables": {"added": [], "removed": [], "changed": []},
+            "rule_definitions": {"added": [], "removed": [], "changed": []},
+            "memory_dream_runs": {"added": [], "removed": [], "changed": []}
+          },
+          {
+            "sessions": {"added": [], "removed": [], "changed": []},
+            "agent_step_instances": {"added": [], "removed": [], "changed": []},
+            "pending_interactions": {"added": [], "removed": [], "changed": []},
+            "session_variables": {"added": [], "removed": [], "changed": []},
+            "rule_definitions": {"added": [], "removed": [], "changed": []},
+            "memory_dream_runs": {"added": [], "removed": [], "changed": []}
+          }
+        ],
+        "prompt_files": [["old.prompt", "young.prompt"], ["young.prompt"], []]
+      }
+    },
+    {
+      "name": "expire-pass-with-a-memory-manager",
+      "group": "session-expire",
+      "seed": "expire",
+      "memory_manager": true,
+      "iterations": 1,
+      "watches": ["sessions", "agent_step_instances", "pending_interactions", "session_variables", "rule_definitions", "memory_dream_runs"],
+      "note": "With a memory manager present the dream-hidden purge runs once per action with that action's grace days; expire-pass-in-loop-order has no memory manager and makes no purge call. The run-history prune runs in both.",
+      "expected": {
+        "iterations": [
+          {
+            "sessions": {"added": [], "removed": [{"id": "5e550000-0000-4000-8000-0000000000a6", "status": "expired"}], "changed": [
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000a1"}, "column": "status", "before": "active", "after": "idle"},
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000a2"}, "column": "status", "before": "awaiting_handoff", "after": "expired"},
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000a4"}, "column": "status", "before": "idle", "after": "expired"},
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000a5"}, "column": "status", "before": "idle", "after": "expired"}
+            ]},
+            "agent_step_instances": {"added": [], "removed": [{"id": "5e550000-0000-4000-8000-0000000000b3", "session_id": "5e550000-0000-4000-8000-0000000000a3"}], "changed": []},
+            "pending_interactions": {"added": [], "removed": [], "changed": [
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000c3"}, "column": "decision", "before": null, "after": "timeout"},
+              {"key": {"id": "5e550000-0000-4000-8000-0000000000c3"}, "column": "status", "before": "pending", "after": "expired"}
+            ]},
+            "session_variables": {"added": [], "removed": [{"session_id": "5e550000-0000-4000-8000-0000000000a3"}], "changed": []},
+            "rule_definitions": {"added": [], "removed": [{"id": "5e550000-0000-4000-8000-0000000000d1", "name": "periodic-case-purged"}], "changed": []},
+            "memory_dream_runs": {"added": [], "removed": [{"id": "5e550000-0000-4000-8000-0000000000e1", "status": "completed"}], "changed": []}
+          }
+        ],
+        "dream_purges": [["delete", 30], ["review", 90]]
+      }
+    },
+    {
+      "name": "process-keeps-its-cursor",
+      "group": "session-process",
+      "seed": "process",
+      "iterations": 2,
+      "batch_size": 1,
+      "watches": ["transcript_queue"],
+      "note": "Both transcripts are corrupt, a failure that counts once and keeps the session queued. With a page of one, the cursor kept across iterations moves the second pass to f2; a pass that restarted at the first page would hit f1 twice.",
+      "expected": {
+        "iterations": [
+          {"transcript_queue": {"added": [], "removed": [], "changed": [
+            {"key": {"id": "5e550000-0000-4000-8000-0000000000f1"}, "column": "transcript_processing_failure_count", "before": 0, "after": 1}
+          ]}},
+          {"transcript_queue": {"added": [], "removed": [], "changed": [
+            {"key": {"id": "5e550000-0000-4000-8000-0000000000f2"}, "column": "transcript_processing_failure_count", "before": 0, "after": 1}
+          ]}}
+        ]
+      }
+    },
+    {
+      "name": "process-failure-then-next-pass",
+      "group": "session-process",
+      "seed": "process",
+      "iterations": 2,
+      "batch_size": 1,
+      "fail_callee": "SessionManager.get_pending_transcript_sessions",
+      "fail_calls": 1,
+      "watches": ["transcript_queue"],
+      "note": "The first pass's page query raises, so that pass changes nothing and the cursor stays unset; the second pass starts at the first page and reaches f1. process-keeps-its-cursor is the positive control.",
+      "expected": {
+        "iterations": [
+          {"transcript_queue": {"added": [], "removed": [], "changed": []}},
+          {"transcript_queue": {"added": [], "removed": [], "changed": [
+            {"key": {"id": "5e550000-0000-4000-8000-0000000000f1"}, "column": "transcript_processing_failure_count", "before": 0, "after": 1}
+          ]}}
+        ],
+        "ok": [false, true]
+      }
+    },
+    {
+      "name": "kg-queue-two-passes",
+      "group": "session-kg",
+      "seed": "kg",
+      "iterations": 2,
+      "batch_size": 1,
+      "graph": "open",
+      "watches": ["memories"],
+      "note": "With the graph service present on every pass, each pass of one takes the oldest pending memory.",
+      "expected": {
+        "iterations": [
+          {"memories": {"added": [], "removed": [], "changed": [
+            {"key": {"id": "5e550000-0000-4000-8000-000000000101"}, "column": "graph_processed", "before": false, "after": true},
+            {"key": {"id": "5e550000-0000-4000-8000-000000000101"}, "column": "graph_status", "before": "pending", "after": "completed"}
+          ]}},
+          {"memories": {"added": [], "removed": [], "changed": [
+            {"key": {"id": "5e550000-0000-4000-8000-000000000102"}, "column": "graph_processed", "before": false, "after": true},
+            {"key": {"id": "5e550000-0000-4000-8000-000000000102"}, "column": "graph_status", "before": "pending", "after": "completed"}
+          ]}}
+        ]
+      }
+    },
+    {
+      "name": "kg-queue-per-pass-gate",
+      "group": "session-kg",
+      "seed": "kg",
+      "iterations": 2,
+      "batch_size": 1,
+      "graph": "closes_after_first_call",
+      "watches": ["memories"],
+      "note": "The graph service is present when the group starts and leaves the memory manager after its first call. The second pass checks it again, finds none and changes nothing, against the positive control kg-queue-two-passes.",
+      "expected": {
+        "iterations": [
+          {"memories": {"added": [], "removed": [], "changed": [
+            {"key": {"id": "5e550000-0000-4000-8000-000000000101"}, "column": "graph_processed", "before": false, "after": true},
+            {"key": {"id": "5e550000-0000-4000-8000-000000000101"}, "column": "graph_status", "before": "pending", "after": "completed"}
+          ]}},
+          {"memories": {"added": [], "removed": [], "changed": []}}
+        ]
+      }
+    },
+    {
+      "name": "kg-queue-graph-call-fails",
+      "group": "session-kg",
+      "seed": "kg",
+      "iterations": 2,
+      "batch_size": 1,
+      "graph": "fails_deterministically",
+      "watches": ["memories"],
+      "note": "Every graph call reports a deterministic failure, so each pass counts one attempt on the oldest memory and leaves it pending below the attempt limit; the next pass retries the same memory.",
+      "expected": {
+        "iterations": [
+          {"memories": {"added": [], "removed": [], "changed": [
+            {"key": {"id": "5e550000-0000-4000-8000-000000000101"}, "column": "graph_attempts", "before": 0, "after": 1}
+          ]}},
+          {"memories": {"added": [], "removed": [], "changed": [
+            {"key": {"id": "5e550000-0000-4000-8000-000000000101"}, "column": "graph_attempts", "before": 1, "after": 2}
+          ]}}
+        ]
+      }
+    },
+    {
+      "name": "kg-queue-pass-fails",
+      "group": "session-kg",
+      "seed": "kg",
+      "iterations": 2,
+      "batch_size": 1,
+      "graph": "open",
+      "fail_callee": "GraphMemoryManager.get_pending_graph_memories",
+      "fail_calls": 1,
+      "watches": ["memories"],
+      "note": "The first pass's queue read raises, so that attempt finishes not ok; the second pass reads the queue again.",
+      "expected": {
+        "ok": [false, true]
+      }
+    },
+    {
+      "name": "intervals-follow-each-attempts-config",
+      "seed": "empty",
+      "graph": "open",
+      "configs": [
+        {"expire_check_interval_minutes": 7, "transcript_processing_interval_minutes": 3, "kg_interval_minutes": 11},
+        {"expire_check_interval_minutes": 13, "transcript_processing_interval_minutes": 2, "kg_interval_minutes": 17}
+      ],
+      "note": "Each loop reads its sleep from the config it captured at the start of that iteration, so each attempt finishes with the interval its own config names. The values differ from the defaults and between attempts.",
+      "expected": {
+        "next_delay_ms": {
+          "session-expire": [420000, 780000],
+          "session-process": [180000, 120000],
+          "session-kg": [660000, 1020000]
+        }
+      }
+    }
+  ]
+}

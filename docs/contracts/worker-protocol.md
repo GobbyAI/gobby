@@ -525,6 +525,331 @@ order. Each stands for a step that construction runs in the full runner.
   releases a turn-end hold and it changes no degraded mark. An error from any call is returned
   to the caller, and it fails no slot. No production caller schedules the iteration at this head.
 
+## Service start list
+
+The start list runs in Rust mode only. After the five initialize phases report `ready`, the
+supervisor sends the start list. It runs before the recovery order. Python mode starts the same
+services in `run_daemon` and runs no list.
+
+- The order is `SERVICE_START_ORDER` in `crates/gdaemon/src/lifecycle/services.rs`. The contract
+  `tests/contracts/worker_start_list.json` lists the same entries in the same order. It also lists
+  the lifespan starts that `http_serve` can switch off.
+- The supervisor owns the order and the failure arms. `run_worker_start` in `services.rs` runs the
+  list. `crates/gdaemon/src/lifecycle/backend/handshake.rs` calls it.
+- The worker owns the work. The start ops are in `src/gobby/worker/services.py`, and
+  `src/gobby/worker/ops.py` registers them. Each op reads the runner from the worker owner context.
+  It calls the function that Python mode uses for the same step.
+
+### Start ops
+
+Each entry is one invoke of `services.start.<entry>`. Its reply result is
+`{"entry": <id>, "ran": <bool>, "result": <value>}`. A reply whose `entry` is not the entry sent is
+a protocol violation.
+
+The params are:
+
+- `services.start.http_serve` takes `{"lifespan": [<names>]}`. The names are the lifespan starts
+  that may run.
+- `services.start.code_index_tasks` takes `{"bm25_ready": true}`. gdaemon sends it only when
+  `code_index_bm25` replied with the result `true`.
+- Every other start op takes `{}`.
+
+The entries, in start order:
+
+| # | Entry | Starts |
+|---|---|---|
+| 1 | `message_processor` | The message processor. The op sets `processor_start_admitted`, then starts the current processor with a 4.5-second bound. A failed start clears the processor if it is still the current one, and replies `ran: false` with an `error` member. The list goes on. |
+| 2 | `owner_loop_bindings` | The worker loop as the owner loop. It sets the runner and HTTP services loop fields, the terminal delivery admission and offload, the wake dispatcher, and the wake replay coordinator. |
+| 3 | `coordination_waits` | The coordination wait service. Only a PostgreSQL hub database starts it. Otherwise the reply is `ran: false`. |
+| 4 | `http_serve` | The worker's HTTP listener. It replies `bound: true` once the listener is up. |
+| 5 | `web_chat_runtime` | The web chat runtime. |
+| 6 | `generation_endpoint_health` | The generation endpoint health refresh task. The reply is `ran: false` when the coordinator has no `run`. |
+| 7 | `terminal_host` | The terminal host, adopted or started. |
+| 8 | `websocket_server` | The WebSocket server. |
+| 9 | `mcp_connections` | The configured MCP server connections. |
+| 10 | `code_index_bm25` | The BM25 projection repair. Its result is the readiness flag. Node mode skips the op and replies `ran: false` with `result: false`. |
+| 11 | `embedding_check` | The embedding service check. |
+| 12 | `expansion_cleanup` | Stale expansion run cleanup. Node mode skips it. |
+| 13 | `vector_store` | The vector store initialization. Node mode skips it. |
+| 14 | `code_index_tasks` | The code index tasks. gdaemon sends it only after entry 10 reported ready. |
+| 15 | `ui_development_server` | The UI development server, when it is enabled. |
+| 16 | `startup_ready` | Finishes the startup tracker and sets `startup_ready` on the HTTP services. |
+
+The lifespan starts run inside `http_serve`, in this order: `pending_interaction_expire`,
+`vision_temp_sweep`, `interactive_attention_monitor` and `session_liveness_monitor`. A start whose
+name is missing from the `lifespan` param does not run. The check is `_entry_on` in
+`src/gobby/servers/_app_lifecycle.py`. A process with no list runs every start.
+
+Two communications ops sit outside the list:
+
+- `services.communications_start` is the communications slot of the recovery order, in hub mode
+  only. It holds inbound communications and starts the communications manager. Outbound setup
+  completes. Inbound waits for `services.communications_inbound_open`.
+- `services.communications_inbound_open` opens the held inbound. gdaemon sends it once for each
+  generation, when that generation reaches `Open` (see Front-door admission). It has no reply
+  deadline. An error reply is logged, and it fails no recovery slot.
+
+### Failure arms
+
+- An error reply before the listener is bound ends the start. The start fails with
+  `RecoveryFailure::StartBeforeBind { entry }` (`crates/gdaemon/src/lifecycle/worker_phases.rs`),
+  which names the entry. The supervisor ends the child, resets admission and respawns after backoff.
+  The recovery order does not run.
+- An `http_serve` reply without `bound: true` takes the same arm.
+- A lost reply, a protocol violation or a missed 300-second deadline at any entry is a call failure.
+  The supervisor replaces the worker.
+- An error reply after bind is recorded as `OpFailed`, and the list stops there. Later entries,
+  `startup_ready` included, are not sent. The listener stays bound, and the recovery order runs.
+- A start that Python mode degrades logs its failure and returns normally, so the list goes on.
+  The tracked starts and the message processor's start degrade. Any other error is an error reply.
+- The wall-clock millisecond of the bound reply is the restart horizon that the recovery order uses
+  for a respawn.
+- Once bound, a listener that ends without a stop request cancels the worker's serve task. The
+  worker then exits 1, and the supervisor treats that as a crash.
+- In worker form, `activate()` in `src/gobby/runner_init/services.py` leaves the message processor
+  stopped until `processor_start_admitted` is set. The `message_processor` op sets it.
+
+## Front-door admission
+
+Admission exists in Rust mode only. gdaemon's front door keeps one admission state for each worker
+round. The state decides which requests reach the worker. Python mode has no state, so nothing is
+gated. The state and the gate are in `crates/gdaemon/src/front_door/worker_admission.rs`.
+
+### States
+
+- `Unbound`: no listener of this round is bound. Nothing reaches the worker.
+- `Pending`: the listener is bound, and the hook barrier is running. Reads and the marked hook replay
+  reach the worker.
+- `Sealed { complete }`: the recovery order has recorded the barrier carry. Reads reach the worker.
+  `complete: true` means the barrier is complete, and the hold slots are still running.
+  `complete: false` means the barrier is incomplete. That round never opens.
+- `Open`: every request reaches the worker. The replay marker is ignored.
+
+There is no `Closed` state. A stop does not change admission. Only the events below change it.
+
+### Events and edges
+
+Each event carries the round number of its spawn. An event for any other round is ignored, except
+that a `reset` with a higher round number moves the state to that round.
+
+The round number is the supervisor's spawn count (`Round.n` in
+`crates/gdaemon/src/lifecycle/recovery/driver.rs`). It is a separate counter from the wire generation
+that `GenerationSource` draws for each spawn. Both start at 1 and advance once for each spawn, so
+they hold the same value, but no code checks that. The report's `generation` and the admission
+error line carry the round number. The `stop drain: worker drained` line carries the wire
+generation.
+
+- `bound`: `Unbound` to `Pending`. It is sent when the `http_serve` entry replies `bound`.
+- `carry_set(complete, cause)`: `Pending` to `Sealed { complete }`. It is sent where the recovery
+  driver assigns the barrier carry. `cause` names the slot that made the barrier incomplete:
+  `hook_inbox_drain` or `hook_barrier_classification`. It is empty when the barrier is complete.
+- `slot_ok`: `Sealed { complete: true }` to `Open`. The first success of `dead_handoff_resume`,
+  `wake_replay_open`, `completion_subscriber_recovery` or `pipeline_recovery` opens the round. No
+  other slot opens it. In hub mode, gdaemon then sends `services.communications_inbound_open`
+  before it runs the next slot.
+- `reset`: any state to `Unbound`. gdaemon sends it when a round begins, when a handshake or the
+  start list fails, when a worker's exit is observed, before a lease-loss drain, and after a stop
+  drain reaps the worker. A reset of a round that has already left `Unbound` retires that round. No
+  later event can bind or open a retired round.
+- `Sealed { complete: false }` never opens. The recovery order then replaces the worker.
+- `Sealed { complete: true }` stays sealed if all four hold slots fail, until a reset.
+
+### What a request sees
+
+The gate matches on the method and the raw request path, before any decoding. Front-door auth runs
+before the gate. A request that front-door auth refuses gets that refusal in every state. Native
+routes that gdaemon serves itself are answered before the gate, so the gate never sees them.
+`/api/health` is the exception: gdaemon forwards it through the gate and then adds its own block
+(see Report).
+
+| Request | Unbound | Pending | Sealed | Open |
+|---|---|---|---|---|
+| Native route (gdaemon answers it) | answered | answered | answered | answered |
+| `GET`, `HEAD` or `OPTIONS`, with no `Upgrade` header | 503 | forwarded | forwarded | forwarded |
+| Marked hook replay | 503 | forwarded | 503 | forwarded |
+| Any other request, or any request with `Upgrade` | 503 | 503 | 503 | forwarded |
+
+A marked hook replay is a `POST` whose raw path is exactly `/api/hooks/execute`. The query is
+ignored. It carries exactly one `X-Gobby-Hook-Replay` header, with the value `1`, and it has no
+`Upgrade` header. The header name is `HOOK_REPLAY_HEADER` in `src/gobby/hooks/inbox.py`. The inbox
+sets the header on every replay it builds. The backend never reads it. The backend checks a marked
+replay exactly as it checks any other hook request. A percent-encoded or case-varied path is not a
+replay, so it gets the 503.
+
+A refused request gets status 503 and `Retry-After: 1`. The JSON body has `status: "unavailable"`.
+Its `backend` object has `state`, `target`, `admission` (the report below), and `wait` when the
+supervisor has one.
+
+The same predicate runs at the three points where a connection to the worker opens:
+
+- the HTTP forward, in `front_door/proxy.rs`;
+- the upgrade splice, in `front_door/ws.rs`, which answers the 503 above;
+- the native WebSocket backend connect, in `websocket/transport.rs`. A direct entry gets the 503.
+  A browser entry gets a 101 response, then close code 1013 (try again later) with the unavailable
+  reason.
+
+No backend connection opens for a refused upgrade. The node door's relay dials a remote hub, not a
+local worker, so the relay is not gated.
+
+### Report
+
+The admission watch keeps one report, built by `Admission::report`:
+
+- `generation`: the round number of the current spawn.
+- `state`: `unbound`, `pending`, `sealed` or `open`.
+- `failing_slot`: the slot named by the most recent incomplete carry, or null. `Open` clears it.
+- `incomplete_generations`: the number of consecutive rounds that ended `sealed` with
+  `complete: false`. `Open` clears it.
+- `opened_worker_live`: see the next subsection.
+
+The report appears in four places:
+
+- `/api/health` gets a top-level `gdaemon` object: `{"admission": <report>, "degraded": [<names>]}`.
+  `front_door/health.rs` adds it to a forwarded body and to a gated 503 body. `degraded` lists
+  gdaemon's degraded services.
+- A gated 503 carries the report as `backend.admission`.
+- `gobby status` prints one line when the block is present:
+  `Worker admission <state> (generation <n>, <count> incomplete)`, with
+  `, failing slot <name>` added when a slot is named. Python mode prints nothing. The renderer is
+  `src/gobby/cli/daemon_health.py`.
+- Each incomplete round logs one error line on the `gobby.lifecycle` target:
+  `worker admission sealed: hook replay barrier is incomplete`. The line carries the generation,
+  the failing slot and the count.
+
+### opened_worker_live and the stop probe
+
+`opened_worker_live` says whether a worker that this supervisor opened may still be alive.
+
+- It starts `true`. Nothing records a worker that an earlier supervisor opened, so a new gdaemon
+  cannot rule one out.
+- It is set to `true` when a round opens, for that round.
+- It survives every reset.
+- It becomes `false` only when this supervisor reaps the worker of the round that opened. Any other
+  reap leaves it as it is.
+
+The protected-run check in `src/gobby/cli/_daemon_protected_runs.py` reads a gated 503. It runs
+before `gobby stop` (`_do_stop` in `src/gobby/cli/daemon_lifecycle.py`) and `gobby restart`
+(`_restart_backend` in the same file) stop the daemon. It runs before `gobby cutover`
+(`src/gobby/cli/cutover.py`) stops the daemon or promotes a binary, after the candidate build. It
+runs before hub backup (`src/gobby/cli/hub_backup/cli.py`) stops the daemon or writes its staging
+directory, and hub backup runs it only when it finds a running daemon and the target is not a
+rehearsal. The rules are:
+
+- A 503 whose `backend.admission` has `state` `unbound` or `sealed`, and whose
+  `opened_worker_live` is exactly `false`, means no protected run.
+- Any other 503, any 401, any other non-200 answer, and any answer without a run list is unknown.
+- An unknown answer refuses the command, before any stop. `gobby stop`, `gobby restart` and hub
+  backup take `--force`. With it they proceed, and the output says the answer was unknown.
+  `gobby cutover` has no `--force`. An unknown answer refuses it, and the refusal says to stop the
+  daemon with `gobby stop --force`, then re-run.
+
+The probe is a `GET`. Reads are forwarded in `Pending`, `Sealed` and `Open`, so the probe gets a
+gated 503 in `Unbound`, or when gdaemon cannot reach the worker in any other state. Only an
+`unbound` or `sealed` 503 can read as no protected run. While the 503 reports `opened_worker_live`
+as `true`, the answer is unknown. A fresh gdaemon starts in that state, so its stop refuses while
+its first round is `Unbound` (before the listener binds), unless `--force` is given. From `Pending`
+on, the gate forwards the probe, and Python answers it.
+
+`gobby stop` asks the daemon to stop over `POST /api/admin/shutdown`. A write gets 503 while the
+gate is closed. The stop then falls back to the native signal path. `gobby status` reads
+`/api/health`, which gdaemon answers in every state, so status works while the gate is closed.
+
+## Worker stop
+
+### Before READY
+
+The five initialize phases run with SIGTERM at Python's default action. A SIGTERM kills the worker
+by signal 15, and nothing is unwound. Admission is `Unbound`, so nothing has been forwarded.
+
+### At READY
+
+When the last initialize phase, `runtime_services`, reports `ready`, the facade calls `on_ready`
+before it writes that reply (`src/gobby/worker/facade.py`). `_Serving.arm` in
+`src/gobby/worker/channel.py` is the callback. Arming does three things:
+
+1. It binds the lease to the runner, when the worker has one. The runner's daemon lease is set,
+   and its runtime grants and front-door secret are bound. The lease view is a read-only view of
+   gdaemon's lease. The worker binds it before serving and attaches it to the runner only at READY.
+2. It installs Python's signal handlers (`setup_signal_handlers` in
+   `src/gobby/runner_maintenance/lifecycle.py`) for SIGTERM and SIGINT. A handler reads the shutdown
+   intent record and calls `runner.request_shutdown`. Then it sets the stop event.
+3. It starts one stop task (`src/gobby/worker/stop.py`).
+
+### Stop path
+
+A stop has two triggers:
+
+- SIGTERM, or SIGINT. The handler sets the event.
+- An HTTP stop. `POST /api/admin/shutdown` writes the `http_shutdown` intent record and calls
+  `request_shutdown`. The stop task checks the flag every 0.5 seconds. It sets the event when it
+  sees the flag.
+
+The stop task then runs these steps in order:
+
+1. It sets `stopping`. From then on, the serve loop refuses each frame.
+2. It waits up to 1.0 seconds for the frame lock. A frame in flight holds the lock. If the wait
+   times out, the stop abandons that frame. The frame's reply is not written. The frame is cancelled
+   when the channel closes.
+3. It logs `worker stop: shutdown entry` at info. The line follows step 2 and comes before the
+   shutdown.
+4. It runs `shutdown_daemon_services` (`src/gobby/runner_lifecycle_shutdown.py`) with the callbacks
+   that `run_daemon` passes. Two differ. The PID-file cleanup is a no-op, and ownership is
+   supervised, because the worker owns no PID file.
+5. It closes the channel. The serve loop returns, and the worker exits 0.
+
+Before `http_serve` stores its server and serve task, the stop uses an unstarted server and a
+finished task. Each server step returns at once in that case.
+
+If the channel closes before any stop is requested, the stop task is cancelled. Python's shutdown
+does not run.
+
+### Frames during a stop
+
+- Once `stopping` is set, each frame gets `worker_unusable`. This is the existing code, with the
+  message `worker is unusable`. No new code exists.
+- A frame that waits for the frame lock is checked again after it gets the lock. If the stop has
+  begun by then, the frame gets `worker_unusable`.
+
+gdaemon sends no frame after it observes a stop:
+
+- When gdaemon reads an announced stop, it stops the attached exchange. The exchange takes no new
+  request, answers each queued request `Closed`, and lets the request in flight run to its own
+  deadline. The link stays open, because the worker reads a closed link as the end of the channel.
+  The announced stop is the worker's `shutdown_intent_active.json` marker, read on the lease
+  heartbeat. The heartbeat runs once a second by default (`heartbeat_interval` in
+  `crates/gdaemon/src/lifecycle/backend.rs`).
+- The shutdown drain stops the exchange first, before it sends SIGTERM.
+- A frame that gdaemon sends before it reads the announced stop can reach a worker that has begun
+  to stop. That worker answers `worker_unusable`.
+
+### Drain
+
+gdaemon's drain is `BackendChild::drain` in `crates/gdaemon/src/lifecycle/backend/child.rs`. The
+supervisor runs it at shutdown and on lease loss.
+
+- The drain sends SIGTERM to the worker's process group, when gdaemon owns that group. It then
+  waits for the worker to exit, up to `drain_timeout`. That is 17 seconds by default, set in
+  `crates/gdaemon/src/lifecycle/backend.rs`. The drain returns when the worker exits. When gdaemon
+  does not own the group, the drain sends no signal and waits for the exit with no deadline.
+- A worker still alive at the deadline is killed with its group and reaped. The reap is bounded
+  at 5 seconds. A process that the worker left in the group is killed at once when the worker exits.
+- In the shutdown drain, admission stays `Open` through the worker's own grace, so Stop hooks that
+  arrive during the grace are forwarded. After the Stop-hook grace, Python closes its HTTP
+  admission. The close is
+  `_close_http_admission` in `src/gobby/runner_lifecycle_shutdown.py`, and it sets
+  `http_admission_closed`. The worker's middleware in `src/gobby/servers/middleware/auth.py` reads
+  that flag and refuses requests from then on. A lease-loss drain resets admission before it sends
+  SIGTERM.
+- The shutdown drain (`drain_for_shutdown`) logs `stop drain: worker drained` at info on the
+  `gobby.lifecycle` target after the worker is reaped. The fields are `pid`, `generation` (the wire
+  generation), `code`, `signal` and `leader_killed`. It then resets admission. A lease-loss drain
+  resets admission before it drains and logs no such line. Neither does the drain that follows an
+  expired `exit_grace`.
+- A worker that announces its own stop has `exit_grace` to exit before gdaemon drains it. The default
+  is 60 seconds, set in `crates/gdaemon/src/lifecycle/backend.rs`.
+- An exit that no drain caused resets admission when gdaemon observes it. A restart intent respawns
+  the worker as a new round.
+
 ## Caller-ownership facts
 
 - `require_machine_owned` returns at once for a worker op, because no caller scope is bound

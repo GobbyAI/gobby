@@ -1,0 +1,1429 @@
+{
+  "description": "One worker owner per runner lifecycle start and stop. Read by tests/contracts/test_runner_worker_ownership.py.",
+  "owner_kinds": {
+    "r5_start": "an entry of the compiled worker start list (worker_start_list.json)",
+    "lifespan": "started by the app lifespan that http_serve runs",
+    "construction": "started inside GobbyRunner.create; stop_owner names its stop",
+    "r3_order": "a slot of the recovery order",
+    "r4_loop": "R4's periodic driver",
+    "sigterm_shutdown": "Python's shutdown_daemon_services, armed in the worker at READY",
+    "none": "no owner in worker form; reason says why"
+  },
+  "rows": [
+    {
+      "id": "phase:storage_and_config",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "an initialize phase of GobbyRunner.create, run by the worker's phase driver"
+    },
+    {
+      "id": "phase:content_refusal",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "an initialize phase of GobbyRunner.create, run by the worker's phase driver"
+    },
+    {
+      "id": "phase:startup_content",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "an initialize phase of GobbyRunner.create, run by the worker's phase driver"
+    },
+    {
+      "id": "phase:config_runtime",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "an initialize phase of GobbyRunner.create, run by the worker's phase driver"
+    },
+    {
+      "id": "phase:runtime_services",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "an initialize phase of GobbyRunner.create, run by the worker's phase driver"
+    },
+    {
+      "id": "phase:terminal_host",
+      "owner_kind": "r5_start",
+      "entry": "terminal_host",
+      "note": "init_subsystems' _start_terminal_host"
+    },
+    {
+      "id": "phase:mcp_connections",
+      "owner_kind": "r5_start",
+      "entry": "mcp_connections",
+      "note": "init_subsystems' MCP connect"
+    },
+    {
+      "id": "phase:code_index_bm25",
+      "owner_kind": "r5_start",
+      "entry": "code_index_bm25",
+      "note": "hub only; its bool gates code_index_tasks"
+    },
+    {
+      "id": "phase:embedding_check",
+      "owner_kind": "r5_start",
+      "entry": "embedding_check",
+      "note": "init_subsystems' embedding check"
+    },
+    {
+      "id": "phase:metrics_cleanup",
+      "owner_kind": "none",
+      "reason": "no start entry: the map gives the one-shot metrics cleanup to R4's tool metrics op"
+    },
+    {
+      "id": "phase:expansion_cleanup",
+      "owner_kind": "r5_start",
+      "entry": "expansion_cleanup",
+      "note": "hub only"
+    },
+    {
+      "id": "phase:vector_store",
+      "owner_kind": "r5_start",
+      "entry": "vector_store",
+      "note": "hub only; _initialize_vector_store"
+    },
+    {
+      "id": "phase:ui_development_server",
+      "owner_kind": "r5_start",
+      "entry": "ui_development_server",
+      "note": "init_subsystems' UI dev server"
+    },
+    {
+      "id": "phase:communications_start",
+      "owner_kind": "r3_order",
+      "note": "the CommunicationsStart slot, filled with services.communications_start (hub only)"
+    },
+    {
+      "id": "phase:hook_replay_barrier",
+      "owner_kind": "r3_order",
+      "note": "the hook inbox drain and barrier classification slots"
+    },
+    {
+      "id": "phase:restart_session_reconciliation",
+      "owner_kind": "r3_order",
+      "note": "the RestartSessionReconciliation slot"
+    },
+    {
+      "id": "phase:wake_replay_open",
+      "owner_kind": "r3_order",
+      "note": "the WakeReplayOpen slot"
+    },
+    {
+      "id": "phase:agent_run_reconciliation",
+      "owner_kind": "r3_order",
+      "note": "the AgentRunReconciliation slot"
+    },
+    {
+      "id": "phase:sandbox_reaping",
+      "owner_kind": "r3_order",
+      "note": "the SandboxReaping slot"
+    },
+    {
+      "id": "phase:completion_subscriber_recovery",
+      "owner_kind": "r3_order",
+      "note": "the CompletionSubscriberRecovery slot"
+    },
+    {
+      "id": "phase:core_services",
+      "owner_kind": "r3_order",
+      "note": "CoreServices, an R4-reserved slot in the recovery order (hub only)"
+    },
+    {
+      "id": "phase:node_machine_local_lifecycle",
+      "owner_kind": "r3_order",
+      "note": "NodeMachineLocalLifecycle, an R4-reserved slot in the recovery order (node only)"
+    },
+    {
+      "id": "phase:agent_lifecycle_monitor",
+      "owner_kind": "r3_order",
+      "note": "the AgentLifecycleMonitor slot runs the startup half; R4 drives the loop half"
+    },
+    {
+      "id": "phase:cron_scheduler",
+      "owner_kind": "r3_order",
+      "note": "CronScheduler, an R4-reserved slot in the recovery order (hub only)"
+    },
+    {
+      "id": "phase:pipeline_recovery",
+      "owner_kind": "r3_order",
+      "note": "the PipelineRecovery slot"
+    },
+    {
+      "id": "phase:system_automation_start",
+      "owner_kind": "r3_order",
+      "note": "SystemAutomationStart, an R4-reserved slot in the recovery order (hub only)"
+    },
+    {
+      "id": "task:startup-phase-worker",
+      "owner_kind": "construction",
+      "stop_owner": "R6",
+      "note": "a to_thread one-shot awaited inside create; it ends before READY",
+      "loop_list_id": "blocking-startup-phase-thread",
+      "successor": "R2",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:supervisor-liveness",
+      "owner_kind": "none",
+      "reason": "a marked start returns before run_gobby creates the watcher; the worker channel is the supervisor link",
+      "loop_list_id": "supervisor-lifeline",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "task:http-server",
+      "owner_kind": "r5_start",
+      "entry": "http_serve",
+      "note": "the uvicorn serve task the http_serve op starts",
+      "loop_list_id": "http-serve",
+      "successor": "R5",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:subsystem-init",
+      "owner_kind": "none",
+      "reason": "no subsystem-init task exists in worker form: its phases are separate start entries",
+      "loop_list_id": "subsystem-init-umbrella",
+      "successor": "R5",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:sandbox-run-root-sweep",
+      "owner_kind": "r3_order",
+      "note": "started by the SandboxReaping slot",
+      "loop_list_id": "sandbox-run-root-sweep",
+      "successor": "R3",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:preserved-agent-listing",
+      "owner_kind": "sigterm_shutdown",
+      "note": "started inside shutdown_daemon_services"
+    },
+    {
+      "id": "task:child-process-sweep",
+      "owner_kind": "sigterm_shutdown",
+      "note": "a child reap step of the shutdown"
+    },
+    {
+      "id": "task:terminal-delivery-finalizer",
+      "owner_kind": "sigterm_shutdown",
+      "note": "the terminal delivery finalizers the shutdown settles"
+    },
+    {
+      "id": "task:fallback-child-reap",
+      "owner_kind": "sigterm_shutdown",
+      "note": "the fallback child reap of the shutdown"
+    },
+    {
+      "id": "task:vector-store-rebuild",
+      "owner_kind": "r5_start",
+      "entry": "vector_store",
+      "note": "spawned by _initialize_vector_store"
+    },
+    {
+      "id": "task:composer-ledger-persist",
+      "owner_kind": "r5_start",
+      "entry": "terminal_host",
+      "note": "spawned by _start_terminal_host",
+      "loop_list_id": "composer-ledger-persist",
+      "successor": "TERM-HOST",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "task:websocket-server",
+      "owner_kind": "r5_start",
+      "entry": "websocket_server",
+      "note": "spawned by _start_websocket_server",
+      "loop_list_id": "websocket-server",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "task:restart-recovery",
+      "owner_kind": "r3_order",
+      "note": "the recovery order replaces _recover_after_restart",
+      "loop_list_id": "restart-recovery-umbrella",
+      "successor": "R3",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:worktree-delete-recovery",
+      "owner_kind": "r3_order",
+      "note": "the WorktreeDeleteRecovery slot",
+      "loop_list_id": "worktree-delete-recovery",
+      "successor": "R3",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:generation-endpoint-health",
+      "owner_kind": "r5_start",
+      "entry": "generation_endpoint_health",
+      "note": "retired by its native successor at CP-WAVE1-CUT",
+      "loop_list_id": "generation-endpoint-health",
+      "successor": "AI-1C",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:code-index-maintenance",
+      "owner_kind": "r4_loop",
+      "note": "the code-index-maintenance group of R4's loop list",
+      "loop_list_id": "code-index-maintenance",
+      "successor": "CIX-2",
+      "cut": "CP-WAVE3-CUT"
+    },
+    {
+      "id": "task:code-index-sync-worker",
+      "owner_kind": "r5_start",
+      "entry": "code_index_tasks",
+      "note": "spawned by _start_code_index_tasks",
+      "loop_list_id": "code-index-sync-worker",
+      "successor": "CIX-2",
+      "cut": "CP-WAVE3-CUT"
+    },
+    {
+      "id": "task:processor-lifecycle-start",
+      "owner_kind": "r5_start",
+      "entry": "message_processor",
+      "note": "the processor start moves from activate() to the entry op",
+      "started_as": "awaited",
+      "loop_list_id": "message-processor-start",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "task:processor-lifecycle-loop",
+      "owner_kind": "r5_start",
+      "entry": "message_processor",
+      "note": "the processor poll loop",
+      "loop_list_id": "message-processor-loop",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "task:scoped-embedding-backfill",
+      "owner_kind": "construction",
+      "stop_owner": "R6",
+      "note": "a one-shot scheduled during create",
+      "loop_list_id": "scoped-embedding-backfill",
+      "successor": "R2",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:workflow-skill-prewarm",
+      "owner_kind": "none",
+      "reason": "the map gives the workflow skill prewarm no owner",
+      "loop_list_id": "workflow-skill-prewarm",
+      "successor": "no-successor",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:mcp-health-monitor",
+      "owner_kind": "r5_start",
+      "entry": "mcp_connections",
+      "note": "spawned by _connect_mcp_servers",
+      "loop_list_id": "mcp-health-monitor",
+      "successor": "MCP-FLIP",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "task:run-gobby-root",
+      "owner_kind": "construction",
+      "stop_owner": "R6",
+      "note": "the worker process entry; gdaemon spawns the process and R6 stops it",
+      "loop_list_id": "worker-process-entry",
+      "successor": "R2",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:runner-gate-connect-pipes",
+      "owner_kind": "none",
+      "reason": "run_daemon's runner gate; R6's runner gate owns its start and stop, and a marked worker acquires no gate",
+      "loop_list_id": "runner-gate-connect-pipes",
+      "successor": "R6",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:runner-gate-feed-stdin",
+      "owner_kind": "none",
+      "reason": "run_daemon's runner gate; R6's runner gate owns its start and stop, and a marked worker acquires no gate",
+      "loop_list_id": "runner-gate-feed-stdin",
+      "successor": "R6",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:runner-gate-read-stream",
+      "owner_kind": "none",
+      "reason": "run_daemon's runner gate; R6's runner gate owns its start and stop, and a marked worker acquires no gate",
+      "loop_list_id": "runner-gate-read-stream",
+      "successor": "R6",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:config-runtime-listener",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "started by ConfigRuntime.start inside create",
+      "loop_list_id": "config-revision-listener",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "task:config-runtime-revision-poll",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "started by ConfigRuntime.start inside create",
+      "loop_list_id": "config-revision-poll",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "task:definition-revision-listener",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "started inside create",
+      "loop_list_id": "definition-revision-listener",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "task:definition-revision-poll",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "started inside create",
+      "loop_list_id": "definition-revision-poll",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "task:mcp-oauth-keepalive",
+      "owner_kind": "r4_loop",
+      "note": "R4 gates the create-time OAuth keepalive in worker form",
+      "loop_list_id": "mcp-oauth-keepalive",
+      "successor": "MUX-1",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "task:memory-projection-scope-repair",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "a memory manager background task from create",
+      "loop_list_id": "memory-projection-scope-repair",
+      "successor": "R2",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:database-saturation-watchdog",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "the watchdog thread started inside create",
+      "loop_list_id": "db-saturation-watchdog",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "task:hub-pool-scheduler",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "a hub pool thread; database.close stops it",
+      "loop_list_id": "hub-pool-scheduler-thread",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "task:hub-pool-worker",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "a hub pool thread; database.close stops it",
+      "loop_list_id": "hub-pool-worker-thread",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "task:config-runtime-pools",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "executor threads built inside create"
+    },
+    {
+      "id": "task:coverage-executor-pool",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "executor threads built inside create"
+    },
+    {
+      "id": "task:runtime-capacity-db-executor",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "executor threads built inside create"
+    },
+    {
+      "id": "task:cron-scheduler-check",
+      "owner_kind": "r4_loop",
+      "note": "the cron-tick group of R4's loop list",
+      "loop_list_id": "cron-tick",
+      "successor": "CRON",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:cron-scheduler-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "the cron-cleanup group of R4's loop list",
+      "loop_list_id": "cron-cleanup",
+      "successor": "CRON",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:system-automation-loop",
+      "owner_kind": "r4_loop",
+      "note": "the system-automation group of R4's loop list",
+      "loop_list_id": "system-automation",
+      "successor": [
+        "B0-WRITE",
+        "PIPE-2"
+      ],
+      "cut": [
+        "CP-TEMPLATE-WRITES-CUT",
+        "CP-WAVE4-CUT"
+      ]
+    },
+    {
+      "id": "task:gterm-host-events",
+      "owner_kind": "r5_start",
+      "entry": "terminal_host",
+      "note": "spawned by _start_terminal_host",
+      "loop_list_id": "host-event-reader",
+      "successor": "TERM-HOST",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "task:gterm-host-health",
+      "owner_kind": "r5_start",
+      "entry": "terminal_host",
+      "note": "spawned by _start_terminal_host",
+      "loop_list_id": "host-manager-health",
+      "successor": "TERM-HOST",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "service:config_runtime",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "built and started inside create"
+    },
+    {
+      "id": "service:http_server.services.web_chat_runtime_manager",
+      "owner_kind": "r5_start",
+      "entry": "web_chat_runtime",
+      "note": "_start_web_chat_runtime"
+    },
+    {
+      "id": "service:coordination_wait_service",
+      "owner_kind": "r5_start",
+      "entry": "coordination_waits",
+      "note": "comes off at CP-WAVE5-CUT",
+      "loop_list_id": "coordination-wait-consumer",
+      "successor": "AG-WAIT",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "service:lifecycle_manager",
+      "owner_kind": "r3_order",
+      "note": "CoreServices and NodeMachineLocalLifecycle, an R4-reserved slot in the recovery order"
+    },
+    {
+      "id": "service:terminal_host_manager",
+      "owner_kind": "r5_start",
+      "entry": "terminal_host",
+      "note": "_start_terminal_host",
+      "loop_list_id": "host-manager-health",
+      "successor": "TERM-HOST",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "service:agent_lifecycle_monitor",
+      "owner_kind": "r3_order",
+      "note": "the AgentLifecycleMonitor slot"
+    },
+    {
+      "id": "service:cron_scheduler",
+      "owner_kind": "r3_order",
+      "note": "CronScheduler, an R4-reserved slot in the recovery order"
+    },
+    {
+      "id": "service:system_automation_loop",
+      "owner_kind": "r3_order",
+      "note": "SystemAutomationStart, an R4-reserved slot in the recovery order"
+    },
+    {
+      "id": "service:websocket_server",
+      "owner_kind": "r5_start",
+      "entry": "websocket_server",
+      "note": "_start_websocket_server",
+      "loop_list_id": "websocket-server",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "service:communications_manager",
+      "owner_kind": "r3_order",
+      "note": "the CommunicationsStart slot"
+    },
+    {
+      "id": "service:wake_replay_coordinator",
+      "owner_kind": "r3_order",
+      "note": "the WakeReplayOpen slot"
+    },
+    {
+      "id": "service:coverage_executor",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "built inside create"
+    },
+    {
+      "id": "service:database",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "opened inside create"
+    },
+    {
+      "id": "service:database_watchdog",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "started inside create"
+    },
+    {
+      "id": "service:db_executor",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "built inside create"
+    },
+    {
+      "id": "service:definition_revision_listener",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "started inside create"
+    },
+    {
+      "id": "service:memory_manager",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "built by _initialize_runtime_services"
+    },
+    {
+      "id": "service:message_processor",
+      "owner_kind": "r5_start",
+      "entry": "message_processor",
+      "note": "constructed inside create; started by the entry op",
+      "loop_list_id": "message-processor-start",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "service:vector_store",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "built by _initialize_runtime_services; the vector_store entry initializes it"
+    },
+    {
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:194",
+      "owner_kind": "lifespan",
+      "note": "session change broadcasts, scheduled per event",
+      "loop_list_id": "session-change-broadcast",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:258",
+      "owner_kind": "lifespan",
+      "note": "the vision temp sweep",
+      "lifespan_entry": "vision_temp_sweep",
+      "loop_list_id": "vision-temp-sweep",
+      "successor": "AI-1B",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:289",
+      "owner_kind": "lifespan",
+      "note": "the existing Codex session sync",
+      "loop_list_id": "codex-session-sync",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:326",
+      "owner_kind": "lifespan",
+      "note": "the interactive attention monitor",
+      "lifespan_entry": "interactive_attention_monitor",
+      "loop_list_id": "interactive-attention-monitor",
+      "successor": "AG-2",
+      "cut": "CP-WAVE2-CUT"
+    },
+    {
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:354",
+      "owner_kind": "lifespan",
+      "note": "the session liveness monitor",
+      "lifespan_entry": "session_liveness_monitor",
+      "loop_list_id": "session-liveness-monitor",
+      "successor": "TERM-HOST",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "lifespan:src/gobby/servers/_app_lifecycle.py:108",
+      "owner_kind": "lifespan",
+      "note": "the evaluation runtime thread, born with the lifespan's HookManager",
+      "loop_list_id": "evaluation-runtime",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "create:config_revision_listen_and_poll",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "config LISTEN and the revision poll"
+    },
+    {
+      "id": "create:message_processor_poll",
+      "owner_kind": "r5_start",
+      "entry": "message_processor",
+      "note": "the start moves from create to the entry op",
+      "loop_list_id": "message-processor-loop",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "create:embedding_lease_renewal",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "lease renewal; shutdown_background_services disposes it",
+      "loop_list_id": "embedding-lease-renewal",
+      "successor": "MCP-FLIP",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "create:database_saturation_watchdog",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "the watchdog thread",
+      "loop_list_id": "db-saturation-watchdog",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "placed:hook_health_monitor",
+      "owner_kind": "lifespan",
+      "note": "started in HookManager.__init__ during the lifespan",
+      "loop_list_id": "hook-health-monitor",
+      "successor": "no-successor",
+      "cut": "CP-PREDELETE-CUT"
+    },
+    {
+      "id": "placed:evaluation_runtime",
+      "owner_kind": "lifespan",
+      "note": "built by the hook manager factory during the lifespan",
+      "loop_list_id": "evaluation-runtime",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "placed:rule_allow_audit_writer",
+      "owner_kind": "construction",
+      "stop_owner": "sigterm_shutdown",
+      "note": "configured at logging setup; its writer task starts lazily at the first record",
+      "loop_list_id": "rule-allow-audit-writer",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "entry:owner_loop_bindings",
+      "owner_kind": "r5_start",
+      "entry": "owner_loop_bindings",
+      "note": "run_daemon's main_loop fields and owner-loop binding calls"
+    },
+    {
+      "id": "entry:startup_ready",
+      "owner_kind": "r5_start",
+      "entry": "startup_ready",
+      "note": "sets services.startup_ready"
+    },
+    {
+      "id": "task:bin-freshness",
+      "owner_kind": "none",
+      "reason": "retired at CP-RUNNER-CUT in R4's loop list",
+      "loop_list_id": "bin-freshness",
+      "successor": "retired",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:approval-timeout-expiry",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "approval-timeout-expiry",
+      "successor": "PIPE-2",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "task:chat-attachment-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "chat-attachment-cleanup",
+      "successor": "CHAT-1",
+      "cut": "CP-WAVE3-CUT"
+    },
+    {
+      "id": "task:comms-message-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "comms-message-cleanup",
+      "successor": [
+        "AG-3",
+        "COMMS-1",
+        "COMMS-2"
+      ],
+      "cut": [
+        "CP-WAVE2-CUT",
+        "CP-WAVE3-CUT",
+        "CP-WAVE5-CUT"
+      ]
+    },
+    {
+      "id": "task:expired-isolation-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "expired-isolation-cleanup",
+      "successor": "AG-4",
+      "cut": "CP-WAVE2-CUT"
+    },
+    {
+      "id": "task:hook-inbox-drain",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "hook-inbox-drain",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "task:hook-quarantine-retention",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "hook-quarantine-retention",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "task:hook-receipt-retention",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "hook-receipt-retention",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "task:loop-progress-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "loop-progress-cleanup",
+      "successor": "SES-2",
+      "cut": "CP-WAVE2-CUT"
+    },
+    {
+      "id": "task:memory-reconcile",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "memory-reconcile",
+      "successor": "MEM-2",
+      "cut": "CP-WAVE3-CUT"
+    },
+    {
+      "id": "task:metric-snapshot",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "metric-snapshot",
+      "successor": "OBS",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "task:metrics-archive",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "metrics-archive",
+      "successor": "OBS",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:metrics-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "metrics-cleanup",
+      "successor": "OBS",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:model-metadata-refresh",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "model-metadata-refresh",
+      "successor": "AI-1C",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:provider-capability-refresh",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "provider-capability-refresh",
+      "successor": "AI-1C",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:resource-monitor",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "resource-monitor",
+      "successor": "OBS",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:skill-retention-purge",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "skill-retention-purge",
+      "successor": "SKILLS",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:span-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "span-cleanup",
+      "successor": "OBS",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:test-schema-sweep",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "test-schema-sweep",
+      "successor": "R4",
+      "cut": "CP-RUNNER-CUT"
+    },
+    {
+      "id": "task:tool-result-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "tool-result-cleanup",
+      "successor": "MCP-FLIP",
+      "cut": "CP-WAVE5-CUT"
+    },
+    {
+      "id": "task:unmodeled-observation-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "unmodeled-observation-cleanup",
+      "successor": "OBS",
+      "cut": "CP-WAVE1-CUT"
+    },
+    {
+      "id": "task:workflow-audit-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "workflow-audit-cleanup",
+      "successor": "HOOK-3",
+      "cut": "CP-WAVE4-CUT"
+    },
+    {
+      "id": "task:zombie-message-cleanup",
+      "owner_kind": "r4_loop",
+      "note": "spawned by start_periodic_tasks; R4's periodic driver owns it in worker form",
+      "loop_list_id": "zombie-message-cleanup",
+      "successor": "AG-3",
+      "cut": "CP-WAVE2-CUT"
+    },
+    {
+      "id": "shutdown:call:_cancel_periodic_tasks:_stop_code_index_workers",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_cleanup_pipeline_background_tasks:cleanup_background_tasks",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_close_managers_and_storage:hook_manager.shutdown_async",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_close_managers_and_storage:memory_manager.close",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_close_managers_and_storage:vector_store.close",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_async_shutdown_cleanup:_close_http_admission",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_async_shutdown_cleanup:_settle_terminal_delivery_barrier",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_async_shutdown_cleanup:_shutdown_child_processes",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_async_shutdown_cleanup:force_terminate_uvicorn_http_server",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_async_shutdown_cleanup:reset_terminal_delivery_offload",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_graceful_shutdown_sequence:_close_http_admission",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_terminal_delivery_finalizers:_settle_terminal_delivery_barrier",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_terminal_delivery_finalizers:_shutdown_database_concurrency",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_terminal_delivery_finalizers:reset_terminal_delivery_offload",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_terminal_delivery_finalizers:shutdown_compact_continuations",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_run_terminal_delivery_finalizers:websocket_server.lease_registry.finalize_shutdown_attachments",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_settle_finalizers_under_cancellation:_run_terminal_delivery_finalizers",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_settle_finalizers_under_cancellation:coverage_executor.shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_settle_finalizers_under_cancellation:db_executor.shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_settle_finalizers_under_cancellation:detach_shielded_terminal_deliveries",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_settle_finalizers_under_cancellation:reset_terminal_delivery_offload",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_settle_finalizers_under_cancellation:watchdog.stop",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_settle_terminal_delivery_barrier:cancel_and_await_health_checks",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_settle_terminal_delivery_barrier:close_terminal_delivery_admission",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_settle_terminal_delivery_barrier:detach_shielded_terminal_deliveries",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_settle_terminal_delivery_barrier:drain_shielded_terminal_deliveries",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_shutdown_child_processes:runner_lifecycle_processes.log_children_left_unreaped",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_shutdown_child_processes:runner_lifecycle_processes.preserved_agent_pids_for_reap",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_stop_code_index_workers:shutdown_flag.set",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_stop_ui_dev_server_if_needed:resolve_ui_mode",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:_stop_ui_dev_server_if_needed:stop_ui_server",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:_close_http_admission",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:_run_async_shutdown_cleanup",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:_settle_finalizers_under_cancellation",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:_shutdown_child_processes_under_cancellation",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:_shutdown_database_concurrency_under_cancellation",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:_stop_code_index_workers",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:cleanup_pid_file",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:close_worktree_delete_admission",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:coerce_shutdown_intent",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:finalizer_expiry_backstop_required",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:force_terminate_uvicorn_http_server_under_cancellation",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:get_shutdown_marker_path",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:get_shutdown_marker_path().unlink",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:graceful_timeout.expired",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:host.begin_shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:overall_timeout.expired",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:runner.database.close",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:runner_lifecycle_processes.start_preserved_agent_listing",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:send_hold_notice_if_restarting",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:shutdown_daemon_services:stop_restart_recovery",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:stop_restart_recovery:stop_hook_inbox_replays",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:call:stop_restart_recovery:wake_replay.close",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_approval_timeout_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_bin_freshness_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_chat_attachments_cleanup_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_comms_messages_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_composer_ledger_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_expired_isolation_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_generation_endpoint_health_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_hook_inbox_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_hook_quarantine_retention_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_hook_receipt_retention_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_loop_progress_cleanup_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_memory_reconcile_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_metric_snapshot_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_metrics_archive_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_metrics_cleanup_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_model_metadata_refresh_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_provider_capability_refresh_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_resource_monitor_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_sandbox_run_root_sweep_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_skill_purge_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_span_cleanup_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_startup_recovery_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_subsystem_init_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_test_schema_sweep_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_tool_results_cleanup_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_unmodeled_observations_cleanup_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_vector_rebuild_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_workflow_audit_cleanup_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_worktree_recovery_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:cancel:_zombie_messages_task",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Agent lifecycle monitor shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Agent output reader drain",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Child process reap",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Code-index maintenance shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Code-index projection shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:CommunicationsManager shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Config runtime shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Coordination wait shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Critical Stop-hook grace window",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Cron scheduler shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Database concurrency shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Definition revision listener shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Fallback child process reap",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Graceful shutdown sequence",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:HTTP connection drain",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:HTTP server shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Internal CLI text generation shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Lifecycle manager shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:MCP disconnect",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Manager and storage shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Message processor shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Pending interaction cleanup",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Periodic task cancellation",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Pipeline background task cleanup",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Pre-commit store spare cleanup",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Rule allow audit drain",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Started service shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Streamable HTTP session termination",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:System automation loop shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Telemetry shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Terminal effect drain",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:Transcript evidence process pool shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:UI development server shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:WebSocket server shutdown",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:_hook_inbox_task cancellation",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:_startup_recovery_task cancellation",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:_subsystem_init_task cancellation",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:_worktree_recovery_task cancellation",
+      "owner_kind": "sigterm_shutdown"
+    },
+    {
+      "id": "shutdown:step:gterm host stop",
+      "owner_kind": "sigterm_shutdown"
+    }
+  ]
+}

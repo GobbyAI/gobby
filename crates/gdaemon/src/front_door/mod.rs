@@ -20,7 +20,12 @@ pub mod surfaces;
 pub mod terminal_api;
 pub mod tls;
 pub mod waivers;
+pub mod worker_admission;
 pub mod ws;
+
+#[cfg(test)]
+#[path = "worker_admission/tests.rs"]
+mod worker_admission_tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -43,6 +48,7 @@ pub struct FrontDoorState {
     pub native: crate::nodes::NativeRoutes,
     #[cfg(unix)]
     pub runtime: Option<Arc<crate::state::RuntimeState>>,
+    pub admission: Option<worker_admission::AdmissionHandle>,
     pub target: SocketAddr,
     pub backend_state: BackendState,
     pub client: ProxyClient,
@@ -80,6 +86,7 @@ impl FrontDoorState {
             native: crate::nodes::NativeRoutes::default(),
             #[cfg(unix)]
             runtime: None,
+            admission: None,
             target,
             backend_state,
             client: proxy::client(),
@@ -175,6 +182,19 @@ impl FrontDoorState {
     }
 }
 
+impl FrontDoorState {
+    pub(super) fn backend_unavailable(&self) -> Response<Body> {
+        health::unavailable_with_admission(
+            self.target,
+            self.backend_state,
+            self.backend_wait().as_deref(),
+            self.admission
+                .as_ref()
+                .map(worker_admission::AdmissionHandle::snapshot),
+        )
+    }
+}
+
 /// A listener's request handler: upgrades are spliced, everything else is routed.
 #[derive(Clone)]
 pub struct FrontDoor {
@@ -184,7 +204,7 @@ pub struct FrontDoor {
 #[derive(Clone)]
 enum Door {
     Backend {
-        state: FrontDoorState,
+        state: Arc<FrontDoorState>,
         table: Arc<RouteTable>,
     },
     #[cfg(unix)]
@@ -198,7 +218,7 @@ impl FrontDoor {
     pub fn new(state: FrontDoorState, table: RouteTable) -> Self {
         Self {
             door: Door::Backend {
-                state,
+                state: Arc::new(state),
                 table: Arc::new(table),
             },
         }
@@ -221,7 +241,7 @@ impl FrontDoor {
     ) -> Response<Body> {
         observe_peer(request.headers_mut(), peer, https);
         let (backend_state, table) = match &self.door {
-            Door::Backend { state, table } => (state, table),
+            Door::Backend { state, table } => (&**state, table),
             #[cfg(unix)]
             Door::Node { node, ws_listener } => {
                 // The node's own arms read the decoded path; the relay keeps the raw one.
@@ -324,6 +344,16 @@ async fn serve_backend(
         ws::splice(&state, request).await
     } else if state.ws_listener {
         upgrade_required()
+    } else if request.method() == axum::http::Method::GET
+        && request_path::of(&request) == "/api/health"
+        && let Some(admission) = &state.admission
+    {
+        let mut request = request;
+        request
+            .headers_mut()
+            .remove(axum::http::header::ACCEPT_ENCODING);
+        let response = table.dispatch(&state, request).await;
+        health::with_admission_report(response, admission, state.context.degraded()).await
     } else {
         table.dispatch(&state, request).await
     }

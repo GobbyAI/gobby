@@ -25,7 +25,12 @@ from gobby.runner_lifecycle_callbacks import reconcile_agent_lifecycle_state
 from gobby.runner_lifecycle_reconcile import _reconcile_agent_runs_after_restart
 from gobby.runner_lifecycle_startup import StartupTracker, timed_startup_phase
 from gobby.runner_maintenance.isolation import deleting_worktree_recovery
-from gobby.runner_startup_code_index import _repair_code_index_bm25, _start_code_index_tasks
+from gobby.runner_startup_code_index import (
+    _repair_code_index_bm25 as _repair_code_index_bm25,
+)
+from gobby.runner_startup_code_index import (
+    _start_code_index_tasks as _start_code_index_tasks,
+)
 from gobby.storage.sessions import SessionManager
 from gobby.utils.machine_id import require_machine_id
 

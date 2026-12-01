@@ -18,6 +18,16 @@ logger = logging.getLogger("gobby.servers.app_factory")
 _CODEX_SYNC_TIMEOUT_SECONDS = 10.0
 
 
+def _entry_on(server: "HTTPServer", name: str) -> bool:
+    """Whether the lifespan start ``name`` runs.
+
+    A marked worker's http_serve stores the lifespan starts it switched on as a frozenset.
+    Anything else, including the unmarked ``None``, runs every start.
+    """
+    start_list = getattr(server.services, "worker_start_list", None)
+    return not isinstance(start_list, frozenset) or name in start_list
+
+
 def create_lifespan(
     server: "HTTPServer",
     mcp_app: Any | None,
@@ -114,10 +124,11 @@ def create_lifespan(
                 server.services.database,
                 run_db=server.run_db,
             )
-            try:
-                await app.state.pending_interaction_manager.expire_all_pending()
-            except Exception as e:
-                logger.warning("Failed to expire pending interactions on startup: %s", e)
+            if _entry_on(server, "pending_interaction_expire"):
+                try:
+                    await app.state.pending_interaction_manager.expire_all_pending()
+                except Exception as e:
+                    logger.warning("Failed to expire pending interactions on startup: %s", e)
             logger.debug("PendingInteractionManager initialized")
 
         ws_server = server.services.websocket_server or server.websocket_server
@@ -243,7 +254,8 @@ def create_lifespan(
         app.state.server = server
         from gobby.servers.routes.llm import start_vision_temp_cleanup_task
 
-        start_vision_temp_cleanup_task(app)
+        if _entry_on(server, "vision_temp_sweep"):
+            start_vision_temp_cleanup_task(app)
 
         runtime_manager = getattr(server.services, "web_chat_runtime_manager", None)
 
@@ -276,63 +288,73 @@ def create_lifespan(
             if server.codex_client.is_connected:
                 app.state.codex_sync_task = asyncio.create_task(_sync_existing_codex_sessions())
 
-        try:
-            from gobby.agents.interactive_attention_monitor import InteractiveAttentionMonitor
-
-            detection_registry = server.services.detection_registry
-            if detection_registry is None:
-                raise RuntimeError("Interactive attention monitor requires a detection registry")
-            runtime_registry = getattr(server.services, "terminal_runtime_registry", None)
-            if runtime_registry is None:
-                raise RuntimeError(
-                    "Interactive attention monitor requires a terminal runtime registry"
+        if _entry_on(server, "interactive_attention_monitor"):
+            try:
+                from gobby.agents.interactive_attention_monitor import (
+                    InteractiveAttentionMonitor,
                 )
-            monitor = InteractiveAttentionMonitor(
-                detection_registry=detection_registry,
-                session_manager=app.state.hook_manager._session_manager,
-                attention_manager=server.services.attention_manager,
-                registry=runtime_registry,
-                startup_ready=lambda: (
-                    server.services.startup_ready and server.services.restart_recovery_ready
-                ),
-                write_coordinator=(
-                    server.services.write_coordinator
-                    if config is not None and config.terminals.idle_check_enabled
-                    else None
-                ),
-                max_reprompt_attempts=config.terminals.max_reprompt_attempts if config else None,
-                provider_capacity_service=server.services.provider_capacity_service,
-            )
-            app.state.interactive_attention_monitor = monitor
-            await monitor.start()
-            logger.debug("InteractiveAttentionMonitor started")
-        except Exception as e:
-            logger.warning("Failed to start InteractiveAttentionMonitor: %s", e)
 
-        try:
-            from gobby.sessions.liveness_monitor import SessionLivenessMonitor
+                detection_registry = server.services.detection_registry
+                if detection_registry is None:
+                    raise RuntimeError(
+                        "Interactive attention monitor requires a detection registry"
+                    )
+                runtime_registry = getattr(server.services, "terminal_runtime_registry", None)
+                if runtime_registry is None:
+                    raise RuntimeError(
+                        "Interactive attention monitor requires a terminal runtime registry"
+                    )
+                monitor = InteractiveAttentionMonitor(
+                    detection_registry=detection_registry,
+                    session_manager=app.state.hook_manager._session_manager,
+                    attention_manager=server.services.attention_manager,
+                    registry=runtime_registry,
+                    startup_ready=lambda: (
+                        server.services.startup_ready and server.services.restart_recovery_ready
+                    ),
+                    write_coordinator=(
+                        server.services.write_coordinator
+                        if config is not None and config.terminals.idle_check_enabled
+                        else None
+                    ),
+                    max_reprompt_attempts=(
+                        config.terminals.max_reprompt_attempts if config else None
+                    ),
+                    provider_capacity_service=server.services.provider_capacity_service,
+                )
+                app.state.interactive_attention_monitor = monitor
+                await monitor.start()
+                logger.debug("InteractiveAttentionMonitor started")
+            except Exception as e:
+                logger.warning("Failed to start InteractiveAttentionMonitor: %s", e)
 
-            session_storage = app.state.hook_manager._session_manager
-            liveness_monitor = SessionLivenessMonitor(
-                session_storage=session_storage,
-                dispatch_summaries_fn=getattr(
-                    app.state.hook_manager, "_dispatch_session_summaries", None
-                ),
-                message_processor_resolver=lambda: server.message_processor,
-                terminal_manager=getattr(server.services, "terminal_manager", None),
-                startup_ready=lambda: (
-                    server.services.startup_ready and server.services.restart_recovery_ready
-                ),
-                live_host_epoch=lambda: getattr(
-                    getattr(server.services, "terminal_host_manager", None), "host_epoch", None
-                ),
-            )
-            app.state.liveness_monitor = liveness_monitor
-            app.state.hook_manager.event_handlers.set_liveness_monitor(liveness_monitor)
-            await liveness_monitor.start()
-            logger.debug("SessionLivenessMonitor started")
-        except Exception as e:
-            logger.warning("Failed to start SessionLivenessMonitor: %s", e)
+        if _entry_on(server, "session_liveness_monitor"):
+            try:
+                from gobby.sessions.liveness_monitor import SessionLivenessMonitor
+
+                session_storage = app.state.hook_manager._session_manager
+                liveness_monitor = SessionLivenessMonitor(
+                    session_storage=session_storage,
+                    dispatch_summaries_fn=getattr(
+                        app.state.hook_manager, "_dispatch_session_summaries", None
+                    ),
+                    message_processor_resolver=lambda: server.message_processor,
+                    terminal_manager=getattr(server.services, "terminal_manager", None),
+                    startup_ready=lambda: (
+                        server.services.startup_ready and server.services.restart_recovery_ready
+                    ),
+                    live_host_epoch=lambda: getattr(
+                        getattr(server.services, "terminal_host_manager", None),
+                        "host_epoch",
+                        None,
+                    ),
+                )
+                app.state.liveness_monitor = liveness_monitor
+                app.state.hook_manager.event_handlers.set_liveness_monitor(liveness_monitor)
+                await liveness_monitor.start()
+                logger.debug("SessionLivenessMonitor started")
+            except Exception as e:
+                logger.warning("Failed to start SessionLivenessMonitor: %s", e)
 
         async with AsyncExitStack() as mcp_lifespans:
             if mcp_app is not None:

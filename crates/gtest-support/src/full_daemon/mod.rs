@@ -25,6 +25,7 @@ use crate::loopback::{self, LoopbackError, LoopbackGuard};
 use crate::ports::{DaemonPorts, daemon_ports};
 
 mod diagnostics;
+mod drain;
 mod launch;
 mod process;
 mod restart;

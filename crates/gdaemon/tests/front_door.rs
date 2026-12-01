@@ -43,6 +43,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "front_door/public_paths.rs"]
+mod public_paths;
+
 /// A response body fed chunk by chunk from a channel.
 const TEST_API_KEY: &str = "gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP";
 
@@ -2490,12 +2493,12 @@ fn backend_dials_follow_the_start_form_check() {
         (
             include_str!("../src/front_door/proxy.rs"),
             "pub async fn try_forward(",
-            ".http.request(",
+            "http.request(",
         ),
         (
             include_str!("../src/front_door/ws.rs"),
             "pub async fn splice(",
-            "TcpStream::connect(",
+            "worker_admission::connect_leg(",
         ),
     ] {
         let text: String = item_text(source, signature).split_whitespace().collect();
