@@ -25,4 +25,6 @@ pub mod backend;
 #[cfg(unix)]
 pub mod services;
 #[cfg(unix)]
+pub mod start_proof;
+#[cfg(unix)]
 pub mod worker_phases;

@@ -18,7 +18,7 @@ use super::support::{
 };
 use super::{RESTART_PATH, response_json, signed};
 
-const FORCE: &str = "/api/admin/restart?force=true";
+pub(super) const FORCE: &str = "/api/admin/restart?force=true";
 const MARKERS: [&str; 2] = ["shutdown_source.json", "shutdown_intent_active.json"];
 
 pub(super) struct Restart {
@@ -33,7 +33,7 @@ impl Restart {
         Self::with_ports(script, |_| {})
     }
 
-    fn with_ports(
+    pub(super) fn with_ports(
         script: Script,
         configure: impl FnOnce(&mut gobby_daemon::admin_lifecycle::ports::AdminLifecyclePorts),
     ) -> (Self, StopRequests) {
