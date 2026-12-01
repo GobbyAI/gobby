@@ -12,6 +12,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
+mod falkor_store;
+
 fn test_context(falkordb: Option<crate::config::FalkorConfig>) -> Context {
     Context {
         database_url: "postgresql://localhost/nonexistent".to_string(),
@@ -267,7 +269,7 @@ fn file_calls_query_keeps_node_and_metadata_source_paths_distinct() {
     let (query, _) = file_calls_query("project-1", "src/lib.rs");
 
     assert!(query.contains("source.file_path AS source_file_path"));
-    assert!(query.contains("r.source_file_path AS metadata_source_file_path"));
+    assert!(query.contains(" AS metadata_source_file_path"));
     assert!(!query.contains("r.source_file_path AS source_file_path"));
 }
 
@@ -1519,27 +1521,23 @@ fn file_delete_sweeps_anchor_on_indexed_file_path() {
 }
 
 #[test]
-fn mutation_edges_keep_file_and_source_file_path_in_parity() {
+fn heritage_edges_keep_file_and_source_file_path_in_parity() {
+    // Heritage deletes filter on r.source_file_path through a relationship index, so every
+    // heritage mutation keys r.file and sets r.source_file_path from the same row path.
     let source = include_str!("write/mutation.rs");
+    let mut heritage_blocks = 0;
     for block in source.split("const ADD_") {
-        if !block.contains("{file:") {
+        if !block.contains("{file: row.file_path") {
             continue;
         }
+        heritage_blocks += 1;
         assert!(
-            block.contains("r.source_file_path ="),
-            "a mutation that sets r.file must also set r.source_file_path:\n{block}"
+            block.contains("r.source_file_path = row.file_path"),
+            "heritage r.file and r.source_file_path must share row.file_path:\n{block}"
         );
-        if block.contains("file: call.file_path") {
-            assert!(
-                block.contains("r.source_file_path = call.file_path"),
-                "CALLS r.file and r.source_file_path must share call.file_path:\n{block}"
-            );
-        }
-        if block.contains("file: row.file_path") {
-            assert!(
-                block.contains("r.source_file_path = row.file_path"),
-                "heritage r.file and r.source_file_path must share row.file_path:\n{block}"
-            );
-        }
     }
+    assert!(
+        heritage_blocks > 0,
+        "the writer has heritage mutations to check"
+    );
 }

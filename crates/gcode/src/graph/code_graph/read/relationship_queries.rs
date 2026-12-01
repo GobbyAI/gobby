@@ -370,8 +370,7 @@ mod tests {
     fn usages_query_projects_edge_confidence_and_metadata() {
         let (query, _) = find_usages_query("project-1", "symbol-1", 0, 10);
 
-        assert!(query.contains("r.provenance AS provenance"));
-        assert!(query.contains("r.confidence AS confidence"));
+        assert!(query.contains(LINK_METADATA_RETURN));
     }
 
     #[test]

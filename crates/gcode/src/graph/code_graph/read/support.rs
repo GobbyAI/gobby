@@ -164,6 +164,9 @@ pub(in crate::graph::code_graph) fn dedupe_limited_blast_rows(
 }
 
 #[cfg(test)]
+mod falkor_store;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
