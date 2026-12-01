@@ -2,7 +2,6 @@
 //! and what a failed handshake does to the supervisor.
 
 use anyhow::Result;
-use serde_json::json;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
@@ -11,6 +10,8 @@ use super::stop::{InFlight, StopEnd};
 use super::{
     BackendChild, BackendStatus, BackendSupervisor, SupervisorExit, monitor::Pulse, shutdown_signal,
 };
+use crate::admin_lifecycle::bindings::WorkerNotices;
+use crate::admin_lifecycle::ports::{Notice, NoticePort};
 use crate::family_start::{Disposition, disposition};
 use crate::lifecycle::{
     recovery::driver::OrderReport,
@@ -234,7 +235,9 @@ impl BackendSupervisor {
                         if let Err(failure) = driver.run_after_healthy().await {
                             tracing::warn!(target: "gobby.lifecycle", ?failure, "after_healthy hook failed");
                         }
-                        send_back(ops).await;
+                        WorkerNotices::new(ops)
+                            .send(Notice::Back, Instant::now() + NOTICE)
+                            .await;
                     });
                 }
                 return Ok(StartNext::Serving);
@@ -395,16 +398,6 @@ impl BackendSupervisor {
         };
         self.state.send_replace(BackendStatus::Refused { reason });
         Some(SupervisorExit::Refused)
-    }
-}
-
-async fn send_back(ops: WorkerOps) {
-    let params = json!({"notice": "back", "timeout_seconds": NOTICE.as_secs_f64().to_string()});
-    if let Err(error) = ops
-        .invoke("restart_notice", params, Instant::now() + NOTICE)
-        .await
-    {
-        tracing::warn!(target: "gobby.lifecycle", ?error, "BACK notice failed");
     }
 }
 

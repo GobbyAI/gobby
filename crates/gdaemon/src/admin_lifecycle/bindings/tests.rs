@@ -212,7 +212,7 @@ async fn managed_binding_maps_aborted_and_deadline_to_unavailable() {
     let count = unreadable.len();
     let errors = [
         Answer::Error("unknown_command", "unknown command"),
-        Answer::Error("not_ready", "not ready"),
+        Answer::Error("not_ready", "worker is not ready"),
         Answer::Error("op_failed", "raised"),
     ];
     let mut rig = rig([Answer::Reply(json!({"admitted": true}))]
@@ -233,6 +233,11 @@ async fn managed_binding_maps_aborted_and_deadline_to_unavailable() {
     let late = port.admit(managed_request()).await;
     assert_eq!(late.err(), Some(PortUnavailable));
     assert_eq!(started.elapsed(), Duration::from_secs(5));
+    assert_eq!(
+        rig.worker.ops().len(),
+        count + 5,
+        "every call reached the worker"
+    );
     assert!(
         rig.retires.try_recv().is_ok(),
         "a missed wait replaces the worker"

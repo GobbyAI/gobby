@@ -65,25 +65,23 @@ pub fn ensure_credential(home: &Path) -> io::Result<()> {
 /// True only when `path` is an owner-only regular credential whose stripped content equals
 /// `presented`. Any failure, an empty credential included, is false.
 pub fn matches(path: &Path, presented: &str) -> bool {
-    #[cfg(unix)]
-    {
-        let Some(credential) = read_owned(path) else {
-            return false;
-        };
-        !credential.is_empty() && constant_time_eq(credential.as_bytes(), presented.as_bytes())
-    }
-    #[cfg(not(unix))]
-    {
-        // B10: no owner-only ACL check exists yet, so the verifier fails closed.
-        let _ = (path, presented);
-        false
-    }
+    credential(path)
+        .is_some_and(|credential| constant_time_eq(credential.as_bytes(), presented.as_bytes()))
 }
 
 /// The credential at `path`, for this daemon's own loopback calls: None unless it is an
 /// owner-only regular file with a non-empty credential.
-pub fn credential(_path: &Path) -> Option<String> {
-    None
+pub fn credential(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        read_owned(path).filter(|credential| !credential.is_empty())
+    }
+    #[cfg(not(unix))]
+    {
+        // B10: no owner-only ACL check exists yet, so the read fails closed.
+        let _ = path;
+        None
+    }
 }
 
 /// Compares two byte strings in time that depends only on the longer length: every byte up to

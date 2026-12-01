@@ -4,9 +4,17 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
+use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 
+use crate::admin_lifecycle::bindings::{
+    SessionCookies, WorkerManagedActivation, WorkerNotices, WorkerProtectedRuns, WorkerStartProof,
+};
+use crate::admin_lifecycle::blockers::PgBlockerCounts;
+use crate::admin_lifecycle::handlers::RestartGate;
+use crate::admin_lifecycle::handoff_guard::PgHandoffGuard;
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
+use crate::front_door::admission::cookie::SessionCookieVerifier;
 use crate::lifecycle::stop::control::StopControl;
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::lifecycle::worker_ops::WorkerOps;
@@ -15,14 +23,39 @@ use crate::lifecycle::worker_ops::WorkerOps;
 /// its rows are Python's. A home with no readable machine id has none either, so the claim
 /// answers the typed 503.
 pub(super) fn build(
-    _mode: RunnerMode,
-    _stop: StopControl,
-    _ops: WorkerOps,
-    _worker: SocketAddr,
-    _home: &Path,
-    _pool: &Arc<Pool>,
+    mode: RunnerMode,
+    stop: StopControl,
+    ops: WorkerOps,
+    worker: SocketAddr,
+    home: &Path,
+    pool: &Arc<Pool>,
 ) -> Option<AdminLifecyclePorts> {
-    None
+    if mode != RunnerMode::Rust {
+        return None;
+    }
+    let machine_id = match read_machine_id_from_home(home) {
+        Ok(machine_id) => machine_id,
+        Err(error) => {
+            tracing::warn!(
+                target: "gobby.lifecycle",
+                "gdaemon serve: the admin lifecycle rows are unavailable: {error}"
+            );
+            return None;
+        }
+    };
+    let cookies = SessionCookieVerifier::new(Arc::clone(pool));
+    Some(AdminLifecyclePorts {
+        cookie: Arc::new(SessionCookies::new(Some(Arc::new(cookies)))),
+        managed: Arc::new(WorkerManagedActivation::new(ops.clone())),
+        protected_runs: Arc::new(WorkerProtectedRuns::new(worker, home.to_owned())),
+        start_proof: Arc::new(WorkerStartProof::new(ops.clone())),
+        notices: Arc::new(WorkerNotices::new(ops)),
+        blockers: Arc::new(PgBlockerCounts::new(Arc::clone(pool))),
+        handoff: Arc::new(PgHandoffGuard::new(Arc::clone(pool))),
+        stop,
+        restart_gate: RestartGate::default(),
+        machine_id,
+    })
 }
 
 #[cfg(test)]
