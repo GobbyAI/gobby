@@ -121,6 +121,13 @@ class StartedHarness:
     stub_names: tuple[str, ...] = ()
     startup_git: StartupGit | None = None
 
+    @property
+    def loopback_urls(self) -> tuple[str, ...]:
+        """The base URLs of the loopback fakes and the Qdrant proxy this startup started: the
+        run-issued endpoints a daemon config value may name."""
+        proxy = () if self.qdrant_proxy is None else (self.qdrant_proxy.base_url,)
+        return (*(fake.base_url for fake in self.fakes.values()), *proxy)
+
 
 @dataclass(frozen=True)
 class CatalogRecorderDaemon(RecorderDaemon):

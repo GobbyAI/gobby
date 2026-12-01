@@ -125,6 +125,13 @@
     "GET /api/llm/status",
     "GET /api/llm/vision/status"
   ],
+  "role_issuers": {
+    "gobby_agent_": [
+      "catalog_ai_chat_managed_lease_adapter_failure",
+      "catalog_ai_chat_managed_lease_overlay_mismatch",
+      "catalog_ai_chat_managed_lease_success"
+    ]
+  },
   "routes": {
     "embedding_switch": [
       {"method": "POST", "route": "/api/embeddings/switch/start"},

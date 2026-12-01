@@ -27,6 +27,7 @@ from gobby.runtime_grants.handshake import decode_grant_header
 from gobby.runtime_grants.schema import (
     AIDaemonCapability,
     AIUnavailableCapability,
+    BrokeredCapability,
     BrokerOperation,
     GrantBundle,
     GrantPrincipal,
@@ -136,6 +137,29 @@ def _service(run: SigningRun) -> GrantService:
     )
 
 
+def _issue(service: GrantService) -> GrantBundle:
+    """An interactive grant issued through the product's service, as the handshake issues it."""
+    now = int(time.time())
+    return service.issue(
+        principal=GrantPrincipal(
+            kind="interactive",
+            machine_id=str(uuid.uuid4()),
+            project_id=str(uuid.uuid4()),
+            execution_id=None,
+            session_id=None,
+        ),
+        postgres=PostgresDirect(
+            mode="direct",
+            dsn=f"postgresql://role:{secrets.token_urlsafe(24)}@127.0.0.1:5432/gobby",
+            role_name="gobby_interactive_1",
+            credential_generation=3,
+            valid_until=now + GRANT_TTL_SECONDS,
+        ),
+        now=now,
+        ttl_seconds=GRANT_TTL_SECONDS,
+    )
+
+
 def _handshake(
     service: GrantService, issued: list[GrantBundle] | None = None
 ) -> httpx.MockTransport:
@@ -147,25 +171,7 @@ def _handshake(
     def answer(request: httpx.Request) -> httpx.Response:
         if request.method != "POST" or request.url.path != HANDSHAKE_PATH:
             return httpx.Response(404, json={})
-        now = int(time.time())
-        grant = service.issue(
-            principal=GrantPrincipal(
-                kind="interactive",
-                machine_id=str(uuid.uuid4()),
-                project_id=str(uuid.uuid4()),
-                execution_id=None,
-                session_id=None,
-            ),
-            postgres=PostgresDirect(
-                mode="direct",
-                dsn=f"postgresql://role:{secrets.token_urlsafe(24)}@127.0.0.1:5432/gobby",
-                role_name="gobby_interactive_1",
-                credential_generation=3,
-                valid_until=now + GRANT_TTL_SECONDS,
-            ),
-            now=now,
-            ttl_seconds=GRANT_TTL_SECONDS,
-        )
+        grant = _issue(service)
         if issued is not None:
             issued.append(grant)
         return httpx.Response(200, json={"grant": grant.model_dump(mode="json")})
@@ -366,3 +372,82 @@ def test_a_capability_change_that_withdraws_nothing_or_adds_one_is_refused(
         check(minted, withdrawn)
     except CredentialError as error:
         pytest.fail(f"the check refuses a grant with one capability withdrawn: {error}")
+
+
+# A signing run that no database holds: the service issues and checks grants in memory only.
+OFFLINE_RUN = SigningRun(
+    url="", token=secrets.token_hex(8), epoch=FENCING_EPOCH, secret=secrets.token_urlsafe(32)
+)
+NO_OP_REFUSAL = "withdraws no capability"
+
+
+def _brokered_graph(grant: GrantBundle) -> BrokeredCapability:
+    graph = grant.capabilities.falkordb
+    assert isinstance(graph, BrokeredCapability), "the mint does not broker the graph store"
+    return graph
+
+
+def _offline_minted() -> GrantBundle:
+    """A minted grant from the product's service with no run database and a brokered graph."""
+    minted = _issue(_service(OFFLINE_RUN))
+    assert len(minted.capabilities.broker_operations) > 1, "the mint lists one broker operation"
+    assert len(_brokered_graph(minted).operations) > 1, "the mint brokers one graph operation"
+    return minted
+
+
+def _with_capabilities(grant: GrantBundle, **capabilities: object) -> GrantBundle:
+    return grant.model_copy(
+        update={"capabilities": grant.capabilities.model_copy(update=capabilities)}
+    )
+
+
+def _reordered_graph(grant: GrantBundle) -> GrantBundle:
+    graph = _brokered_graph(grant)
+    reversed_graph = graph.model_copy(update={"operations": tuple(reversed(graph.operations))})
+    return _with_capabilities(grant, falkordb=reversed_graph)
+
+
+def _refusal(minted: GrantBundle, presented: GrantBundle) -> str | None:
+    try:
+        recorder_v3_credentials.check_capability_removal(minted, presented)
+    except CredentialError as error:
+        return str(error)
+    return None
+
+
+def test_a_capability_change_that_only_reorders_or_duplicates_operations_is_a_no_op() -> None:
+    minted = _offline_minted()
+    operations = minted.capabilities.broker_operations
+    no_op_changes = {
+        "reorders_broker_operations": _with_capabilities(
+            minted, broker_operations=tuple(reversed(operations))
+        ),
+        "duplicates_a_broker_operation": _with_capabilities(
+            minted, broker_operations=(*operations, operations[0])
+        ),
+        "reorders_a_brokered_capability": _reordered_graph(minted),
+    }
+    misjudged = {
+        name: refusal
+        for name, presented in no_op_changes.items()
+        if NO_OP_REFUSAL not in (refusal := _refusal(minted, presented) or "")
+    }
+    assert not misjudged, f"a reorder or duplicate is not refused as a no-op: {misjudged}"
+
+
+def test_a_withdrawal_alongside_a_reorder_is_accepted() -> None:
+    minted = _offline_minted()
+    withdrawn = _with_capabilities(minted, text_generate=AIUnavailableCapability())
+    accepted_changes = {
+        "withdraws_one": withdrawn,
+        "withdraws_and_reorders_broker_operations": _with_capabilities(
+            withdrawn, broker_operations=tuple(reversed(minted.capabilities.broker_operations))
+        ),
+        "withdraws_and_reorders_a_brokered_capability": _reordered_graph(withdrawn),
+    }
+    refused = {
+        name: refusal
+        for name, presented in accepted_changes.items()
+        if (refusal := _refusal(minted, presented)) is not None
+    }
+    assert not refused, f"the check refuses a withdrawal whose operations are reordered: {refused}"

@@ -73,7 +73,14 @@ def test_relaunch_reuses_the_watchdog_and_readiness_gates(
     monkeypatch.setattr(recorder_daemon_v3, "PostgresHubDatabase", lambda _: database)
     monkeypatch.setattr(recorder_daemon_v3, "hash_password", lambda _: "synthetic hash")
     monkeypatch.setattr(recorder_daemon_v3, "_seed_rows", Mock())
-    monkeypatch.setattr(recorder_daemon_v3, "seed_runtime_config", Mock())
+    seed = Mock()
+    monkeypatch.setattr(recorder_daemon_v3, "seed_runtime_config", seed)
+    # The run database is a stand-in, so the effective vector URL is the one the seed wrote.
+    monkeypatch.setattr(
+        recorder_daemon_v3,
+        "effective_vector_url",
+        lambda _db: seed.call_args.kwargs["vectors_url"],
+    )
     monkeypatch.setattr(recorder_daemon_v3, "ensure_local_api_key", Mock())
     monkeypatch.setattr(recorder_daemon_v3, "read_managed_signing_key", Mock())
     monkeypatch.setattr(recorder_daemon_v3, "provider_edge_variables", lambda _: {})
