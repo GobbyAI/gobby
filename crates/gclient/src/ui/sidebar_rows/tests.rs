@@ -264,8 +264,10 @@ fn agent_rows_render_three_lines_with_the_model_slug() {
     }));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().unwrap();
-    ws.open_terminal("term-effort", "native", "epoch").unwrap();
-    ws.open_terminal("term-bare", "native", "epoch").unwrap();
+    for terminal in ["term-effort", "term-bare"] {
+        let pane = ws.open_terminal(terminal, "native", "epoch").unwrap();
+        ws.pane_mut(pane).label = None;
+    }
 
     let mut chrome = Chrome::dark();
     chrome.sidebar.all_sessions = false;
@@ -926,7 +928,7 @@ fn a_terminal_row_puts_its_address_at_the_right_edge_while_the_name_leaves_room(
 }
 
 #[test]
-fn a_seat_line_one_is_its_definition_beside_its_ref() {
+fn a_seat_line_one_shares_its_pane_title_beside_its_ref() {
     let mut ws = Workspace::scripted();
     let session = |id: &str, reference: &str| SessionRow {
         id: id.to_string(),
@@ -967,19 +969,32 @@ fn a_seat_line_one_is_its_definition_beside_its_ref() {
             "terminal": {"terminal_id": format!("term-{id}"), "backend": "native"}
         })
     };
-    ws.daemon_mut().set_roster(json!({
-        "epoch": "e1",
-        "seq": 1,
-        "entries": ids.map(seat)
+    let mut entries = ids.map(seat).to_vec();
+    entries.push(json!({
+        "entry_id": "run:pending",
+        "project_id": "proj-alpha",
+        "provider": "codex",
+        "definition": "Pending definition",
+        "terminal": {"terminal_id": "term-pending", "backend": "native"}
     }));
+    ws.daemon_mut()
+        .set_roster(json!({"epoch": "e1", "seq": 1, "entries": entries}));
     ws.select_project("proj-alpha");
     ws.reconcile_subscribe_first().unwrap();
-    for id in ids {
-        ws.open_terminal(&format!("term-{id}"), "native", "epoch")
+    let [named, ..] = ids.map(|id| {
+        let pane = ws
+            .open_terminal(&format!("term-{id}"), "native", "epoch")
             .unwrap();
-    }
+        ws.pane_mut(pane).label = None;
+        pane
+    });
+    let pending = ws.open_terminal("term-pending", "native", "epoch").unwrap();
+    ws.pane_mut(pending).label = Some("Pending title".into());
 
-    let chrome = Chrome::dark();
+    let mut chrome = Chrome::dark();
+    chrome.open_tab(named, "Fixed tab");
+    chrome.sidebar.pinned = true;
+    chrome.sidebar.width = 34;
     let rows = agent_rows(&ws, &chrome);
     let line_one = |id: &str| {
         let row = rows
@@ -990,6 +1005,15 @@ fn a_seat_line_one_is_its_definition_beside_its_ref() {
     };
 
     assert_eq!(line_one("sess-named"), "   #77: Architect");
+    let pending_row = rows.iter().find(|row| row.id == "run:pending").unwrap();
+    assert_eq!(
+        line_text(&row_line(pending_row, 34, &chrome, 0)),
+        "   Pending title"
+    );
+    assert_eq!(
+        crate::ui::pane_chrome::pane_identity(&ws, &chrome, ws.pane(pending)),
+        "Pending title"
+    );
     assert_eq!(
         line_one("sess-bare-ref"),
         "   #78: default",
@@ -1000,6 +1024,36 @@ fn a_seat_line_one_is_its_definition_beside_its_ref() {
         "   #80: Release #80",
         "a ref inside the definition is part of the name"
     );
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    for (manual, title) in [
+        (None, "Architect"),
+        (Some("Field notes"), "Field notes"),
+        (Some("Field\t\u{202e}\u{1b}notes"), "Field notes"),
+        (Some("Final notes"), "Final notes"),
+        (None, "Architect"),
+    ] {
+        ws.pane_mut(named).label = manual.map(str::to_owned);
+        chrome.compute_view(&ws, ratatui::layout::Rect::new(0, 0, 120, 40));
+        terminal
+            .draw(|frame| {
+                crate::ui::render_workspace(frame, &ws, &chrome);
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let expected = format!("#77: {title}");
+        assert_eq!(
+            screen.matches(&expected).count(),
+            2,
+            "pane and sidebar title: {screen}"
+        );
+    }
 }
 
 /// The style of the one span in `line` whose text is exactly `text`.
@@ -1260,12 +1314,18 @@ fn a_status_line_with_control_characters_draws_only_its_printable_text() {
     let row = SidebarRow {
         definition: "synthetic".into(),
         reference: "#15976".into(),
-        status_line: Some("\u{1b}[31mReviewing\u{1b}[0m the \u{7}ticker\u{85}".into()),
+        status_line: Some(
+            "\u{1b}[31mReviewing\u{1b}[0m\tthe\u{b}full\u{c}Agents\u{85}\u{7}tick\u{202e}e\u{2066}r\u{200b}"
+                .into(),
+        ),
         kind: RowKind::Agent,
         ..SidebarRow::default()
     };
-    let line = row_third_line(&row, 40, &chrome);
-    assert_eq!(line_text(&line), "   [31mReviewing[0m the ticker");
+    let line = row_third_line(&row, 64, &chrome);
+    assert_eq!(
+        line_text(&line),
+        "   [31mReviewing[0m the full Agents ticker"
+    );
     assert_no_control_characters(&line);
 }
 
@@ -1281,11 +1341,12 @@ fn a_long_status_line_with_control_characters_scrolls_without_drawing_them() {
         kind: RowKind::Agent,
         ..SidebarRow::default()
     };
-    assert!(row_travel(&row, 24) > 0);
+    let first = line_text(&row_third_line(&row, 24, &chrome));
     for ticker in [0, TICKER_STEP, (TICKER_PAUSE + 2) * TICKER_STEP] {
         chrome.ticker = ticker;
         assert_no_control_characters(&row_third_line(&row, 24, &chrome));
     }
+    assert_ne!(line_text(&row_third_line(&row, 24, &chrome)), first);
 }
 
 #[test]
@@ -1300,7 +1361,11 @@ fn a_status_line_longer_than_the_row_scrolls_across_line_three() {
     };
     let first = line_text(&row_third_line(&row, 24, &chrome));
     assert_eq!(first, "   Reviewing the sidebar");
-    assert!(row_travel(&row, 24) > 0);
+    assert_eq!(
+        row_travel(&row, 24),
+        0,
+        "status must not slow the shared title ticker"
+    );
     chrome.ticker = (TICKER_PAUSE + 2) * TICKER_STEP;
     let later = line_text(&row_third_line(&row, 24, &chrome));
     assert_ne!(later, first);
@@ -1370,7 +1435,9 @@ fn an_agent_without_a_task_is_three_lines_with_the_status_on_line_three() {
 }
 
 #[test]
-fn the_status_under_a_task_sets_the_marquee_period() {
+fn the_status_under_a_task_has_its_own_marquee_period() {
+    let mut chrome = Chrome::dark();
+    chrome.view.title_travel = 100;
     let row = SidebarRow {
         definition: "synthetic".into(),
         task: Some(("#1".into(), "t".into())),
@@ -1378,8 +1445,13 @@ fn the_status_under_a_task_sets_the_marquee_period() {
         kind: RowKind::Agent,
         ..SidebarRow::default()
     };
-    // 23 cells less the 3-cell indent leaves 20 for a 45-cell status.
-    assert_eq!(row_travel(&row, 23), 25);
+    assert_eq!(row_travel(&row, 23), 0);
+    let first = line_text(&row_fourth_line(&row, 23, &chrome));
+    let travel = row.status_line.as_ref().unwrap().len() as u64 - 20;
+    chrome.ticker = (TICKER_PAUSE + travel) * TICKER_STEP;
+    assert_ne!(line_text(&row_fourth_line(&row, 23, &chrome)), first);
+    chrome.ticker = (2 * TICKER_PAUSE + travel) * TICKER_STEP;
+    assert_eq!(line_text(&row_fourth_line(&row, 23, &chrome)), first);
 }
 
 #[test]

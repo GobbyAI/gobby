@@ -10,7 +10,7 @@ use crate::app::Pane;
 use crate::theme::Palette;
 use crate::ui::chrome::{Chrome, RowState, WorkspaceView};
 use crate::ui::pane_layout::PaneInfo;
-use crate::ui::sidebar::agents::agent_reference;
+use crate::ui::sidebar::agents::{agent_name_parts, agent_reference};
 use crate::ui::sidebar_rows::TICKER_MIN_WINDOW;
 use crate::ui::status::state_dot;
 use crate::ui::text::display_width;
@@ -121,29 +121,29 @@ pub fn pane_corners<W: WorkspaceView>(
     }
 }
 
-/// The editable name, shared by the header and rename dialog, without state chrome.
+/// The pane header's name, including its session reference when available.
 pub fn pane_identity<W: WorkspaceView>(ws: &W, chrome: &Chrome, pane: &Pane) -> String {
-    if let Some(label) = pane.label.as_deref().filter(|label| !label.is_empty()) {
-        return label.to_owned();
-    }
+    let Some(agent) = pane_agent(ws, pane) else {
+        return pane.display_name().into_owned();
+    };
+    let title = agent.pane_title(Some(pane));
+    let reference = agent_reference(ws, chrome, agent);
+    agent_name_parts(&reference, &title).concat()
+}
+
+/// The current title without the session reference, for the rename input.
+pub(crate) fn pane_rename_title<W: WorkspaceView>(ws: &W, pane: &Pane) -> String {
+    pane_agent(ws, pane).map_or_else(
+        || pane.display_name().into_owned(),
+        |agent| agent.pane_title(Some(pane)),
+    )
+}
+
+fn pane_agent<'a, W: WorkspaceView>(ws: &'a W, pane: &Pane) -> Option<&'a AgentEntry> {
     ws.sidebar()
         .agents
         .iter()
         .find(|agent| agent.terminal_id == pane.terminal_id)
-        .filter(|agent| agent.agent_definition_name.is_some() || !agent.provider.trim().is_empty())
-        .map_or_else(
-            || pane.display_name().to_owned(),
-            |agent| {
-                // The session ref leads the definition, or the provider when no definition applies.
-                let reference = agent_reference(ws, chrome, agent);
-                let definition = agent.definition_label();
-                if reference.is_empty() {
-                    definition
-                } else {
-                    format!("{reference}: {definition}")
-                }
-            },
-        )
 }
 
 /// Whether the pane's terminal exited, by its own state or its agent row's.

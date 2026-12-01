@@ -242,12 +242,12 @@ pub(super) fn place_live_terminal(
     if let Some(pane) = workspace.pane_for_terminal(terminal_id) {
         let title = workspace.pane(pane).display_name();
         match placement {
-            Placement::Tab => chrome.open_tab(pane, title),
+            Placement::Tab => chrome.open_tab(pane, title.as_ref()),
             Placement::SplitRight => {
-                chrome.open_pane(pane, title);
+                chrome.open_pane(pane, title.as_ref());
             }
             Placement::SplitDown => {
-                chrome.open_pane_below(pane, title);
+                chrome.open_pane_below(pane, title.as_ref());
             }
         }
     }

@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Literal
 
 from psycopg.errors import LockNotAvailable, UniqueViolation
@@ -117,7 +117,6 @@ class AgentPlacement:
     columns: int = 80
     rows: int | None = None
     tab_title: str | None = None
-    seat_title: str | None = None
 
     @classmethod
     def parse(cls, raw: object) -> AgentPlacement:
@@ -176,18 +175,6 @@ class AgentPlacement:
             rows=rows,
             tab_title=tab_title,
         )
-
-    def for_seat(self, seat_title: str | None) -> AgentPlacement:
-        """Name a defined seat's pane by its definition; a tab keeps its runbook title.
-
-        A split's pane takes the seat title as ``title``. A new tab keeps ``title`` as the
-        tab title and records the seat title for the initial pane the tab opens.
-        """
-        if seat_title is None:
-            return self
-        if self.kind == "split":
-            return replace(self, title=seat_title)
-        return replace(self, seat_title=seat_title)
 
 
 @dataclass(frozen=True)
@@ -436,11 +423,7 @@ class AgentPaneReserver:
                     worktree_id=worktree_id,
                     title=placement.title,
                 )
-            if placement.seat_title is None:
-                return change.tabs[0], change.panes[0]
-            with self._bounded(timeout):
-                pane = self._workspaces.rename_pane(pane_id, placement.seat_title)
-            return change.tabs[0], pane
+            return change.tabs[0], change.panes[0]
         if resolved.beside_pane_id is None or placement.axis is None:
             raise _invalid("a split placement needs its preflighted pane and axis")
         with self._bounded(timeout), self._workspaces.db.transaction() as conn:

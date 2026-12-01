@@ -1,7 +1,50 @@
 // upstream: herdr v0.8.0 src/ui/text.rs
 //! Display-width helpers: width, end truncation, middle elision.
 
+use std::borrow::Cow;
+
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Flatten untrusted text for a single terminal line.
+pub(crate) fn sanitize_terminal_line(text: &str) -> Cow<'_, str> {
+    let text = text.trim();
+    let Some(first_control) = text.find(|character: char| {
+        character.is_control()
+            || matches!(character, '\u{2028}' | '\u{2029}')
+            || character.general_category() == GeneralCategory::Format
+    }) else {
+        return Cow::Borrowed(text);
+    };
+    let (prefix, tail) = text.split_at(first_control);
+    let mut characters = tail.chars().peekable();
+    let mut printable = String::with_capacity(text.len());
+    printable.push_str(prefix);
+    while let Some(character) = characters.next() {
+        match character {
+            '\r' => {
+                characters.next_if_eq(&'\n');
+                printable.push(' ');
+            }
+            '\t' | '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => {
+                printable.push(' ');
+            }
+            character
+                if !character.is_control()
+                    && character.general_category() != GeneralCategory::Format =>
+            {
+                printable.push(character);
+            }
+            _ => {}
+        }
+    }
+    let trimmed = printable.trim();
+    if trimmed.len() == printable.len() {
+        Cow::Owned(printable)
+    } else {
+        Cow::Owned(trimmed.to_owned())
+    }
+}
 
 pub fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)

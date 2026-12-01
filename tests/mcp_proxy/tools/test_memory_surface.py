@@ -317,10 +317,10 @@ async def test_turn_trigger_searches_a_prompt_of_exactly_the_floor() -> None:
 
 async def test_turn_trigger_with_missing_prompt_falls_back_to_assistant_text() -> None:
     # An unreadable transcript delivers "" rather than a short prompt.
-    assistant_text = "Next I will rebuild promote_workspace_binary_set so the stamp is written"
+    tail = " " + "é" * 499
     registry, memory_manager = _registry(
         candidates=[_memory(1)],
-        last_assistant_content=assistant_text,
+        last_assistant_content="Earlier text." + tail,
     )
 
     result = await registry.call(
@@ -328,5 +328,5 @@ async def test_turn_trigger_with_missing_prompt_falls_back_to_assistant_text() -
         {"text": "", "trigger": "turn", "session_id": SESSION_ID},
     )
 
-    assert memory_manager.search_memories.await_args.kwargs["query"] == assistant_text
+    assert memory_manager.search_memories.await_args.kwargs["query"] == tail
     assert result["count"] == 1
