@@ -62,6 +62,68 @@ fn suspension_holder_exists(conn: &mut redis::Connection) -> anyhow::Result<bool
     }
 }
 
+fn read_save_schedule(conn: &mut redis::Connection) -> anyhow::Result<String> {
+    let reply: Vec<String> = redis::cmd("CONFIG")
+        .arg("GET")
+        .arg("save")
+        .query(conn)
+        .context("CONFIG GET save")?;
+    Ok(reply
+        .chunks(2)
+        .find(|pair| pair.first().is_some_and(|name| name == "save"))
+        .and_then(|pair| pair.get(1).cloned())
+        .unwrap_or_default())
+}
+
+fn watch_snapshot_state(conn: &mut redis::Connection) -> anyhow::Result<()> {
+    redis::cmd("WATCH")
+        .arg(GENERATION_KEY)
+        .arg(SAVED_KEY)
+        .query::<()>(conn)
+        .context("watch snapshot suspension state")
+}
+
+fn unwatch_snapshot_state(conn: &mut redis::Connection) -> anyhow::Result<()> {
+    redis::cmd("UNWATCH")
+        .query::<()>(conn)
+        .context("unwatch snapshot suspension state")
+}
+
+fn delete_watched_schedule(conn: &mut redis::Connection) -> anyhow::Result<()> {
+    redis::pipe()
+        .atomic()
+        .cmd("DEL")
+        .arg(SAVED_KEY)
+        .ignore()
+        .query::<Option<()>>(conn)
+        .context("delete restored snapshot schedule")?;
+    Ok(())
+}
+
+fn delete_restored_schedule(
+    conn: &mut redis::Connection,
+    generation: i64,
+    saved: &str,
+) -> anyhow::Result<()> {
+    watch_snapshot_state(conn)?;
+    let current: redis::RedisResult<(Option<i64>, Option<String>)> = redis::cmd("MGET")
+        .arg(GENERATION_KEY)
+        .arg(SAVED_KEY)
+        .query(conn);
+    match current {
+        Ok((Some(current_generation), Some(current_saved)))
+            if current_generation == generation && current_saved == saved =>
+        {
+            delete_watched_schedule(conn)
+        }
+        current => {
+            let unwatch = unwatch_snapshot_state(conn);
+            current.context("read restored snapshot state")?;
+            unwatch
+        }
+    }
+}
+
 /// The store commands snapshot suspension issues. [`GraphClient`] implements it over its Redis
 /// connection; tests supply a fake.
 pub trait SuspensionStore {
@@ -83,16 +145,7 @@ pub trait SuspensionStore {
 
 impl SuspensionStore for GraphClient {
     fn config_get_save(&mut self) -> anyhow::Result<String> {
-        let reply: Vec<String> = redis::cmd("CONFIG")
-            .arg("GET")
-            .arg("save")
-            .query(self.redis())
-            .context("CONFIG GET save")?;
-        Ok(reply
-            .chunks(2)
-            .find(|pair| pair.first().is_some_and(|name| name == "save"))
-            .and_then(|pair| pair.get(1).cloned())
-            .unwrap_or_default())
+        read_save_schedule(self.redis())
     }
 
     fn config_set_save(&mut self, value: &str) -> anyhow::Result<()> {
@@ -140,47 +193,51 @@ impl SuspensionStore for GraphClient {
 
     fn restore_if_unheld(&mut self) -> anyhow::Result<()> {
         let conn = self.redis();
-        redis::cmd("WATCH")
-            .arg(GENERATION_KEY)
-            .arg(SAVED_KEY)
-            .query::<()>(conn)
-            .context("watch snapshot suspension state")?;
+        watch_snapshot_state(conn)?;
 
-        let candidate = (|| -> anyhow::Result<Option<String>> {
+        let candidate = (|| -> anyhow::Result<Option<(String, bool)>> {
             let saved: Option<String> = redis::cmd("GET")
                 .arg(SAVED_KEY)
                 .query(conn)
                 .context("read saved snapshot schedule")?;
-            if saved.is_some() && suspension_holder_exists(conn)? {
+            let Some(saved) = saved else {
+                return Ok(None);
+            };
+            if suspension_holder_exists(conn)? {
                 return Ok(None);
             }
-            Ok(saved)
+            let already_restored = read_save_schedule(conn)? == saved;
+            Ok(Some((saved, already_restored)))
         })();
         match candidate {
-            Ok(Some(saved)) => {
+            Ok(Some((saved, already_restored))) => {
                 #[cfg(test)]
                 if let Some(run) = BEFORE_RESTORE_EXEC.with(std::cell::RefCell::take) {
                     run();
                 }
-                // EXEC returns nil when a holder published or another healer restored first.
-                redis::pipe()
+                if already_restored {
+                    return delete_watched_schedule(conn);
+                }
+                // Invalidate competing healers even though this EXEC leaves the saved key
+                // intact. A failed command in EXEC does not roll back the other commands.
+                let generation: Option<(i64,)> = redis::pipe()
                     .atomic()
                     .cmd("CONFIG")
                     .arg("SET")
                     .arg("save")
-                    .arg(saved)
+                    .arg(&saved)
                     .ignore()
-                    .cmd("DEL")
-                    .arg(SAVED_KEY)
-                    .ignore()
-                    .query::<Option<()>>(conn)
+                    .cmd("INCR")
+                    .arg(GENERATION_KEY)
+                    .query(conn)
                     .context("restore snapshot schedule")?;
-                Ok(())
+                let Some((generation,)) = generation else {
+                    return Ok(());
+                };
+                delete_restored_schedule(conn, generation, &saved)
             }
             candidate => {
-                let unwatch = redis::cmd("UNWATCH")
-                    .query::<()>(conn)
-                    .context("unwatch snapshot suspension state");
+                let unwatch = unwatch_snapshot_state(conn);
                 candidate?;
                 unwatch
             }

@@ -152,11 +152,11 @@ impl SuspensionStore for FakeStore {
         }
         let mut state = self.check()?;
         if state.holder_refreshes == generation && state.live(SAVED_KEY) == Some(&saved) {
-            state.keys.remove(SAVED_KEY);
             if state.reject_restore_config {
                 anyhow::bail!("CONFIG SET save rejected at EXEC");
             }
             state.save = saved;
+            state.keys.remove(SAVED_KEY);
             state.restorations += 1;
         }
         Ok(())
