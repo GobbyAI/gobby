@@ -43,8 +43,10 @@ pub(crate) fn with_required_core_graph<T>(
     }
 }
 
-/// Restore a snapshot schedule left suspended by a holder that is gone (one `EXISTS` round trip
-/// when nothing is suspended). A graph session never fails or waits on it: errors are logged at
+/// Restore a snapshot schedule left suspended by a holder that is gone. With no saved schedule,
+/// this uses three round trips (`WATCH`, `GET`, `UNWATCH`). A saved schedule also requires `SCAN`
+/// to check for holders. With none present, healing checks `CONFIG GET save` and uses watched
+/// transactions to restore the schedule if needed and clear the saved key. Errors are logged at
 /// debug and swallowed.
 fn heal_snapshot_schedule(client: &mut GraphClient) {
     if let Err(error) = gobby_core::falkor::suspension::heal(client) {

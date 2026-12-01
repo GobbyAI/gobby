@@ -383,6 +383,24 @@ fn graph_projects_accepts_a_rootless_maintenance_target() {
 }
 
 #[test]
+fn graph_projects_rejects_a_root_and_target_id_together() {
+    let result = Cli::try_parse_from([
+        "gcode",
+        "--project",
+        "/checkout",
+        "graph",
+        "projects",
+        "--project-id",
+        "11111111-1111-4111-8111-111111111111",
+    ]);
+    assert_eq!(
+        result.err().map(|error| error.kind()),
+        Some(clap::error::ErrorKind::ArgumentConflict),
+        "graph projects must refuse --project with --project-id"
+    );
+}
+
+#[test]
 fn parse_graph_report_global_format() {
     let cli = Cli::try_parse_from([
         "gcode", "graph", "report", "--top-n", "5", "--format", "text",

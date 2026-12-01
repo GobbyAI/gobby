@@ -15,6 +15,18 @@ fn services_for(args: &[&str]) -> config::ServiceConfigSelection {
 }
 
 #[test]
+fn graph_projects_dispatches_the_explicit_id_before_checkout_resolution() {
+    let cli = Cli::try_parse_from(["gcode", "graph", "projects", "--project-id", "invalid-id"])
+        .expect("clap leaves project ID validation to the dispatch path");
+    let error = dispatch_early_command(&cli, output::Format::Json)
+        .expect_err("early dispatch must validate the explicit graph project ID");
+    assert_eq!(
+        error.to_string(),
+        "--project-id must be a UUID, got `invalid-id`"
+    );
+}
+
+#[test]
 fn stderr_logger_defaults_to_warnings_for_non_quiet_runs() {
     assert_eq!(stderr_log_level(false, None), log::LevelFilter::Warn);
 }

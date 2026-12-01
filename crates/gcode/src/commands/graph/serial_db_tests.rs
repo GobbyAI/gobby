@@ -56,6 +56,52 @@ fn failed_worktree_registration_preserves_the_existing_parent() -> anyhow::Resul
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
+fn failed_worktree_insert_removes_the_new_parent() -> anyhow::Result<()> {
+    let url = crate::test_env::postgres_test_database_url("worktree registration rollback");
+    let mut owner = db::connect_readwrite(&url)?;
+    let first_parent = uuid::Uuid::new_v4();
+    let rejected_parent = uuid::Uuid::new_v4();
+    let worktree_path = format!("/tmp/duplicate-worktree-{first_parent}");
+    let first =
+        RegisteredWorktree::register(&mut owner, &url, &first_parent.to_string(), &worktree_path)?;
+
+    let result = RegisteredWorktree::register(
+        &mut owner,
+        &url,
+        &rejected_parent.to_string(),
+        &worktree_path,
+    );
+    let Err(error) = result else {
+        panic!("registration should fail on the duplicate worktree path");
+    };
+    let rejected_parent_survives: bool = owner
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1)",
+            &[&rejected_parent],
+        )?
+        .get(0);
+    drop(first);
+    owner.execute(
+        "DELETE FROM projects WHERE id IN ($1, $2)",
+        &[&first_parent, &rejected_parent],
+    )?;
+
+    assert_eq!(
+        error
+            .downcast_ref::<postgres::Error>()
+            .and_then(postgres::Error::code),
+        Some(&postgres::error::SqlState::UNIQUE_VIOLATION),
+    );
+    assert!(
+        !rejected_parent_survives,
+        "the parent inserted before the failed worktree insert must be removed"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+#[serial_test::serial(serial_db)]
 fn rebuild_stops_before_the_next_file_when_the_hold_refresh_fails() -> anyhow::Result<()> {
     let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
         return Ok(());
