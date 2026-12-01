@@ -50,8 +50,10 @@
       "channel": "stub_calls",
       "match": {
         "stubs": [
-          "claude"
-        ]
+          "claude",
+          "gcode"
+        ],
+        "order": "argv"
       }
     }
   ],

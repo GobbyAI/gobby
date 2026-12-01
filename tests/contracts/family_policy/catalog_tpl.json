@@ -27,7 +27,7 @@
       "item": "invalid rule refusal, installer user rule sync leg",
       "reason": "gobby install and gobby sync run the user rule sync (src/gobby/cli/installers/shared.py:329) in the CLI process, outside dev mode only (src/gobby/cli/installers/shared.py:258-259), and that caller reads only the synced and updated counts (src/gobby/cli/installers/shared.py:361-364), so the refusal reaches nothing but the log; no daemon request runs it. The in-process twin records the refusal in the sync function's own result",
       "evidence_twin": "sync_rules_invalid_when_siblings_written",
-      "owner": "V1B: gobby install and gobby sync, whose closed set is what Python's entry points run (docs/port/map-v2.md:2014)"
+      "owner": "V1B: the user rule sync of gobby install and gobby sync (src/gobby/cli/installers/shared.py:329 and :361-364), whose closed set is what Python's entry points run (docs/port/map-v2.md:2014)"
     }
   ],
   "admits": [],

@@ -23,7 +23,7 @@
     {
       "file": {
         "path": ".gobby/workflows/rules/mixed.yaml",
-        "text": "group: synthetic-tpl-group\nrules:\n  synthetic-tpl-mw-refused:\n    event: task_close\n    when: \"(\"\n    effects:\n      - type: block\n        reason: synthetic-tpl\n  synthetic-tpl-mw-sibling:\n    event: task_close\n    when: \"False\"\n    effects:\n      - type: block\n        reason: synthetic-tpl\n",
+        "text": "group: synthetic-tpl-group\nrules:\n  synthetic-tpl-mw-refused:\n    event: task_close\n    when: \"synthetic_tpl_missing()\"\n    effects:\n      - type: block\n        reason: synthetic-tpl\n  synthetic-tpl-mw-sibling:\n    event: task_close\n    when: \"False\"\n    effects:\n      - type: block\n        reason: synthetic-tpl\n",
         "mtime": "2026-01-01T00:00:00+00:00"
       }
     },
