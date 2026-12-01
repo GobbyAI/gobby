@@ -1453,7 +1453,7 @@ async def test_empty_registry_adopts_and_clears_nothing(code_storage: CodeIndexS
 
     await _run_maintenance(context)
 
-    assert lister.calls == 1, "the shared graph does hold a namespace"
+    assert lister.calls == 1, "the graph store does hold a namespace"
     assert gateway.graph_cleared == []
     assert gateway.dropped_collections == []
     assert not _hub_row_exists(code_storage, unknown_id)

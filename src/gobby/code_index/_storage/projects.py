@@ -165,9 +165,10 @@ class CodeIndexProjectStorageMixin:
         An adopted row is an orphan, so the maintenance sweep can clear its graph namespace
         under a maintenance grant and then purge it. Returns the ids adopted.
 
-        A registry holding no project row beyond the seeded system projects adopts nothing:
-        a hub that knows no project cannot tell an orphan from another hub's live namespace in
-        the shared graph.
+        One graph store serves one hub; two hubs sharing one graph store is not a supported
+        topology, so every namespace in the graph belongs to this hub. A registry holding no
+        project row beyond the seeded system projects still adopts nothing: that is a hub whose
+        database was just recreated, and its graph namespaces are not yet known to be orphans.
         """
         candidates: list[str] = []
         for project_id in project_ids:
