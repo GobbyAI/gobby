@@ -127,7 +127,10 @@ fn parse_projection_lifecycle_commands() {
     assert!(matches!(
         cli.command,
         Command::Graph {
-            command: GraphCommand::Clear { project_id: None }
+            command: GraphCommand::Clear {
+                project_id: None,
+                orphan_only: false
+            }
         }
     ));
 
@@ -137,7 +140,8 @@ fn parse_projection_lifecycle_commands() {
         cli.command,
         Command::Graph {
             command: GraphCommand::Clear {
-                project_id: Some(project_id)
+                project_id: Some(project_id),
+                orphan_only: false,
             }
         } if project_id == "project-1"
     ));
@@ -280,6 +284,7 @@ fn parse_projection_lifecycle_commands() {
             command: VectorCommand::Clear {
                 project_id: None,
                 drop_collection: false,
+                orphan_only: false,
             }
         }
     ));
@@ -290,14 +295,16 @@ fn parse_projection_lifecycle_commands() {
         "--project-id",
         "11111111-1111-1111-1111-111111111111",
         "--drop-collection",
+        "--orphan-only",
     ])
-    .expect("vector clear --project-id --drop-collection parses");
+    .expect("vector clear --project-id --drop-collection --orphan-only parses");
     assert!(matches!(
         cli.command,
         Command::Vector {
             command: VectorCommand::Clear {
                 project_id: Some(_),
                 drop_collection: true,
+                orphan_only: true,
             }
         }
     ));

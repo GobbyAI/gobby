@@ -18,6 +18,11 @@ read, that connection restores a schedule that a bulk operation suspended and no
 live holder still holds (`CONFIG SET save`) and deletes the key that recorded
 it, so the command can write store configuration.
 
+Maintenance can pass `--orphan-only` with `--project-id` to `graph clear` and
+`vector clear`. While holding the project write lock, each clear checks that
+no machine selects the indexed project and no registry row owns it. A revived
+project returns the typed error `code_project_no_longer_orphaned`.
+
 Version 13 replaces `vector cleanup-orphans` with `vector reconcile`. Without
 `--apply` it is a dry run: it scrolls Qdrant, reads PostgreSQL read-only, takes
 no project lock, and deletes nothing. Its JSON reports orphan and missing classes

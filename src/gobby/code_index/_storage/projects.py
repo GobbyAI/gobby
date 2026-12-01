@@ -13,6 +13,11 @@ from gobby.utils.machine_id import require_machine_id
 
 logger = logging.getLogger(__name__)
 
+_ORPHAN_PROJECT_PREDICATE = """NOT EXISTS (
+    SELECT 1 FROM code_indexed_project_states s WHERE s.project_id = p.id
+)
+AND NOT EXISTS (SELECT 1 FROM projects r WHERE r.id = p.id)"""
+
 
 class CodeIndexProjectStorageMixin:
     """Storage methods for project-level index state."""
@@ -146,12 +151,9 @@ class CodeIndexProjectStorageMixin:
         registry lifecycle even when unselected.
         """
         rows = self.db.fetchall(
-            """SELECT p.id::text AS id
+            f"""SELECT p.id::text AS id
                FROM code_indexed_projects p
-               WHERE NOT EXISTS (
-                   SELECT 1 FROM code_indexed_project_states s WHERE s.project_id = p.id
-               )
-               AND NOT EXISTS (SELECT 1 FROM projects r WHERE r.id = p.id)
+               WHERE {_ORPHAN_PROJECT_PREDICATE}
                ORDER BY p.updated_at, p.id""",
         )
         return [str(row["id"]) for row in rows]
@@ -221,12 +223,9 @@ class CodeIndexProjectStorageMixin:
                 row = conn.execute(sql, (project_id,)).fetchone()
                 counts[key] = int(row["cnt"]) if row else 0
             cursor = conn.execute(
-                """DELETE FROM code_indexed_projects p
+                f"""DELETE FROM code_indexed_projects p
                    WHERE p.id = %s
-                     AND NOT EXISTS (
-                         SELECT 1 FROM code_indexed_project_states s WHERE s.project_id = p.id
-                     )
-                     AND NOT EXISTS (SELECT 1 FROM projects r WHERE r.id = p.id)""",
+                     AND {_ORPHAN_PROJECT_PREDICATE}""",
                 (project_id,),
             )
             counts["projects"] = cursor.rowcount

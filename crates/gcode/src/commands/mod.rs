@@ -5,6 +5,7 @@ pub(crate) mod grep;
 pub(crate) mod index;
 pub(crate) mod indexed_paths;
 pub(crate) mod init;
+mod orphan;
 pub(crate) mod pin;
 pub(crate) mod receipt;
 pub(crate) mod repair;

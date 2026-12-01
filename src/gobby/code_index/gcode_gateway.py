@@ -311,10 +311,17 @@ class GcodeGateway(GcodeReconcileMixin):
         )
 
     async def graph_clear(
-        self, project_id: str, *, env: Mapping[str, str] | None = None
+        self,
+        project_id: str,
+        *,
+        orphan_only: bool = False,
+        env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         project_id = _validate_user_gcode_value("project_id", project_id)
-        return await self._run_json(["graph", "clear", f"--project-id={project_id}"], env=env)
+        args = ["graph", "clear", f"--project-id={project_id}"]
+        if orphan_only:
+            args.append("--orphan-only")
+        return await self._run_json(args, env=env)
 
     async def graph_projects(
         self, project_root: Path, *, env: Mapping[str, str] | None = None
@@ -376,18 +383,23 @@ class GcodeGateway(GcodeReconcileMixin):
         *,
         project_id: str | None = None,
         drop_collection: bool = False,
+        orphan_only: bool = False,
         env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Clear a project's code-symbol vectors; ``drop_collection`` deletes the collection."""
         if project_id is not None:
             project_id = _validate_user_gcode_value("project_id", project_id)
             args = ["vector", "clear", f"--project-id={project_id}"]
+        elif orphan_only:
+            raise GcodeInputValidationError("project_id", "", "orphan clear requires a project ID")
         elif project_root is not None:
             args = ["vector", "clear", "--project", str(project_root)]
         else:
             raise GcodeInputValidationError("project", "", "project root or project_id is required")
         if drop_collection:
             args.append("--drop-collection")
+        if orphan_only:
+            args.append("--orphan-only")
         return await self._run_json(
             args,
             timeout=self._rebuild_timeout_seconds,

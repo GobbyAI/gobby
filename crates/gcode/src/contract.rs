@@ -460,6 +460,7 @@ pub fn contract() -> CliContract {
                 positionals: vec![],
                 flags: vec![
                     FlagContract::value("--project-id", "PROJECT_ID"),
+                    FlagContract::switch("--orphan-only"),
                     format_flag(),
                 ],
                 json_output_keys: graph_lifecycle_keys(),
@@ -526,6 +527,7 @@ pub fn contract() -> CliContract {
                 flags: vec![
                     FlagContract::value("--project-id", "PROJECT_ID"),
                     FlagContract::switch("--drop-collection"),
+                    FlagContract::switch("--orphan-only"),
                     format_flag(),
                 ],
                 json_output_keys: vector_lifecycle_keys(),

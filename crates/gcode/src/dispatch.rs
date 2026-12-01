@@ -259,6 +259,7 @@ fn dispatch_early_command(cli: &Cli, format: output::Format) -> anyhow::Result<b
             command:
                 GraphCommand::Clear {
                     project_id: Some(project_id),
+                    orphan_only,
                 },
         } => {
             let ctx = config::Context::resolve_for_project_id_with_services(
@@ -266,7 +267,7 @@ fn dispatch_early_command(cli: &Cli, format: output::Format) -> anyhow::Result<b
                 cli.quiet,
                 config::ServiceConfigSelection::falkordb_only(),
             )?;
-            commands::graph::clear(&ctx, format)?;
+            commands::graph::clear_with_mode(&ctx, format, *orphan_only)?;
             Ok(true)
         }
         Command::Graph {
@@ -295,6 +296,7 @@ fn dispatch_early_command(cli: &Cli, format: output::Format) -> anyhow::Result<b
                 VectorCommand::Clear {
                     project_id: Some(project_id),
                     drop_collection,
+                    orphan_only,
                 },
         } => {
             let ctx = config::Context::resolve_for_project_id_with_services(
@@ -302,7 +304,7 @@ fn dispatch_early_command(cli: &Cli, format: output::Format) -> anyhow::Result<b
                 cli.quiet,
                 config::ServiceConfigSelection::projection_cleanup(),
             )?;
-            commands::vector::clear(&ctx, *drop_collection, format)?;
+            commands::vector::clear_with_mode(&ctx, *drop_collection, format, *orphan_only)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -505,12 +507,16 @@ fn run() -> anyhow::Result<()> {
             commands::graph::sync_file(&ctx, &file, allow_missing_indexed_file, format)
         }
         Command::Graph {
-            command: GraphCommand::Clear { project_id: None },
+            command: GraphCommand::Clear {
+                project_id: None, ..
+            },
         } => commands::graph::clear(&ctx, format),
         Command::Graph {
-            command: GraphCommand::Clear {
-                project_id: Some(_),
-            },
+            command:
+                GraphCommand::Clear {
+                    project_id: Some(_),
+                    ..
+                },
         } => Ok(()),
         Command::Graph {
             command: GraphCommand::Rebuild,
@@ -550,6 +556,7 @@ fn run() -> anyhow::Result<()> {
                 VectorCommand::Clear {
                     project_id: None,
                     drop_collection,
+                    ..
                 },
         } => commands::vector::clear(&ctx, drop_collection, format),
         Command::Vector {

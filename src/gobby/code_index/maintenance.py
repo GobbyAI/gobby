@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from gobby.code_index.cleanup import purge_missing_project
 from gobby.code_index.eligibility import resolve_indexed_project
+from gobby.code_index.gcode_errors import GcodeProjectNoLongerOrphanedError
 from gobby.code_index.gcode_gateway import (
     GcodeDaemonConfigUnavailableError,
     GcodeProjectNotFoundError,
@@ -390,15 +391,21 @@ async def _sweep_orphaned_index_projects(context: CodeIndexContext) -> int:
         try:
             async with open_launch_async(factory, project_id, timeout_seconds=60) as launch:
                 if graph_enabled:
-                    graph = await gateway.graph_clear(project_id, env=launch.env)
+                    graph = await gateway.graph_clear(project_id, orphan_only=True, env=launch.env)
                     if graph.get("success", True) is False:
                         raise RuntimeError(graph.get("error", "gcode graph clear failed"))
                 if embedding_enabled:
                     vectors = await gateway.vector_clear(
-                        project_id=project_id, drop_collection=True, env=launch.env
+                        project_id=project_id,
+                        drop_collection=True,
+                        orphan_only=True,
+                        env=launch.env,
                     )
                     if vectors.get("success", True) is False:
                         raise RuntimeError(vectors.get("error", "gcode vector clear failed"))
+        except GcodeProjectNoLongerOrphanedError:
+            logger.info("Orphaned code-index project %s came back alive; clear refused", project_id)
+            continue
         except Exception as error:
             logger.warning(
                 "Orphaned code-index project %s projection cleanup failed; retaining for retry",

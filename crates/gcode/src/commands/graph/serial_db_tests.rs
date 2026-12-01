@@ -176,6 +176,26 @@ fn exercise_orphan_clear(case_name: &str) -> anyhow::Result<()> {
     );
     for result in [graph_result, vector_result] {
         assert_eq!(result.is_ok(), case.orphaned, "{case_name}: {result:?}");
+        if let Err(error) = result {
+            assert_eq!(
+                error
+                    .downcast_ref::<crate::cli_error::CliError>()
+                    .map(|error| error.code),
+                Some("code_project_no_longer_orphaned"),
+            );
+        }
+    }
+    if case.orphaned {
+        let wrong_project = Context {
+            project_id: uuid::Uuid::new_v4().to_string(),
+            ..ctx
+        };
+        let error = super::clear_with_mode(&wrong_project, format, true)
+            .expect_err("maintenance binding may check only its own project");
+        assert!(matches!(
+            error.downcast_ref::<gobby_core::grant::GrantError>(),
+            Some(gobby_core::grant::GrantError::Unauthorized(code)) if code == "claims_mismatch"
+        ));
     }
     Ok(())
 }

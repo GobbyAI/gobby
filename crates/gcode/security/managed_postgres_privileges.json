@@ -31,6 +31,14 @@
     {"relation": "code_overlay_pins", "operations": ["SELECT", "INSERT", "UPDATE", "DELETE"], "scope_column": "overlay_project_id", "machine_scope_column": "machine_id", "scope_note": "SELECT also exposes pins referencing the bound write project's content across all machines for retention; mutations remain limited to the bound write project and issuing machine"},
     {"relation": "code_overlay_pin_gaps", "operations": ["SELECT", "INSERT", "DELETE"], "scope_column": "overlay_project_id", "machine_scope_column": "machine_id"}
   ],
+  "functions": [
+    {
+      "function": "gobby_agent_auth.code_index_project_is_orphan(uuid)",
+      "operations": ["EXECUTE"],
+      "result": "boolean",
+      "scope_note": "active rootless maintenance binding for the requested project; checks selectors on every machine"
+    }
+  ],
   "sequences": [
     {"sequence": "code_imports_id_seq", "operations": ["USAGE", "SELECT"]},
     {"sequence": "code_calls_id_seq", "operations": ["USAGE", "SELECT"]},
@@ -66,6 +74,7 @@
     {"path": "crates/gcode/src/commands/grep.rs", "calls": {"query": 2}, "classification": "project-read"},
     {"path": "crates/gcode/src/commands/grep/content_prefilter.rs", "calls": {"query": 1}, "classification": "project-read"},
     {"path": "crates/gcode/src/commands/indexed_paths.rs", "calls": {"query": 1}, "classification": "project-read"},
+    {"path": "crates/gcode/src/commands/orphan.rs", "calls": {"query_one": 1}, "classification": "project-read"},
     {"path": "crates/gcode/src/commands/pin.rs", "calls": {"execute": 1, "query": 1, "query_opt": 1}, "classification": "project-write"},
     {"path": "crates/gcode/src/commands/repair/backstop.rs", "calls": {"execute": 1, "query": 2}, "classification": "project-write"},
     {"path": "crates/gcode/src/commands/scope.rs", "calls": {"query": 1, "query_opt": 1}, "classification": "operator-only"},
@@ -114,7 +123,7 @@
     {"path": "crates/gcode/src/visibility.rs", "calls": {"query": 3, "query_one": 3, "query_opt": 2}, "classification": "project-read"},
     {"path": "crates/gcore/src/ai/generation/tool_loop.rs", "calls": {"execute": 1}, "classification": "external-non-postgresql"},
     {"path": "crates/gcore/src/falkor.rs", "calls": {"query": 1}, "classification": "external-non-postgresql"},
-    {"path": "crates/gcore/src/falkor/suspension.rs", "calls": {"query": 5}, "classification": "external-non-postgresql"},
+    {"path": "crates/gcore/src/falkor/suspension.rs", "calls": {"query": 7}, "classification": "external-non-postgresql"},
     {"path": "crates/gcore/src/hub_identity.rs", "calls": {"execute": 5, "query": 2, "query_opt": 7}, "classification": "operator-only"},
     {"path": "crates/gcore/src/local_api_key.rs", "calls": {"query_one": 1, "query_opt": 2}, "classification": "operator-only"},
     {"path": "crates/gcore/src/postgres.rs", "calls": {"execute": 1, "query_one": 1, "query_opt": 1}, "classification": "operator-only"},

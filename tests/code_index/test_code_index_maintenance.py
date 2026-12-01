@@ -171,9 +171,10 @@ class RecordingGcodeGateway:
         *,
         project_id: str | None = None,
         drop_collection: bool = False,
+        orphan_only: bool = False,
         env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        del env
+        del env, orphan_only
         if project_root is not None:
             self.vector_cleared_roots.append(project_root)
         if project_id is not None:
@@ -183,9 +184,13 @@ class RecordingGcodeGateway:
         return self.vector_clear_result
 
     async def graph_clear(
-        self, project_id: str, *, env: dict[str, str] | None = None
+        self,
+        project_id: str,
+        *,
+        orphan_only: bool = False,
+        env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        del env
+        del env, orphan_only
         self.graph_cleared.append(project_id)
         if project_id in self.graph_clear_failures:
             return {"success": False, "error": "graph clear timed out"}

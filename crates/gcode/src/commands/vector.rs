@@ -283,9 +283,12 @@ pub(crate) fn clear_with_mode(
     ctx: &Context,
     drop_collection: bool,
     format: Format,
-    _orphan_only: bool,
+    orphan_only: bool,
 ) -> anyhow::Result<()> {
     index_lock::with_exclusive_project_lock(ctx, || {
+        if orphan_only {
+            super::orphan::require_orphan(ctx)?;
+        }
         let mut lifecycle = lifecycle_from_context(ctx)?;
         let mut conn = db::connect_readwrite(&ctx.database_url)?;
         db::reset_vectors_sync_for_project(&mut conn, &ctx.project_id)?;

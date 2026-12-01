@@ -10,6 +10,7 @@ from unittest.mock import call, patch
 
 import pytest
 
+from gobby.code_index.gcode_errors import GcodeProjectNoLongerOrphanedError
 from gobby.code_index.maintenance import _run_maintenance, _sweep_orphaned_index_projects
 from gobby.code_index.storage import CodeIndexStorage
 from tests.code_index.test_code_index_maintenance import (
@@ -37,6 +38,32 @@ def _maintenance_log_records(home: Path) -> list[dict[str, object]]:
     if not log_file.exists():
         return []
     return [json.loads(line) for line in log_file.read_text().splitlines() if line]
+
+
+@pytest.mark.parametrize("store", ["graph", "vector"])
+async def test_orphan_sweep_skips_a_typed_clear_refusal(
+    store: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    storage = _orphan_storage(["orphan-1"])
+    gateway = RecordingGcodeGateway()
+    error = GcodeProjectNoLongerOrphanedError(
+        ["gcode", store, "clear"], 1, '{"error":"code_project_no_longer_orphaned"}'
+    )
+
+    with (
+        caplog.at_level(logging.INFO),
+        patch.object(gateway, f"{store}_clear", side_effect=error) as clear,
+    ):
+        purged = await _sweep_orphaned_index_projects(_orphan_sweep_context(storage, gateway))
+
+    clear_call = clear.await_args
+    assert clear_call is not None
+    assert clear_call.kwargs["orphan_only"] is True
+    assert purged == 0
+    storage.purge_index_project.assert_not_called()
+    assert gateway.graph_cleared == (["orphan-1"] if store == "vector" else [])
+    assert "came back alive; clear refused" in caplog.text
+    assert "retaining for retry" not in caplog.text
 
 
 async def test_one_orphans_purge_failure_is_logged_and_the_sweep_continues(

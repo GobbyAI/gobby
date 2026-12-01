@@ -92,6 +92,10 @@ class GcodeCommandError(GcodeGatewayError):
         super().__init__(f"gcode exited {returncode}: {detail}")
 
 
+class GcodeProjectNoLongerOrphanedError(GcodeCommandError):
+    """The project revived before a maintenance projection clear obtained its lock."""
+
+
 class GcodeDaemonConfigUnavailableError(GcodeCommandError):
     """Raised when gcode cannot fetch daemon-served effective configuration."""
 
@@ -261,6 +265,10 @@ def _classify_gcode_command_error(
             stdout=stdout_text,
         )
     payload = _typed_gcode_error(stderr_text)
+    if payload is not None and payload["error"] == "code_project_no_longer_orphaned":
+        return GcodeProjectNoLongerOrphanedError(
+            command, returncode, stderr_text, stdout=stdout_text
+        )
     if payload is not None and payload.get("error") == "timeout":
         return GcodeTimeoutError(
             f"gcode exited {returncode}: {stderr_text}",

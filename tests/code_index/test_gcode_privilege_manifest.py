@@ -147,6 +147,17 @@ def test_manifest_privileges_match_the_managed_relation_set() -> None:
         "DELETE",
     ]
     assert relations["code_inheritance"]["scope_column"] == "project_id"
+    assert manifest["functions"] == [
+        {
+            "function": "gobby_agent_auth.code_index_project_is_orphan(uuid)",
+            "operations": ["EXECUTE"],
+            "result": "boolean",
+            "scope_note": (
+                "active rootless maintenance binding for the requested project; "
+                "checks selectors on every machine"
+            ),
+        }
+    ]
     sequences = {entry["sequence"]: entry["operations"] for entry in manifest["sequences"]}
     assert sequences == {
         "code_imports_id_seq": ["USAGE", "SELECT"],
