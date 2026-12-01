@@ -39,7 +39,7 @@ from gobby.llm.local_provider_adapters import OpenAICompatibleLocalProviderAdapt
 from gobby.storage.config_repository import ConfigReadSnapshot, ConfigRepository
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
-from tests.contracts import llm_edge, recorder_v3_engines, recorder_v3_stores
+from tests.contracts import llm_edge, recorder_v3_engines, recorder_v3_startup, recorder_v3_stores
 from tests.contracts.llm_edge import (
     COMPLETIONS_PATH,
     EMBEDDINGS_PATH,
@@ -343,6 +343,37 @@ def test_graph_only_engine_refuses_family_falkor_config() -> None:
     block = {"engines": {"graph": True}, "config": {"databases.falkordb.host": "fixture.invalid"}}
     with pytest.raises(recorder_v3_stores.EngineStartupError, match="the engines own"):
         recorder_v3_stores.refuse_engine_owned_keys(block)
+
+
+def test_graph_only_engine_refuses_its_canonical_secret_name() -> None:
+    block = {"engines": {"graph": True}, "secrets": ["falkordb_password"]}
+    with pytest.raises(
+        recorder_v3_stores.EngineStartupError, match="family secrets names 'falkordb_password'"
+    ):
+        recorder_v3_stores.refuse_engine_owned_keys(block)
+
+
+@pytest.mark.parametrize("key", ["memory.enabled", "databases.qdrant.url"])
+def test_engine_startup_refuses_owned_keys_in_sql_before_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    startup = Mock()
+    pilot = Mock()
+    monkeypatch.setattr("tests.contracts.recorder_v3_support.apply_startup", startup)
+    monkeypatch.setattr(recorder_v3_startup, "apply_pilot_startup", pilot)
+    (tmp_path / "engine.sql").write_text(f"SELECT '{key}';\n", encoding="utf-8")
+
+    with pytest.raises(recorder_v3_stores.EngineStartupError, match="engine.sql.*the engines own"):
+        recorder_v3_startup.apply_family_startup(
+            {"engines": {"memory": True}, "sql": ["engine.sql"]},
+            database=Mock(spec=PostgresHubDatabase),
+            home=tmp_path,
+            project_root=tmp_path,
+            machine_id="test-machine",
+            seed_dir=tmp_path,
+        )
+    startup.assert_not_called()
+    pilot.assert_not_called()
 
 
 def test_completions_switch_routes_the_memory_features_to_one_edge_endpoint() -> None:

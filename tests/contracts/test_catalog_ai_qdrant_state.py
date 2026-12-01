@@ -429,6 +429,14 @@ def test_qdrant_startup_rejects_malformed_fixtures(fixture: object, problem: str
     assert error is not None and problem in error
 
 
+@pytest.mark.parametrize("switch", ["memory", "code_index"])
+def test_qdrant_startup_refuses_conflicting_vector_engine(switch: str) -> None:
+    expected = "a qdrant startup fixture cannot be combined with memory or code_index engines"
+    assert harness_startup_problem({"qdrant": {}, "engines": {switch: True}}) == expected
+    assert harness_startup_problem({"qdrant": {}, "engines": {switch: False}}) is None
+    assert harness_startup_problem({"qdrant": {}, "engines": {"graph": True}}) is None
+
+
 def test_qdrant_startup_seeds_collections_then_aliases(
     tmp_path: Path, tracked_containers: list[str]
 ) -> None:
