@@ -44,7 +44,6 @@ PROTECTED = "HTTP GET /api/admin/cron/protected-runs"
 # No Python route serves this path; the plan names it, so its 404 is recorded.
 ACTIVE_RUN_COUNT = "HTTP GET /api/admin/cron/active-run-count"
 CRON_ROUTES = (
-    ("GET", JOBS),
     ("POST", JOBS),
     ("GET", JOB),
     ("PATCH", JOB),
@@ -54,6 +53,7 @@ CRON_ROUTES = (
     ("GET", f"{JOB}/runs"),
     ("GET", "/api/cron/runs/{run_id}"),
 )
+LIST_ROUTE = ("GET", JOBS)
 PROTECTED_ROUTE = ("GET", "/api/admin/cron/protected-runs")
 ABSENT_ROUTE = ("GET", "/api/admin/cron/active-run-count")
 # Each HTTP case of the family: (case name, ledger key, recorded status).
@@ -263,15 +263,17 @@ def test_family_policy_lists_the_cron_routes_and_tools() -> None:
     }
     missing_routes = [pair for pair in (*CRON_ROUTES, ABSENT_ROUTE) if pair not in pairs]
     assert not missing_routes, f"family_policy/{FAMILY}.json omits {missing_routes}"
-    # The pilot inventory already lists the protected-runs read, so the family file may not
-    # repeat it; the effective inventory both are merged into must carry it.
+    # The pilot owns protected-runs and another family owns the job list read.
     effective = pilot_policy.effective_policy(POLICY, pilot_policy.load_family_policies())
     inventory = {
         (str(pair.get("method")), str(pair.get("route")))
         for block in effective.get("routes", {}).values()
         for pair in block
     }
-    assert PROTECTED_ROUTE in inventory, f"no policy inventory lists {PROTECTED_ROUTE}"
+    missing_shared_routes = [
+        pair for pair in (PROTECTED_ROUTE, LIST_ROUTE) if pair not in inventory
+    ]
+    assert not missing_shared_routes, f"effective policy inventory omits {missing_shared_routes}"
     tools = {
         str(entry.get("tool"))
         for block in policy.get("tools", {}).values()
