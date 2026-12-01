@@ -6,7 +6,7 @@
 //! contracts its observed answer with [`contract_body_placeholders`], so no leg can skip one of
 //! the transformations or apply them in another order. The soak, which sends a case as held and
 //! observes no answer, excludes every case [`holds_body_placeholders`] finds. The ws and cli
-//! legs send a case as held too, so the corpus loader refuses every ws or cli case it finds.
+//! legs send a case as held too, so the corpus loader refuses every ws or cli case holding one.
 
 use std::collections::BTreeSet;
 
@@ -18,7 +18,7 @@ use super::large_body;
 /// A case's request and the recording its stub answers with every placeholder expanded, and the
 /// large-body sizes its observed answer is contracted with. Base64url-JSON placeholders expand
 /// first, then large bodies. A leg that serves no recording passes `Value::Null`.
-pub(super) fn expand_body_placeholders(
+pub(crate) fn expand_body_placeholders(
     request: &Value,
     recording: Value,
 ) -> Result<(Value, Value, BTreeSet<usize>), PlaceholderError> {
@@ -38,7 +38,7 @@ pub(super) fn holds_body_placeholders(request: &Value, recording: &Value) -> boo
 /// An observed `response` with each generated text of `lengths` made its placeholder again, then
 /// the base64url-JSON answers at `answers` contracted outermost: the reverse of
 /// [`expand_body_placeholders`].
-pub(super) fn contract_body_placeholders(
+pub(crate) fn contract_body_placeholders(
     response: Value,
     lengths: &BTreeSet<usize>,
     answers: &[String],

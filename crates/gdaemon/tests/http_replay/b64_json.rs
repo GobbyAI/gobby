@@ -36,7 +36,7 @@ const ANSWER_ROOT: &str = "/response";
 
 /// A placeholder that cannot be encoded byte-exact in both replays.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PlaceholderError(pub(super) String);
+pub(crate) struct PlaceholderError(pub(super) String);
 
 fn refused(detail: impl Into<String>) -> PlaceholderError {
     PlaceholderError(detail.into())

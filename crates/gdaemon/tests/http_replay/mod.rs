@@ -14,7 +14,7 @@
 mod adapters;
 mod b64_json;
 mod backend;
-mod body_placeholders;
+pub(crate) mod body_placeholders;
 mod compare;
 pub(crate) mod corpus;
 mod corpus_pilot;
