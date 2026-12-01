@@ -119,12 +119,96 @@ async fn early_leader_exit_kills_surviving_same_group_descendant() -> anyhow::Re
         "the drain returns after the leader's exit: {drained:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(1),
-        "the drain took {elapsed:?}; it polls the exited leader every 50 ms"
+        elapsed >= group_exit::GROUP_EXIT_WAIT,
+        "the descendant keeps the whole group wait before the kill: {elapsed:?}"
+    );
+    assert!(
+        elapsed < group_exit::GROUP_EXIT_WAIT + budget::KILL_REAP + Duration::from_millis(500),
+        "the kill and reap follow the group wait: {elapsed:?}"
     );
     assert!(
         descendant_gone,
         "the sweep kills the TERM-ignoring descendant left in the group"
+    );
+    Ok(())
+}
+
+/// Exits at SIGTERM, and leaves a member that takes 300 ms of cleanup at SIGTERM and then exits
+/// on its own, as a pool's resource tracker does when it unlinks its semaphores.
+const MEMBER_CLEANS_UP: &str = r#"(trap 'sleep 0.3; touch "$GOBBY_HOME/cleaned"; exit 0' TERM; echo $$ > "$GOBBY_HOME/member"; while :; do sleep 0.05; done) & trap 'exit 0' TERM; echo $$ > "$GOBBY_HOME/ready"; while :; do sleep 0.05; done"#;
+
+#[tokio::test]
+async fn member_leaving_inside_the_group_wait_is_not_killed() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut backend = spawn_shell(home.path(), MEMBER_CLEANS_UP).await?;
+    let member = written_pid(&home.path().join("member")).await?;
+    written_pid(&home.path().join("ready")).await?;
+    let cleaned = home.path().join("cleaned");
+    let fenced_before_cleanup = std::cell::Cell::new(None);
+    let started = Instant::now();
+    let drained = timeout(
+        DRAIN_CAP,
+        backend.drain_until(
+            |sigterm_at| sigterm_at + budget::WORKER_WAIT,
+            || fenced_before_cleanup.set(Some(!cleaned.exists())),
+        ),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let member_gone = gone_within(member, Duration::from_secs(2)).await;
+    assert!(matches!(drained, Ok(Ok(_))), "the drain ends: {drained:?}");
+    assert_eq!(
+        fenced_before_cleanup.get(),
+        Some(true),
+        "admission is fenced at the leader's exit, before the group wait"
+    );
+    assert!(
+        cleaned.exists(),
+        "the member finished its cleanup inside the group wait instead of being killed"
+    );
+    assert!(member_gone, "the member left on its own");
+    assert!(
+        elapsed < group_exit::GROUP_EXIT_WAIT,
+        "the wait ends once the group is empty: {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_drain_gives_a_leaving_member_the_group_wait() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut backend = spawn_shell(home.path(), MEMBER_CLEANS_UP).await?;
+    let member = written_pid(&home.path().join("member")).await?;
+    written_pid(&home.path().join("ready")).await?;
+    let signalled = backend.signal_owned_group(libc::SIGTERM)?;
+    let deadline = Instant::now() + budget::WORKER_WAIT;
+    let (terminated, _wait_ended) = tokio::sync::oneshot::channel();
+    let started = Instant::now();
+    let drained = timeout(
+        DRAIN_CAP,
+        stop::end_worker(
+            &mut backend,
+            signalled,
+            deadline,
+            deadline + budget::KILL_REAP,
+            terminated,
+        ),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let member_gone = gone_within(member, Duration::from_secs(2)).await;
+    assert!(
+        matches!(&drained, Ok(Ok(ended)) if !ended.leader_killed),
+        "the stop drain returns the leader's own exit: {drained:?}"
+    );
+    assert!(
+        home.path().join("cleaned").exists(),
+        "the member finished its cleanup inside the group wait instead of being killed"
+    );
+    assert!(member_gone, "the member left on its own");
+    assert!(
+        elapsed < group_exit::GROUP_EXIT_WAIT,
+        "the wait ends once the group is empty: {elapsed:?}"
     );
     Ok(())
 }

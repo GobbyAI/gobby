@@ -578,9 +578,11 @@ async fn drain_from_sigterm(
         .await
 }
 
-/// W2 and W3: the drain's wait for the leader up to `deadline`, then its sweep of the group and
-/// the reap by `reap_end`. `terminated` is sent once the wait ends.
-async fn end_worker(
+/// W2 and W3: the drain's wait for the leader up to `deadline`, then the reap by `reap_end`. A
+/// leader that exited gives its group the bounded wait before survivors are killed; a leader
+/// alive at the deadline is killed with its group at once. `terminated` is sent once the wait
+/// ends.
+pub(super) async fn end_worker(
     backend: &mut BackendChild,
     signalled: bool,
     deadline: Instant,
@@ -590,7 +592,11 @@ async fn end_worker(
     let exited = backend.await_leader(signalled, deadline).await?;
     let _ = terminated.send(());
     phase("worker_terminated");
-    let status = backend.sweep_and_reap(reap_end).await?;
+    let status = if exited {
+        backend.wait_sweep_and_reap(deadline, reap_end).await?
+    } else {
+        backend.sweep_and_reap(reap_end).await?
+    };
     phase("worker_reaped");
     Ok(super::child::Drained {
         status,

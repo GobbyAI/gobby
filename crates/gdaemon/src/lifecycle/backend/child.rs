@@ -313,10 +313,11 @@ impl BackendChild {
         })
     }
 
-    /// The Rust-mode drain: SIGTERM to the owned group, a wait for the leader until
-    /// `worker_deadline(sigterm_at)`, then always a sweep of the group, with the reap and the
-    /// stderr settle inside `KILL_REAP` of it (W3). `on_exit` runs once: at the leader's
-    /// observed exit inside the wait, before the sweep, otherwise once the leader is reaped.
+    /// The Rust-mode drain: SIGTERM to the owned group and a wait for the leader until
+    /// `worker_deadline(sigterm_at)`. A leader that exits by then runs `on_exit` at once, and its
+    /// group gets the bounded wait of `wait_sweep_and_reap`. A leader still alive is killed with
+    /// its group at the deadline, `on_exit` runs once it is reaped, and the reap and the stderr
+    /// settle end inside `KILL_REAP` of the kill (W3).
     pub(super) async fn drain_until(
         &mut self,
         worker_deadline: impl FnOnce(Instant) -> Instant,
@@ -325,25 +326,46 @@ impl BackendChild {
         let signalled = self.signal_owned_group(libc::SIGTERM)?;
         let grouped = signalled && self.group.is_some();
         let deadline = worker_deadline(Instant::now());
-        let exited = self.await_leader(signalled, deadline).await?;
-        let on_reap = if exited {
+        if self.await_leader(signalled, deadline).await? {
             on_exit();
-            None
-        } else {
-            Some(on_exit)
-        };
+            let status = self
+                .wait_sweep_and_reap(deadline, deadline + KILL_REAP)
+                .await?;
+            return Ok(Drained {
+                status,
+                leader_killed: false,
+            });
+        }
         let reap_end = Instant::now() + KILL_REAP;
         // A leader alive at the deadline was killed by the sweep, or alone by `await_leader`.
         let swept = self.kill_group()?;
         let status = timeout_at(reap_end - STDERR_SETTLE, self.child.wait()).await??;
-        if let Some(on_exit) = on_reap {
-            on_exit();
-        }
+        on_exit();
         self.finish_stderr().await;
         Ok(Drained {
             status,
-            leader_killed: !exited && (swept || !grouped),
+            leader_killed: swept || !grouped,
         })
+    }
+
+    /// The drain's end for a leader that exited inside its wait (E5): the rest of the group gets
+    /// `GROUP_EXIT_WAIT`, cut at the worker `deadline`, to leave on its own; a member alive then
+    /// is killed, and only then is the leader reaped. The reap and the stderr settle end by
+    /// `reap_end`, so W3 keeps its bound.
+    pub(super) async fn wait_sweep_and_reap(
+        &mut self,
+        deadline: Instant,
+        reap_end: Instant,
+    ) -> Result<ExitStatus> {
+        #[cfg(test)]
+        if self.group.is_some() {
+            self.leader_unreaped_at_sweep = Some(self.child.id().is_some());
+        }
+        let within = GROUP_EXIT_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+        let end = end_group_then_reap(&mut self.child, &mut self.group, within);
+        let status = timeout_at(reap_end - STDERR_SETTLE, end).await??;
+        self.finish_stderr().await;
+        Ok(status)
     }
 
     /// The drain's wait (W2), after a SIGTERM that `signalled` the owned group: the leader is
