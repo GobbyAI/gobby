@@ -40,6 +40,7 @@ use super::differential::{
     DifferentialError, Extras, FailingAccept, Verdict, run_differential, run_leg,
     spawn_listener_target,
 };
+use super::large_body::{LARGE_BODY_BYTES, expand, placeholder};
 use super::{
     DriverError, Replay, Transports, classify, expanded, mcp_session, no_waivers, observe,
     open_window, v3_case,
@@ -68,6 +69,8 @@ struct Received {
     path: String,
     headers: BTreeMap<String, String>,
     body: Value,
+    /// The body bytes as read, before parsing.
+    raw: Vec<u8>,
 }
 
 type Log = Arc<Mutex<Vec<Received>>>;
@@ -178,6 +181,7 @@ async fn session_backend(call_reply: Value, framing: Framing) -> (SocketAddr, Lo
                                 })
                                 .collect(),
                             body: message.clone(),
+                            raw: bytes.to_vec(),
                         });
                         let (status, headers, text) =
                             session_answer(&message, &call_reply, framing);
@@ -872,5 +876,68 @@ async fn a_b64json_mcp_differential_leg_sends_the_encoded_value_and_observes_its
     assert_eq!(
         leg.response["result"]["structuredContent"]["next"], answer_vector["placeholder"],
         "the leg's observed answer is not its clear form"
+    );
+}
+
+/// A call answer echoing `text` as its text content.
+fn echo_reply(text: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {"content": [{"type": "text", "text": text}]},
+    })
+}
+
+#[tokio::test]
+async fn a_large_body_mcp_differential_leg_sends_the_generated_text_and_observes_its_placeholder() {
+    // A differential leg sends the invocation the case holds, so the session reads the generated
+    // text only if the leg expands the placeholder, and the leg observes the placeholder again
+    // only if it contracts the echoed text as the self-replay does.
+    let held = placeholder(LARGE_BODY_BYTES);
+    let mut case = synthetic_case("mcp_http_large_body_probe", "mcp", Kind::Mcp, "http");
+    let invocation = case.invocation.as_mut().expect("an invocation");
+    invocation["arguments"]["text"] = Value::String(held.clone());
+    let sent = serde_json::to_vec(&recorder_messages(&expand(invocation.clone()))[2])
+        .expect("serialize the expanded call");
+    case.response = Some(echo_reply(&held));
+    let answered = expand(echo_reply(&held));
+    let (backend, log, task) = session_backend(answered, Framing::EventStream).await;
+    let home = tempfile::tempdir().expect("home");
+
+    let leg = run_leg(
+        &case,
+        FAMILIES,
+        RouteBackend::Proxy,
+        backend,
+        home.path(),
+        Extras::default(),
+    )
+    .await;
+    task.abort();
+    let received = log.lock().expect("session log").clone();
+    let call = received
+        .iter()
+        .find(|request| request.body["method"] == "tools/call")
+        .map(|request| request.raw.clone());
+    let shown = call
+        .as_deref()
+        .map(|bytes| String::from_utf8_lossy(&bytes[..bytes.len().min(160)]).into_owned());
+
+    assert!(
+        call.as_deref() == Some(sent.as_slice()),
+        "the leg's tools/call message was {:?} bytes beginning {shown:?}; the expanded call is {} \
+         bytes",
+        call.as_ref().map(Vec::len),
+        sent.len()
+    );
+    let leg = leg.expect("the proxy leg");
+    let text = leg.response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        leg.response == echo_reply(&held),
+        "the leg's observed text is {} characters, not its placeholder",
+        text.len()
     );
 }
