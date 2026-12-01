@@ -17,6 +17,11 @@
       "grant_error_code": "wrong_capability",
       "reason": "The only route that answers a GrantRejection, GET /api/runtime/config, calls present() with required=None (src/gobby/servers/routes/runtime_config.py), so the capability check never runs there.",
       "owner": "tests/e2e/test_runtime_boundary.py::test_modality_identity_binding"
+    },
+    {
+      "item": "qdrant capability mode unavailable in a handshake or principal grant",
+      "reason": "a daemon with databases.qdrant.url unset builds a remote client to the host's localhost:6333. Python answers mode unavailable only for an empty or null URL (src/gobby/runtime_grants/service.py:148-163); a set URL, reachable or not, answers direct or brokered. With the URL unset, src/gobby/runner_init/services.py:257-258 and :681-682 build VectorStore(url=None), whose src/gobby/memory/vectorstore_client.py:155-159 calls QdrantClient(path=None), which falls through to QdrantRemote on localhost:6333. The test_mode homes skip the readiness refusal (src/gobby/runner_service_readiness.py:89-94), so every recorder home is seeded with a run-owned loopback vectors fake and answers mode direct.",
+      "owner": "Coordinator: map-v2 assigns databases.qdrant to no chunk (candidates R2 readiness, A1-RUNTIME capabilities, MEM-1 memory vector store). Daemon-free coverage: crates/gruntime/tests/fixtures/capability_vectors.json qdrant_missing_url_unavailable"
     }
   ],
   "admits": []
