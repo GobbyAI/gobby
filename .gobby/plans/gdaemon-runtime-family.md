@@ -1531,8 +1531,6 @@ and a binding whose `sealed` is null has none:
   `_url_requires_broker`.
 - **embed.** Enabled when the embeddings model is set and resolved.
 - **text_generate, tool_chat.** Always daemon.
-- **vision_extract.** Enabled when any generation endpoint's input modalities
-  include `image`.
 - **audio_transcribe.** Enabled when voice is enabled with STT, or any
   OpenAI-compatible audio binding has transcription enabled.
 - **broker_operations.** In order: embed, falkor operations, qdrant operations.
@@ -3664,8 +3662,7 @@ after which the check covers the whole `functions` list.
   `WebhookEndpointConfig.validate_url`, `HubConfig.validate_base_url`,
   `OpenAICompatibleAudioBindingConfig.validate_url` and
   `GenerationEndpointConfig.validate_api_base`.
-- `ports/ai.rs`: `GenerationEndpointConfig.validate_endpoint` and
-  `.strip_removed_vision_extract`; `ModelMetadataAlias.normalize_source_key` and
+- `ports/ai.rs`: `GenerationEndpointConfig.validate_endpoint`; `ModelMetadataAlias.normalize_source_key` and
   `.validate_target`; `FeatureCandidateConfig.validate_candidate_label`,
   `.coerce_legacy_candidate` and `.normalize_reasoning_effort`.
 - `ports/validation_detection.rs`: `ValidationCommandWrapper.validate_id` and
@@ -5814,7 +5811,7 @@ Research context:
   `codex_command` `"codex"`, no `experimental_api`), `client_lifecycle.py`
   (`start`, `stop`), `client_rpc.py` (`next_request_id`, `send_request` with
   `"jsonrpc": "2.0"`, `handle_incoming_request`, `read_loop`), `client_api.py` and
-  `client_notifications.py`. `src/gobby/ai/vision.py::CodexEndpointVisionExtractAdapter`.
+  `client_notifications.py`.
 - `src/gobby/llm/local_provider_adapters.py` (timeouts in `_LOCAL_OPENAI_TIMEOUT`,
   `_LOCAL_OPENAI_MAX_RETRIES` 0); the OpenAI SDK 2.15.0 sets
   `follow_redirects=True` and formats `Error code: <status> - <body>`. httpx's

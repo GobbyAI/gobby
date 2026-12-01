@@ -401,7 +401,8 @@ Capabilities include:
   identity-to-session links, event subscriptions, proactive messages, and project routing.
 - Telegram access controls, callbacks, topics, stickers, link previews, proxying, and native plan
   actions.
-- Voice transcription, TTS delivery, and sticker or image understanding where configured.
+- Voice transcription and TTS delivery where configured; inbound images and stickers are stored
+  as attachments and forwarded to the responder.
 - Channel CRUD, history, attachment sending, subscriptions, identities, and proactive-send MCP
   operations.
 

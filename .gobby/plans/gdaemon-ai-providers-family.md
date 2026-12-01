@@ -9,18 +9,18 @@ Plan artifact: `.gobby/plans/gdaemon-ai-providers-family.md`
 
 Port the AI providers, LLM routing and local models family (#21568 item 8,
 epic #21587) from Python ownership to native Rust services. The bounded
-inventory is 19 proxied ledger rows. Sixteen live in
+inventory is 17 proxied ledger rows. Fourteen live in
 `docs/contracts/parity-ledger-status.d/remainder.json`, whose notes cite
 "#21568 item 8": the four CLI rows `gobby embeddings`, `gobby embeddings
 catalog`, `gobby embeddings doctor` and `gobby embeddings switch`; seven
-`/api/embeddings` HTTP rows; and five `/api/llm` HTTP rows. Three
+`/api/embeddings` HTTP rows; and three `/api/llm` HTTP rows. Three
 `/api/providers` HTTP rows live in
 `docs/contracts/parity-ledger-status.d/daemon-config-auth-infra.json`. The
 family has zero MCP rows. The rendered `docs/contracts/parity-ledger.md` is
 generated. This plan does not expand work or authorize a restart, cutover or
 push.
 
-The work is necessary: all 19 rows are proxied, and gdaemon has no
+The work is necessary: all 17 rows are proxied, and gdaemon has no
 `/api/llm`, `/api/embeddings` or `/api/providers` handler. gcore already holds
 the client halves (`crates/gcore/src/ai/embeddings.rs::embed_batch`,
 `crates/gcore/src/qdrant.rs`, `crates/gcore/src/ai/generation/tool_loop.rs`
@@ -35,7 +35,7 @@ plugin framework or second capability registry is added.
 Three route families give the three groups independent activation, each with
 its own `front_door.routes.<name>` key and a default of Proxy:
 
-- `ai` claims `/api/llm` and `/api/embeddings`: eight HTTP rows.
+- `ai` claims `/api/llm` and `/api/embeddings`: six HTTP rows.
 - `ai-embedding-switch` claims `/api/embeddings/switch`: four HTTP rows.
   `crates/gdaemon/src/front_door/routes.rs::RouteTable::lookup` picks the
   longest matching prefix, so switch paths never resolve to `ai`.
@@ -163,27 +163,33 @@ edits. The two landings serialize, and the second rebases onto the first.
    `claude_agent_sdk` package, which drives the `claude` CLI over stream-json.
    The native adapter drives the same CLI directly with the options the SDK
    passes. No Rust SDK or new provider library is added.
-9. **One new external library.** Vision extraction reads a multipart upload.
-   axum's `multipart` feature, which adds `multer`, is the single new external
-   library authorized here; 4.1 commits its `Cargo.lock` resolution. Every
-   other dependency is already in the lockfile.
+9. **No new external library.** The only one this plan once authorized,
+   axum's `multipart` feature (which adds `multer`), served vision
+   extraction, which Decision 11 removes. Every dependency is already in the
+   lockfile.
 10. **Debt-first review (memory 9066f1eb).** The disposition list below
-    decides every surfaced debt item. Two candidates proved not to be debt:
+    decides every surfaced debt item. One candidate proved not to be debt:
     the chat session header is already bound to the grant principal by
-    `src/gobby/servers/grant_auth.py::identity_headers_match`, and the codex,
-    grok and droid vision bindings already report unavailable with a reason
-    in `src/gobby/ai/registry_builder.py::_vision_extract_binding`.
+    `src/gobby/servers/grant_auth.py::identity_headers_match`.
+11. **Vision extraction removed (Josh, 2026-11-30).** Josh: "We can probably
+    cut the vision code." and "Make it so". Python no longer serves
+    `GET /api/llm/vision/status` or `POST /api/llm/vision/extract`, the
+    `vision_extract` capability and grant, or the vision temp sweep, so this
+    plan ports none of them: the inventory drops from 19 rows to 17, former
+    leaf 4.1 is deleted and 4.2 depends on 3.3. Chat image input (image
+    payloads forwarded with text generation) and the endpoint activation
+    probe that records `image` in `input_modalities` stay in scope.
 
 ## Debt not to port
 `kind: framing`
 
-Josh's debt-first ruling (memory `9066f1eb`) governs this plan. Keep all 19
+Josh's debt-first ruling (memory `9066f1eb`) governs this plan. Keep all 17
 public surfaces; parity matches their intentional contracts.
 
 **KEEP**, with the reason each stays:
 
-- The reserved `project_id` and `provider` request fields on embeddings, text
-  and vision requests. gcore sends them today
+- The reserved `project_id` and `provider` request fields on embeddings and
+  text requests. gcore sends them today
   (`crates/gcore/src/ai/daemon/request.rs` and
   `crates/gcore/src/ai/daemon/operations.rs`), so dropping them would break a
   live caller.
@@ -200,7 +206,6 @@ public surfaces; parity matches their intentional contracts.
   operator action.
 - The per-request registry build with a probe cache. Configuration changes
   apply on the next request without a restart.
-- The unavailable codex, grok and droid vision bindings (see Decision 10).
 - The neutral temporary working directory for CLI text generation. It keeps
   provider CLIs out of any checkout.
 
@@ -266,7 +271,7 @@ the change.
 **S3 compare safety:** compare mode runs Python and native side by side only
 for read rows. Rows that spawn provider CLIs, call provider APIs, write vectors
 or mutate the switch journal (`POST /api/embeddings`, `POST /api/llm/generate`,
-`POST /api/llm/chat/completions`, `POST /api/llm/vision/extract` and the three
+`POST /api/llm/chat/completions` and the three
 switch mutations) are proven against isolated stubs and cloned state, never by
 running the effect twice in production.
 
@@ -295,9 +300,8 @@ running the effect twice in production.
   adapter in gdaemon's `serve.rs`, 7.0 edits gcore's Qdrant module and 7.5
   edits the gdaemon command dispatcher. 1.1 declares the crate's complete
   dependency set, including `clap` with `derive` and `reqwest`'s `blocking`
-  feature for 7.5's command tree, except 4.1's `multipart` feature, so only
-  1.1, 4.1 and the activation leaves edit `crates/gai/Cargo.toml` or
-  `Cargo.lock`.
+  feature for 7.5's command tree, so only 1.1 and the activation leaves edit
+  `crates/gai/Cargo.toml` or `Cargo.lock`.
 - gcore's embeddings and Qdrant clients use blocking reqwest. Async handlers
   call them through `tokio::task::spawn_blocking`.
 - Storage reuses existing tables: `config_store` and `config_state` (switch
@@ -324,10 +328,10 @@ running the effect twice in production.
 - #24968 does not apply: no row in this family reads or writes `files_home`.
 
 Consumer evidence: the ledger shard predicate (keys containing `embeddings`,
-`/api/llm` or `/api/providers`) returned exactly the 16 plus 3 keys above.
+`/api/llm` or `/api/providers`) returned exactly the 14 plus 3 keys above.
 Wire-shape consumers that must keep working unchanged are
 `crates/gcore/src/ai/daemon/operations.rs` (`/api/llm/generate`,
-`/api/llm/vision/extract`, `/api/embeddings`),
+`/api/embeddings`),
 `crates/gcore/src/ai/generation/transport.rs` (`/api/llm/chat/completions`),
 `crates/gcode/src/commands/embeddings_doctor.rs` (`GET
 /api/embeddings/doctor`, which needs `endpoint`, `model` and `dim`),
@@ -392,16 +396,16 @@ real handlers. No dependency cycle is introduced.
 
 **Acceptance:**
 
-- 0.1.1 - The corpus inventory equals the exact 19-key ledger predicate, every
+- 0.1.1 - The corpus inventory equals the exact 17-key ledger predicate, every
   key has a success case and a representative failure case, and a key outside
   the family is rejected.
   test: `tests/contracts/test_ai_parity_corpus.py::test_inventory_matches_ai_ledger`.
 - 0.1.2 - Running the collector twice against reset isolated state gives the
   same normalized fixtures, ordering, stdout, stderr, exit codes and recorded
   stub effects. test: `tests/contracts/test_ai_parity_corpus.py::test_collection_is_reproducible`.
-- 0.1.3 - Each of the 15 HTTP rows records the full admission matrix,
+- 0.1.3 - Each of the 13 HTTP rows records the full admission matrix,
   including `missing_grant` 401, `forged_identity` 401 and `stale_epoch` 409
-  on the eight grant rows.
+  on the six grant rows.
   test: `tests/contracts/test_ai_parity_corpus.py::test_http_admission_matrix`.
 - 0.1.4 - Each of the seven changed behaviors resolves to one exact-surface test
   waiver with explicit native assertions, while untouched cases on the same
@@ -453,7 +457,7 @@ and claim nothing; their chains fill them. `crates/gai/src/lib.rs` exposes one
 function that pushes all three, called from serve.rs only when the pool
 exists. `crates/gai/Cargo.toml` declares the crate's complete dependency set,
 including `clap` with `derive` and `reqwest`'s `blocking` feature for 7.5's
-command tree; only 4.1 later adds a feature (`multipart`).
+command tree; no later leaf adds a feature.
 
 `crates/gai/src/admission.rs` holds `AdmissionClass`, the data form of
 Python's declarations: `RuntimeGrant { capability, effectful }`, `AgentToken {
@@ -475,8 +479,8 @@ loop limits), `ai.decisions`, `voice` and `attachments`.
 `available`, `reason`, `models`, `strict_models`, `metadata`),
 `CapabilityStatus.to_dict` (`capability`, `available`, `state`, `reason`,
 `bindings`) and the builder order of `src/gobby/ai/registry_builder.py`:
-embed, decide, endpoint bindings, then per-provider text, tool chat and
-vision bindings. Provider presence uses a `PATH` lookup, as Python's
+embed, decide, endpoint bindings, then per-provider text and tool chat
+bindings. Provider presence uses a `PATH` lookup, as Python's
 `shutil.which` does. The builder iterates
 `src/gobby/providers/registry.py::provider_metadata`, so `registry.rs` also
 carries that static table: claude, codex, droid, grok and agy, each with its
@@ -491,8 +495,8 @@ identity under a per-path lock. Endpoint probes reuse a cache keyed by `api_base
 SHA-256 key fingerprint. Audio bindings are added in 4.2. Build the registry
 per request, as Python does (KEEP).
 
-`llm/status.rs` serves three read rows: `GET /api/llm/vision/status`, `GET
-/api/embeddings/status` and `GET /api/embeddings/doctor`. Embeddings status
+`llm/status.rs` serves two read rows: `GET /api/embeddings/status` and `GET
+/api/embeddings/doctor`. Embeddings status
 returns `embedding_enabled`, `capability`, `available`, `state`, `provider`,
 `model`, `dim`, `reason`, `endpoint`, `api_base_configured`,
 `api_key_configured`, `metadata` filtered to `api_base_configured` and `dim`,
@@ -502,7 +506,7 @@ missing configuration returns 503 `Daemon config not found`. Map errors onto
 #24970's classes.
 
 **Granularity:** The crate, three family shells, configuration snapshot,
-registry and three read rows form one usable outcome: the first native reads.
+registry and two read rows form one usable outcome: the first native reads.
 The target count exceeds six because composition crosses the crate boundary
 and the shells must exist before the three chains can proceed without sharing
 files. Generation, providers and the switch remain separate deliverables.
@@ -515,9 +519,6 @@ files. Generation, providers and the switch remain separate deliverables.
 - 1.1.2 - `HTTP GET /api/embeddings/doctor` matches Python and keeps the
   `endpoint`, `model` and `dim` fields gcode's peer report reads.
   test: `crates/gai/tests/status.rs::embeddings_doctor_matches_python`.
-- 1.1.3 - `HTTP GET /api/llm/vision/status` matches Python's capability
-  status, including endpoint image modality and the unavailable codex, grok
-  and droid bindings. test: `crates/gai/tests/status.rs::vision_status_matches_python`.
 - 1.1.4 - The registry builds the same bindings, order, availability and
   reasons as Python for every non-audio capability across the fixture
   configurations. test: `crates/gai/tests/status.rs::registry_matches_python_builder`.
@@ -812,8 +813,7 @@ Targets:
 `src/gobby/llm/local.py::LocalLLMProvider._refresh_local_context` refreshes
 exact local evidence without making it an execution prerequisite: a failure
 is logged and generation proceeds. `generate_text_result` and `generate_json`
-both call it, so 2.2's endpoint adapter (and 4.1's vision path through it)
-gains the same call. `GET /api/providers/models` reads the result in 6.1.
+both call it, so 2.2's endpoint adapter gains the same call. `GET /api/providers/models` reads the result in 6.1.
 
 Port the endpoint-route half of Python's local context modules under
 `src/gobby/providers/capabilities/`:
@@ -1032,60 +1032,13 @@ Declare class `RuntimeGrant { capability: tool_chat, effectful: true }`.
 Planned verification: `CARGO_BUILD_JOBS=3 cargo nextest run -p gobby-ai --test chat`
 with isolated credential state.
 
-## P4: Vision and the full capability snapshot
+## P4: The full capability snapshot
 `kind: framing`
 
-### 4.1 Native vision extraction [category: code] (depends: 3.3)
-`kind: deliverable`
+Former leaf 4.1, native vision extraction, was deleted with the feature
+(Decision 11); 4.2 keeps its number.
 
-Targets:
-- `crates/gai/Cargo.toml`
-- `Cargo.lock`
-- `crates/gai/src/llm/mod.rs`
-- `crates/gai/src/llm/vision.rs`
-- `crates/gai/tests/vision.rs`
-
-**Research context:** `src/gobby/servers/routes/llm.py::extract_vision` takes
-a multipart `file` plus `provider`, `model` and `context`, bounds the upload at
-the smaller of `MAX_IMAGE_BYTES` and `attachments.max_file_bytes`, and
-returns `{text, description, ocr_text, bytes, content_type, capability,
-provider, model}`. The upload goes to `$TMPDIR/gobby-vision/vision-*<suffix>`
-with directory mode 0700 and file mode 0600 and is deleted when the request
-ends. `src/gobby/servers/routes/llm.py::start_vision_temp_cleanup_task` sweeps
-that directory every 3600 seconds and deletes files older than 24 hours; the
-native sweep starts with the family and stops at shutdown.
-`src/gobby/servers/routes/llm.py::_write_temp_image` writes only after the
-bounded read, so an over-limit or interrupted upload leaves no file. It
-creates the file exclusively under the `_image_suffix` allowlist (`.jpg`,
-`.jpeg`, `.png`, `.gif`, `.webp`, otherwise `.png`), so a client filename
-never selects a path. The sweep unlinks directory entries, so a symlink is
-removed without touching its target.
-`src/gobby/ai/vision.py::VisionExtractService.extract` routes Claude through
-its adapter and endpoints whose input modalities include `image` through the
-endpoint adapter, or through `codex app-server` (3.2's client) for
-responses-wire endpoints. The codex, grok and droid bindings stay unavailable
-(KEEP). Enable axum's `multipart` feature (Decision 9) and commit the
-`multer` resolution. Declare class `RuntimeGrant { capability:
-vision_extract, effectful: true }`.
-
-**Acceptance:**
-
-- 4.1.1 - `HTTP POST /api/llm/vision/extract` matches Python for Claude,
-  endpoint and responses-wire bindings.
-  test: `crates/gai/tests/vision.rs::extract_matches_python`.
-- 4.1.2 - Upload bounds, content types, unavailable bindings and adapter
-  failures match Python's status and body, and an over-limit or interrupted
-  upload leaves no file.
-  test: `crates/gai/tests/vision.rs::upload_bounds_and_errors_match_python`.
-- 4.1.3 - Temporary files are private and created exclusively under an
-  allowlisted suffix, so a traversal-style filename never selects a path.
-  They are deleted after every request outcome and swept after 24 hours, and
-  the sweep removes a symlink without touching its target.
-  test: `crates/gai/tests/vision.rs::temp_files_are_private_and_swept`.
-
-Planned verification: `CARGO_BUILD_JOBS=3 cargo nextest run -p gobby-ai --test vision`.
-
-### 4.2 Full capability snapshot with Voice audio bindings [category: code] (depends: 4.1, #25072)
+### 4.2 Full capability snapshot with Voice audio bindings [category: code] (depends: 3.3, #25072)
 `kind: deliverable`
 
 Targets:
@@ -1131,7 +1084,7 @@ Targets:
 tables are `src/gobby/servers/grant_auth.py::_GRANT_ROUTES` (`GrantRoute`
 method, route, effectful and `RequiredCapability(name, mode)`) and
 `src/gobby/servers/auth_service.py::_AGENT_CAPABILITY_MATRIX` (`_AgentRoute`
-method, route and `bind_identity`). The 15 HTTP rows fall into three classes.
+method, route and `bind_identity`). The 13 HTTP rows fall into three classes.
 
 Runtime-grant rows, all with mode `daemon` and `bind_identity` true for an
 accompanying agent token:
@@ -1142,8 +1095,6 @@ accompanying agent token:
 - `GET /api/llm/status`: `text_generate`.
 - `POST /api/llm/generate`: `text_generate`, effectful.
 - `POST /api/llm/chat/completions`: `tool_chat`, effectful.
-- `GET /api/llm/vision/status`: `vision_extract`.
-- `POST /api/llm/vision/extract`: `vision_extract`, effectful.
 
 Every caller class must present `X-Gobby-Runtime-Grant` on these rows. A
 missing grant returns 401 `missing_grant`; an identity header that differs
@@ -1183,7 +1134,7 @@ emitter change.
 
 **Acceptance:**
 
-- 5.1.1 - The eight `ai` rows declare exactly Python's grant capability,
+- 5.1.1 - The six `ai` rows declare exactly Python's grant capability,
   mode and effectful flag, and grant callers are admitted or refused with
   Python's codes before any effect.
   test: `crates/gai/tests/admission.rs::grant_rows_match_python`.
@@ -1244,8 +1195,8 @@ Consumers unchanged:
 
 **Research context:** Activation selects `front_door.routes.ai` through the
 existing bootstrap mechanism; Proxy stays selectable for rollback. Compare
-runs only the read rows (`GET /api/llm/status`, `GET /api/llm/vision/status`,
-`GET /api/embeddings/status`, `GET /api/embeddings/doctor`). The effectful
+runs only the read rows (`GET /api/llm/status`, `GET /api/embeddings/status`,
+`GET /api/embeddings/doctor`). The effectful
 rows are proven by the owning leaves' stub tests and isolated e2e runs, never
 by running a provider call twice (S3). Consume #24963's readiness result:
 `ai.http-llm-generate.unused-cwd` needs its exact entry and passing native
@@ -1272,10 +1223,10 @@ ledger evidence.
 
 **Acceptance:**
 
-- 5.2.1 - Proxy, compare and native states affect only the eight `ai` rows;
+- 5.2.1 - Proxy, compare and native states affect only the six `ai` rows;
   compare runs read rows only, effectful rows run once, and rollback to Proxy
   preserves state. test: `crates/gdaemon/tests/ai_cutover.rs::ai_cutover_is_scoped_and_single_effect`.
-- 5.2.2 - With the Python backend unavailable, all eight rows run natively
+- 5.2.2 - With the Python backend unavailable, all six rows run natively
   for grant, agent-token, API-key and cookie callers on hub and standalone,
   and a node keeps its current backend.
   test: `tests/e2e/test_ai_native.py::test_ai_rows_work_without_python_backend`.
@@ -2178,18 +2129,18 @@ and a fake gdaemon; scoped Ruff and mypy with a changed-test type audit.
 `kind: deliverable`
 
 Targets:
-- `docs/contracts/parity-ledger-status.d/remainder.json::*` — scope-reason: update only the 16 AI family status records and retain every other record
+- `docs/contracts/parity-ledger-status.d/remainder.json::*` — scope-reason: update only the 14 AI family status records and retain every other record
 - `docs/contracts/parity-ledger-status.d/daemon-config-auth-infra.json::*` — scope-reason: update only the three providers status records and retain every other record
 - `docs/contracts/parity-ledger.md`
 - `docs/contracts/ai-native.md`
 - `docs/guides/llm-features.md`
 
-**Research context:** All 19 rows are `proxied` today: 16 in
+**Research context:** All 17 rows are `proxied` today: 14 in
 `docs/contracts/parity-ledger-status.d/remainder.json` and the three
 providers rows in `docs/contracts/parity-ledger-status.d/daemon-config-auth-infra.json`.
 `scripts/generate_parity_ledger.py` accepts `proxied`, `delegated` and
 `dropped by decision #N`; objects carry exactly `status` and `note`. After
-5.2, 6.3, 7.6 and 7.7, every row is served natively. Set each of the 19 to
+5.2, 6.3, 7.6 and 7.7, every row is served natively. Set each of the 17 to
 `delegated` with a note citing its owning leaf, its native tests and any
 waiver ID, following `.gobby/plans/completed/native-ws-transport.md`'s ledger
 step. Regenerate `docs/contracts/parity-ledger.md` with `uv run python
@@ -2202,9 +2153,9 @@ gcode, with its last-verified date updated.
 
 **Acceptance:**
 
-- 8.1.1 - The 16 AI rows in the remainder shard are `delegated` with notes
+- 8.1.1 - The 14 AI rows in the remainder shard are `delegated` with notes
   citing their leaf, tests and waiver IDs, and every other record is
-  unchanged. behavior: "16 delegated AI parity rows" in `docs/contracts/parity-ledger-status.d/remainder.json`.
+  unchanged. behavior: "14 delegated AI parity rows" in `docs/contracts/parity-ledger-status.d/remainder.json`.
 - 8.1.2 - The three providers rows are `delegated` with notes citing 6.1,
   6.2 and their tests, and every other record is unchanged.
   behavior: "3 delegated providers parity rows" in `docs/contracts/parity-ledger-status.d/daemon-config-auth-infra.json`.
@@ -2220,10 +2171,9 @@ protected Python prefix.
 ## E1 End-to-end verification
 `kind: verification`
 
-The acceptance items own all 19 rows: 1.1 owns `GET /api/llm/vision/status`,
-`GET /api/embeddings/status` and `GET /api/embeddings/doctor`; 1.2 owns `POST
-/api/embeddings`; 2.4 owns `POST /api/llm/generate`; 3.3 owns `POST
-/api/llm/chat/completions`; 4.1 owns `POST /api/llm/vision/extract`; 4.2 owns
+The acceptance items own all 17 rows: 1.1 owns `GET /api/embeddings/status`
+and `GET /api/embeddings/doctor`; 1.2 owns `POST /api/embeddings`; 2.4 owns
+`POST /api/llm/generate`; 3.3 owns `POST /api/llm/chat/completions`; 4.2 owns
 `GET /api/llm/status`; 6.1 owns `GET /api/providers` and `GET
 /api/providers/models`; 6.2 owns `GET /api/providers/{provider}/usage`; 7.2
 owns the four switch routes; 7.5 owns the four CLI rows, and 7.7 forwards the
@@ -2275,6 +2225,14 @@ production cutover or task expansion have been performed during planning.
   7.3 and 7.5 take the scoped `::*` form that current validation requires.
   The M1 manifest is unchanged; the Orchestrator carries the matching task
   edits.
+- 2026-12-01 — Post-expansion amendment under #26139 on Josh's decision of
+  2026-11-30 to remove vision extraction (Decision 11). Leaf 4.1 and its M1
+  entry are deleted, 4.2 depends on 3.3, 1.1.3 is deleted (1.1 keeps its
+  other item numbers), and the row counts read 17 rows, 14 remainder rows,
+  13 HTTP rows and six `ai` and grant rows. Decision 9 no longer authorizes
+  axum's `multipart` feature. The coverage manifest and the live tasks
+  (4.1's leaf, 1.1, 4.2, 5.1, 5.2, 0.1 and 8.1) still carry the old text
+  until the Orchestrator carries the matching task edits.
 
 ## M1 Task Manifest
 `kind: manifest`
@@ -2284,7 +2242,7 @@ production cutover or task expansion have been performed during planning.
   category: test
   task_type: feature
   depends_on: []
-  validation_criteria: '0.1.1: The corpus inventory equals the exact 19-key ledger
+  validation_criteria: '0.1.1: The corpus inventory equals the exact 17-key ledger
     predicate, every key has a success case and a representative failure case, and
     a key outside the family is rejected. test: `tests/contracts/test_ai_parity_corpus.py::test_inventory_matches_ai_ledger`.
 
@@ -2292,8 +2250,8 @@ production cutover or task expansion have been performed during planning.
     normalized fixtures, ordering, stdout, stderr, exit codes and recorded stub effects.
     test: `tests/contracts/test_ai_parity_corpus.py::test_collection_is_reproducible`.
 
-    0.1.3: Each of the 15 HTTP rows records the full admission matrix, including `missing_grant`
-    401, `forged_identity` 401 and `stale_epoch` 409 on the eight grant rows. test:
+    0.1.3: Each of the 13 HTTP rows records the full admission matrix, including `missing_grant`
+    401, `forged_identity` 401 and `stale_epoch` 409 on the six grant rows. test:
     `tests/contracts/test_ai_parity_corpus.py::test_http_admission_matrix`.
 
     0.1.4: Each of the seven changed behaviors resolves to one exact-surface test
@@ -2324,10 +2282,6 @@ production cutover or task expansion have been performed during planning.
     1.1.2: `HTTP GET /api/embeddings/doctor` matches Python and keeps the `endpoint`,
     `model` and `dim` fields gcode''s peer report reads. test: `crates/gai/tests/status.rs::embeddings_doctor_matches_python`.
 
-    1.1.3: `HTTP GET /api/llm/vision/status` matches Python''s capability status,
-    including endpoint image modality and the unavailable codex, grok and droid bindings.
-    test: `crates/gai/tests/status.rs::vision_status_matches_python`.
-
     1.1.4: The registry builds the same bindings, order, availability and reasons
     as Python for every non-audio capability across the fixture configurations. test:
     `crates/gai/tests/status.rs::registry_matches_python_builder`.
@@ -2339,7 +2293,6 @@ production cutover or task expansion have been performed during planning.
   labels:
   - covers:gdaemon-ai-providers-family:1.1:1.1.1
   - covers:gdaemon-ai-providers-family:1.1:1.1.2
-  - covers:gdaemon-ai-providers-family:1.1:1.1.3
   - covers:gdaemon-ai-providers-family:1.1:1.1.4
   - covers:gdaemon-ai-providers-family:1.1:1.1.5
   tdd: true
@@ -2562,34 +2515,11 @@ production cutover or task expansion have been performed during planning.
   tdd: true
   source_section: '3.3'
   implementation_domain: backend
-- title: Native vision extraction
-  category: code
-  task_type: feature
-  depends_on:
-  - '3.3'
-  validation_criteria: '4.1.1: `HTTP POST /api/llm/vision/extract` matches Python
-    for Claude, endpoint and responses-wire bindings. test: `crates/gai/tests/vision.rs::extract_matches_python`.
-
-    4.1.2: Upload bounds, content types, unavailable bindings and adapter failures
-    match Python''s status and body, and an over-limit or interrupted upload leaves
-    no file. test: `crates/gai/tests/vision.rs::upload_bounds_and_errors_match_python`.
-
-    4.1.3: Temporary files are private and created exclusively under an allowlisted
-    suffix, so a traversal-style filename never selects a path. They are deleted after
-    every request outcome and swept after 24 hours, and the sweep removes a symlink
-    without touching its target. test: `crates/gai/tests/vision.rs::temp_files_are_private_and_swept`.'
-  labels:
-  - covers:gdaemon-ai-providers-family:4.1:4.1.1
-  - covers:gdaemon-ai-providers-family:4.1:4.1.2
-  - covers:gdaemon-ai-providers-family:4.1:4.1.3
-  tdd: true
-  source_section: '4.1'
-  implementation_domain: backend
 - title: Full capability snapshot with Voice audio bindings
   category: code
   task_type: feature
   depends_on:
-  - '4.1'
+  - '3.3'
   validation_criteria: '4.2.1: `HTTP GET /api/llm/status` matches Python''s full snapshot
     across the fixture configurations. test: `crates/gai/tests/llm_status.rs::llm_status_matches_python`.
 
@@ -2606,7 +2536,7 @@ production cutover or task expansion have been performed during planning.
   task_type: feature
   depends_on:
   - '4.2'
-  validation_criteria: '5.1.1: The eight `ai` rows declare exactly Python''s grant
+  validation_criteria: '5.1.1: The six `ai` rows declare exactly Python''s grant
     capability, mode and effectful flag, and grant callers are admitted or refused
     with Python''s codes before any effect. test: `crates/gai/tests/admission.rs::grant_rows_match_python`.
 
@@ -2637,11 +2567,11 @@ production cutover or task expansion have been performed during planning.
   depends_on:
   - '5.1'
   - '7.0'
-  validation_criteria: '5.2.1: Proxy, compare and native states affect only the eight
+  validation_criteria: '5.2.1: Proxy, compare and native states affect only the six
     `ai` rows; compare runs read rows only, effectful rows run once, and rollback
     to Proxy preserves state. test: `crates/gdaemon/tests/ai_cutover.rs::ai_cutover_is_scoped_and_single_effect`.
 
-    5.2.2: With the Python backend unavailable, all eight rows run natively for grant,
+    5.2.2: With the Python backend unavailable, all six rows run natively for grant,
     agent-token, API-key and cookie callers on hub and standalone, and a node keeps
     its current backend. test: `tests/e2e/test_ai_native.py::test_ai_rows_work_without_python_backend`.
 
@@ -2978,9 +2908,9 @@ production cutover or task expansion have been performed during planning.
   task_type: feature
   depends_on:
   - '7.7'
-  validation_criteria: '8.1.1: The 16 AI rows in the remainder shard are `delegated`
+  validation_criteria: '8.1.1: The 14 AI rows in the remainder shard are `delegated`
     with notes citing their leaf, tests and waiver IDs, and every other record is
-    unchanged. behavior: "16 delegated AI parity rows" in `docs/contracts/parity-ledger-status.d/remainder.json`.
+    unchanged. behavior: "14 delegated AI parity rows" in `docs/contracts/parity-ledger-status.d/remainder.json`.
 
     8.1.2: The three providers rows are `delegated` with notes citing 6.1, 6.2 and
     their tests, and every other record is unchanged. behavior: "3 delegated providers

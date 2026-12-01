@@ -87,7 +87,7 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 ### D4: May chunks edit Python on 0.9.0 (record oracles, delete ported families, add facades)?
 
-**Default:** Only: tests/ and scripts/ for recording, and scripts/port/ for the port's checks (start gate); the R0-R6 worker package and runner edits; one-line allow-listed worker-op registrations for single-owner services, added by the Rust caller's chunk; GEN-ROLLBACK's promotion, rollback, landing-freeze-owner, hub-backup admission and protected-runs answer modules (D38); R-RETIRE's runner refusal; TERM-1's dormant terminal route helper (D19); GW-2's dormant loopback compatibility endpoint (D26); S3-NAME's dormant gobby-name installer constant, which CP-PREDELETE-CUT's commit A turns on, and its prepared packaging edits, made in commit B; S3-DELETE; and bug fixes and friction fixes, which land on 0.9.0 (rulings 6 and 15). The Rust side stops calling a worker op at the activation that replaces it, and S3-DELETE deletes the op, because retained generations still call it. Every Python edit other than a bug fix, TMUX-PURGE's purge (D129), R-RETIRE's refusal (inert for the gdaemon-launched worker, which always carries the marker) and GEN-ROLLBACK's generation-retaining promotion (live at landing) is dormant: behaviorally inert at landing, because new CLI processes and lazily imported modules run it at once. No per-family deletion of surfaces or domain modules, no Python client of a Rust endpoint, no modernization (af4be945). Also allowed, each under its own decision: D41's closure-policy op and shim; D47's fence half (src/gobby/projects/write_fence.py, src/gobby/storage/hub/postgres.py, src/gobby/runner_init/services.py), a prepared commit; D67's communications status op and shim; D68's restart start-proof entry in R6's worker package; D70's read of R5's start list in src/gobby/servers/_app_lifecycle.py's pending-interaction expire; D74's composer_locked_write op and shim; D75's handoff delivery op and shim; D81's web chat lifecycle op and shim; D82's after-tool phase in GW-2's preflight op and shim; D98's edit of src/gobby/servers/_app_lifecycle.py's three loop starts; D99's calls to the existing track_proxy_outcome and maybe_repair_output in GW-2's op shim and compatibility endpoint; D103's terminal_operator_write op and shim; D105's terminal_focus_changed op and shim; D110's agent_runtime_spawn op and shim; D121's daemon-owned execution and pipeline execution id fields on GW-2's compatibility endpoint. Each is dormant at landing or lands as a prepared commit, as its decision says, and S3-DELETE deletes it. D64's project.json fix sits in the bug-fix clause.
+**Default:** Only: tests/ and scripts/ for recording, and scripts/port/ for the port's checks (start gate); the R0-R6 worker package and runner edits; one-line allow-listed worker-op registrations for single-owner services, added by the Rust caller's chunk; GEN-ROLLBACK's promotion, rollback, landing-freeze-owner, hub-backup admission and protected-runs answer modules (D38); R-RETIRE's runner refusal; TERM-1's dormant terminal route helper (D19); GW-2's dormant loopback compatibility endpoint (D26); S3-NAME's dormant gobby-name installer constant, which CP-PREDELETE-CUT's commit A turns on, and its prepared packaging edits, made in commit B; S3-DELETE; and bug fixes and friction fixes, which land on 0.9.0 (rulings 6 and 15). The Rust side stops calling a worker op at the activation that replaces it, and S3-DELETE deletes the op, because retained generations still call it. Every Python edit other than a bug fix, TMUX-PURGE's purge (D129), R-RETIRE's refusal (inert for the gdaemon-launched worker, which always carries the marker) and GEN-ROLLBACK's generation-retaining promotion (live at landing) is dormant: behaviorally inert at landing, because new CLI processes and lazily imported modules run it at once. No per-family deletion of surfaces or domain modules, no Python client of a Rust endpoint, no modernization (af4be945). Also allowed, each under its own decision: D41's closure-policy op and shim; D47's fence half (src/gobby/projects/write_fence.py, src/gobby/storage/hub/postgres.py, src/gobby/runner_init/services.py), a prepared commit; D67's communications status op and shim; D68's restart start-proof entry in R6's worker package; D70's read of R5's start list in src/gobby/servers/_app_lifecycle.py's pending-interaction expire; D74's composer_locked_write op and shim; D75's handoff delivery op and shim; D81's web chat lifecycle op and shim; D82's after-tool phase in GW-2's preflight op and shim; D98's edit of src/gobby/servers/_app_lifecycle.py's two loop starts; D99's calls to the existing track_proxy_outcome and maybe_repair_output in GW-2's op shim and compatibility endpoint; D103's terminal_operator_write op and shim; D105's terminal_focus_changed op and shim; D110's agent_runtime_spawn op and shim; D121's daemon-owned execution and pipeline execution id fields on GW-2's compatibility endpoint. Each is dormant at landing or lands as a prepared commit, as its decision says, and S3-DELETE deletes it. D64's project.json fix sits in the bug-fix clause.
 
 **Rationale:** Keeps Python whole and equal to its recorded behavior, so differential replay stays valid and every retained generation still finds the Python code it calls. Worker ops are the cheapest correct path for single-owner services while their Python callers remain (ruling 9).
 
@@ -413,7 +413,7 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Resolved by:** none recorded
 
-### D51: #25109 (AI plan 6.1) reads 2.5's get_observation context evidence, which AI-1B builds (#25100) and 6.1.3 tests, yet AI-1A owns #21587 P6 (#25090) and AI-1B depends on AI-1A. Likewise, AI-1B's #25106 (5.1.1) and #25107 (5.2.1-5.2.2) cover all eight ai rows, POST /api/embeddings among them, yet AI-2, which AI-1B does not reach, lists that row's builder (1.2, #25095) and owns the ai family's three embeddings rows. Where do the providers routes and the embeddings rows go?
+### D51: #25109 (AI plan 6.1) reads 2.5's get_observation context evidence, which AI-1B builds (#25100) and 6.1.3 tests, yet AI-1A owns #21587 P6 (#25090) and AI-1B depends on AI-1A. Likewise, AI-1B's #25106 (5.1.1) and #25107 (5.2.1-5.2.2) cover all six ai rows, POST /api/embeddings among them, yet AI-2, which AI-1B does not reach, lists that row's builder (1.2, #25095) and owns the ai family's three embeddings rows. Where do the providers routes and the embeddings rows go?
 
 **Default:** A new family chunk, AI-1C, lands right after AI-1B and owns #25090's three dormant leaves: the web-chat provider health seam (#25108), the provider list and model catalog (#25109) and provider usage (#25110), with the GET /api/providers ledger rows. AI-1A keeps all of P1, including the providers family's empty shell and 1.2's native embedding generation (#25095), and drops to one checkpoint. AI-1A also owns the ai family's three embeddings rows, POST /api/embeddings (1.2) and GET /api/embeddings/status and GET /api/embeddings/doctor (1.1), so every row that 5.1.1 and 5.2.1-5.2.2 cover is built in AI-1A or AI-1B; AI-2 keeps the four switch rows. CHAT-2 depends on AI-1C, because #25111's flip needs 6.2's usage rows and connects the native web-chat runtime to #25108's seam. CP-WAVE1-REVIEW waits for AI-1C, which lands dormant in wave 1, and the providers family still activates at CP-WAVE3-CUT.
 
@@ -533,9 +533,9 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Resolved by:** none recorded
 
-### D98: R5 must stop three loops that the app lifespan starts in src/gobby/servers/_app_lifecycle.py (the vision temp sweep at :238, the interactive attention monitor at :298 and the session liveness monitor at :323), each at its native owner's activation. That file is not on D4's list. May R5 edit it?
+### D98: R5 must stop two loops that the app lifespan starts in src/gobby/servers/_app_lifecycle.py (the interactive attention monitor at :287 and the session liveness monitor at :327), each at its native owner's activation. That file is not on D4's list. May R5 edit it?
 
-**Default:** One D4 exception: R5 makes those three starts read the worker's start list, an edit that is dormant until CP-RUNNER-CUT, because without the worker marker all three start as they do today. S3-DELETE deletes the file. Alternative needing no edit to that file: the worker package replaces the three start functions at boot, which hides the gate from anyone reading the lifespan.
+**Default:** One D4 exception: R5 makes those two starts read the worker's start list, an edit that is dormant until CP-RUNNER-CUT, because without the worker marker both start as they do today. S3-DELETE deletes the file. Alternative needing no edit to that file: the worker package replaces the two start functions at boot, which hides the gate from anyone reading the lifespan.
 
 **Rationale:** Unlike the runner's loops, these start outside the files D4 lists for R0-R6, and leaving them running would put Python's attention writes beside AG-2's job from CP-WAVE2-CUT and Python's liveness expiry beside TERM-HOST's job from CP-WAVE5-CUT.
 
@@ -637,9 +637,9 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Resolved by:** none recorded
 
-### D70: The app lifespan expires every pending interaction row on each start (src/gobby/servers/_app_lifecycle.py:110-121; src/gobby/servers/pending_interactions.py:385-420), so from CP-WAVE3-CUT a plain restart's new worker would expire CHAT-2's live rows. That call is neither on D4's list nor one of the three starts D98 lets R5 edit in that file. May R5 edit it too?
+### D70: The app lifespan expires every pending interaction row on each start (src/gobby/servers/_app_lifecycle.py:120-131; src/gobby/servers/pending_interactions.py:385-420), so from CP-WAVE3-CUT a plain restart's new worker would expire CHAT-2's live rows. That call is neither on D4's list nor one of the two starts D98 lets R5 edit in that file. May R5 edit it too?
 
-**Default:** One D4 exception: R5 makes the lifespan's pending-interaction expire (:118) read the worker's start list, the list D98's three starts read. The edit is dormant until CP-RUNNER-CUT: with its entry on, or without the worker marker, the expire runs as it does today. CP-WAVE3-CUT's activation takes the entry off when CHAT-2's expire pass takes over, and S3-DELETE deletes the file. Alternative needing no edit to that file: the worker package replaces the manager's expire at boot, which hides the gate from anyone reading the lifespan.
+**Default:** One D4 exception: R5 makes the lifespan's pending-interaction expire (:127) read the worker's start list, the list D98's two starts read. The edit is dormant until CP-RUNNER-CUT: with its entry on, or without the worker marker, the expire runs as it does today. CP-WAVE3-CUT's activation takes the entry off when CHAT-2's expire pass takes over, and S3-DELETE deletes the file. Alternative needing no edit to that file: the worker package replaces the manager's expire at boot, which hides the gate from anyone reading the lifespan.
 
 **Rationale:** A pending row has no owner column, and both engines write the same kinds and providers (src/gobby/communications/telegram_questions.py:65-76), so the expire cannot tell a native row from a Python one, and an owner column would be a schema input plus a wider Python edit. Removing the call outright would strand Python's own rows: hook hold-open until CP-WAVE4-CUT and Telegram questions until CP-WAVE5-CUT.
 
@@ -741,7 +741,7 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Resolved by:** none recorded
 
-### D106: How does a chunk session on P clear the security gates its landing meets? Landing and closure refuse a candidate that carries the security-review label or touches a project_policy.security_paths entry until a definition declaring approve_security_review records an approved security-review attestation on its exact SHA, unless the caller's definition holds waive_review_gates: since #25900 both rules test that first, and default's capabilities ['*'] hold it (src/gobby/install/shared/workflows/rules/task-closure/security.yaml:25-60; src/gobby/workflows/agent_models.py:37-45; src/gobby/install/shared/workflows/agents/default.yaml:5; the rules are selected by src/gobby/install/shared/workflows/agents/default.yaml:117; .gobby/workflows/rules/project-operating-policy.yaml:35-265, which lists crates/gdaemon/src/websocket/**). Plans add that gate on their admission or landing leaves, most after an Orchestrator applies the label (.gobby/plans/gdaemon-ai-providers-family.md:1172-1181; .gobby/plans/gdaemon-skills-family.md:85-88, 1834-1846; .gobby/plans/gdaemon-cron-family.md:1564-1568; .gobby/plans/tasks-family.md:2042-2050; .gobby/plans/memory-family.md:2294-2307; .gobby/plans/s2-11-hub-hooks-rules.md:2896-2899; .gobby/plans/sessions-family.md:216-225; .gobby/plans/hub-mode.md:448-454; .gobby/plans/hook-envelope-file-facts.md:314-317), and A1-RUNTIME's risks require that review for #25068. No chunk task has an Orchestrator, protocol step 7 sends nothing to a session on A, and when this map was approved a spawned default-agent session could not spawn the seat. Since #25900 spawn-capability-authority no longer refuses it: default's spawn scope is every definition, so spawn-capability-authority compares capabilities, and default now declares capabilities ['*'], which covers every definition's (src/gobby/workflows/condition_helpers_spawn.py:103-123; src/gobby/workflows/agent_models.py:48-51; src/gobby/install/shared/workflows/agents/default.yaml:5).
+### D106: How does a chunk session on P clear the security gates its landing meets? Landing and closure refuse a candidate that carries the security-review label or touches a project_policy.security_paths entry until a definition declaring approve_security_review records an approved security-review attestation on its exact SHA, unless the caller's definition holds waive_review_gates: since #25900 both rules test that first, and default's capabilities ['*'] hold it (src/gobby/install/shared/workflows/rules/task-closure/security.yaml:25-60; src/gobby/workflows/agent_models.py:37-45; src/gobby/install/shared/workflows/agents/default.yaml:5; the rules are selected by src/gobby/install/shared/workflows/agents/default.yaml:117; .gobby/workflows/rules/project-operating-policy.yaml:35-265, which lists crates/gdaemon/src/websocket/**). Plans add that gate on their admission or landing leaves, most after an Orchestrator applies the label (.gobby/plans/gdaemon-ai-providers-family.md:1123-1132; .gobby/plans/gdaemon-skills-family.md:85-88, 1834-1846; .gobby/plans/gdaemon-cron-family.md:1564-1568; .gobby/plans/tasks-family.md:2042-2050; .gobby/plans/memory-family.md:2294-2307; .gobby/plans/s2-11-hub-hooks-rules.md:2896-2899; .gobby/plans/sessions-family.md:216-225; .gobby/plans/hub-mode.md:448-454; .gobby/plans/hook-envelope-file-facts.md:314-317), and A1-RUNTIME's risks require that review for #25068. No chunk task has an Orchestrator, protocol step 7 sends nothing to a session on A, and when this map was approved a spawned default-agent session could not spawn the seat. Since #25900 spawn-capability-authority no longer refuses it: default's spawn scope is every definition, so spawn-capability-authority compares capabilities, and default now declares capabilities ['*'], which covers every definition's (src/gobby/workflows/condition_helpers_spawn.py:103-123; src/gobby/workflows/agent_models.py:48-51; src/gobby/install/shared/workflows/agents/default.yaml:5).
 
 **Default:** D115's seat serves every gated chunk. A gated chunk is one whose brief cites this decision, one whose family plan gates its work on a security review, or one whose candidate touches a security path. Its session adds the security-review label with gobby-tasks:add_label right after its claim, in place of the plans' Orchestrator step, or as soon as it sees that its candidate touches a security path. After protocol step 8's merge and version bump, and before land_commit, it finds the seat with gobby-agents:list_running_agents, sends it the task ref and the resulting commit's full SHA, and waits with wait_for_coordination(owner_session=<seat>, reply=true, timeout=3600), registered again after every timeout. The seat reads the candidate by that SHA, which the shared object store holds, and records the attestation itself, with the full SHA as its git reference (src/gobby/install/shared/workflows/agents/security-auditor.yaml). The rules compare that exact SHA, so a later merge or fix gets a renewed run, and a rejected candidate is fixed and sent again. With no seat running, a chunk session escalates its task to Josh and lands nothing, and a cutover session follows its step 3 (D115). A plan's activation or admission record names this label and attestation, and no pre-dispatch check exists. The next review packet lists each attestation by SHA. Alternative with no standing seat: Josh opens each gated chunk's session himself, so that operator session, which passes spawn-capability-authority because it is unspawned (src/gobby/workflows/agent_resolver.py:68-70), spawns the seat as step 7 spawns the code-reviewer, which gave up spawned sessions for those chunks when this map was approved; since #25900 spawn-capability-authority passes a spawned default-agent session too (D106's question).
 
@@ -1507,6 +1507,102 @@ Source: AskUserQuestion answers and chat messages in session gobby#19401.
       cut.
     - This overrides nothing. It confirms chunk protocol step 5, ruling 35 and the map's
       recording chunks.
+39. Nothing bundled is hardcoded in Rust (Josh, 2026-11-24 ~13:50 to 16:30 CT, over Telegram to
+    the port session). On definitions: "The problem is I’ve had to repeatedly explain to agents
+    that 1) No agents, rules, workflows, pipelines, etc. should be hardcoded in python at all.
+    These change, users will change and make their own, and they won’t have tests for their
+    specific rules etc. 2) The only thing a test should do on these is validate that the yaml
+    syntax is correct and that the yaml passes a dry run through the engine." And:
+    "Rule/pipeline/agent/step workflows should only have synthetic tests and not use actual
+    production yaml". On scope: "We just need to make sure these don’t carry over into rust
+    rather than wasting time fixing the python we’re replacing."
+    On completion requirements: "For a generic task, we only require an implementation and
+    review attestation, and those can be done by the same agent. Code tasks we only require
+    test, implement, and review. Runbooks can add new attestation requirements, but those
+    should not be hardcoded. For example, our current runbooks require security-review
+    attestations for specific file paths, but that’s a requirement of the runbook and not the
+    code. The code just provides the customizable platform." And: "Test is only core for code
+    tasks. The idea is a customizable task system that expects a task to be implemented and
+    reviewed. That’s the idea: Any generic task, coding, baking, writing a novel, is going to
+    at minimum have an implementation step and a review step. Some tasks, like writing code,
+    we’re specifying a test step (either before or after or both, but that’s specific to the
+    user. Our runbooks require TDD, so two test attestations one before one after). Otherwise
+    everything is customizable by runbook."
+    On role concepts, answering four questions from the port session: "1. No operator concept
+    in code. 2. No team manager concept in code. 3. No plan-review or team-reviewer slots as
+    code. 4. Hold labels are fine as project config, but again, that shouldn’t be hardcoded."
+    On the exceptions: "The only exceptions are the default agent (which doesn’t get a runbook
+    tag and has the least restrictions right now) and the core attestations." Then: "Expand-task
+    is the only system pipeline, the rest are runbook specific. Expansion-qa is a system
+    agent." Then: "You don’t have to delete them now, but you do need to make sure they aren’t
+    hardcoded in code or tests. expand-task and expansion-qa should be black boxes. Any test
+    related to them should be “do tasks expand” and not reliant on specific prose in the agent
+    prompts." Then: "I think it’s fair to keep only task expand-task and expansion-qa as system
+    (like default). The others don’t need tests or hardcoding." And last: "The delivery
+    pipelines and feedback review should still work after the port. I was only saying they like
+    all the runbook pipelines shouldn’t have code or tests hardcoded to them."
+    The port session's reading, which Josh corrects where it is wrong.
+    - No file under crates/ names a bundled agent definition, rule, step workflow or pipeline:
+      not in logic, constants, comments, strings, log or error messages, or tests. The three
+      system definitions are the exceptions: the `default` agent, the expand-task pipeline and
+      the expansion-qa agent. Code may name and invoke those three.
+    - No role concept is code. Rust has no operator, coordinator, team manager, plan-review
+      seat or team-reviewer slot. Authority comes from grants a definition declares, and a seat
+      slot is declared by runbook or definition data. The `default` definition's grants are
+      data like any other's.
+    - The completion floor in code is an implementation record and a review record for every
+      task, which one agent may author, plus one test step for a code task. The test-before and
+      test-after pair, security review, path-triggered requirements and every other
+      attestation kind are declared by definition or runbook data.
+    - Hold labels are project config. Josh did not rule on protected labels or landing paths;
+      the port session applies the same principle to them, so no label or path literal decides
+      authority in code.
+    - Tests use synthetic definitions for behavior. Bundled YAML is read by one generic
+      enumerator that checks syntax and an engine dry run over every bundled file. A test of
+      expand-task or expansion-qa asserts the outcome, that a task expands, and never prompt
+      text.
+    - No feature is cut and no bundled file is deleted. Every bundled pipeline and agent,
+      including the delivery pipelines and the feedback reviewer, keeps working after the port
+      through the generic engine.
+    - Python is not swept or fixed for this. Where Python hardcodes one of these, the parity
+      recording keeps Python's answer and the Rust chunk implements the generic model as a
+      declared divergence in its rulings file.
+    - A gate over crates/ fails a bundled definition name outside the three exceptions, and a
+      test that loads bundled YAML outside the generic enumerator. Reviewers treat either as
+      blocking.
+    - This extends AGENTS.md rule 16, whose only exception was `default`, with the two system
+      definitions, and applies it to role concepts and completion requirements. It overrides
+      any chunk goal in docs/port/map-v2.md that ports a Python role check, label literal or
+      attestation list as code.
+    Extended to skills and third-party MCP servers (Josh, 2026-11-26 ~13:58 to 18:19 CT, over
+    Telegram to the port session): "Specific skills are another thing we shouldn’t have
+    hardcoded tests for, since those change too" and "And any 3rd party mcp servers." On how
+    a scan tells a bundled item from an ordinary word: "I think we need to be referencing
+    items by file name, that would remove the differentiation problem." On why: "Again, the
+    problem is that concepts like assistant and orchestrator are from runbooks." And: "I’m
+    providing examples of how one would build a runbook. We’ve had like five cohorts so far
+    and twice now I’ve had to explain that 1) these things change often, 2) they shouldn’t be
+    hardcoded, 3) users will create their own runbooks, rules, pipelines, agents, step
+    workflows, skills, mcp servers, 4) those won’t have tests or hardcoded behavior in gobby,
+    and 5) the point of the system is to be extensible and configurable".
+    The port session's reading of the extension, which Josh corrects where it is wrong.
+    - Everything under src/gobby/install/shared is example content of the kind a user writes.
+      The product is the engine that loads, validates and runs such content. Code and tests
+      know kinds and mechanisms, never one bundled item.
+    - No code, test or recording pins a bundled skill or a third-party MCP server: not its
+      name, its text, its tool list or its tool text. Tests use a synthetic skill and the
+      synthetic fixture server. Gobby's own internal servers are product code and stay
+      nameable.
+    - The scans identify a bundled item by its file, from one shared source
+      (tests/fixtures/bundled_references.py) that reads the bundled files and keeps no hand
+      list. A rule, agent or pipeline whose name has more than one word is matched by that
+      name as a whole token. A single-word name is an ordinary word, so it is matched only as
+      its file name. A skill is matched only as `skills/<directory>` and a server template
+      only as its file name. The plain-word list is removed.
+    - A role idea taken from an example runbook stays banned as a concept in code under the
+      items above, whatever word spells it; no scan can find a concept, so review covers it.
+      Review also covers a third-party server that is not a bundled template, which has no
+      file to derive it from.
 
 ## Rulings from memory
 
@@ -1942,10 +2038,10 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 | #25065 | superseded | PROJ-2 | The task writes ledger shards through scripts/generate_parity_ledger.py and defines a routing rollback contract. D15 replaces that generator with gport ledger, which the chunk protocol runs in PROJ-2's step 6 and which writes owners at the cut (D5), and D37's generation rollback replaces the routing rollback. Its 6.3.5 reassignment of POST /api/nodes/checkouts to Projects contradicts D11 (NODEHUB), and its edge on S4-PROOF's #25064 drops. |
 | #21587 | chunk | AI-2 | AI-2's tree_nodes list #21587, so it is owned, not map-root. The map's selfcheck names only #21544, #21545, #21546 and #21568 as containers. G5 kept the same-shape #21585, whose phases span PROJ-1, PROJ-2, V5B and S4-PROOF, as chunk at its listing chunk. Phases in other chunks do not make it a map-root container under D31; close its 9 open children first. |
 | #25084 | chunk | REC-CATALOG | map review: REC-CATALOG's tree_nodes list #25084 (P0: freeze the family contract), and its goal records the AI-1A, AI-1B, AI-1C and AI-2 corpora against fake provider endpoints (D51). |
-| #25093 | chunk | REC-CATALOG | Audit: keep, unblocked today (the 0.1 corpus of the family's 19 rows). It sits under #25084, which REC-CATALOG owns, and REC-CATALOG records it from tests/ only. |
+| #25093 | chunk | REC-CATALOG | Audit: keep, unblocked today (the 0.1 corpus of the family's rows, 17 since the two vision routes were removed). It sits under #25084, which REC-CATALOG owns, and REC-CATALOG records it from tests/ only. |
 | #25085 | chunk | AI-1A | map review: AI-1A's tree_nodes list #25085, and its goal is all of #21587 P1: the crate, the three family shells, the configuration snapshot and status reads, and native embedding generation (#25095, POST /api/embeddings), so AI-1A owns the ai family's three embeddings rows and AI-1B's admission and activation proofs reach every ai row (D51). |
-| #25094 | chunk | AI-1A | Audit: keep, as planned. AI-1A's goal names the crate, the three family shells, the configuration snapshot and the status reads, with the LLM and vision status reads served from the capability snapshot. |
-| #25095 | chunk | AI-1A | map review: D51: AI-1A owns #25095 through #25085 once AI-2's tree_nodes drop it, and its goal names native embedding generation (1.2, POST /api/embeddings). 1.2 depends only on 1.1, and AI-1B's 2.1 depends on 1.2; AI-1B's 5.1.1 (#25106) and 5.2.1-5.2.2 (#25107) cover POST /api/embeddings as one of the eight ai rows, and AI-1B depends on AI-1A but does not reach AI-2. AI-1A also owns the ai family's embeddings status and doctor rows, which its 1.1 builds. |
+| #25094 | chunk | AI-1A | Audit: keep, as planned. AI-1A's goal names the crate, the three family shells, the configuration snapshot and the status reads, with the LLM status reads served from the capability snapshot. |
+| #25095 | chunk | AI-1A | map review: D51: AI-1A owns #25095 through #25085 once AI-2's tree_nodes drop it, and its goal names native embedding generation (1.2, POST /api/embeddings). 1.2 depends only on 1.1, and AI-1B's 2.1 depends on 1.2; AI-1B's 5.1.1 (#25106) and 5.2.1-5.2.2 (#25107) cover POST /api/embeddings as one of the six ai rows, and AI-1B depends on AI-1A but does not reach AI-2. AI-1A also owns the ai family's embeddings status and doctor rows, which its 1.1 builds. |
 | #25086 | chunk | AI-1B | AI-1B's tree_nodes list #25086, and its goal is #21587 P2: feature-profile candidates, the text-generation service and endpoint adapters, CLI provider adapters, the generation route and local endpoint context. |
 | #25096 | chunk | AI-1B | Audit: keep, as planned. AI-1B's goal opens P2 with feature-profile candidates; the task's only blocker, AI-2's #25095, is plan order (the contract holds the six text-generation candidates and no embedding data), so that edge drops (D31). |
 | #25097 | chunk | AI-1B | Audit: keep, as planned. AI-1B's goal names the text-generation service and endpoint adapters. |
@@ -1956,12 +2052,11 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 | #25101 | chunk | AI-1B | Audit: keep, as planned. AI-1B's goal names the read-only gcode tool runtime and endpoint tool loop. |
 | #25102 | chunk | AI-1B | Audit: keep, as planned. AI-1B's goal names provider tool-chat styles. |
 | #25103 | chunk | AI-1B | Audit: keep; it waits on A1 P4's #24454 and #24457, which A1-RUNTIME builds upstream of AI-1B. AI-1B's goal names chat completions with managed tool credentials. |
-| #25088 | chunk | AI-1B | AI-1B's tree_nodes list #25088, and its goal is #21587 P4: vision extraction and the full capability snapshot with Voice audio bindings. |
-| #25104 | chunk | AI-1B | Audit: keep, as planned. AI-1B's goal names vision extraction. |
+| #25088 | chunk | AI-1B | AI-1B's tree_nodes list #25088, and its goal is #21587 P4: the full capability snapshot with Voice audio bindings (the vision extraction feature was removed on Josh's decision of 2026-11-30). |
 | #25105 | chunk | AI-1B | map review: D50 closes the ordering gap: AI-1B's #25105 declares the speech-to-text probe as a trait in crates/gai with #25072's contract and builds the full snapshot, the audio bindings and GET /api/llm/status against a stub probe, as the AI plan's 4.2 verification does. Without a probe the ai family leaves GET /api/llm/status to Python. VOICE's #25072 implements the trait through an adapter in gdaemon, and serve.rs passes that adapter to the ai family only while the voice family's backend is Native, so the row moves to Native with CP-WAVE3-CUT's voice default flip and that activation commit flips only defaults (D37). The card's #25072 edge is satisfied by the trait, not by VOICE's landing. |
-| #25089 | chunk | AI-1B | map review: AI-1B's tree_nodes list #25089, and its goal is #21587 P5: the native admission binding on the #25068 contract (#25106) and #25107's dormant criteria 5.2.1-5.2.3, with in-process tests on a stub speech-to-text probe and 5.2.2's end-to-end run over the seven ai rows that serve without one (D50). #25107's default flip, version bumps and release are CP-WAVE1-CUT's activation, which lists it (D37, D39). |
+| #25089 | chunk | AI-1B | map review: AI-1B's tree_nodes list #25089, and its goal is #21587 P5: the native admission binding on the #25068 contract (#25106) and #25107's dormant criteria 5.2.1-5.2.3, with in-process tests on a stub speech-to-text probe and 5.2.2's end-to-end run over the five ai rows that serve without one (D50). #25107's default flip, version bumps and release are CP-WAVE1-CUT's activation, which lists it (D37, D39). |
 | #25106 | chunk | AI-1B | Audit: keep; it waits on #25068 (A1-RUNTIME) and #25046 (SEAM-CALLERS), both upstream of AI-1B. AI-1B's goal names the native admission binding on the #25068 contract. |
-| #25107 | superseded | CP-WAVE1-CUT | map review: Activation and release leaf (ruling 20, D37): the task promotes the coherent trio through promote_workspace_binary_set with 0.0.1 bumps, and only a checkpoint's activation commit flips defaults, so the ai family's default flip, version bumps and release are CP-WAVE1-CUT's activation, whose tree_nodes list #25107 (D39). AI-1B's goal keeps 5.2.1-5.2.3 as dormant build work: in-process tests pass a stub speech-to-text probe, and 5.2.2's end-to-end run on the gdaemon binary covers the seven ai rows that serve without a probe, while VOICE's harness adds GET /api/llm/status with the real probe (D50). AI-1A builds the embeddings rows that 5.2.1-5.2.2 cover (D51). The edge on #25112 (7.0) only orders the release, because 7.0's gcore change ships with it, and CP-WAVE1-CUT reaches AI-2, which builds 7.0. |
+| #25107 | superseded | CP-WAVE1-CUT | map review: Activation and release leaf (ruling 20, D37): the task promotes the coherent trio through promote_workspace_binary_set with 0.0.1 bumps, and only a checkpoint's activation commit flips defaults, so the ai family's default flip, version bumps and release are CP-WAVE1-CUT's activation, whose tree_nodes list #25107 (D39). AI-1B's goal keeps 5.2.1-5.2.3 as dormant build work: in-process tests pass a stub speech-to-text probe, and 5.2.2's end-to-end run on the gdaemon binary covers the five ai rows that serve without a probe, while VOICE's harness adds GET /api/llm/status with the real probe (D50). AI-1A builds the embeddings rows that 5.2.1-5.2.2 cover (D51). The edge on #25112 (7.0) only orders the release, because 7.0's gcore change ships with it, and CP-WAVE1-CUT reaches AI-2, which builds 7.0. |
 | #25090 | chunk | AI-1C | map review: D51: AI-1C, a new family chunk after AI-1B, lists #25090 and owns P6's three dormant leaves (#25108, #25109, #25110), because 6.1 reads 2.5's local endpoint context, which AI-1B builds (#25100). The activation leaf #25111 stays carved out to CHAT-2's dormant build and CP-WAVE3-CUT's activation. |
 | #25108 | chunk | AI-1C | map review: D51: the web-chat provider health seam moves with #25090 to AI-1C, whose goal names it; CHAT-2's #25111 connects the native web-chat runtime to it through an adapter in gdaemon, and CHAT-2 depends on AI-1C. |
 | #25109 | chunk | AI-1C | map review: D51 closes the ordering gap: AI-1C depends on AI-1B, so the local model groups (6.1.3) read AI-1B's get_observation evidence from #25100, and #25108's seam lands in the same chunk. AI-1C's goal names #25109. |
@@ -2385,7 +2480,7 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 
 - kind: `runner`
 - depends on: `R2`, `R3`, `R4`
-- python edits: Worker class. The app lifespan's vision temp sweep, attention monitor and liveness monitor starts read the worker's start list (D98); without the worker marker all three start as they do today. The app lifespan's pending-interaction expire reads the same list (D70); without the worker marker it runs as it does today. The worker's start list also runs init_subsystems' five one-shot phases through their existing functions, and its stop runs the UI dev server's stop, with no edit to those functions.
+- python edits: Worker class. The app lifespan's attention monitor and liveness monitor starts read the worker's start list (D98); without the worker marker both start as they do today. The app lifespan's pending-interaction expire reads the same list (D70); without the worker marker it runs as it does today. The worker's start list also runs init_subsystems' five one-shot phases through their existing functions, and its stop runs the UI dev server's stop, with no edit to those functions.
 
 #### Owned rows
 
@@ -2996,7 +3091,6 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 - `HTTP GET /api/embeddings/doctor`
 - `HTTP GET /api/embeddings/status`
 - `HTTP GET /api/llm/status`
-- `HTTP GET /api/llm/vision/status`
 - `HTTP POST /api/embeddings`
 
 #### Debt not to port
@@ -3004,7 +3098,7 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 <!-- gport:kept debt:AI-1A -->
 <!-- gport:end debt:AI-1A -->
 
-### AI-1B: AI-1B: text generation, tool chat, vision and ai activation
+### AI-1B: AI-1B: text generation, tool chat and ai activation
 
 - kind: `family`
 - depends on: `AI-1A`
@@ -3014,12 +3108,12 @@ Josh's rulings about the port as Gobby memory held them on 2026-11-18, each with
 
 - `HTTP POST /api/llm/chat/completions`
 - `HTTP POST /api/llm/generate`
-- `HTTP POST /api/llm/vision/extract`
 - `MCP gobby-decisions:evaluate`
 
 #### Debt not to port
 
 <!-- gport:kept debt:AI-1B -->
+- Python's vision extraction feature (`GET /api/llm/vision/status`, `POST /api/llm/vision/extract`, the `vision_extract` capability and grant, the vision temp sweep and Telegram sticker vision descriptions) was removed rather than ported, on Josh's decision of 2026-11-30: "We can probably cut the vision code." and "Make it so". Chat image input stays in scope.
 <!-- gport:end debt:AI-1B -->
 
 ### AI-1C: AI-1C: providers routes (health seam, provider list and model catalog, usage)
