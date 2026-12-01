@@ -186,6 +186,18 @@
       "reason": "The maintenance loop has no ledger route and requires a fixed clock, injected sleep and startup delay. The twin records the surviving skills and files.",
       "evidence_twin": "catalog_skills_inproc_retention_purge",
       "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills http file read traversal wire leg",
+      "reason": "The recorder's canonical_path refuses a path with a dot segment, and httpx collapses dot segments before send, so the traversing request cannot reach the daemon. The twin sends it to the file read handler in process.",
+      "evidence_twin": "catalog_skills_inproc_http_file_read_traversal",
+      "owner": "Rust skills chunk"
+    },
+    {
+      "item": "skills http file write traversal wire leg",
+      "reason": "The recorder's canonical_path refuses a path with a dot segment, and httpx collapses dot segments before send, so the traversing request cannot reach the daemon. The twin sends it to the file write handler in process.",
+      "evidence_twin": "catalog_skills_inproc_http_file_write_traversal",
+      "owner": "Rust skills chunk"
     }
   ],
   "admits": [],
