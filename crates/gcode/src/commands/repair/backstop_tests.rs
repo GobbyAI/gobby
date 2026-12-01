@@ -1003,4 +1003,314 @@ mod serial_db {
         );
         Ok(())
     }
+
+    /// The content hashes of `path`'s `kind` edges (DEFINES or IMPORTS) in `project`'s namespace.
+    fn edge_hashes(
+        client: &mut GraphClient,
+        project: &str,
+        path: &str,
+        kind: &str,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        Ok(client
+            .query(
+                &format!(
+                    "MATCH (:CodeFile {{project: $project, path: $path}})-[r:{kind}]->()
+                     RETURN DISTINCT r.content_hash AS h"
+                ),
+                Some(path_params(project, path)),
+            )?
+            .iter()
+            .filter_map(|row| row.get("h").and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// `path`'s DEFINES and IMPORTS hashes in `project`'s namespace, in that order.
+    fn copies_by_kind(
+        client: &mut GraphClient,
+        project: &str,
+        path: &str,
+    ) -> anyhow::Result<(BTreeSet<String>, BTreeSet<String>)> {
+        Ok((
+            edge_hashes(client, project, path, "DEFINES")?,
+            edge_hashes(client, project, path, "IMPORTS")?,
+        ))
+    }
+
+    /// Deletes `path`'s `kind` edges in `project`'s namespace, as a lost copy of that kind.
+    fn lose_copy(
+        client: &mut GraphClient,
+        project: &str,
+        path: &str,
+        kind: &str,
+    ) -> anyhow::Result<()> {
+        client.query(
+            &format!(
+                "MATCH (:CodeFile {{project: $project, path: $path}})-[r:{kind}]->() DELETE r"
+            ),
+            Some(path_params(project, path)),
+        )?;
+        Ok(())
+    }
+
+    /// Records a version of `path` in `project` with one named symbol and no import, selected on
+    /// this machine.
+    fn symbols_only_version(
+        fixture: &mut PinFixture,
+        project: &str,
+        path: &str,
+        hash: &str,
+    ) -> anyhow::Result<()> {
+        fixture.version(
+            project,
+            path,
+            hash,
+            &format!("fn_{}", hash.replace('-', "_")),
+        )?;
+        fixture.conn.execute(
+            "DELETE FROM code_imports
+             WHERE project_id = $1 AND source_file = $2 AND content_hash = $3",
+            &[&db::id_param(project)?, &path, &hash],
+        )?;
+        Ok(())
+    }
+
+    fn set_of(value: &str) -> BTreeSet<String> {
+        set(&[value])
+    }
+
+    /// A version is checked against every edge kind it writes. A pinned version with a named
+    /// symbol and a kept import whose DEFINES copy is lost while its IMPORTS copy survives is
+    /// requeued by the first claimed repair, and once the pending-pin sync projects it again the
+    /// second claimed repair requeues nothing. Healthy pins (both kinds, import-only and
+    /// symbols-only, each with every copy it writes) are requeued by neither run.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_requeues_a_symbol_pin_whose_defines_copy_is_lost_once() -> anyhow::Result<()> {
+        let Some((config, mut live)) = live_graph("gcode_repair_defines_lost_pin")? else {
+            return Ok(());
+        };
+        let worktree_path = format!(
+            "/tmp/gcode-repair-defines-lost-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut fixture = PinFixture::with_overlay_id(path_overlay_id(&worktree_path))?;
+        let overlay = fixture.ctx.project_id.clone();
+        let parent = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        fixture.version(&parent, "both.rs", "hash-both", "fn_both")?;
+        import_only_version(&mut fixture, &parent, "importer.rs", "hash-importer")?;
+        symbols_only_version(&mut fixture, &parent, "symbols.rs", "hash-symbols")?;
+        fixture.version(&parent, "defines_lost.rs", "hash-defines-lost", "fn_lost")?;
+        for (path, hash) in [
+            ("both.rs", "hash-both"),
+            ("importer.rs", "hash-importer"),
+            ("symbols.rs", "hash-symbols"),
+            ("defines_lost.rs", "hash-defines-lost"),
+        ] {
+            fixture.pin(&parent, path, hash)?;
+            project_pin(&mut fixture.conn, &mut live.0, &overlay, path)?;
+        }
+        lose_copy(&mut live.0, &overlay, "defines_lost.rs", "DEFINES")?;
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &overlay)?;
+        let empty = BTreeSet::new();
+        assert_eq!(
+            ["both.rs", "importer.rs", "symbols.rs", "defines_lost.rs"]
+                .iter()
+                .map(|path| {
+                    Ok((
+                        copies_by_kind(&mut live.0, &overlay, path)?,
+                        pin_flags(&mut fixture.conn, &overlay, path)?,
+                    ))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+            vec![
+                ((set_of("hash-both"), set_of("hash-both")), (true, false)),
+                ((empty.clone(), set_of("hash-importer")), (true, false)),
+                ((set_of("hash-symbols"), empty.clone()), (true, false)),
+                ((empty.clone(), set_of("hash-defines-lost")), (true, false)),
+            ],
+            "every pin is projected; the healthy ones hold each kind they write, the lost one \
+             only its IMPORTS copy"
+        );
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let _worktree = RegisteredWorktree::register(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            &worktree_path,
+        )?;
+        let claimed = MaintenancePrincipal::issue(
+            &mut fixture.conn,
+            &owner_database_url,
+            &parent,
+            Some(&overlay),
+        )?;
+        let ctx = Context {
+            database_url: claimed.database_url.clone(),
+            falkordb: Some(config),
+            ..fixture.ctx.clone()
+        };
+        let requeued = |output: &super::super::RepairOutput| {
+            output
+                .graph_reconcile
+                .backstop
+                .as_ref()
+                .and_then(|backstop| backstop.requeued_pins)
+        };
+
+        let first = run_locked(&ctx, Instant::now())
+            .map_err(|error| anyhow::anyhow!("first claimed repair failed: {error:#}"))?;
+        assert_eq!(
+            (
+                requeued(&first),
+                pin_flags(&mut fixture.conn, &overlay, "defines_lost.rs")?,
+                pin_flags(&mut fixture.conn, &overlay, "both.rs")?,
+                pin_flags(&mut fixture.conn, &overlay, "importer.rs")?,
+                pin_flags(&mut fixture.conn, &overlay, "symbols.rs")?,
+            ),
+            (
+                Some(1),
+                (false, true),
+                (true, false),
+                (true, false),
+                (true, false)
+            ),
+            "the first claimed repair requeues only the pin whose DEFINES copy is lost"
+        );
+        project_pin(&mut fixture.conn, &mut live.0, &overlay, "defines_lost.rs")?;
+        let second = run_locked(&ctx, Instant::now())
+            .map_err(|error| anyhow::anyhow!("second claimed repair failed: {error:#}"))?;
+        assert_eq!(
+            (
+                copies_by_kind(&mut live.0, &overlay, "defines_lost.rs")?,
+                requeued(&second),
+                pin_flags(&mut fixture.conn, &overlay, "defines_lost.rs")?,
+                pin_flags(&mut fixture.conn, &overlay, "both.rs")?,
+                pin_flags(&mut fixture.conn, &overlay, "importer.rs")?,
+                pin_flags(&mut fixture.conn, &overlay, "symbols.rs")?,
+            ),
+            (
+                (set_of("hash-defines-lost"), set_of("hash-defines-lost")),
+                Some(0),
+                (true, false),
+                (true, false),
+                (true, false),
+                (true, false)
+            ),
+            "once both copies are back the second claimed repair requeues nothing"
+        );
+        Ok(())
+    }
+
+    /// Drift checks a version against every edge kind it writes. A registry file with a named
+    /// symbol and a kept import whose IMPORTS copy is lost while its DEFINES copy survives is
+    /// reported and reset by the first repair; once projected again the second repair reports
+    /// nothing. Healthy files (both kinds, import-only and symbols-only, each with every copy it
+    /// writes) are reported by neither run and keep their projection flag.
+    #[test]
+    #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
+    #[serial_test::serial(serial_db)]
+    fn repair_drift_reports_a_symbol_file_whose_imports_copy_is_lost() -> anyhow::Result<()> {
+        let Some((config, mut live)) = live_graph("gcode_repair_imports_lost_drift")? else {
+            return Ok(());
+        };
+        let mut fixture = PinFixture::new()?;
+        let registry = fixture.parent();
+        let machine_id = fixture.ctx.machine_id.clone();
+        fixture.version(&registry, "both.rs", "hash-both", "fn_both")?;
+        import_only_version(&mut fixture, &registry, "importer.rs", "hash-importer")?;
+        symbols_only_version(&mut fixture, &registry, "symbols.rs", "hash-symbols")?;
+        fixture.version(&registry, "imports_lost.rs", "hash-imports-lost", "fn_lost")?;
+        let versions = [
+            ("both.rs", "hash-both"),
+            ("importer.rs", "hash-importer"),
+            ("symbols.rs", "hash-symbols"),
+            ("imports_lost.rs", "hash-imports-lost"),
+        ];
+        for (path, hash) in versions {
+            project_version(
+                &mut fixture.conn,
+                &mut live.0,
+                &registry,
+                &registry,
+                path,
+                hash,
+            )?;
+        }
+        lose_copy(&mut live.0, &registry, "imports_lost.rs", "IMPORTS")?;
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &registry)?;
+        let empty = BTreeSet::new();
+        assert_eq!(
+            versions
+                .iter()
+                .map(|(path, _)| copies_by_kind(&mut live.0, &registry, path))
+                .collect::<anyhow::Result<Vec<_>>>()?,
+            vec![
+                (set_of("hash-both"), set_of("hash-both")),
+                (empty.clone(), set_of("hash-importer")),
+                (set_of("hash-symbols"), empty.clone()),
+                (set_of("hash-imports-lost"), empty.clone()),
+            ],
+            "the healthy files hold each kind they write, the lost one only its DEFINES copy"
+        );
+        let owner_database_url = fixture.ctx.database_url.clone();
+        let principal =
+            MaintenancePrincipal::issue(&mut fixture.conn, &owner_database_url, &registry, None)?;
+        let ctx = Context {
+            database_url: principal.database_url.clone(),
+            project_id: registry.clone(),
+            falkordb: Some(config),
+            index_scope: ProjectIndexScope::Single,
+            ..fixture.ctx.clone()
+        };
+        let flags = |conn: &mut postgres::Client| {
+            versions
+                .iter()
+                .map(|(path, hash)| sync_flags(conn, &registry, path, hash))
+                .collect::<anyhow::Result<Vec<_>>>()
+        };
+
+        let first = run_locked(&ctx, Instant::now())
+            .map_err(|error| anyhow::anyhow!("first repair failed: {error:#}"))?;
+        assert_eq!(
+            (
+                first.mode,
+                first.marked_for_resync.graph_drift,
+                flags(&mut fixture.conn)?
+            ),
+            (
+                RepairMode::Repair,
+                1,
+                vec![(true, false), (true, false), (true, false), (false, true)]
+            ),
+            "the first repair reports and resets only the file whose IMPORTS copy is lost"
+        );
+        project_version(
+            &mut fixture.conn,
+            &mut live.0,
+            &registry,
+            &registry,
+            "imports_lost.rs",
+            "hash-imports-lost",
+        )?;
+        mark_projected_and_current(&mut fixture.conn, &machine_id, &registry)?;
+        let second = run_locked(&ctx, Instant::now())
+            .map_err(|error| anyhow::anyhow!("second repair failed: {error:#}"))?;
+        assert_eq!(
+            (
+                copies_by_kind(&mut live.0, &registry, "imports_lost.rs")?,
+                second.marked_for_resync.graph_drift,
+                flags(&mut fixture.conn)?
+            ),
+            (
+                (set_of("hash-imports-lost"), set_of("hash-imports-lost")),
+                0,
+                vec![(true, false); 4]
+            ),
+            "once both copies are back the second repair reports nothing"
+        );
+        Ok(())
+    }
 }
