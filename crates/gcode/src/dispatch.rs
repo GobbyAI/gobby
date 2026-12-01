@@ -10,6 +10,16 @@ use crate::cli::{
 mod navigation;
 mod usage;
 
+#[cfg(test)]
+fn admit_namespace_listing(
+    _path: &[&str],
+    _project_selected: bool,
+) -> Result<(), gobby_core::grant::GrantError> {
+    Err(gobby_core::grant::GrantError::Unauthorized(
+        "claims_mismatch".into(),
+    ))
+}
+
 static STDERR_LOGGER: StderrLogger = StderrLogger;
 
 struct StderrLogger;

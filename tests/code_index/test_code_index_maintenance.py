@@ -208,6 +208,10 @@ class RecordingGcodeGateway:
         self.rootless_graph_projects_calls.append((project_id, env))
         return list(self.graph_project_ids)
 
+    async def graph_projects_without_project(self, *, env: dict[str, str]) -> list[str]:
+        self.rootless_graph_projects_calls.append(("", env))
+        return list(self.graph_project_ids)
+
 
 @pytest.mark.asyncio
 async def test_maintenance_purges_indexed_project_after_missing_threshold(
@@ -1352,20 +1356,23 @@ async def test_rootless_listing_honors_and_resolves_the_breaker_probe(
 
 
 @pytest.mark.asyncio
-async def test_graph_discovery_without_an_admitted_target_warns_once(
-    code_storage: CodeIndexStorage, caplog: pytest.LogCaptureFixture
+async def test_graph_discovery_without_an_admitted_target_adopts_unknown_namespace(
+    code_storage: CodeIndexStorage,
 ) -> None:
     unknown_id = str(uuid.uuid4())
     gateway = RecordingGcodeGateway(graph_project_ids=[unknown_id])
+    factory = _RecordingListingLaunchFactory()
+    context = _orphan_sweep_context(code_storage, gateway)
+    context.launch_factory = factory
 
-    with caplog.at_level(logging.WARNING, logger="gobby.code_index.maintenance"):
-        await _run_maintenance(_orphan_sweep_context(code_storage, gateway))
+    await _run_maintenance(context)
 
-    assert gateway.rootless_graph_projects_calls == []
+    assert factory.calls[:1] == [("", 60)]
+    assert gateway.rootless_graph_projects_calls == [("", _LAUNCH_ENV)]
     assert gateway.graph_projects_calls == []
-    assert gateway.graph_cleared == []
+    assert gateway.graph_cleared == [unknown_id]
+    assert gateway.dropped_collections == [unknown_id]
     assert not _hub_row_exists(code_storage, unknown_id)
-    assert caplog.text.count("no admitted maintenance target") == 1
 
 
 class _ListingFailsGcodeGateway(RecordingGcodeGateway):

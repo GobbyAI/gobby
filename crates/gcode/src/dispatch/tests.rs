@@ -15,6 +15,39 @@ fn services_for(args: &[&str]) -> config::ServiceConfigSelection {
 }
 
 #[test]
+fn namespace_listing_grant_refuses_every_other_cli_command() {
+    use clap::CommandFactory as _;
+
+    fn assert_refusals(command: &clap::Command, path: &mut Vec<String>) {
+        for child in command.get_subcommands() {
+            path.push(child.get_name().to_owned());
+            let names: Vec<_> = path.iter().map(String::as_str).collect();
+            assert_eq!(
+                admit_namespace_listing(&names, true),
+                Err(GrantError::Unauthorized("claims_mismatch".into())),
+                "a project selector must be refused for {names:?}",
+            );
+            if names != ["graph", "projects"] {
+                assert_eq!(
+                    admit_namespace_listing(&names, false),
+                    Err(GrantError::Unauthorized("claims_mismatch".into())),
+                    "a project-less grant must be refused for {names:?}",
+                );
+            }
+            assert_refusals(child, path);
+            path.pop();
+        }
+    }
+
+    let cli = Cli::command();
+    assert_refusals(&cli, &mut Vec::new());
+    assert!(
+        admit_namespace_listing(&["graph", "projects"], false).is_ok(),
+        "the project-less grant must admit graph namespace listing",
+    );
+}
+
+#[test]
 fn graph_projects_rejects_a_root_and_target_id_together() {
     let root = ["--project", "/checkout"];
     let listing = ["graph", "projects", "--project-id", "invalid-id"];
