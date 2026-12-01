@@ -20,7 +20,6 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
-from uuid import UUID
 
 import httpx
 import pytest
@@ -451,7 +450,7 @@ def test_graph_only_engine_cleanup_removes_only_the_owned_graph(
         project_root=tmp_path,
         machine_id="test-machine",
     )
-    assert UUID(stores.graph_name).version == 4
+    assert stores.graph_name == f"corpus_kg_{stores.token}"
     graphs = _FakeGraphs([stores.graph_name, "sibling_graph"])
     connect = Mock(side_effect=graphs.connect)
     monkeypatch.setattr(recorder_v3_engines, "FalkorDB", connect)
