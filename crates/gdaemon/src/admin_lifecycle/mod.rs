@@ -66,6 +66,13 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
         &ADMIN_LIFECYCLE_CLAIMS
     }
 
+    /// Rust mode only. In Python mode the rows are Python's, so they never meet the claim's
+    /// admission and are proxied as every other Python row is.
+    fn claim_enabled(&self, state: &FrontDoorState) -> bool {
+        let mode = state.context.extension::<RunnerMode>();
+        mode.as_deref().copied().unwrap_or(RUNNER_DEFAULT) == RunnerMode::Rust
+    }
+
     fn serve_claim<'a>(
         &'a self,
         state: &'a FrontDoorState,
@@ -73,15 +80,6 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
-            let mode = state
-                .context
-                .extension::<RunnerMode>()
-                .as_deref()
-                .copied()
-                .unwrap_or(RUNNER_DEFAULT);
-            if mode != RunnerMode::Rust {
-                return Ok(request);
-            }
             let Some(ports) = state.context.extension::<ports::AdminLifecyclePorts>() else {
                 return Err(bodies::unavailable(state));
             };

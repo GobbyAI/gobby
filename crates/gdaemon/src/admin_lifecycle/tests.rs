@@ -122,8 +122,8 @@ async fn python_mode_still_proxies_admin_lifecycle_requests() {
     let context = context(Path::new(""), RunnerMode::Python, None);
     let door = native_door(state(target, context), FAMILIES);
     for path in ROWS {
-        // The front door authenticates before any after-authenticate claim, as Python's
-        // middleware does, so the proxied request carries the operator's key.
+        // In Python mode the claim is disabled, so the row is proxied with its key as any
+        // other Python row is, and no front-door admission answers it.
         let request = request(path)
             .header(AUTHORIZATION, format!("Bearer {}", key()))
             .body(Body::empty())
