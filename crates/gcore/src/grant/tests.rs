@@ -3255,31 +3255,89 @@ fn managed_grant_file_parse_failure_names_source() {
     );
 }
 
-#[test]
-fn interactive_cache_parse_failure_names_source() {
-    let harness = Harness::new();
-    let grant = fixture_grant(PrincipalKind::Interactive);
-    write_binding_for(&harness, "http://127.0.0.1:1", &grant.deployment.token);
+fn cache_rehandshake_fixture(harness: &Harness) -> (GrantBundle, PathBuf) {
+    let mut grant = fixture_grant(PrincipalKind::Interactive);
+    grant.deployment.token = deployment_token(&harness.home);
+    grant.config_revision = 2;
+    grant = grant.with_checksum();
     let path = interactive_cache_path(&harness.home, &grant.deployment.token, PROJECT, None);
     fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
-    fs::write(&path, grant_json_with_unknown_field(&grant)).expect("write");
-    let error = acquire_with(&harness.request(Some("http://127.0.0.1:1".into())))
-        .err()
-        .unwrap_or_else(|| panic!("cache parse"));
-    let source = format!("interactive grant cache {}", path.display());
-    match error {
-        GrantError::PayloadSkew { detail } => {
-            assert!(
-                detail.starts_with(&format!("{source}:")),
-                "detail must name the cache file"
-            );
-            assert!(
-                detail.contains("credential_generation") || detail.contains("unknown field"),
-                "detail must keep the inner serde cause"
-            );
-        }
-        _ => panic!("expected PayloadSkew"),
+    (grant, path)
+}
+
+fn assert_cache_rehandshakes(harness: &Harness, grant: &GrantBundle, path: &Path) {
+    let scripted = spawn_scripted(vec![
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Handshake {
+            grant: Box::new(grant.clone()),
+        },
+        Step::Config { revision: 2 },
+    ]);
+    write_binding_for(harness, &scripted.url, &grant.deployment.token);
+    let acquired = acquire_with(&harness.request(Some(scripted.url.clone()))).expect("rehandshake");
+    let _ = join(scripted);
+    assert_eq!(acquired.source, GrantSource::Handshake);
+    match super::cache::inspect_cache_pair(path).expect("rewritten cache must parse") {
+        Some(_) => {}
+        None => panic!("handshake must rewrite a valid cache"),
     }
+}
+
+#[test]
+fn a_cached_grant_with_an_unknown_field_is_replaced_by_a_fresh_handshake() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    fs::write(&path, grant_json_with_unknown_field(&grant)).expect("write");
+    assert_cache_rehandshakes(&harness, &grant, &path);
+}
+
+#[test]
+fn a_cached_grant_from_another_api_contract_is_replaced_by_a_fresh_handshake() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    fs::write(&path, grant_json_without_api_contract(&grant)).expect("write");
+    assert_cache_rehandshakes(&harness, &grant, &path);
+}
+
+#[test]
+fn a_skewed_handshake_after_a_discarded_cache_fails_loudly_without_a_second_try() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    fs::write(&path, grant_json_with_unknown_field(&grant)).expect("write");
+    let skewed: Value =
+        serde_json::from_slice(&grant_json_with_unknown_field(&grant)).expect("skewed");
+    let scripted = spawn_scripted(vec![
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Reject {
+            status: 200,
+            body: json!({
+                "grant": skewed,
+                "deployment_token": grant.deployment.token,
+                "fencing_epoch": grant.deployment.fencing_epoch,
+            })
+            .to_string(),
+        },
+    ]);
+    write_binding_for(&harness, &scripted.url, &grant.deployment.token);
+    let error = acquire_with(&harness.request(Some(scripted.url.clone())))
+        .err()
+        .unwrap_or_else(|| panic!("a skewed handshake must fail"));
+    match error {
+        GrantError::PayloadSkew { detail } => assert!(
+            detail.starts_with("daemon handshake response:") && detail.contains("unknown field"),
+            "the handshake skew must name its source and serde cause: {detail}"
+        ),
+        other => panic!("expected PayloadSkew from the handshake, got {other:?}"),
+    }
+    let requests = join(scripted);
+    assert_eq!(requests.len(), 2, "exactly one challenge and one handshake");
+    assert!(!path.exists(), "the skewed cache must stay discarded");
 }
 
 #[test]
