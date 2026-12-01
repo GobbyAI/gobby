@@ -292,6 +292,21 @@
     },
     {
       "surface": "cli",
+      "command": "ghook --runtime-stamp",
+      "reference": "src/gobby/install/shared/skills/gobby/references/development/native-components.md",
+      "implementation": {
+        "path": "crates/ghook/src/main.rs",
+        "symbol": "print_runtime_stamp"
+      },
+      "verification": [
+        "source-audit",
+        "hook-contracts"
+      ],
+      "audience": "agent",
+      "primary_capability": "admin"
+    },
+    {
+      "surface": "cli",
       "command": "ghook --gobby-owned",
       "reference": "src/gobby/install/shared/skills/gobby/references/development/native-components.md",
       "implementation": {
