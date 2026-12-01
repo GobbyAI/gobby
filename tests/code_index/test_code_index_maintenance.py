@@ -1217,6 +1217,7 @@ async def test_adopts_unknown_graph_id_with_only_a_rootless_listing_target(
 ) -> None:
     root = tmp_path / "root"
     if target_kind == "live_overlay":
+        _live_registry_row(code_storage)  # the overlay's parent project
         root.mkdir()
         target_id = code_index_id_for_root(root)
     else:

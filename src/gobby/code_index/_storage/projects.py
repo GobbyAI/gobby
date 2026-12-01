@@ -9,6 +9,7 @@ from typing import cast
 
 from gobby.code_index.models import IndexedProject, IndexWriteMode
 from gobby.storage.hub.protocol import HubDatabase, Transaction
+from gobby.storage.projects import CHECKOUT_FREE_PROJECT_IDS
 from gobby.utils.machine_id import require_machine_id
 
 logger = logging.getLogger(__name__)
@@ -163,6 +164,10 @@ class CodeIndexProjectStorageMixin:
 
         An adopted row is an orphan, so the maintenance sweep can clear its graph namespace
         under a maintenance grant and then purge it. Returns the ids adopted.
+
+        A registry holding no project row beyond the seeded system projects adopts nothing:
+        a hub that knows no project cannot tell an orphan from another hub's live namespace in
+        the shared graph.
         """
         candidates: list[str] = []
         for project_id in project_ids:
@@ -185,13 +190,14 @@ class CodeIndexProjectStorageMixin:
             rows = conn.execute(
                 """INSERT INTO code_indexed_projects (id)
                    SELECT x FROM unnest(%s::uuid[]) AS x
-                   WHERE NOT EXISTS (SELECT 1 FROM projects r WHERE r.id = x)
+                   WHERE EXISTS (SELECT 1 FROM projects p WHERE p.id <> ALL(%s::uuid[]))
+                     AND NOT EXISTS (SELECT 1 FROM projects r WHERE r.id = x)
                      AND NOT EXISTS (
                          SELECT 1 FROM code_indexed_project_states s WHERE s.project_id = x
                      )
                    ON CONFLICT (id) DO NOTHING
                    RETURNING id::text AS id""",
-                (candidates,),
+                (candidates, list(CHECKOUT_FREE_PROJECT_IDS)),
             ).fetchall()
         return [str(row["id"]) for row in rows]
 

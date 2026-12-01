@@ -70,6 +70,7 @@ _ORPHAN_CASES = cast(
 def test_orphan_listing_and_purge_agree_with_clear_cases(
     code_storage: CodeIndexStorage, case: OrphanCase
 ) -> None:
+    _insert_registry_project(code_storage, str(uuid.uuid4()), deleted=False)
     project_id = str(uuid.uuid4())
     assert code_storage.adopt_unknown_graph_projects([project_id]) == [project_id]
     assert project_id in code_storage.list_orphaned_index_projects()
@@ -81,6 +82,15 @@ def test_orphan_listing_and_purge_agree_with_clear_cases(
     assert (project_id in code_storage.list_orphaned_index_projects()) is case["orphaned"]
     assert code_storage.purge_index_project(project_id)["projects"] == int(case["orphaned"])
     assert bool(_hub_row_ids(code_storage, [project_id])) is not case["orphaned"]
+
+
+def test_adopt_needs_a_registry_row_beyond_the_system_projects(
+    code_storage: CodeIndexStorage,
+) -> None:
+    project_id = str(uuid.uuid4())
+    assert code_storage.adopt_unknown_graph_projects([project_id]) == []
+    _insert_registry_project(code_storage, str(uuid.uuid4()), deleted=True)
+    assert code_storage.adopt_unknown_graph_projects([project_id]) == [project_id]
 
 
 def test_adopt_skips_known_ids(code_storage: CodeIndexStorage) -> None:
