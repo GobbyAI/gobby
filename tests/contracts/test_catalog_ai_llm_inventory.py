@@ -82,6 +82,19 @@ def test_named_llm_case(name: str) -> None:
 def test_deferred_llm_case(name: str) -> None:
     assert DEFERRED[name]
     assert recorded_name(name) not in CASES
+    rows = pilot_policy.load_family_policies()[FAMILY]["cannot_record"]
+    owned = [row for row in rows if name in row["item"]]
+    assert len(owned) == 1, f"{name} has no single cannot_record row"
+    assert owned[0]["owner"]
+
+
+@pytest.mark.parametrize(
+    "point", [point for point in llm_cases.CRASH_POINTS if point not in CRASH_GAPS]
+)
+def test_crash_case_kills_unless_stand_in(point: str) -> None:
+    case = CASES[recorded_name(f"{FAMILY}_switch_start_{point}")]
+    kills = any("restart_daemon" in step for step in case.get("seed", []))
+    assert kills is (point not in llm_cases.CRASH_STAND_INS)
 
 
 @pytest.mark.parametrize("name", CANNOT_RECORD)
