@@ -15,6 +15,36 @@ fn services_for(args: &[&str]) -> config::ServiceConfigSelection {
 }
 
 #[test]
+fn graph_projects_rejects_a_root_and_target_id_together() {
+    let root = ["--project", "/checkout"];
+    let listing = ["graph", "projects", "--project-id", "invalid-id"];
+    for (first, second) in [(&root[..], &listing[..]), (&listing[..], &root[..])] {
+        let args = std::iter::once("gcode").chain(first.iter().chain(second).copied());
+        let usage_error = match Cli::try_parse_from(args) {
+            Ok(cli) => {
+                let error = dispatch_early_command(&cli, output::Format::Json)
+                    .expect_err("graph projects must refuse --project with --project-id");
+                error.downcast::<CliError>().expect("usage error")
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+                usage::usage_error_from_clap(&error)
+            }
+        };
+        assert_eq!(usage_error.code, "usage");
+        assert_eq!(usage_error.exit_status, 2);
+        assert!(
+            usage_error.message.starts_with(concat!(
+                "error: the argument '--project-id <PROJECT_ID>' ",
+                "cannot be used with '--project <PROJECT>'",
+            )),
+            "{}",
+            usage_error.message,
+        );
+    }
+}
+
+#[test]
 fn graph_projects_dispatches_the_explicit_id_before_checkout_resolution() {
     let cli = Cli::try_parse_from(["gcode", "graph", "projects", "--project-id", "invalid-id"])
         .expect("clap leaves project ID validation to the dispatch path");

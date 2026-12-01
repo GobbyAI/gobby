@@ -275,6 +275,13 @@ fn dispatch_early_command(cli: &Cli, format: output::Format) -> anyhow::Result<b
                     project_id: Some(project_id),
                 },
         } => {
+            if cli.project.is_some() {
+                let error = clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "the argument '--project-id <PROJECT_ID>' cannot be used with '--project <PROJECT>'",
+                );
+                return Err(usage::usage_error_from_clap(&error).into());
+            }
             let ctx = config::Context::resolve_for_project_id_with_services(
                 project_id,
                 cli.quiet,
