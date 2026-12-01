@@ -218,10 +218,17 @@ impl BackendChild {
         }
     }
 
-    pub(super) async fn drain(&mut self, deadline: Duration) -> Result<Drained> {
+    /// Drains the backend. `on_exit` runs once: at the leader's observed exit when a Rust-mode
+    /// worker leaves inside the grace, otherwise once the leader is reaped.
+    pub(super) async fn drain(
+        &mut self,
+        deadline: Duration,
+        on_exit: impl FnOnce(),
+    ) -> Result<Drained> {
         if !self.signal_owned_group(libc::SIGTERM)? {
             self.group = None;
             let status = self.child.wait().await?;
+            on_exit();
             self.finish_stderr().await;
             return Ok(Drained {
                 status,
@@ -236,17 +243,18 @@ impl BackendChild {
             sleep_until(Instant::now() + deadline).await;
             let sent = self.kill_group()?;
             let status = timeout(Duration::from_secs(5), self.child.wait()).await??;
+            on_exit();
             self.finish_stderr().await;
             return Ok(Drained {
                 status,
                 leader_killed: drain_killed_leader(sent, true, status),
             });
         }
-        // A Rust-mode drain returns when the leader exits inside the grace, so its caller closes
-        // admission at the exit. The exit is observed without reaping, so the exited leader still
-        // holds the group ID while any descendant it left is killed at once. A leader still alive
-        // at the grace's end is killed with its group. Either way the leader is reaped only after
-        // the kill.
+        // A Rust-mode drain runs `on_exit` when the leader exits inside the grace, so admission
+        // closes at the exit. The exit is observed without reaping, so the exited leader still
+        // holds the group ID while members leaving on their own get the bounded group wait before
+        // the kill. A leader still alive at the grace's end is killed with its group. Either way
+        // the leader is reaped only after the kill.
         let leader_exit = self.group.map(group_exit::leader_exit);
         let exited = async move {
             match leader_exit {
@@ -262,8 +270,12 @@ impl BackendChild {
             () = sleep_until(Instant::now() + deadline) => true,
         };
         if !past_grace {
-            let end =
-                group_exit::end_group_then_reap(&mut self.child, &mut self.group, Duration::ZERO);
+            on_exit();
+            let end = group_exit::end_group_then_reap(
+                &mut self.child,
+                &mut self.group,
+                group_exit::GROUP_EXIT_WAIT,
+            );
             let status = timeout(Duration::from_secs(5), end).await??;
             self.finish_stderr().await;
             return Ok(Drained {
@@ -273,6 +285,7 @@ impl BackendChild {
         }
         let sent = self.kill_group()?;
         let status = timeout(Duration::from_secs(5), self.child.wait()).await??;
+        on_exit();
         self.finish_stderr().await;
         Ok(Drained {
             status,

@@ -470,7 +470,7 @@ impl BackendSupervisor {
                     }
                     HandshakeStep::LeaseLost => {
                         self.reset_admission();
-                        backend.drain(self.config.drain_timeout).await?;
+                        backend.drain(self.config.drain_timeout, || {}).await?;
                         self.worker_reaped();
                         self.state.send_replace(BackendStatus::Stopped);
                         return Ok(SupervisorExit::LeaseLost);
@@ -528,7 +528,7 @@ impl BackendSupervisor {
                             self.reset_admission();
                             // The link is retired before the worker is drained.
                             self.end_generation();
-                            backend.drain(self.config.drain_timeout).await?;
+                            backend.drain(self.config.drain_timeout, || {}).await?;
                             self.worker_reaped();
                             self.state.send_replace(BackendStatus::Stopped);
                             return Ok(SupervisorExit::LeaseLost);
@@ -546,7 +546,9 @@ impl BackendSupervisor {
                         if let Some((_, seen)) = announced
                             && seen.elapsed() >= self.config.exit_grace
                         {
-                            let drain = backend.drain(self.config.drain_timeout);
+                            fenced = true;
+                            let drain = backend
+                                .drain(self.config.drain_timeout, || self.fence_exited_worker());
                             break (pulse.through(None, drain).await?.status, true);
                         }
                     }
@@ -635,18 +637,18 @@ impl BackendSupervisor {
         self.end_generation();
     }
 
-    /// Ends a worker whose leader exited on its own. The leader may leave descendants that retain
-    /// sockets or stderr, exit 78 included; members leaving on their own get a bounded wait before
-    /// the kill, and the leader is reaped last.
+    /// Ends a worker whose leader exited on its own. Its admission and generation end at the
+    /// observed exit, before the group wait. The leader may leave descendants that retain sockets
+    /// or stderr, exit 78 included; members leaving on their own get a bounded wait before the
+    /// kill, and the leader is reaped last.
     async fn end_exited_worker(&self, backend: &mut BackendChild) -> std::io::Result<ExitStatus> {
-        let status = group_exit::end_group_then_reap(
+        self.fence_exited_worker();
+        group_exit::end_group_then_reap(
             &mut backend.child,
             &mut backend.group,
             group_exit::GROUP_EXIT_WAIT,
         )
-        .await;
-        self.fence_exited_worker();
-        status
+        .await
     }
 
     /// Call only after an exit status was read for the round's child.
@@ -664,15 +666,18 @@ impl BackendSupervisor {
         pulse: &mut Pulse<'_>,
     ) -> Result<SupervisorExit> {
         // The generation stays Open through the worker's grace, so the Stop hooks it sends then
-        // are forwarded; Python closes its own admission inside that grace. Admission closes once
-        // the worker is reaped. A drain that fails returns to run_ending, whose
-        // note_child_exited closes it.
+        // are forwarded; Python closes its own admission inside that grace. Admission closes at
+        // the worker's observed exit inside the grace, otherwise once it is reaped. A drain that
+        // fails returns to run_ending, whose note_child_exited closes it.
         // The worker gets no frame once its stop begins; its link stays open through the grace.
         self.stop_generation_frames();
         let pid = backend.child.id();
         // The lease keeps its heartbeat through the drain, as through the pre-release end.
         let drained = pulse
-            .through(None, backend.drain(self.config.drain_timeout))
+            .through(
+                None,
+                backend.drain(self.config.drain_timeout, || self.reset_admission()),
+            )
             .await?;
         tracing::info!(
             target: "gobby.lifecycle",
@@ -683,7 +688,6 @@ impl BackendSupervisor {
             leader_killed = drained.leader_killed,
             "stop drain: worker drained"
         );
-        self.reset_admission();
         self.worker_reaped();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         if matches!(

@@ -542,7 +542,7 @@ async fn a_python_mode_drain_keeps_the_whole_grace_after_its_runner_exits() -> R
     let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
     let grace = Duration::from_secs(2);
     let started = std::time::Instant::now();
-    let drain = backend.drain(grace);
+    let drain = backend.drain(grace, || {});
     tokio::pin!(drain);
     tokio::select! {
         drained = &mut drain => anyhow::bail!(
@@ -656,7 +656,7 @@ async fn a_rust_mode_drain_kills_the_descendant_its_worker_left_at_the_worker_s_
     assert!(backend.worker_generation().is_some(), "a Rust-mode child");
     let grace = Duration::from_secs(20);
     let started = std::time::Instant::now();
-    let drained = timeout(Duration::from_secs(10), backend.drain(grace)).await??;
+    let drained = timeout(Duration::from_secs(10), backend.drain(grace, || {})).await??;
     assert!(
         started.elapsed() < grace / 2,
         "the drain waited {:?} after its worker exited",
@@ -690,7 +690,7 @@ async fn a_rust_mode_drain_lets_a_leaving_member_finish_before_the_group_kill() 
     .await?;
     let grace = Duration::from_secs(20);
     let started = std::time::Instant::now();
-    let drained = timeout(Duration::from_secs(10), backend.drain(grace)).await??;
+    let drained = timeout(Duration::from_secs(10), backend.drain(grace, || {})).await??;
     assert!(
         started.elapsed() < grace / 2,
         "the drain waited {:?} after its worker exited",
