@@ -5622,10 +5622,7 @@ It also ports the probes built on that client:
   `_PROBE_TOKEN` and its four failure texts. It covers a tool turn, a second-turn
   context check, then a resume in a new process.
 - The vision probe, `_probe_vision`. It runs an ephemeral thread whose turn carries
-  the probe image and checks the reply. It then runs
-  `CodexEndpointVisionExtractAdapter.extract` in a further app-server process, with
-  the prompt `Describe the solid-color image.` That step fails with
-  `Codex Responses vision extraction produced no text` on an empty reply.
+  the probe image and checks the reply with `_check_vision_probe_reply`.
 
 **Chat adapters (`probe/chat.rs`)** port `create_local_provider_adapter` and the
 three adapters in `src/gobby/llm/local_provider_adapters.py`, with each one's
