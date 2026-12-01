@@ -87,6 +87,7 @@ INVALID_GRANT_FORMS = frozenset(
         "invalid:grant_stale_epoch",
         "invalid:grant_expired",
         "invalid:grant_revoked",
+        "invalid:grant_wrong_capability",
     }
 )
 # The effective class each declared kind's recipe produces on the wire.

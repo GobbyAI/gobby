@@ -226,16 +226,28 @@ The kinds, each named with its label:
 - `invalid:signed_bad_mac`: signed headers whose MAC is under a key the daemon does not hold.
 - `invalid:signed_reused_nonce`: signed headers that reuse a nonce.
 - `invalid:grant_tampered`, `invalid:grant_wrong_deployment`, `invalid:grant_wrong_schema`,
-  `invalid:grant_wrong_api_contract`, `invalid:grant_stale_epoch`, `invalid:grant_expired` and
-  `invalid:grant_revoked`: the grant forms, described below.
+  `invalid:grant_wrong_api_contract`, `invalid:grant_stale_epoch`, `invalid:grant_expired`,
+  `invalid:grant_revoked` and `invalid:grant_wrong_capability`: the grant forms, described below.
 
 Every invalid form other than the grant forms is sent without the operator bearer. The grant forms
 present the operator bearer with a runtime grant that the daemon mints and then refuses: the
 grant's signature is tampered, one field is re-signed wrong under the run's grant signing secret,
-or the grant is revoked after it was minted (`INVALID_GRANT_FORMS` in the same module).
-`INVALID_GRANT_FORMS` in `tests/contracts/pilot_policy.py` lists the same seven as `invalid:` names.
+the grant is revoked after it was minted, or one capability is withdrawn and the grant re-signed
+(`INVALID_GRANT_FORMS` in the same module). `INVALID_GRANT_FORMS` in
+`tests/contracts/pilot_policy.py` lists the same eight as `invalid:` names.
 
-Each grant form has one recorded refusal. All seven send `GET /api/runtime/config`:
+`invalid:grant_wrong_capability` withdraws the capability that the case's route requires in the
+daemon's grant route table (`match_grant_route` in `src/gobby/servers/grant_auth.py`). The capability
+is made unavailable and the grant is re-signed, so the daemon answers `wrong_capability`. The form
+only withdraws a capability that the minted grant holds. `check_capability_removal` refuses a
+changed grant that holds a capability or broker operation the mint did not issue, that withdraws
+nothing, or that changes a field outside its capabilities. The recipe raises `CredentialError`, so
+the case is not sent, when the case has no request, when its route is not a grant route, or when the
+minted grant does not hold the capability that the route requires.
+
+The first seven grant forms each have one recorded refusal, and all seven send
+`GET /api/runtime/config`. That route is not a grant route, so `invalid:grant_wrong_capability`
+has no case there:
 
 | Form | Case file under `tests/contracts/v3/` | Status | Code |
 |---|---|---|---|
