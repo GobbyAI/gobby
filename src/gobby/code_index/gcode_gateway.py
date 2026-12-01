@@ -6,10 +6,7 @@ import asyncio
 import json
 import os
 import re
-import signal
-import sys
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -17,6 +14,11 @@ from pathlib import Path, PurePath, PureWindowsPath
 from time import perf_counter
 from typing import Any
 
+from gobby.code_index.gcode_process import (
+    GcodeGatewayError,
+    bounded_timeout_output,
+    kill_collect_and_reap,
+)
 from gobby.code_index.gcode_reconcile import GcodeReconcileMixin
 from gobby.code_index.gcode_versions import (
     GCODE_ALLOW_MISSING_INDEXED_FILE_VERSION,
@@ -46,8 +48,6 @@ _PROJECT_NOT_FOUND_PATTERN = re.compile(r"Project '([^']+)' not found")
 # payload on stderr: {"error": "checkout_required" | "checkout_mismatch",
 # "message": ..., "recovery": ...} (since #21444).
 _CHECKOUT_ERROR_CODES = frozenset({"checkout_required", "checkout_mismatch"})
-_TIMEOUT_OUTPUT_LIMIT_BYTES = 4096
-_PROCESS_CLEANUP_TIMEOUT_SECONDS = 1.0
 # Process-wide reader installed by the daemon; None keeps pinning on.
 _code_index_enabled: Callable[[], bool] | None = None
 
@@ -56,97 +56,6 @@ def set_code_index_enabled_resolver(resolver: Callable[[], bool] | None) -> None
     """Install the reader that says whether code indexing is on."""
     global _code_index_enabled
     _code_index_enabled = resolver
-
-
-def _bounded_timeout_output(data: bytes, *, suffix: bytes = b"") -> bytes:
-    """Keep the newest subprocess evidence within the timeout diagnostic budget."""
-    combined = data.rstrip() + suffix
-    if len(combined) <= _TIMEOUT_OUTPUT_LIMIT_BYTES:
-        return combined
-
-    omitted = len(combined) - _TIMEOUT_OUTPUT_LIMIT_BYTES
-    marker = f"[... {omitted} earlier bytes omitted ...]\n".encode()
-    tail_size = _TIMEOUT_OUTPUT_LIMIT_BYTES - len(marker)
-    return marker + combined[-tail_size:]
-
-
-async def _kill_collect_and_reap(
-    proc: spawn.SessionProcess,
-    communication: asyncio.Task[tuple[bytes, bytes]],
-    *,
-    collect_output: bool,
-) -> tuple[bytes, bytes]:
-    """Kill an owned process group and settle its pipes and leader under bounds."""
-
-    async def cleanup() -> tuple[bytes, bytes]:
-        pid = getattr(proc, "pid", None)
-        if sys.platform != "win32" and isinstance(pid, int):
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                if proc.returncode is None:
-                    with suppress(ProcessLookupError):
-                        proc.kill()
-        else:
-            with suppress(ProcessLookupError):
-                proc.kill()
-
-        stdout, stderr = b"", b""
-        try:
-            if collect_output:
-                done, _ = await asyncio.wait(
-                    {communication},
-                    timeout=_PROCESS_CLEANUP_TIMEOUT_SECONDS,
-                )
-                if not done:
-                    communication.cancel()
-            else:
-                communication.cancel()
-
-            if not communication.done():
-                done, _ = await asyncio.wait(
-                    {communication},
-                    timeout=_PROCESS_CLEANUP_TIMEOUT_SECONDS,
-                )
-                if not done:
-                    raise GcodeGatewayError("gcode output collection did not stop after kill")
-            try:
-                collected = communication.result()
-            except asyncio.CancelledError:
-                pass
-            else:
-                if collect_output:
-                    stdout, stderr = collected
-        finally:
-            try:
-                await asyncio.wait_for(
-                    proc.wait(),
-                    timeout=_PROCESS_CLEANUP_TIMEOUT_SECONDS,
-                )
-            except TimeoutError as exc:
-                raise GcodeGatewayError("gcode subprocess did not reap after kill") from exc
-        return stdout, stderr
-
-    cleanup_task = asyncio.create_task(cleanup())
-    cancellation: asyncio.CancelledError | None = None
-    while not cleanup_task.done():
-        try:
-            await asyncio.shield(cleanup_task)
-        except asyncio.CancelledError as exc:
-            cancellation = cancellation or exc
-
-    result: tuple[bytes, bytes] | None = None
-    cleanup_error: BaseException | None = None
-    try:
-        result = cleanup_task.result()
-    except BaseException as exc:
-        cleanup_error = exc
-    if cancellation is not None:
-        raise cancellation
-    if cleanup_error is not None:
-        raise cleanup_error
-    assert result is not None
-    return result
 
 
 def _typed_gcode_error(stderr_text: str) -> dict[str, Any] | None:
@@ -181,10 +90,6 @@ _FALKOR_TRANSPORT_SIGNATURES = (
 _INDEXED_FILE_NOT_FOUND_PATTERN = re.compile(
     r"indexed file `([^`]+)` was not found for project (\S+)"
 )
-
-
-class GcodeGatewayError(RuntimeError):
-    """Base error for gcode graph gateway failures."""
 
 
 class GcodeUnavailableError(GcodeGatewayError):
@@ -858,19 +763,19 @@ class GcodeGateway(GcodeReconcileMixin):
             raise GcodeUnavailableError(f"gcode binary not found: {command[0]}") from exc
         except asyncio.CancelledError:
             if proc is not None and communication is not None:
-                await _kill_collect_and_reap(proc, communication, collect_output=False)
+                await kill_collect_and_reap(proc, communication, collect_output=False)
             raise
         except TimeoutError as exc:
             stdout = b""
             stderr = b""
             if proc is not None and communication is not None:
-                stdout, stderr = await _kill_collect_and_reap(
+                stdout, stderr = await kill_collect_and_reap(
                     proc,
                     communication,
                     collect_output=True,
                 )
-            stdout = _bounded_timeout_output(stdout)
-            stderr = _bounded_timeout_output(stderr)
+            stdout = bounded_timeout_output(stdout)
+            stderr = bounded_timeout_output(stderr)
             stdout_text = stdout.decode(errors="replace").strip()
             stderr_text = stderr.decode(errors="replace").strip()
             message = f"gcode timed out: {' '.join(command)}"
@@ -944,20 +849,20 @@ class GcodeGateway(GcodeReconcileMixin):
             raise GcodeUnavailableError(f"gcode binary not found: {command[0]}") from exc
         except asyncio.CancelledError:
             if proc is not None and communication is not None:
-                await _kill_collect_and_reap(proc, communication, collect_output=False)
+                await kill_collect_and_reap(proc, communication, collect_output=False)
             raise
         except TimeoutError:
             stdout = b""
             stderr = b""
             if proc is not None and communication is not None:
-                stdout, stderr = await _kill_collect_and_reap(
+                stdout, stderr = await kill_collect_and_reap(
                     proc,
                     communication,
                     collect_output=True,
                 )
             timeout_message = f"\ngcode timed out after {timeout_seconds}s".encode()
-            stdout = _bounded_timeout_output(stdout)
-            stderr = _bounded_timeout_output(stderr, suffix=timeout_message)
+            stdout = bounded_timeout_output(stdout)
+            stderr = bounded_timeout_output(stderr, suffix=timeout_message)
             returncode = None
             timed_out = True
 
