@@ -7,7 +7,7 @@
   "credential": "operator",
   "group": "agy_probe_error",
   "tags": [
-    "head:96e87c3c3c360601b554d9c93685bb8e17385316"
+    "head:17b03ec1ff2763f8c81bde324ebaff77168317d2"
   ],
   "ledger_key": "HTTP GET /api/providers",
   "request": {
@@ -92,6 +92,22 @@
       ]
     }
   },
+  "side_effects": [
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "claude",
+          "codex",
+          "droid",
+          "grok",
+          "agy"
+        ],
+        "order": "argv"
+      },
+      "recorded": []
+    }
+  ],
   "mask": [
     "/response/body/providers/0/path",
     "/response/body/providers/1/path",

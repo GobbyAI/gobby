@@ -14,6 +14,21 @@
     "headers": {},
     "body": null
   },
+  "side_effects": [
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "claude",
+          "codex",
+          "droid",
+          "grok",
+          "agy"
+        ],
+        "order": "argv"
+      }
+    }
+  ],
   "mask": [
     "/response/body/providers/0/path",
     "/response/body/providers/1/path",

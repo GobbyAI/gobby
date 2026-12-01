@@ -7,7 +7,7 @@
   "credential": "grant_for:seat",
   "group": "llm_tool_chat",
   "tags": [
-    "head:75a77fd71f0833ff610a28ee234f69df6790c283"
+    "head:17b03ec1ff2763f8c81bde324ebaff77168317d2"
   ],
   "ledger_key": "HTTP POST /api/llm/chat/completions",
   "request": {
@@ -286,6 +286,25 @@
               }
             ]
           }
+        }
+      ]
+    },
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "gcode",
+          "grok"
+        ],
+        "order": "argv"
+      },
+      "recorded": [
+        {
+          "name": "gcode",
+          "argv": [
+            "search",
+            "synthetic-symbol"
+          ]
         }
       ]
     }

@@ -53,6 +53,16 @@
           "tool"
         ]
       }
+    },
+    {
+      "channel": "stub_calls",
+      "match": {
+        "stubs": [
+          "gcode",
+          "grok"
+        ],
+        "order": "argv"
+      }
     }
   ],
   "mask": [],
