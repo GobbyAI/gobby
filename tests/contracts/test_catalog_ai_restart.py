@@ -101,6 +101,37 @@ def test_loader_names_the_case_for_a_bad_restart_step(
         _load(tmp_path, step)
 
 
+class _CaseCarryingTransport(httpx.MockTransport):
+    """A transport that names some other case, which the restart step must not read."""
+
+    def __init__(self, case: dict[str, Any]) -> None:
+        super().__init__(lambda request: httpx.Response(500))
+        self._case = case
+
+
+@pytest.mark.parametrize("transport_case", [None, "landed"])
+def test_restart_reads_the_case_from_its_binding_not_the_client_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport_case: str | None
+) -> None:
+    pilot = _case([{RESTART: PROVIDER}])
+    pilot["credential"] = "operator_cookie"
+    wait = Mock(side_effect=AssertionError("restart reached the hold wait"))
+    monkeypatch.setattr(daemon_restart, "wait_held", wait)
+    transport: httpx.BaseTransport
+    if transport_case is None:
+        transport = httpx.MockTransport(lambda request: httpx.Response(500))
+    else:
+        transport = _CaseCarryingTransport(_case([]))
+    daemon = CatalogRecorderDaemon("http://127.0.0.1:10001", 10002, tmp_path, tmp_path, 101)
+    with httpx.Client(transport=transport) as client, ExitStack() as cleanup:
+        binding = daemon_restart.CaseBinding(daemon, client, pilot)
+        client_for = Mock(side_effect=AssertionError("restart rebound the client"))
+        with pytest.raises(recorder_v3.RecorderError, match=rf"{RESTART}.*pilot.prepared"):
+            daemon_restart.case_seed_step(pilot["seed"][0], binding, cleanup, client_for)
+    wait.assert_not_called()
+    client_for.assert_not_called()
+
+
 def test_restart_refuses_a_pilot_prepared_case_before_waiting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
