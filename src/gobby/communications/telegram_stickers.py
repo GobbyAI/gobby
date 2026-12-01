@@ -9,7 +9,7 @@ from typing import Any
 def telegram_sticker_attachments(
     msg_data: Mapping[str, Any],
 ) -> tuple[list[dict[str, Any]], dict[str, str | None]] | None:
-    """Normalize one supported Telegram Sticker object and its vision preview."""
+    """Normalize one supported Telegram Sticker object and its image thumbnail."""
     raw_sticker = msg_data.get("sticker")
     if not isinstance(raw_sticker, Mapping):
         return None
@@ -68,6 +68,11 @@ def telegram_sticker_attachments(
         "set_name": _optional_string(raw_sticker.get("set_name")),
         "type": _optional_string(raw_sticker.get("type")),
     }
+
+
+def telegram_sticker_text(sticker: Mapping[str, str | None]) -> str:
+    """Return the text a sticker reads as: its emoji when Telegram sent one."""
+    return f"Telegram sticker {sticker.get('emoji') or ''}".rstrip()
 
 
 def _identifier(data: Mapping[str, Any], file_id: str) -> str:
