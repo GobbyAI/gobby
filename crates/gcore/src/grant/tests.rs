@@ -3341,6 +3341,97 @@ fn a_skewed_handshake_after_a_discarded_cache_fails_loudly_without_a_second_try(
 }
 
 #[test]
+fn a_skewed_cached_grant_offline_is_discarded_and_needs_the_daemon() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    fs::write(&path, grant_json_with_unknown_field(&grant)).expect("write");
+    write_binding_for(&harness, "http://127.0.0.1:1", &grant.deployment.token);
+    let error = acquire_with(&harness.request(Some("http://127.0.0.1:1".into())))
+        .err()
+        .unwrap_or_else(|| panic!("offline acquisition must fail"));
+    assert_eq!(error, GrantError::DaemonRequired);
+    assert!(!path.exists(), "the skewed cache must be discarded");
+}
+
+#[test]
+fn a_rehandshake_over_a_skewed_cached_grant_handshakes_and_rewrites_it() {
+    let harness = Harness::new();
+    let (grant, path) = cache_rehandshake_fixture(&harness);
+    fs::write(&path, grant_json_with_unknown_field(&grant)).expect("write");
+    let scripted = spawn_scripted(vec![
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Handshake {
+            grant: Box::new(grant.clone()),
+        },
+        Step::Config { revision: 2 },
+    ]);
+    write_binding_for(&harness, &scripted.url, &grant.deployment.token);
+    let acquired = rehandshake(&harness.request(Some(scripted.url.clone()))).expect("rehandshake");
+    let _ = join(scripted);
+    assert_eq!(acquired.source, GrantSource::Handshake);
+    assert!(
+        super::cache::inspect_cache_pair(&path)
+            .expect("rewritten cache must parse")
+            .is_some(),
+        "the handshake must rewrite the skewed cache"
+    );
+}
+
+fn config_retry_with(harness: &Harness, retried: GrantBundle) -> (GrantError, PathBuf) {
+    let (grant, path) = cache_rehandshake_fixture(harness);
+    let scripted = spawn_scripted(vec![
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Handshake {
+            grant: Box::new(grant.clone()),
+        },
+        Step::Config { revision: 3 },
+        Step::Challenge {
+            valid: true,
+            token: TOKEN.into(),
+        },
+        Step::Handshake {
+            grant: Box::new(retried),
+        },
+        Step::Config { revision: 2 },
+    ]);
+    write_binding_for(harness, &scripted.url, &grant.deployment.token);
+    let error = acquire_with(&harness.request(Some(scripted.url.clone())))
+        .err()
+        .unwrap_or_else(|| panic!("an unvalidated retried grant must be refused"));
+    let _ = join(scripted);
+    (error, path)
+}
+
+#[test]
+fn a_config_retry_grant_for_another_project_is_refused_and_not_cached() {
+    let harness = Harness::new();
+    let (mut retried, _) = cache_rehandshake_fixture(&harness);
+    retried.principal.project_id = "another-project".into();
+    let (error, path) = config_retry_with(&harness, retried.with_checksum());
+    assert_eq!(
+        error,
+        GrantError::Malformed("grant project does not match local project".into())
+    );
+    assert!(!path.exists(), "a refused grant must not be cached");
+}
+
+#[test]
+fn a_config_retry_grant_from_another_deployment_is_refused_and_not_cached() {
+    let harness = Harness::new();
+    let (mut retried, _) = cache_rehandshake_fixture(&harness);
+    retried.deployment.token = "another-deployment".into();
+    let (error, path) = config_retry_with(&harness, retried.with_checksum());
+    assert_eq!(error, GrantError::DeploymentMismatch);
+    assert!(!path.exists(), "a refused grant must not be cached");
+}
+
+#[test]
 fn handshake_parse_failure_names_source() {
     let grant = fixture_grant(PrincipalKind::Interactive);
     let body = json!({
