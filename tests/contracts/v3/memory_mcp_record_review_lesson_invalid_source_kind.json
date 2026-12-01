@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_record_review_lesson_invalid_source_kind",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-review-learning:record_review_lesson",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-review-learning",
+    "tool": "record_review_lesson",
+    "arguments": {
+      "source_kind": "synthetic",
+      "source": "corpus",
+      "source_review": "corpus-lesson-1",
+      "decision": "confirmed",
+      "finding": {
+        "title": "Synthetic corpus finding",
+        "principle": "Synthetic corpus principle",
+        "pattern_id": "synthetic-corpus-pattern"
+      },
+      "evidence": {
+        "note": "synthetic corpus evidence"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": false,
+    "error": "Invalid source_kind: synthetic"
+  },
+  "mask": []
+}

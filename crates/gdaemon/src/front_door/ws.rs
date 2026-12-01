@@ -6,11 +6,11 @@ use axum::http::{HeaderMap, Request, Response, StatusCode, Uri};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 
 use super::FrontDoorState;
-use super::health::{bad_gateway, unavailable_waiting};
+use super::health::bad_gateway;
 use super::proxy::filter_response;
+use super::worker_admission;
 
 /// True when the request asks to switch protocols (`Connection: upgrade` plus `Upgrade`).
 pub fn is_upgrade(headers: &HeaderMap) -> bool {
@@ -28,16 +28,20 @@ pub fn is_upgrade(headers: &HeaderMap) -> bool {
 /// side closes, so extensions, ping/pong, close codes and backpressure pass through.
 pub async fn splice(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
     if !state.client.forwards() {
-        let wait = state.backend_wait();
-        return unavailable_waiting(state.target, state.backend_state, wait.as_deref());
+        return state.backend_unavailable();
     }
+    let Ok(fence) = worker_admission::admit(
+        state.admission.as_ref(),
+        request.method(),
+        request.uri().path(),
+        request.headers(),
+    ) else {
+        return state.backend_unavailable();
+    };
     let target = state.target;
-    let stream = match TcpStream::connect(target).await {
+    let stream = match worker_admission::connect_leg(target, fence.as_ref()).await {
         Ok(stream) => stream,
-        Err(_) => {
-            let wait = state.backend_wait();
-            return unavailable_waiting(target, state.backend_state, wait.as_deref());
-        }
+        Err(_) => return state.backend_unavailable(),
     };
     splice_over(stream, request, &target.to_string()).await
 }
@@ -55,6 +59,7 @@ where
     tokio::spawn(connection.with_upgrades());
 
     let (mut parts, body) = request.into_parts();
+    super::request_path::restore(&mut parts.uri, &mut parts.extensions);
     if let Some(path_and_query) = parts.uri.path_and_query() {
         parts.uri = Uri::from(path_and_query.clone());
     }

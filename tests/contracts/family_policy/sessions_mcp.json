@@ -1,0 +1,179 @@
+{
+  "family": "sessions_mcp",
+  "cannot_record": [
+    {
+      "item": "The set_handoff refusals after the live pane check",
+      "reason": "Each is returned only after the tool resolves the caller's terminal pane and reads a snapshot of it, and a daemon case seeds no terminal; recorded: terminal_target_unavailable, the refusal before the pane",
+      "owner": "sessions_lifecycle vector family",
+      "rows": [
+        "set_handoff terminal_target_not_live",
+        "set_handoff compact_identity_conflict",
+        "set_handoff compact_identity_reconciliation_failed",
+        "set_handoff interrupt_observation_unavailable",
+        "set_handoff staging_failed"
+      ]
+    },
+    {
+      "item": "The set_handoff web-chat branch",
+      "reason": "The run daemon always holds the web-chat session registry, so its unavailable answer is unreachable, and a web-chat caller's call stages a handoff and dispatches the compact into the in-memory chat runtime",
+      "owner": "sessions_lifecycle vector family",
+      "rows": [
+        "set_handoff web_chat_registry_unavailable",
+        "set_handoff dispatch_failed"
+      ]
+    },
+    {
+      "item": "The set_handoff refusals of a missing or deleted caller",
+      "reason": "Admission refuses a session-bound credential whose session row is gone or deleted (a deleted caller's set_handoff answered 401), so the tool never runs with such a session context",
+      "owner": "sessions_lifecycle vector family",
+      "rows": [
+        "set_handoff session_not_found",
+        "set_handoff session_deleted"
+      ]
+    },
+    {
+      "item": "set_handoff staged",
+      "reason": "A staged answer needs a live pane for the caller's terminal, and the staged rows and tool result are recorded with the delivery that consumes them",
+      "owner": "sessions_lifecycle vector family"
+    },
+    {
+      "item": "The successful answer of the transcript restore tool",
+      "reason": "A restore decompresses the archive under the run home's session_transcripts directory, which only the background transcript processing writes, and no seed kind writes there; recorded: the unresolvable-session refusal and the no-archive refusal (no transcript file and no archive)",
+      "owner": "SES-3A native tests (sessions plan leaf 3.10)",
+      "rows": [
+        "success MCP gobby-sessions:restore_session_transcript"
+      ]
+    },
+    {
+      "item": "The successful answer of the composer release tool",
+      "reason": "A release needs a live terminal row bound to the target session and the daemon's bound composer ledger, and a daemon case seeds no terminal; recorded: the self_release, session_not_found and no_live_terminal refusals",
+      "owner": "terminal family native tests",
+      "rows": [
+        "success MCP gobby-sessions:release_composer"
+      ]
+    },
+    {
+      "item": "The injected faults of the sessions and hub tools",
+      "reason": "The v3 fault placeholder keys only the gateway fixture MCP server, so no daemon case can make a gobby-sessions or gobby-hub tool's storage or transcript call fail once",
+      "owner": "SES-1 native tests",
+      "rows": [
+        "fault MCP gobby-sessions:get_session",
+        "fault MCP gobby-sessions:get_current_session",
+        "fault MCP gobby-sessions:list_sessions",
+        "fault MCP gobby-sessions:session_stats",
+        "fault MCP gobby-sessions:get_usage_breakdown",
+        "fault MCP gobby-sessions:get_session_commits",
+        "fault MCP gobby-sessions:mark_loop_complete",
+        "fault MCP gobby-sessions:get_session_messages",
+        "fault MCP gobby-sessions:search_session_messages",
+        "fault MCP gobby-sessions:query_readonly",
+        "fault MCP gobby-sessions:register_session",
+        "fault MCP gobby-sessions:hold_session_claims",
+        "fault MCP gobby-sessions:release_session_claims_hold",
+        "fault MCP gobby-sessions:restore_session_transcript",
+        "fault MCP gobby-sessions:get_transcript_status",
+        "fault MCP gobby-sessions:get_handoff",
+        "fault MCP gobby-sessions:feedback",
+        "fault MCP gobby-sessions:set_handoff",
+        "fault MCP gobby-sessions:release_composer",
+        "fault MCP gobby-sessions:set_status_line",
+        "fault MCP gobby-hub:list_cross_project_sessions"
+      ]
+    },
+    {
+      "item": "sessions.mcp-mark-loop-complete.internal-error-redaction",
+      "reason": "mark_loop_complete reaches its broad catch only when the session-variable write raises, and a daemon case has no injection point that makes it raise",
+      "owner": "SES-1 native tests (sessions plan leaf 5.1)"
+    }
+  ],
+  "admits": [],
+  "routes": {},
+  "tools": {
+    "sessions": [
+      {
+        "server": "gobby-sessions",
+        "tool": "get_session"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_current_session"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "list_sessions"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "session_stats"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_usage_breakdown"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_session_commits"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "mark_loop_complete"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_session_messages"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "search_session_messages"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "query_readonly"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "register_session"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "hold_session_claims"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "release_session_claims_hold"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "restore_session_transcript"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_transcript_status"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "get_handoff"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "feedback"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "set_handoff"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "release_composer"
+      },
+      {
+        "server": "gobby-sessions",
+        "tool": "set_status_line"
+      },
+      {
+        "server": "gobby-hub",
+        "tool": "list_cross_project_sessions"
+      }
+    ]
+  }
+}

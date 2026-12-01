@@ -1,0 +1,764 @@
+{
+  "cases": [
+    {
+      "id": "transition-start-moves-a-pending-run-to-running",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "Starting a pending run moves it to running and returns it.",
+      "input": {
+        "registry": false,
+        "stored_run": {
+          "status": "pending"
+        },
+        "op": "start"
+      },
+      "expect": {
+        "result": {
+          "status": "running",
+          "error": null,
+          "terminal_reason": null
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-start-leaves-a-running-run",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "Starting a run that is already running changes no row and answers None.",
+      "input": {
+        "registry": false,
+        "stored_run": {
+          "status": "running"
+        },
+        "op": "start"
+      },
+      "expect": {
+        "result": null,
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-complete-expires-the-child-session-and-exits-its-terminal",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "Completing a running run bound to a live terminal and an active child session writes success, expires the child session and exits the terminal.",
+      "input": {
+        "registry": false,
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "stored_run": {
+          "status": "running",
+          "child": "child",
+          "terminal": "live"
+        },
+        "op": "complete"
+      },
+      "expect": {
+        "result": {
+          "status": "success",
+          "error": null,
+          "terminal_reason": null
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "exited",
+              "session_id": null,
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-complete-refuses-a-failed-run",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "Completing a run that already failed is refused: None, and the run keeps its error status.",
+      "input": {
+        "registry": false,
+        "stored_run": {
+          "status": "error"
+        },
+        "op": "complete"
+      },
+      "expect": {
+        "result": null,
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "error",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-fail-records-its-error-and-reason",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "Failing a running run writes its error and terminal reason and expires its active child session.",
+      "input": {
+        "registry": false,
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "stored_run": {
+          "status": "running",
+          "child": "child"
+        },
+        "op": "fail",
+        "args": {
+          "error": "synthetic-failure",
+          "terminal_reason": "provider_error"
+        }
+      },
+      "expect": {
+        "result": {
+          "status": "error",
+          "error": "synthetic-failure",
+          "terminal_reason": "provider_error"
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "error",
+              "agent_name": "synthetic-agent",
+              "error": "synthetic-failure",
+              "result": null,
+              "terminal_reason": "provider_error",
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-timeout-records-its-default-error",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "Timing out a running run with no error given writes the default timeout error and expires its active child session.",
+      "input": {
+        "registry": false,
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "stored_run": {
+          "status": "running",
+          "child": "child"
+        },
+        "op": "timeout"
+      },
+      "expect": {
+        "result": {
+          "status": "timeout",
+          "error": "Execution timed out",
+          "terminal_reason": null
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "timeout",
+              "agent_name": "synthetic-agent",
+              "error": "Execution timed out",
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": null,
+              "status": "expired",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-cancel-for-daemon-stop-idles-the-session",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "Cancelling a running run for a daemon stop writes the daemon_stop reason and idles its active child session instead of expiring it.",
+      "input": {
+        "registry": false,
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "stored_run": {
+          "status": "running",
+          "child": "child"
+        },
+        "op": "cancel",
+        "args": {
+          "terminal_reason": "daemon_stop"
+        }
+      },
+      "expect": {
+        "result": {
+          "status": "cancelled",
+          "error": null,
+          "terminal_reason": "daemon_stop"
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": "daemon_stop",
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": null,
+              "status": "idle",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-cancel-keeps-a-held-terminal-live",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "Cancelling a running run whose live terminal is held in the in-doubt registry cancels the run and leaves the terminal live.",
+      "input": {
+        "registry": false,
+        "stored_run": {
+          "status": "running",
+          "terminal": "live"
+        },
+        "op": "cancel",
+        "hold_terminal": true
+      },
+      "expect": {
+        "result": {
+          "status": "cancelled",
+          "error": null,
+          "terminal_reason": null
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "cancelled",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": null,
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-inside-a-transaction-is-refused",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "A terminal transition called inside an open transaction raises before it writes anything; the run keeps running.",
+      "input": {
+        "registry": false,
+        "stored_run": {
+          "status": "running"
+        },
+        "op": "complete",
+        "in_transaction": true
+      },
+      "expect": {
+        "error": {
+          "type": "TerminalTransitionNestedError",
+          "message": "Terminal transition for agent @run@ cannot run inside a transaction"
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-revokes-the-managed-credential",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "Completing a run revokes its managed credential once, after the transition commits, with the reason naming the new status.",
+      "input": {
+        "registry": false,
+        "stored_run": {
+          "status": "running"
+        },
+        "op": "complete",
+        "credentials": true
+      },
+      "expect": {
+        "result": {
+          "status": "success",
+          "error": null,
+          "terminal_reason": null
+        },
+        "calls": [
+          {
+            "collaborator": "credential_manager",
+            "method": "credential_manager.revoke",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "generation": null,
+              "reason": "agent-run-success"
+            },
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-patches-the-sandbox-violation-count",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "Completing a run whose resume metadata carries a sandbox record writes the record's violation count into that metadata.",
+      "input": {
+        "registry": false,
+        "stored_run": {
+          "status": "running",
+          "resume_metadata": {
+            "sandbox": {
+              "backend": "srt",
+              "enforced": true
+            }
+          }
+        },
+        "op": "complete"
+      },
+      "expect": {
+        "result": {
+          "status": "success",
+          "error": null,
+          "terminal_reason": null
+        },
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": null,
+              "provider": "claude",
+              "status": "success",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": {
+                "sandbox": {
+                  "backend": "srt",
+                  "enforced": true,
+                  "violation_count": 0,
+                  "violation_count_truncated": false
+                }
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    },
+    {
+      "id": "transition-prompt-delivery-failure-refused-after-the-child-binds",
+      "kind": "run_transition",
+      "provenance": "synthetic",
+      "description": "The prompt-delivery failure is refused once the child session has bound a provider thread (its external id is no longer its own id): None, and the run keeps running.",
+      "input": {
+        "registry": false,
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "stored_run": {
+          "status": "running",
+          "child": "child"
+        },
+        "op": "prompt_delivery_failure",
+        "args": {
+          "error": "synthetic prompt delivery failure"
+        }
+      },
+      "expect": {
+        "result": null,
+        "calls": [],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": null,
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [],
+          "completion_subscribers": [],
+          "inter_session_messages": []
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+-- One live memory of the case project, which the rebuild processes.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('cbffff03-5930-5b75-b5cf-de39db32468e', '87067d4c-38e2-5760-ba7d-4977516907aa', false, 'fact', 'Corpus memory for the memory_mcp_rebuild_crossrefs_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

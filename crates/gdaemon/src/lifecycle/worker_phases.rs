@@ -47,6 +47,8 @@ pub enum RecoveryFailure {
     Fatal(StartFailure),
     /// The order ran every slot, and its hook replay barrier was incomplete.
     BarrierIncomplete,
+    /// A start list entry failed before the worker's listener was bound; `entry` names it.
+    StartBeforeBind { entry: &'static str },
 }
 
 /// Sends `initialize` for each phase in declaration order and records the outcome in `progress`.

@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_find_by_terminal_context_break_glass_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/find_by_terminal_context",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/find_by_terminal_context",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "0fcd7152-c051-5c7d-9f5e-54b5f522c13f"
+    },
+    "body": {
+      "project_id": "92d878e5-63a4-573c-81c1-53bd15b2e2ba",
+      "parent_pid": 424242,
+      "terminal_context": {
+        "parent_pid": 424242,
+        "tmux_pane": "%synthetic"
+      }
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_find_by_terminal_context_break_glass_selector.sql"
+    }
+  ],
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": "Session selection requires a credential bound to that session",
+      "code": "session_requires_bound_credential"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

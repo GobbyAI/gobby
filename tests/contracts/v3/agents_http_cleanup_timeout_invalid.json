@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_cleanup_timeout_invalid",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP POST /api/agents/cleanup",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/cleanup",
+    "query": {},
+    "headers": {},
+    "body": {
+      "timeout_minutes": 0
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "greater_than_equal",
+          "loc": [
+            "body",
+            "timeout_minutes"
+          ],
+          "msg": "Input should be greater than or equal to 1",
+          "input": 0,
+          "ctx": {
+            "ge": 1
+          }
+        }
+      ]
+    }
+  },
+  "mask": []
+}

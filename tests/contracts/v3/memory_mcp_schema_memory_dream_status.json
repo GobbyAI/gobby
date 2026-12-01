@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_memory_dream_status",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "memory_dream_status",
+      "project_id": "4c882836-126e-5622-9610-d01b77076b9a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"memory_dream_status\",\n    \"description\": \"Return status, durable checkpoint, and summary for a memory dream run.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"run_id\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"run_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "memory_dream_status",
+          "description": "Return status, durable checkpoint, and summary for a memory dream run.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

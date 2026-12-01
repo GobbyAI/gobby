@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_memory_dream_run_id_api_key",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP GET /memory/dream/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/memory/dream/00000000-0000-4000-8000-0000000000aa",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

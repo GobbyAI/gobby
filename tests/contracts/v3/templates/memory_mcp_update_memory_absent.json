@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_update_memory_absent",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "ledger_key": "MCP gobby-memory:update_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "update_memory",
+    "arguments": {
+      "memory_id": "00000000-0000-4000-8000-00000000dead",
+      "tags": [
+        "synthetic"
+      ]
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "mask": []
+}

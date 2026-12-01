@@ -1,0 +1,3 @@
+-- One message from the sender principal to the caller, with a document.
+INSERT INTO inter_session_messages (id, from_session, to_session, content, priority, sent_at, message_type) VALUES ('8b6a2c47-b7f1-55fd-8c7f-2e26e6a26690', (SELECT id FROM sessions WHERE external_id = 'agents_mcp_get_attachment_recipient/sender'), (SELECT id FROM sessions WHERE external_id = 'agents_mcp_get_attachment_recipient/caller'), 'Synthetic message.', 'normal', '2026-01-01T00:00:00+00:00', 'message');
+INSERT INTO inter_session_attachments (message_id, filename, media_type, content, size_bytes, sha256) VALUES ('8b6a2c47-b7f1-55fd-8c7f-2e26e6a26690', 'notes.md', 'text/markdown', E'Synthetic document.\n', 20, '05643facac56518ca3535d90fb63fff86a5e396ad3095b3f2535fea143651cb8');

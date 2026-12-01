@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_schema_sync_clone",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-clones",
+      "tool_name": "sync_clone",
+      "project_id": "ae041d5d-0175-5183-954e-556867e42f1a"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"sync_clone\",\n    \"description\": \"Sync a clone with its remote repository\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"clone_id\": {\n          \"type\": \"string\",\n          \"description\": \"Clone ID to sync\"\n        },\n        \"direction\": {\n          \"type\": \"string\",\n          \"description\": \"Sync direction\",\n          \"enum\": [\n            \"pull\",\n            \"push\",\n            \"both\"\n          ],\n          \"default\": \"pull\"\n        }\n      },\n      \"required\": [\n        \"clone_id\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "sync_clone",
+          "description": "Sync a clone with its remote repository",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "clone_id": {
+                "type": "string",
+                "description": "Clone ID to sync"
+              },
+              "direction": {
+                "type": "string",
+                "description": "Sync direction",
+                "enum": [
+                  "pull",
+                  "push",
+                  "both"
+                ],
+                "default": "pull"
+              }
+            },
+            "required": [
+              "clone_id"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

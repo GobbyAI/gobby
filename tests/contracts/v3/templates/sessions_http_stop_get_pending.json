@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_get_pending",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/eafce656-5c9a-545c-935d-0d5c25380653/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_get_pending.sql"
+    }
+  ],
+  "mask": []
+}

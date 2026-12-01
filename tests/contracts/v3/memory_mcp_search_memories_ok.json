@@ -1,0 +1,48 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_search_memories_ok",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "mcp",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP gobby-memory:search_memories",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "search_memories",
+    "arguments": {
+      "query": "corpus search probe"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    }
+  ],
+  "response": {
+    "success": true,
+    "result": {
+      "memories": [],
+      "project_id": "dc9e56ee-44a1-5a16-92fe-fc27ddff5c64",
+      "diagnostics": {
+        "candidates_considered": 0,
+        "returned": 0,
+        "threshold": 0.0,
+        "threshold_axis": "undecayed_similarity",
+        "score_range": null
+      }
+    }
+  },
+  "mask": []
+}

@@ -1,0 +1,24 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_cleanup_timeout_invalid",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/agents/cleanup",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/cleanup",
+    "query": {},
+    "headers": {},
+    "body": {
+      "timeout_minutes": 0
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

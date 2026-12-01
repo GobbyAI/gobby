@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_clone_release_ok",
+  "kind": "mcp",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "MCP gobby-clones:release_clone",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-clones",
+    "tool": "release_clone",
+    "arguments": {
+      "clone_id": "a94a90c1-b4f9-56fc-a97d-9e2d36984b75"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "default",
+        "fixed_session": true
+      }
+    },
+    {
+      "git": "candidate",
+      "worktrees": [
+        {
+          "dir": ".gobby-home/.gobby/clones/worktrees_clone_release_ok/synthetic-candidate",
+          "branch": "synthetic-candidate"
+        }
+      ]
+    },
+    {
+      "sql": "worktrees_clone_release_ok.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "clones",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": []
+}

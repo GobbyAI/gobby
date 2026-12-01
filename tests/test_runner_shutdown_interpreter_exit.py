@@ -55,7 +55,7 @@ _SCRIPT = textwrap.dedent(
         return None
 
     async def main() -> None:
-        # One derivation starts a live pool worker; prewarm's barrier is not needed here.
+        # One derivation starts a live pool worker.
         worker_pid = await run_in_transcript_evidence_pool(os.getpid)
         if worker_pid == os.getpid():
             raise SystemExit("derivation did not run in a pool worker")
@@ -135,7 +135,7 @@ def _kill_sleeper(output: str) -> None:
 def _wait_for_shutdown_start(
     proc: subprocess.Popen[bytes], stdout_path: Path, stderr_path: Path
 ) -> None:
-    """Block until the script reaches shutdown. Prewarm is setup, not the bound under test."""
+    """Block until the script reaches shutdown. Worker start is setup, not the bound under test."""
     deadline = time.monotonic() + STARTUP_ALLOWANCE_SECONDS
     while "shutdown-started" not in stdout_path.read_text(encoding="utf-8"):
         if proc.poll() is not None:

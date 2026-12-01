@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_delete_chat_session",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "WS message delete_chat",
+  "invocation": {"frames": ["{\"type\": \"delete_chat\", \"conversation_id\": \"chat-ws-deleted\", \"session_id\": \"@session_id:deleted@\"}"], "until": {"type": "chat_deleted"}},
+  "seed": [
+    {"project": {}},
+    {"principal": {"kind": "session", "label": "deleted", "agent": "synthetic-deleted"}}
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": ["id"],
+      "columns": ["id", "status"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "normalizers": {"/response/0/client_id": "uuid_ordinal"},
+  "mask": []
+}

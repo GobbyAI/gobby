@@ -1,0 +1,308 @@
+//! Native caller admission: the verifiers whose answers become the per-request
+//! [`gobby_core::admission::Admission`].
+//!
+//! [`attach`] computes the admission at the two native serving points: route-table
+//! dispatch for a Native or Compare entry, before the family's `claims()`, and a claim
+//! phase's after-authenticate claim, before `serve_claim`. Both run after `authenticate`,
+//! so a resolved API key is already known. Proxied entries and unchecked claims never
+//! reach it.
+//!
+//! The order is Python's (auth_service.py `authenticate` and `_legacy_rejection`): the
+//! class B decision, then the session-selector refusal, then the grant-route refusal, then
+//! a resolved API key, break-glass, a bearer and the class A `gobby_session` cookie.
+//! Python's `AuthMiddleware` never authenticates its public paths,
+//! so they read as `Unauthenticated` with no lookup. A request with no credential on a
+//! protected prefix is refused with 401 `missing_auth`; anywhere else a missing or refused
+//! credential reads as `Unauthenticated`, as the middleware passes it through.
+
+pub mod agent;
+pub mod browser;
+pub mod confine;
+pub mod cookie;
+pub mod grant_route;
+pub mod local;
+pub mod matrix;
+pub mod session_ref;
+
+use axum::http::{Extensions, HeaderMap, Method, Request, StatusCode};
+use gobby_core::admission::{Admission, BrowserScope, Caller, ObjectScope, Refusal};
+
+use super::FrontDoorState;
+use super::auth::ResolvedKey;
+use super::browser_testing::{ObservedPeer, decided_confinement};
+use super::internal_call::VerifiedCredential;
+use super::{request_path, ws};
+use browser::class_b_candidate;
+use cookie::{bearer_token, class_a_candidate, verify_cookie};
+use grant_route::match_grant_route;
+use local::{
+    BreakGlassRequest, break_glass_admits, presents_machine_bearer, presents_session_selector,
+    session_requires_bound_credential,
+};
+
+/// Python's `_PROTECTED_PREFIXES`, matched with a `startswith` on the decoded path.
+const PROTECTED_PREFIXES: [&str; 3] = ["/api/", "/mcp", "/memory"];
+
+/// Python's `_PUBLIC_PATHS`, matched exactly.
+const PUBLIC_PATHS: [&str; 7] = [
+    "/",
+    "/api/health",
+    "/api/admin/startup-progress",
+    "/api/runtime/handshake/challenge",
+    "/api/runtime/signed-request/nonce",
+    "/favicon.ico",
+    "/logo.png",
+];
+
+/// Python's `_PUBLIC_PREFIXES`, matched on a segment boundary.
+const PUBLIC_PREFIXES: [&str; 3] = ["/api/auth", "/api/comms/webhooks", "/assets"];
+
+/// Whether `path` is under one of Python's protected prefixes.
+pub(crate) fn is_protected(path: &str) -> bool {
+    PROTECTED_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+/// Whether Python's middleware lets `path` through without authenticating it, for a
+/// request that carries no class B cookie: sign-in, logout, and the public paths and
+/// prefixes.
+fn is_public(path: &str) -> bool {
+    path == "/api/auth/sign-in"
+        || path == "/api/auth/logout"
+        || PUBLIC_PATHS.contains(&path)
+        || PUBLIC_PREFIXES.iter().any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+}
+
+/// Computes the request's admission and attaches it to its extensions, with the
+/// credential it verified when it admitted a caller, and never otherwise. Returns the
+/// refusal when the admission is `Rejected`, for the serving point to answer if the
+/// request is claimed.
+pub async fn attach<B>(state: &FrontDoorState, request: &mut Request<B>) -> Option<Refusal> {
+    let admission = {
+        let path = request_path::of(request);
+        let request = AdmissionRequest {
+            method: request.method(),
+            path: &path,
+            headers: request.headers(),
+            extensions: request.extensions(),
+        };
+        admission(state, &request).await
+    };
+    let (refusal, credential) = match &admission {
+        Admission::Rejected(refusal) => (Some(refusal.clone()), None),
+        Admission::Admitted(caller) => (
+            None,
+            VerifiedCredential::of(caller, request.headers(), request.extensions()),
+        ),
+        Admission::Unauthenticated => (None, None),
+    };
+    let extensions = request.extensions_mut();
+    extensions.insert(admission);
+    match credential {
+        Some(credential) => extensions.insert(credential),
+        None => extensions.remove::<VerifiedCredential>(),
+    };
+    refusal
+}
+
+/// The refusal a caller confined to one project by a class B cookie meets on a route the
+/// claiming family's `scope` does not serve it: no scope, a route the scope does not
+/// name, or one it names as `Refuse`. A `ProjectSelector` route was already held to the
+/// caller's selectors by the class B step, and an `Object` route serves only what the
+/// family's object guard admits. Every other admission meets no refusal here.
+pub fn scope_refusal(
+    scope: Option<&dyn BrowserScope>,
+    method: &Method,
+    path: &str,
+    extensions: &Extensions,
+) -> Option<Refusal> {
+    if !matches!(
+        extensions.get::<Admission>(),
+        Some(Admission::Admitted(Caller::BrowserConfined(_)))
+    ) {
+        return None;
+    }
+    match scope.and_then(|scope| scope.object_scope(method, path)) {
+        Some(ObjectScope::ProjectSelector | ObjectScope::Object { .. }) => None,
+        None | Some(ObjectScope::Refuse) => Some(Refusal::new(
+            StatusCode::FORBIDDEN,
+            Some("browser_route_forbidden"),
+        )),
+    }
+}
+
+/// The parts of a request admission reads.
+struct AdmissionRequest<'a> {
+    method: &'a Method,
+    /// The decoded path.
+    path: &'a str,
+    headers: &'a HeaderMap,
+    extensions: &'a Extensions,
+}
+
+async fn admission(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Admission {
+    let AdmissionRequest {
+        path,
+        headers,
+        extensions,
+        ..
+    } = *request;
+    if let Some(decided) = decided_confinement(extensions) {
+        return match decided {
+            Some(confinement) => Admission::Admitted(Caller::BrowserConfined(confinement.clone())),
+            None => Admission::Unauthenticated,
+        };
+    }
+    let candidate = class_b_candidate(headers, path);
+    if !candidate && is_public(path) {
+        return Admission::Unauthenticated;
+    }
+    let Some(decision) = credential(state, request, candidate).await else {
+        return if is_protected(path) {
+            Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
+        } else {
+            Admission::Unauthenticated
+        };
+    };
+    match decision {
+        Admission::Rejected(_) if !is_protected(path) => Admission::Unauthenticated,
+        decision => decision,
+    }
+}
+
+/// The decision for the credential the request presents, or `None` when it presents none.
+async fn credential(
+    state: &FrontDoorState,
+    request: &AdmissionRequest<'_>,
+    candidate: bool,
+) -> Option<Admission> {
+    if candidate {
+        // A class B cookie the native decision did not admit is never read as another
+        // credential: Python reads that cookie before anything else.
+        return Some(Admission::Rejected(Refusal::new(
+            StatusCode::UNAUTHORIZED,
+            Some("session_invalid"),
+        )));
+    }
+    let key = request.extensions.get::<ResolvedKey>();
+    let break_glass = presents_break_glass(state, request);
+    // Neither a key, break-glass nor the machine key presented as a bearer that
+    // authentication did not resolve names a session, so a session selector beside any of
+    // them is refused before any other credential is read. The bootstrap file is read
+    // only when a selector is present and neither of the others decided.
+    if presents_session_selector(request.headers)
+        && (key.is_some()
+            || break_glass
+            || presents_machine_bearer(&state.auth.bootstrap_path, request.headers).await)
+    {
+        return Some(Admission::Rejected(session_requires_bound_credential()));
+    }
+    let legacy = legacy(state, request, key, break_glass).await;
+    if match_grant_route(request.method, request.path).is_some() {
+        return Some(Admission::Rejected(grant_refusal(legacy)));
+    }
+    legacy
+}
+
+/// Python's refusal on a grant route with no grant service: 401 `missing_auth` when the
+/// credential itself is missing or refused, and 401 `missing_grant` otherwise. A lookup
+/// that cannot be made keeps its own answer.
+fn grant_refusal(legacy: Option<Admission>) -> Refusal {
+    match legacy {
+        Some(Admission::Admitted(_)) => {
+            Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_grant"))
+        }
+        Some(Admission::Rejected(refusal)) if refusal.status == StatusCode::SERVICE_UNAVAILABLE => {
+            refusal
+        }
+        _ => Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")),
+    }
+}
+
+/// Whether the request is break-glass: the credential home is set, and the decision
+/// reads the socket peer the front door observed, never a forwarding header.
+fn presents_break_glass(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> bool {
+    let Some(home) = state.credential_home.as_deref() else {
+        return false;
+    };
+    let peer = request
+        .extensions
+        .get::<ObservedPeer>()
+        .map(|ObservedPeer(peer)| peer.ip());
+    break_glass_admits(
+        home,
+        &BreakGlassRequest {
+            peer,
+            websocket: ws::is_upgrade(request.headers),
+            headers: request.headers,
+        },
+    )
+}
+
+/// Python's legacy precedence: a resolved API key names the caller, then break-glass,
+/// then a bearer, then the class A cookie.
+async fn legacy(
+    state: &FrontDoorState,
+    request: &AdmissionRequest<'_>,
+    key: Option<&ResolvedKey>,
+    break_glass: bool,
+) -> Option<Admission> {
+    if let Some(ResolvedKey(identity)) = key {
+        return Some(Admission::Admitted(Caller::ApiKey {
+            user_id: identity.user_id.clone(),
+            machine_id: identity.machine_id.clone(),
+            key_id: identity.key_id.clone(),
+        }));
+    }
+    if break_glass {
+        return Some(Admission::Admitted(Caller::BreakGlass));
+    }
+    if let Some(token) = bearer_token(request.headers) {
+        return Some(agent_bearer(state, request, token).await);
+    }
+    let token = class_a_candidate(request.headers)?;
+    Some(verify_cookie(state.session_cookies.as_deref(), &token).await)
+}
+
+/// The admission for a bearer that is not a resolved API key, which Python reads as an
+/// agent token: verified with the signing key in the credential home, then held to the
+/// capability matrix, the liveness of its capability and its identity headers. The bearer
+/// scheme with no credential after it is refused with `missing_auth`, as Python refuses it
+/// before any token check. Without an agent authority or a credential home no token can
+/// be checked, so every other bearer is refused with `invalid_token`.
+async fn agent_bearer(
+    state: &FrontDoorState,
+    request: &AdmissionRequest<'_>,
+    token: Option<String>,
+) -> Admission {
+    let Some(token) = token else {
+        return Admission::Rejected(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")));
+    };
+    let (Some(authority), Some(home)) = (
+        state.agent_authority.as_deref(),
+        state.credential_home.as_deref(),
+    ) else {
+        return Admission::Rejected(Refusal::new(
+            StatusCode::UNAUTHORIZED,
+            Some("invalid_token"),
+        ));
+    };
+    let agent_request = agent::AgentRequest {
+        method: request.method,
+        path: request.path,
+        headers: request.headers,
+    };
+    agent::classify(&token, home, unix_now(), authority, &agent_request).await
+}
+
+/// The wall clock in Unix seconds, the clock Python checks a token's expiry against.
+fn unix_now() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+}

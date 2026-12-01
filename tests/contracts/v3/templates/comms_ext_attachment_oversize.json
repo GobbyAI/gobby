@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "comms_ext_attachment_oversize",
+  "kind": "http",
+  "family": "comms_ext",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/comms/attachment",
+  "request": {
+    "method": "POST",
+    "path": "/api/comms/attachment",
+    "query": {},
+    "headers": {},
+    "body": {
+      "channel_name": "corpus-slack",
+      "filename": "corpus-errors.txt",
+      "content": "@large_body:65537@",
+      "caption": "corpus caption"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "comms_messages",
+      "key": ["id"],
+      "columns": ["id", "channel_id", "direction", "content", "status"],
+      "normalizers": {"id": "uuid_ordinal"},
+      "order": "set"
+    }
+  ],
+  "side_effects": [
+    {
+      "channel": "provider_edge",
+      "match": {"hosts": ["slack.com", "upload.corpus.test"]}
+    }
+  ],
+  "normalizers": {},
+  "mask": []
+}

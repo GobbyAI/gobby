@@ -34,6 +34,7 @@ use gobby_daemon::serve::{bind, companion_addr, plaintext_allowed};
 use gobby_daemon::startup::StartForm;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Frame, Incoming};
+use hyper::header::HeaderValue;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -41,6 +42,9 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
+
+#[path = "front_door/public_paths.rs"]
+mod public_paths;
 
 /// A response body fed chunk by chunk from a channel.
 const TEST_API_KEY: &str = "gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP";
@@ -370,27 +374,41 @@ async fn break_glass_header_passes_through_when_resolver_fails() {
 }
 
 #[tokio::test]
-async fn invalid_keys_skip_resolver_and_revoked_keys_refuse() {
+async fn unparsable_keys_skip_resolver_and_are_forwarded_while_revoked_keys_refuse() {
     let resolver = Arc::new(FixedResolver {
         calls: Mutex::new(Vec::new()),
         identity: None,
     });
     let front_door = authenticated_front_door(refused_addr().await, resolver.clone());
-    for key in [
-        "gobby_invalid",
-        "gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hQ",
-        "unknown-token",
-        "",
+    // A bearer that is not a space-separated parsable API key is left for the backend to
+    // answer, so each reaches the forwarding step and gets its typed 503 for the refused
+    // backend. That includes a byte outside visible ASCII and a key after a tab or a
+    // no-break space, which Python's whitespace split reads as a bearer.
+    let tab_key = format!("Bearer\t{TEST_API_KEY}").into_bytes();
+    let no_break_key = [b"Bearer\xa0".as_slice(), TEST_API_KEY.as_bytes()].concat();
+    for authorization in [
+        b"Bearer gobby_invalid".as_slice(),
+        b"Bearer gobby_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hQ",
+        b"Bearer unknown-token",
+        b"Bearer ",
+        b"Bearer caf\xe9",
+        b"Bearer\tunknown-token",
+        &tab_key,
+        &no_break_key,
     ] {
+        let key = String::from_utf8_lossy(authorization);
         let request = Request::builder()
             .uri("/api/mcp/servers")
-            .header("authorization", format!("Bearer {key}"))
+            .header(
+                "authorization",
+                HeaderValue::from_bytes(authorization).expect("an authorization value"),
+            )
             .body(Body::empty())
             .expect("request");
         let response = front_door
             .handle(request, "127.0.0.1:1234".parse().expect("peer"), false)
             .await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{key}");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{key}");
         let body = response
             .into_body()
             .collect()
@@ -398,7 +416,8 @@ async fn invalid_keys_skip_resolver_and_revoked_keys_refuse() {
             .expect("body")
             .to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
-        assert_eq!(body["code"], "missing_auth");
+        assert_eq!(body["status"], "unavailable", "{key}");
+        assert_eq!(body["backend"]["state"], "down", "{key}");
     }
     assert!(resolver.calls.lock().expect("calls").is_empty());
     let request = Request::builder()
@@ -410,6 +429,16 @@ async fn invalid_keys_skip_resolver_and_revoked_keys_refuse() {
         .handle(request, "127.0.0.1:1234".parse().expect("peer"), false)
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(
+        body.as_ref(),
+        br#"{"error":"Authentication required","code":"missing_auth"}"#
+    );
     assert_eq!(resolver.calls.lock().expect("calls").len(), 1);
 }
 
@@ -537,21 +566,32 @@ async fn valid_key_forwards_identity_headers() {
         .expect("auth"),
     );
     let address = start_authenticated_front_door(refused_addr().await, auth).await;
-    for key in ["unknown", "gobby_bad-checksum"] {
+    // A bearer that does not parse as an API key resolves nothing and earns no front-door
+    // refusal: the upgrade is answered as one with no Authorization at all.
+    let mut status_lines = Vec::new();
+    for authorization in [
+        String::new(),
+        "authorization: Bearer unknown\r\n".to_owned(),
+        "authorization: Bearer gobby_bad-checksum\r\n".to_owned(),
+    ] {
         let mut client = TcpStream::connect(address).await.expect("client");
         let (response, _) = tokio::time::timeout(
             TIMEOUT,
-            ws_upgrade(
-                &mut client,
-                address,
-                "/ws",
-                &format!("authorization: Bearer {key}\r\n"),
-            ),
+            ws_upgrade(&mut client, address, "/ws", &authorization),
         )
         .await
-        .expect("refusal");
-        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        .expect("upgrade answer");
+        status_lines.push(response.lines().next().unwrap_or_default().to_owned());
     }
+    assert!(
+        !status_lines[0].starts_with("HTTP/1.1 401"),
+        "{status_lines:?}"
+    );
+    assert_eq!(
+        status_lines,
+        vec![status_lines[0].clone(); 3],
+        "unparsable bearers are answered as no Authorization"
+    );
     assert_eq!(resolver.calls.lock().expect("calls").len(), 2);
 }
 
@@ -2453,12 +2493,12 @@ fn backend_dials_follow_the_start_form_check() {
         (
             include_str!("../src/front_door/proxy.rs"),
             "pub async fn try_forward(",
-            ".http.request(",
+            "http.request(",
         ),
         (
             include_str!("../src/front_door/ws.rs"),
             "pub async fn splice(",
-            "TcpStream::connect(",
+            "worker_admission::connect_leg(",
         ),
     ] {
         let text: String = item_text(source, signature).split_whitespace().collect();

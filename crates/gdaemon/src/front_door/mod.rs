@@ -1,27 +1,37 @@
 //! `gdaemon serve` front door: owns the public ports and proxies to the Python
 //! backend on `127.0.0.1:<port + 100>`.
 
+pub mod admission;
 pub mod auth;
+pub mod browser_testing;
 pub mod challenge;
 pub mod claims;
 pub mod compare;
+pub mod cors;
 pub mod health;
+pub mod internal_call;
 pub mod proxy;
 pub mod registry;
 pub mod relay;
+pub mod request_path;
 pub mod routes;
 pub mod surfaces;
 #[cfg(unix)]
 pub mod terminal_api;
 pub mod tls;
 pub mod waivers;
+pub mod worker_admission;
 pub mod ws;
+
+#[cfg(test)]
+#[path = "worker_admission/tests.rs"]
+mod worker_admission_tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::header::{CONNECTION, HeaderName, HeaderValue, UPGRADE};
+use axum::http::header::{CONNECTION, HeaderName, HeaderValue, ORIGIN, UPGRADE};
 use axum::http::{HeaderMap, Request, Response, StatusCode};
 use gobby_core::family::FamilyContext;
 
@@ -38,6 +48,7 @@ pub struct FrontDoorState {
     pub native: crate::nodes::NativeRoutes,
     #[cfg(unix)]
     pub runtime: Option<Arc<crate::state::RuntimeState>>,
+    pub admission: Option<worker_admission::AdmissionHandle>,
     pub target: SocketAddr,
     pub backend_state: BackendState,
     pub client: ProxyClient,
@@ -50,6 +61,19 @@ pub struct FrontDoorState {
     pub ws_listener: bool,
     /// The process's family context, which claim handlers read.
     pub context: Arc<FamilyContext>,
+    /// Who decides class B cookies at the native serving points.
+    pub browser_testing: admission::browser::BrowserTesting,
+    /// The CORS policy for preflights the front door owns and the responses it makes.
+    pub cors: Arc<cors::CorsPolicy>,
+    /// The class A `gobby_session` verifier; without one a class A cookie is refused as a
+    /// lookup that cannot be made.
+    pub session_cookies: Option<Arc<admission::cookie::SessionCookieVerifier>>,
+    /// The Gobby home holding the `break_glass` credential; without one break-glass never
+    /// admits.
+    pub credential_home: Option<Arc<std::path::Path>>,
+    /// The hub state agent bearers are admitted against; without one, or without a
+    /// credential home to read the signing key from, every agent bearer is refused.
+    pub agent_authority: Option<Arc<dyn admission::agent::AgentAuthority>>,
 }
 
 impl FrontDoorState {
@@ -62,6 +86,7 @@ impl FrontDoorState {
             native: crate::nodes::NativeRoutes::default(),
             #[cfg(unix)]
             runtime: None,
+            admission: None,
             target,
             backend_state,
             client: proxy::client(),
@@ -70,6 +95,74 @@ impl FrontDoorState {
             native_ws: NativeWs::new(BroadcastBroker::default(), String::new(), None, target),
             ws_listener: false,
             context: Arc::new(FamilyContext::unconfigured()),
+            browser_testing: admission::browser::BrowserTesting::Python,
+            cors: Arc::new(cors::CorsPolicy::default()),
+            session_cookies: None,
+            credential_home: None,
+            agent_authority: None,
+        }
+    }
+
+    /// Sets who owns class B cookies, with the registry and liveness check the native owner
+    /// decides them by. `new` keeps the compiled default, `BrowserTestingOwner::Python`;
+    /// the native owner is a test-only configuration until the cutover that ends Python
+    /// serving switches it.
+    pub fn with_browser_testing(
+        self,
+        owner: admission::browser::BrowserTestingOwner,
+        registry: Arc<admission::browser::BrowserTestingRegistry>,
+        liveness: Arc<dyn admission::browser::CapabilityLiveness>,
+    ) -> Self {
+        use admission::browser::{BrowserTesting, BrowserTestingOwner};
+        let browser_testing = match owner {
+            BrowserTestingOwner::Python => BrowserTesting::Python,
+            BrowserTestingOwner::Native => BrowserTesting::Native { registry, liveness },
+        };
+        Self {
+            browser_testing,
+            ..self
+        }
+    }
+
+    /// Sets the CORS policy the front door answers preflights and decorates its own
+    /// responses with. `new` keeps the policy of Python's default configuration.
+    pub fn with_cors(self, policy: cors::CorsPolicy) -> Self {
+        Self {
+            cors: Arc::new(policy),
+            ..self
+        }
+    }
+
+    /// Sets the class A `gobby_session` verifier admission reads cookies through.
+    pub fn with_session_cookies(
+        self,
+        verifier: Arc<admission::cookie::SessionCookieVerifier>,
+    ) -> Self {
+        Self {
+            session_cookies: Some(verifier),
+            ..self
+        }
+    }
+
+    /// Sets the Gobby home whose `break_glass` credential admission compares the
+    /// break-glass header against. Without one, break-glass never admits.
+    pub fn with_credential_home(self, home: std::path::PathBuf) -> Self {
+        Self {
+            credential_home: Some(Arc::from(home)),
+            ..self
+        }
+    }
+
+    /// Sets the hub state agent bearers are admitted against: the liveness of the
+    /// capability behind a token and the session references its identity headers name.
+    /// The signing key is read from the credential home.
+    pub fn with_agent_authority(
+        self,
+        authority: Arc<dyn admission::agent::AgentAuthority>,
+    ) -> Self {
+        Self {
+            agent_authority: Some(authority),
+            ..self
         }
     }
 
@@ -89,6 +182,19 @@ impl FrontDoorState {
     }
 }
 
+impl FrontDoorState {
+    pub(super) fn backend_unavailable(&self) -> Response<Body> {
+        health::unavailable_with_admission(
+            self.target,
+            self.backend_state,
+            self.backend_wait().as_deref(),
+            self.admission
+                .as_ref()
+                .map(worker_admission::AdmissionHandle::snapshot),
+        )
+    }
+}
+
 /// A listener's request handler: upgrades are spliced, everything else is routed.
 #[derive(Clone)]
 pub struct FrontDoor {
@@ -98,7 +204,7 @@ pub struct FrontDoor {
 #[derive(Clone)]
 enum Door {
     Backend {
-        state: FrontDoorState,
+        state: Arc<FrontDoorState>,
         table: Arc<RouteTable>,
     },
     #[cfg(unix)]
@@ -112,7 +218,7 @@ impl FrontDoor {
     pub fn new(state: FrontDoorState, table: RouteTable) -> Self {
         Self {
             door: Door::Backend {
-                state,
+                state: Arc::new(state),
                 table: Arc::new(table),
             },
         }
@@ -135,25 +241,35 @@ impl FrontDoor {
     ) -> Response<Body> {
         observe_peer(request.headers_mut(), peer, https);
         let (backend_state, table) = match &self.door {
-            Door::Backend { state, table } => (state, table),
+            Door::Backend { state, table } => (&**state, table),
             #[cfg(unix)]
             Door::Node { node, ws_listener } => {
-                if crate::nodes::internal_api::is_route(request.uri().path()) {
+                // The node's own arms read the decoded path; the relay keeps the raw one.
+                let decoded = request_path::DecodedPath::decode(request.uri().path());
+                let path = decoded.as_str();
+                let post = request.method() == axum::http::Method::POST;
+                let internal = crate::nodes::internal_api::is_route(path);
+                // The node-admission route is the hub's alone: a node answers it as not found.
+                let hub_only = path == gobby_core::admission::NODE_ADMISSION_PATH;
+                let hook = post && path == "/api/hooks/execute";
+                let challenge = post && path == "/api/runtime/handshake/challenge";
+                if !decoded.round_trips() && (internal || hub_only || hook || challenge) {
+                    return request_path::refused();
+                }
+                if internal || hub_only {
                     return crate::nodes::internal_api::not_found();
                 }
-                if request.method() == axum::http::Method::POST
-                    && request.uri().path() == "/api/hooks/execute"
-                {
+                if hook {
+                    // The ingress forwards to the hub's own hook route, so it sends the
+                    // decoded path.
                     return crate::nodes::hooks::ingress::execute(
                         node.clone(),
                         node.hook_ledger.clone(),
-                        request,
+                        request_path::for_native(request),
                     )
                     .await;
                 }
-                if request.method() == axum::http::Method::POST
-                    && request.uri().path() == "/api/runtime/handshake/challenge"
-                {
+                if challenge {
                     request = match challenge::answer(&node.bootstrap_path, request).await {
                         Ok(request) => request,
                         Err(response) => return *response,
@@ -166,18 +282,80 @@ impl FrontDoor {
                 };
             }
         };
-        let mut state = backend_state.clone();
-        let request = match claims::run_claims(table, &mut state, peer, request).await {
-            claims::Flow::Answer(response) => return response,
-            claims::Flow::Continue(request) => request,
-        };
-        if ws::is_upgrade(request.headers()) {
-            ws::splice(&state, request).await
-        } else if state.ws_listener {
-            upgrade_required()
-        } else {
-            table.dispatch(&state, request).await
+        request
+            .extensions_mut()
+            .insert(browser_testing::ObservedPeer(peer));
+        let upgrade = ws::is_upgrade(request.headers());
+        let origin = request.headers().get(ORIGIN).cloned();
+        // Every match below reads the path as Python decodes it. One that does not decode
+        // unambiguously is refused where a native claim or route would take it.
+        let mut refused = false;
+        if request.uri().path().contains('%') {
+            let decoded = request_path::DecodedPath::decode(request.uri().path());
+            refused = !decoded.round_trips()
+                && table.native_path(backend_state, request.method(), decoded.as_str(), upgrade);
+            request.extensions_mut().insert(decoded);
         }
+        // A preflight is decided before the claim phases and authentication, as Python's
+        // outermost CORS layer decides it. One a native family owns is answered here, also
+        // before the refusal gate. Any other is forwarded to Python unauthenticated, but
+        // still meets the refusal gate's 503 and the upgrade-only listener's 426.
+        let preflight = cors::is_preflight(request.method(), request.headers());
+        if !refused
+            && preflight
+            && table.preflight_owned(
+                backend_state,
+                cors::requested_method(request.headers()).as_ref(),
+                &request_path::of(&request),
+                upgrade,
+            )
+        {
+            return backend_state.cors.preflight(request.headers());
+        }
+        let mut response = if refused {
+            request_path::refused()
+        } else if preflight && !upgrade {
+            claims::forward_preflight(backend_state, request).await
+        } else {
+            serve_backend(backend_state, table, peer, request).await
+        };
+        // CORS skips WebSocket upgrades, as Starlette's does.
+        if !upgrade && response.extensions().get::<proxy::FromBackend>().is_none() {
+            backend_state.cors.decorate(origin.as_ref(), &mut response);
+        }
+        response
+    }
+}
+
+/// Runs the claim phases for one backend-door request, then splices an upgrade, answers
+/// the upgrade-only listener's plain request, or dispatches through the routing table.
+async fn serve_backend(
+    backend_state: &FrontDoorState,
+    table: &RouteTable,
+    peer: SocketAddr,
+    request: Request<Body>,
+) -> Response<Body> {
+    let mut state = backend_state.clone();
+    let request = match claims::run_claims(table, &mut state, peer, request).await {
+        claims::Flow::Answer(response) => return response,
+        claims::Flow::Continue(request) => request,
+    };
+    if ws::is_upgrade(request.headers()) {
+        ws::splice(&state, request).await
+    } else if state.ws_listener {
+        upgrade_required()
+    } else if request.method() == axum::http::Method::GET
+        && request_path::of(&request) == "/api/health"
+        && let Some(admission) = &state.admission
+    {
+        let mut request = request;
+        request
+            .headers_mut()
+            .remove(axum::http::header::ACCEPT_ENCODING);
+        let response = table.dispatch(&state, request).await;
+        health::with_admission_report(response, admission, state.context.degraded()).await
+    } else {
+        table.dispatch(&state, request).await
     }
 }
 

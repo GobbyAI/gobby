@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "memory_crossrefs_rebuild_ok",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/memories/crossrefs/rebuild",
+  "request": {
+    "method": "POST",
+    "path": "/api/memories/crossrefs/rebuild",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

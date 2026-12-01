@@ -1,0 +1,920 @@
+{
+  "cases": [
+    {
+      "id": "merge-node-worktree-merged-marks-the-row-merged",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "merge_worktree of a node-owned worktree sends workspace.merge; a merged reply marks the row merged and reports no push.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "result": {
+            "outcome": "merged",
+            "merge_sha": "1111111111111111111111111111111111111111",
+            "target_head_sha": "2222222222222222222222222222222222222222",
+            "conflicted_files": [],
+            "dirty_paths": []
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "merged": true,
+          "target_branch": "main",
+          "merge_sha": "1111111111111111111111111111111111111111",
+          "target_head_sha": "2222222222222222222222222222222222222222",
+          "pushed": false,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "merged",
+              "cleanup_after": "<datetime>",
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": "<datetime>"
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-node-worktree-already-merged-marks-the-row-merged",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "An already_merged reply to a node worktree merge also marks the row merged, with no merge sha.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "result": {
+            "outcome": "already_merged",
+            "merge_sha": null,
+            "target_head_sha": "2222222222222222222222222222222222222222",
+            "conflicted_files": [],
+            "dirty_paths": []
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "merged": true,
+          "target_branch": "main",
+          "merge_sha": null,
+          "target_head_sha": "2222222222222222222222222222222222222222",
+          "pushed": false,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "merged",
+              "cleanup_after": "<datetime>",
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": "<datetime>"
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-node-clone-merged-marks-the-row-merged",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "merge_clone of a node-owned clone sends workspace.merge in clone mode; a merged reply marks the clone row merged.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "merge_clone",
+        "args": {
+          "clone_id": "@clone:main@",
+          "target_branch": "main"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "result": {
+            "outcome": "merged",
+            "merge_sha": "3333333333333333333333333333333333333333",
+            "target_head_sha": "4444444444444444444444444444444444444444",
+            "conflicted_files": [],
+            "dirty_paths": []
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "merged": true,
+          "target_branch": "main",
+          "merge_sha": "3333333333333333333333333333333333333333",
+          "target_head_sha": "4444444444444444444444444444444444444444",
+          "pushed": false,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "clone",
+              "path": "/node-only/@remote-machine@/clones/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "merged",
+              "cleanup_after": "<datetime>",
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-node-worktree-conflict-keeps-the-row",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "A conflict reply answers error_code conflict with the conflicted files and leaves the worktree row unmerged.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "result": {
+            "outcome": "conflict",
+            "merge_sha": null,
+            "target_head_sha": null,
+            "conflicted_files": [
+              "src/synthetic_module.py"
+            ],
+            "dirty_paths": []
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "conflict",
+          "merged": false,
+          "has_conflicts": true,
+          "conflicted_files": [
+            "src/synthetic_module.py"
+          ]
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-node-clone-conflict-keeps-the-row",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "A conflict reply to a node clone merge answers conflict and leaves the clone row unmerged.",
+      "input": {
+        "seed": {
+          "clones": {
+            "main": {}
+          }
+        },
+        "tool": "merge_clone",
+        "args": {
+          "clone_id": "@clone:main@",
+          "target_branch": "main"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "result": {
+            "outcome": "conflict",
+            "merge_sha": null,
+            "target_head_sha": null,
+            "conflicted_files": [
+              "docs/synthetic.md"
+            ],
+            "dirty_paths": []
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "conflict",
+          "merged": false,
+          "has_conflicts": true,
+          "conflicted_files": [
+            "docs/synthetic.md"
+          ]
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "clone",
+              "path": "/node-only/@remote-machine@/clones/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [],
+          "clones": [
+            {
+              "id": "@clone:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "clone_path": "/node-only/@remote-machine@/clones/main"
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-node-worktree-target-dirty-keeps-the-row",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "A target_dirty reply answers error_code target_dirty with the dirty paths and leaves the row unmerged.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "result": {
+            "outcome": "target_dirty",
+            "merge_sha": null,
+            "target_head_sha": null,
+            "conflicted_files": [],
+            "dirty_paths": [
+              "synthetic-notes.txt"
+            ]
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "target_dirty",
+          "dirty_paths": [
+            "synthetic-notes.txt"
+          ]
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-node-worktree-busy-is-refused",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "A busy reply answers error_code workspace_busy and leaves the row unmerged.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "result": {
+            "outcome": "busy",
+            "merge_sha": null,
+            "target_head_sha": null,
+            "conflicted_files": [],
+            "dirty_paths": []
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "workspace_busy"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "main",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-push-option-is-refused-before-send",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "push on a node worktree merge is refused remote_merge_option_unsupported naming push, before any frame.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@",
+          "push": true
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "remote_merge_option_unsupported",
+          "option": "push"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-prefer-remote-option-is-refused-before-send",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "prefer_remote on a node worktree merge is refused remote_merge_option_unsupported naming prefer_remote, before any frame.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@",
+          "prefer_remote": true
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "remote_merge_option_unsupported",
+          "option": "prefer_remote"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-other-source-branch-is-refused-before-send",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "A source_branch other than the row's branch is refused remote_merge_option_unsupported naming source_branch, before any frame.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@",
+          "source_branch": "synthetic/other"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "remote_merge_option_unsupported",
+          "option": "source_branch"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-target-branch-defaults-to-the-row-base-branch",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "A node worktree merge with no target_branch sends the row's base branch as the frame's target.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {
+              "base_branch": "synthetic/base"
+            }
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        },
+        "script": {
+          "command": "workspace.merge",
+          "result": {
+            "outcome": "merged",
+            "merge_sha": "5555555555555555555555555555555555555555",
+            "target_head_sha": "6666666666666666666666666666666666666666",
+            "conflicted_files": [],
+            "dirty_paths": []
+          }
+        }
+      },
+      "expect": {
+        "result": {
+          "success": true,
+          "merged": true,
+          "target_branch": "synthetic/base",
+          "merge_sha": "5555555555555555555555555555555555555555",
+          "target_head_sha": "6666666666666666666666666666666666666666",
+          "pushed": false,
+          "machine_id": "@remote-machine@"
+        },
+        "frames": [
+          {
+            "machine_id": "@remote-machine@",
+            "command": "workspace.merge",
+            "payload": {
+              "project_id": "@project@",
+              "mode": "worktree",
+              "path": "/node-only/@remote-machine@/worktrees/main",
+              "branch_name": "synthetic/main",
+              "target_branch": "synthetic/base",
+              "source_root": "/node-only/@remote-machine@/checkout"
+            },
+            "timeout_ms": 250000
+          }
+        ],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "synthetic/base",
+              "status": "merged",
+              "cleanup_after": "<datetime>",
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": "<datetime>"
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-detached-worktree-is-refused-branch-required",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "A node worktree row with no branch is refused branch_required before the checkout lookup and before any frame.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {
+              "branch": null
+            }
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "branch_required"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": null,
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-without-node-checkout-is-refused-checkout-unresolved",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "A merge of a row on a node with no registered checkout for the project is refused checkout_unresolved before any frame.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {}
+          },
+          "remote_checkout": false
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "checkout_unresolved"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": "main",
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "merge-without-any-target-branch-is-refused-target-branch-required",
+      "kind": "remote_merge",
+      "provenance": "synthetic",
+      "description": "A node worktree merge with no target_branch and no base branch on the row is refused target_branch_required before any frame.",
+      "input": {
+        "seed": {
+          "worktrees": {
+            "main": {
+              "base_branch": null
+            }
+          }
+        },
+        "tool": "merge_worktree",
+        "args": {
+          "worktree_id": "@worktree:main@"
+        }
+      },
+      "expect": {
+        "result": {
+          "success": false,
+          "error_code": "target_branch_required"
+        },
+        "frames": [],
+        "rows": {
+          "worktrees": [
+            {
+              "id": "@worktree:main@",
+              "machine_id": "@remote-machine@",
+              "project_id": "@project@",
+              "branch_name": "synthetic/main",
+              "base_branch": null,
+              "status": "active",
+              "cleanup_after": null,
+              "worktree_path": "/node-only/@remote-machine@/worktrees/main",
+              "merged_at": null
+            }
+          ],
+          "clones": [],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "machine_id": "@local-machine@",
+              "workspace_path": null,
+              "workspace_generation": 0
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

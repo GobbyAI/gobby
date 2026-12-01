@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_post_agents_spawn_prompt_preview_break_glass_selector",
+  "kind": "http",
+  "family": "agents_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "ledger_key": "HTTP POST /api/agents/spawn/prompt-preview",
+  "request": {
+    "method": "POST",
+    "path": "/api/agents/spawn/prompt-preview",
+    "query": {
+      "task_id": "5becee09-017b-56fe-a505-59d03d1c9f43"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "f36c92fa-86bf-54ca-aff5-1f10eac604de"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "agents_http_admission_post_agents_spawn_prompt_preview_break_glass_selector.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "order": "set"
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id"
+      ],
+      "order": "set"
+    }
+  ],
+  "mask": []
+}

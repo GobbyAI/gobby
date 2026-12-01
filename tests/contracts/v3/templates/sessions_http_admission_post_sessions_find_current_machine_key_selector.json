@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_admission_post_sessions_find_current_machine_key_selector",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/find_current",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/find_current",
+    "query": {},
+    "headers": {
+      "X-Gobby-Session-Id": "25150d75-ff20-581d-a5a9-c6edb0c2bc52"
+    },
+    "body": {
+      "external_id": "sessions_http_admission_post_sessions_find_current_machine_key_selector/subject",
+      "source": "claude",
+      "project_id": "e4d7f03d-9dea-58d3-b2ae-c1846be9431a"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_admission_post_sessions_find_current_machine_key_selector.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "agent_runs",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status",
+        "parent_session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    },
+    {
+      "table": "terminals",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "state",
+        "session_id"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ]
+    }
+  ],
+  "mask": []
+}

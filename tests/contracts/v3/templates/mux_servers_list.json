@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_list",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/mcp/servers",
+  "request": {
+    "method": "GET",
+    "path": "/api/mcp/servers",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "mask": ["/response/body/servers/27/url"]
+}

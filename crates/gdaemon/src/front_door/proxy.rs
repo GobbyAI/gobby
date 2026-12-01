@@ -1,6 +1,9 @@
 //! Streaming HTTP proxy to the Python backend.
 
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -11,17 +14,61 @@ use http_body_util::BodyExt;
 use hyper::body::Frame;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use tokio::net::TcpStream;
 
 use super::FrontDoorState;
-use super::health::{bad_gateway, unavailable_waiting};
+use super::health::bad_gateway;
+use super::worker_admission::{self, LegFence};
 use crate::startup::StartForm;
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The pooled HTTP client for one fence.
+pub(crate) type FencedClient = Client<FencedConnector, Body>;
+
+/// Dials the backend and refuses a connection made after the fence's generation ended, so
+/// a pooled client never opens, or retries onto, a connection to a later worker.
+#[derive(Clone)]
+pub(crate) struct FencedConnector {
+    http: HttpConnector,
+    fence: Option<LegFence>,
+}
+
+impl tower_service::Service<Uri> for FencedConnector {
+    type Response = TokioIo<TcpStream>;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.http.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let connecting = self.http.call(uri);
+        let fence = self.fence.clone();
+        Box::pin(async move {
+            let io = connecting.await?;
+            if fence.is_some_and(|fence| !fence.holds()) {
+                return Err(worker_admission::generation_ended().into());
+            }
+            Ok(io)
+        })
+    }
+}
+
+/// The pools behind a listener's client: one for an ungated door, and one for the current
+/// worker generation, replaced when a later generation's request arrives.
+struct Pools {
+    ungated: FencedClient,
+    generation: Mutex<Option<(u64, FencedClient)>>,
+}
+
 /// A listener's HTTP client to its backend target, built for the daemon's start form.
-/// The client sits behind an `Arc` so the door state stays small; clones share one pool.
+/// The pools sit behind an `Arc` so the door state stays small; clones share them.
 #[derive(Clone)]
 pub struct ProxyClient {
-    http: Arc<Client<HttpConnector, Body>>,
+    pools: Arc<Pools>,
     form: StartForm,
 }
 
@@ -31,6 +78,40 @@ impl ProxyClient {
     pub fn forwards(&self) -> bool {
         self.form == StartForm::Worker
     }
+
+    /// The pool for a request admitted under `fence`, or `None` when a later generation's
+    /// pool has replaced it, since that request's worker is gone.
+    pub(crate) fn http(&self, fence: Option<LegFence>) -> Option<FencedClient> {
+        let Some(fence) = fence else {
+            return Some(self.pools.ungated.clone());
+        };
+        let mut slot = self
+            .pools
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match &*slot {
+            Some((generation, client)) if *generation == fence.generation() => {
+                return Some(client.clone());
+            }
+            Some((generation, _)) if *generation > fence.generation() => return None,
+            _ => {}
+        }
+        let generation = fence.generation();
+        let client = pool(Some(fence));
+        *slot = Some((generation, client.clone()));
+        Some(client)
+    }
+}
+
+fn pool(fence: Option<LegFence>) -> FencedClient {
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .pool_timer(TokioTimer::new())
+        .build(FencedConnector {
+            http: HttpConnector::new(),
+            fence,
+        })
 }
 
 /// RFC 9110 section 7.6.1 connection-specific fields, removed in both directions.
@@ -55,12 +136,10 @@ pub fn client() -> ProxyClient {
 /// The proxy client for a listener of a daemon started in `form`.
 pub fn client_for(form: StartForm) -> ProxyClient {
     ProxyClient {
-        http: Arc::new(
-            Client::builder(TokioExecutor::new())
-                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-                .pool_timer(TokioTimer::new())
-                .build_http(),
-        ),
+        pools: Arc::new(Pools {
+            ungated: pool(None),
+            generation: Mutex::new(None),
+        }),
         form,
     }
 }
@@ -73,6 +152,11 @@ pub async fn forward(state: &FrontDoorState, request: Request<Body>) -> Response
         Err(error) => error.into_response(state),
     }
 }
+
+/// A response extension marking a response the backend produced. Python's CORS layer
+/// already decorated it, so the front door passes it through untouched.
+#[derive(Clone, Copy, Debug)]
+pub struct FromBackend;
 
 /// Why the backend gave no answer.
 #[derive(Debug)]
@@ -87,10 +171,7 @@ impl ForwardError {
     /// The typed 503 for a refused connection, else the 502.
     pub fn into_response(self, state: &FrontDoorState) -> Response<Body> {
         match self {
-            Self::Unavailable => {
-                let wait = state.backend_wait();
-                unavailable_waiting(state.target, state.backend_state, wait.as_deref())
-            }
+            Self::Unavailable => state.backend_unavailable(),
             Self::BadGateway(error) => bad_gateway(state.target, &*error),
         }
     }
@@ -105,8 +186,20 @@ pub async fn try_forward(
     if !state.client.forwards() {
         return Err(ForwardError::Unavailable);
     }
-    let target = state.target;
     let (mut parts, body) = request.into_parts();
+    super::request_path::restore(&mut parts.uri, &mut parts.extensions);
+    let Ok(fence) = worker_admission::admit(
+        state.admission.as_ref(),
+        &parts.method,
+        parts.uri.path(),
+        &parts.headers,
+    ) else {
+        return Err(ForwardError::Unavailable);
+    };
+    let Some(http) = state.client.http(fence) else {
+        return Err(ForwardError::Unavailable);
+    };
+    let target = state.target;
     let removed = strip_hop_by_hop(&mut parts.headers);
     let body = strip_trailers(body, removed);
     let path_and_query = parts
@@ -125,8 +218,12 @@ pub async fn try_forward(
     parts.version = Version::HTTP_11;
 
     let request = Request::from_parts(parts, body);
-    match state.client.http.request(request).await {
-        Ok(response) => Ok(filter_response(response)),
+    match http.request(request).await {
+        Ok(response) => {
+            let mut response = filter_response(response);
+            response.extensions_mut().insert(FromBackend);
+            Ok(response)
+        }
         Err(error) if error.is_connect() => Err(ForwardError::Unavailable),
         Err(error) => Err(ForwardError::BadGateway(error.into())),
     }

@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_get_pending",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "HTTP GET /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "GET",
+    "path": "/api/sessions/eafce656-5c9a-545c-935d-0d5c25380653/stop",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_get_pending.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "has_signal": true,
+      "session_id": "eafce656-5c9a-545c-935d-0d5c25380653",
+      "reason": "Synthetic stop.",
+      "source": "synthetic",
+      "signaled_at": "2026-01-01T00:00:00+00:00",
+      "acknowledged": false,
+      "acknowledged_at": null
+    }
+  },
+  "mask": []
+}

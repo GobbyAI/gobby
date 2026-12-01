@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_update_status_invalid_transition",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35",
+    "debt:sessions.http-update-status.invalid-transition",
+    "known_bad_candidate:sessions-update-status-invalid-transition-500"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/update_status",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/update_status",
+    "query": {},
+    "headers": {},
+    "body": {
+      "session_id": "dfa8963b-3e76-5538-aeba-43b83a770f85",
+      "status": "synthetic-unknown"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_update_status_invalid_transition.sql"
+    }
+  ],
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Internal server error"
+    }
+  },
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "project_id",
+        "seq_num"
+      ],
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": []
+      }
+    }
+  ],
+  "mask": []
+}

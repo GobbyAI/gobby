@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "name": "memory_engines_dream_interrupted_status",
+  "kind": "http",
+  "family": "memory_engines",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /memory/dream/{run_id}",
+  "request": {
+    "method": "GET",
+    "path": "/memory/dream/a1e00000-0000-4000-8000-000000000700",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {"project": {}},
+    {"sql": "memory_engines_dream_interrupted_status.sql"}
+  ],
+  "mask": []
+}

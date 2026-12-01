@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "worktrees_http_create_ok",
+  "kind": "http",
+  "family": "worktrees",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/source-control/worktrees",
+  "request": {
+    "method": "POST",
+    "path": "/api/source-control/worktrees",
+    "query": {},
+    "headers": {},
+    "body": {
+      "project_id": "e7d2a5df-b0f0-55ec-a887-c828fa7e5db2",
+      "branch_name": "synthetic-created",
+      "base_branch": "trunk",
+      "workspace_role": "client"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "git": "base"
+    }
+  ],
+  "normalizers": {
+    "/response/body/id": "uuid_ordinal",
+    "/response/body/project_id": "uuid_ordinal"
+  },
+  "db_delta": [
+    {
+      "table": "worktrees",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "project_id",
+        "task_id",
+        "branch_name",
+        "base_branch",
+        "agent_session_id",
+        "status"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "id"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      }
+    }
+  ],
+  "mask": [
+    "/response/body/worktree_path",
+    "/response/body/created_at",
+    "/response/body/updated_at",
+    "/response/body/last_activity_at"
+  ]
+}

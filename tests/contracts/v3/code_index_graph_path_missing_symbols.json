@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "name": "code_index_graph_path_missing_symbols",
+  "kind": "http",
+  "family": "code_index",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:b75893981d02eb5e27cc93b8c656f112ea55a317"
+  ],
+  "ledger_key": "HTTP GET /api/code-index/graph/path",
+  "request": {
+    "method": "GET",
+    "path": "/api/code-index/graph/path",
+    "query": {
+      "project_id": "1135b833-e617-5e4c-b41d-f1198e9046e9"
+    },
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": [
+        {
+          "type": "missing",
+          "loc": [
+            "query",
+            "symbol_a"
+          ],
+          "msg": "Field required",
+          "input": null
+        },
+        {
+          "type": "missing",
+          "loc": [
+            "query",
+            "symbol_b"
+          ],
+          "msg": "Field required",
+          "input": null
+        }
+      ]
+    }
+  },
+  "mask": []
+}

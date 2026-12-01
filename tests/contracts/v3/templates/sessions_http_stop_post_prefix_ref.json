@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_stop_post_prefix_ref",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "debt:sessions.http-stop-post.ref-resolution",
+    "known_bad_candidate:sessions-stop-prefix-ref-500"
+  ],
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/stop",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/94ef3972/stop",
+    "query": {},
+    "headers": {},
+    "body": {}
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_stop_post_prefix_ref.sql"
+    }
+  ],
+  "db_delta": [
+    {
+      "table": "session_stop_signals",
+      "key": [
+        "session_id"
+      ],
+      "columns": [
+        "session_id",
+        "source",
+        "reason"
+      ],
+      "order": "as_recorded",
+      "order_by": [
+        "session_id"
+      ]
+    }
+  ],
+  "mask": []
+}

@@ -6,8 +6,10 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderValue, Response, StatusCode};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, Method, Response, StatusCode};
 use axum::routing::get;
+use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::route_family::RouteFamily;
 use serde_json::json;
 
@@ -46,9 +48,21 @@ pub fn unavailable_waiting(
     state: BackendState,
     wait: Option<&str>,
 ) -> Response<Body> {
+    unavailable_with_admission(target, state, wait, None)
+}
+
+pub(crate) fn unavailable_with_admission(
+    target: impl std::fmt::Display,
+    state: BackendState,
+    wait: Option<&str>,
+    admission: Option<super::worker_admission::Admission>,
+) -> Response<Body> {
     let mut backend = json!({"state": state.as_str(), "target": target.to_string()});
     if let Some(wait) = wait {
         backend["wait"] = json!(wait);
+    }
+    if let Some(admission) = admission {
+        backend["admission"] = admission.report();
     }
     let body = json!({"status": "unavailable", "backend": backend});
     json_response(StatusCode::SERVICE_UNAVAILABLE, body, true)
@@ -103,6 +117,27 @@ impl RouteFamily<FrontDoorState> for HealthFamily {
     fn router(&self) -> Router<FrontDoorState> {
         Router::new().route("/api/health", get(native_health))
     }
+
+    /// Only `/api/health` itself; every deeper path under the prefix is Python's, so a
+    /// refused admission there is Python's to answer too.
+    fn claims(&self, parts: &Parts) -> bool {
+        parts.uri.path() == "/api/health"
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(&HealthScope)
+    }
+}
+
+/// Python serves `/api/health` to a caller a class B cookie confines, on GET only: its
+/// FastAPI route adds no HEAD. The answer names no project, so the selector checks are its
+/// scope.
+struct HealthScope;
+
+impl BrowserScope for HealthScope {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        (path == "/api/health" && method == Method::GET).then_some(ObjectScope::ProjectSelector)
+    }
 }
 
 async fn native_health(State(state): State<FrontDoorState>, request: Request) -> Response<Body> {
@@ -111,6 +146,37 @@ async fn native_health(State(state): State<FrontDoorState>, request: Request) ->
         .headers_mut()
         .insert(SERVED_BY_HEADER, HeaderValue::from_static("gdaemon"));
     response
+}
+
+/// Adds native diagnostics to the public health response after any Compare diff.
+pub(super) async fn with_admission_report(
+    response: Response<Body>,
+    admission: &super::worker_admission::AdmissionHandle,
+    degraded: &gobby_core::family::DegradedServices,
+) -> Response<Body> {
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(error) => return bad_gateway("worker health", error),
+    };
+    let Ok(serde_json::Value::Object(mut payload)) = serde_json::from_slice(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let sealed_report = payload
+        .get("backend")
+        .and_then(|backend| backend.get("admission"))
+        .cloned()
+        .unwrap_or_else(|| admission.snapshot().report());
+    payload.insert(
+        "gdaemon".to_owned(),
+        json!({"admission": sealed_report, "degraded": degraded.names()}),
+    );
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.remove(axum::http::header::ETAG);
+    Response::from_parts(
+        parts,
+        Body::from(serde_json::Value::Object(payload).to_string()),
+    )
 }
 
 #[cfg(test)]

@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_schema_rebuild_knowledge_graph",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:f4440802f3e075aaf51f2d0722221768650c2fd8"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-memory",
+      "tool_name": "rebuild_knowledge_graph",
+      "project_id": "13c10984-c069-5a5b-98f4-0b6d39ab44b9"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"rebuild_knowledge_graph\",\n    \"description\": \"Extract entities and relationships from all memories into the FalkorDB knowledge graph. Powers the 3D graph visualization.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"project_id\": {\n          \"type\": \"string\"\n        },\n        \"limit\": {\n          \"type\": \"integer\",\n          \"default\": 500\n        }\n      },\n      \"required\": []\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "rebuild_knowledge_graph",
+          "description": "Extract entities and relationships from all memories into the FalkorDB knowledge graph. Powers the 3D graph visualization.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "default": 500
+              }
+            },
+            "required": []
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

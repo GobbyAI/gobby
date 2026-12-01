@@ -1,0 +1,2 @@
+-- One live memory of the case project, which the backup writes.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('1ec7b566-9218-5159-80f4-e6be825a7c77', '989d994a-e373-58e0-9902-f8c947fb40de', false, 'fact', 'Corpus memory for the memory_mcp_backup_memories_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

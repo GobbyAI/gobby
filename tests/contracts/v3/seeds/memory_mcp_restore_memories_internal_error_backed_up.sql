@@ -1,0 +1,2 @@
+-- One memory of the case project, which the next seed step backs up.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('0e80fd5c-fcf4-504d-a4a9-20c70c7d28e3', '87e0b91c-211b-5b1d-a942-459f8a03b0a4', false, 'fact', 'Corpus memory for the memory_mcp_restore_memories_internal_error case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

@@ -1,0 +1,183 @@
+{
+  "version": 1,
+  "about": "Corpus cases for the maintenance module's periodic groups. Each group is recorded by running its original Python loop for two iterations on one retained instance, and replayed through the worker's periodic ops on the same seed. Seeds use fixed timestamps: aged rows in 2020, fresh rows in 2100, so no value depends on when a case runs. A seed statement takes the named parameters project_id, machine_id and session_id. tables lists every table the seed writes, cleared in that order before each seeding. failure names the callee the failure case makes raise: a dotted import path, or owner:<attribute>.<method> for an object the case's owner holds.",
+  "aged": "2020-01-01T00:00:00+00:00",
+  "fresh": "2100-01-01T00:00:00+00:00",
+  "groups": {
+    "metrics-cleanup": {
+      "leading_sleeps": 1,
+      "tables": ["tool_metrics_daily", "tool_metrics"],
+      "seed": [
+        "INSERT INTO tool_metrics (id, project_id, server_name, tool_name, call_count, success_count, failure_count, total_latency_ms, last_called_at) VALUES ('0a000000-0000-4000-8000-000000000001', %(project_id)s, 'synthetic-server', 'aged-tool', 3, 2, 1, 30, '2020-01-01T00:00:00+00:00'), ('0a000000-0000-4000-8000-000000000002', %(project_id)s, 'synthetic-server', 'fresh-tool', 1, 1, 0, 5, '2100-01-01T00:00:00+00:00')"
+      ],
+      "watches": [
+        {"table": "tool_metrics", "key": ["id"], "columns": ["id", "server_name", "tool_name", "call_count", "last_called_at"], "order": "set"},
+        {"table": "tool_metrics_daily", "key": ["project_id", "server_name", "tool_name", "date"], "columns": ["project_id", "server_name", "tool_name", "date", "call_count", "success_count", "failure_count", "total_latency_ms", "avg_latency_ms"], "order": "set"}
+      ],
+      "failure": "gobby.mcp_proxy.metrics.ToolMetricsManager.cleanup_old_metrics",
+      "next_delay_ms": 86400000,
+      "failure_next_delay_ms": 86400000
+    },
+    "tool-result-cleanup": {
+      "leading_sleeps": 1,
+      "tables": ["tool_result_chunks", "tool_results"],
+      "seed": [
+        "INSERT INTO tool_results (id, project_id, server_name, tool_name, content, content_kind, total_chars, stored_chars, created_at) VALUES ('0b000000-0000-4000-8000-000000000001', %(project_id)s, 'synthetic-server', 'aged-tool', 'aged', 'text', 4, 4, '2020-01-01T00:00:00+00:00'), ('0b000000-0000-4000-8000-000000000002', %(project_id)s, 'synthetic-server', 'fresh-tool', 'fresh', 'text', 5, 5, '2100-01-01T00:00:00+00:00')"
+      ],
+      "watches": [
+        {"table": "tool_results", "key": ["id"], "columns": ["id", "tool_name", "content", "created_at"], "order": "set"}
+      ],
+      "failure": "gobby.storage.tool_results.ToolResultStore.cleanup_expired",
+      "next_delay_ms": 86400000,
+      "failure_next_delay_ms": 86400000
+    },
+    "workflow-audit-cleanup": {
+      "leading_sleeps": 0,
+      "tables": ["workflow_audit_log"],
+      "seed": [
+        "INSERT INTO workflow_audit_log (id, session_id, \"timestamp\", step, event_type, result) OVERRIDING SYSTEM VALUE VALUES (910001, %(session_id)s, '2020-01-01T00:00:00+00:00', 'aged-step', 'synthetic', 'allow'), (910002, %(session_id)s, '2100-01-01T00:00:00+00:00', 'fresh-step', 'synthetic', 'allow')"
+      ],
+      "watches": [
+        {"table": "workflow_audit_log", "key": ["id"], "columns": ["id", "timestamp", "step", "event_type", "result"], "order": "set"}
+      ],
+      "failure": "gobby.storage.workflow_audit.WorkflowAuditManager.cleanup_old_entries",
+      "next_delay_ms": 86400000,
+      "failure_next_delay_ms": 86400000
+    },
+    "metrics-archive": {
+      "leading_sleeps": 1,
+      "tables": ["metrics_events_archive", "metrics_events"],
+      "seed": [
+        "INSERT INTO metrics_events (id, event_type, project_id, server_name, name, success, latency_ms, created_at) OVERRIDING SYSTEM VALUE VALUES (920001, 'tool_call', %(project_id)s, 'synthetic-server', 'aged-tool', true, 10, '2020-01-01T00:00:00+00:00'), (920002, 'tool_call', %(project_id)s, 'synthetic-server', 'aged-tool', false, 30, '2020-01-01T00:00:00+00:00'), (920003, 'tool_call', %(project_id)s, 'synthetic-server', 'fresh-tool', true, 5, '2100-01-01T00:00:00+00:00')"
+      ],
+      "watches": [
+        {"table": "metrics_events", "key": ["id"], "columns": ["id", "event_type", "name", "success", "created_at"], "order": "set"},
+        {"table": "metrics_events_archive", "key": ["event_type", "project_id", "server_name", "name"], "columns": ["event_type", "project_id", "server_name", "name", "call_count", "success_count", "failure_count", "total_latency_ms", "block_count", "allow_count"], "order": "set"}
+      ],
+      "failure": "gobby.mcp_proxy.metrics_events.MetricsEventStore.archive_old_events",
+      "next_delay_ms": 86400000,
+      "failure_next_delay_ms": 86400000
+    },
+    "span-cleanup": {
+      "leading_sleeps": 0,
+      "tables": ["spans"],
+      "seed": [
+        "INSERT INTO spans (span_id, trace_id, name, start_time_ns, created_at) VALUES ('aged-span', 'synthetic-trace', 'aged', 1, '2020-01-01T00:00:00+00:00'), ('fresh-span', 'synthetic-trace', 'fresh', 2, '2100-01-01T00:00:00+00:00')"
+      ],
+      "watches": [
+        {"table": "spans", "key": ["span_id"], "columns": ["span_id", "trace_id", "name", "created_at"], "order": "set"}
+      ],
+      "failure": "gobby.storage.spans.SpanStorage.delete_old_spans",
+      "next_delay_ms": 86400000,
+      "failure_next_delay_ms": 86400000
+    },
+    "unmodeled-observation-cleanup": {
+      "leading_sleeps": 0,
+      "tables": ["unmodeled_observation_events", "unmodeled_observations"],
+      "seed": [
+        "INSERT INTO unmodeled_observations (source, kind, name, count, first_seen_at, last_seen_at, sample_hash) VALUES ('synthetic', 'hook', 'mixed-name', 2, '2020-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00', 'fresh-hash'), ('synthetic', 'hook', 'aged-name', 1, '2020-01-01T00:00:00+00:00', '2020-01-01T00:00:00+00:00', 'aged-hash')",
+        "INSERT INTO unmodeled_observation_events (id, source, kind, name, sample_hash, first_seen_at, last_seen_at) VALUES ('0c000000-0000-4000-8000-000000000001', 'synthetic', 'hook', 'mixed-name', 'aged-hash', '2020-01-01T00:00:00+00:00', '2020-01-01T00:00:00+00:00'), ('0c000000-0000-4000-8000-000000000002', 'synthetic', 'hook', 'mixed-name', 'fresh-hash', '2100-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00'), ('0c000000-0000-4000-8000-000000000003', 'synthetic', 'hook', 'aged-name', 'aged-hash', '2020-01-01T00:00:00+00:00', '2020-01-01T00:00:00+00:00')"
+      ],
+      "watches": [
+        {"table": "unmodeled_observation_events", "key": ["id"], "columns": ["id", "name", "sample_hash", "last_seen_at"], "order": "set"},
+        {"table": "unmodeled_observations", "key": ["source", "kind", "name", "server_name", "tool_type"], "columns": ["source", "kind", "name", "server_name", "tool_type", "count", "first_seen_at", "last_seen_at", "sample_hash"], "order": "set"}
+      ],
+      "failure": "gobby.storage.unmodeled_observations.UnmodeledObservationStore.prune_events_older_than",
+      "next_delay_ms": 86400000,
+      "failure_next_delay_ms": 86400000
+    },
+    "loop-progress-cleanup": {
+      "leading_sleeps": 0,
+      "tables": ["loop_progress"],
+      "seed": [
+        "INSERT INTO loop_progress (id, session_id, progress_type, recorded_at) OVERRIDING SYSTEM VALUE VALUES (930001, %(session_id)s, 'aged-progress', '2020-01-01T00:00:00+00:00'), (930002, %(session_id)s, 'fresh-progress', '2100-01-01T00:00:00+00:00')"
+      ],
+      "watches": [
+        {"table": "loop_progress", "key": ["id"], "columns": ["id", "progress_type", "recorded_at"], "order": "set"}
+      ],
+      "failure": "gobby.autonomous.progress_tracker.ProgressTracker.prune_older_than",
+      "next_delay_ms": 86400000,
+      "failure_next_delay_ms": 86400000
+    },
+    "memory-reconcile": {
+      "leading_sleeps": 1,
+      "tables": [],
+      "seed": [],
+      "watches": [],
+      "failure": "owner:memory_manager.reconcile_stores",
+      "next_delay_ms": 86400000,
+      "failure_next_delay_ms": 300000
+    },
+    "skill-retention-purge": {
+      "leading_sleeps": 1,
+      "tables": ["skills"],
+      "seed": [
+        "INSERT INTO skills (id, name, description, content, deleted_at) VALUES ('0d000000-0000-4000-8000-000000000001', 'synthetic-aged-skill', 'aged', 'aged', '2020-01-01T00:00:00+00:00'), ('0d000000-0000-4000-8000-000000000002', 'synthetic-fresh-skill', 'fresh', 'fresh', '2100-01-01T00:00:00+00:00'), ('0d000000-0000-4000-8000-000000000003', 'synthetic-live-skill', 'live', 'live', NULL)"
+      ],
+      "watches": [
+        {"table": "skills", "key": ["id"], "columns": ["id", "name", "deleted_at"], "order": "set"}
+      ],
+      "failure": "gobby.storage.skills.LocalSkillManager.purge_soft_deleted_before",
+      "next_delay_ms": 86400000,
+      "failure_next_delay_ms": 86400000
+    },
+    "chat-attachment-cleanup": {
+      "leading_sleeps": 0,
+      "environment": "files_home",
+      "tables": ["chat_attachments"],
+      "seed": [
+        "INSERT INTO chat_attachments (id, machine_id, project_id, filename, mime_type, size_bytes, local_path, created_at, published) VALUES ('0e000000-0000-4000-8000-000000000001', %(machine_id)s, %(project_id)s, 'aged.txt', 'text/plain', 4, 'synthetic', '2020-01-01T00:00:00+00:00', true), ('0e000000-0000-4000-8000-000000000002', %(machine_id)s, %(project_id)s, 'fresh.txt', 'text/plain', 5, 'synthetic', '2100-01-01T00:00:00+00:00', true)"
+      ],
+      "files": [
+        {"attachment_id": "0e000000-0000-4000-8000-000000000001", "filename": "aged.txt", "content": "aged"},
+        {"attachment_id": "0e000000-0000-4000-8000-000000000002", "filename": "fresh.txt", "content": "fresh"}
+      ],
+      "watches": [
+        {"table": "chat_attachments", "key": ["id"], "columns": ["id", "filename", "created_at", "published"], "order": "set"}
+      ],
+      "failure": "gobby.storage.chat_attachments.list_stale_cleanup_candidates",
+      "next_delay_ms": 3600000,
+      "failure_next_delay_ms": 3600000
+    },
+    "metric-snapshot": {
+      "leading_sleeps": 0,
+      "tables": ["metric_snapshots"],
+      "seed": [
+        "INSERT INTO metric_snapshots (id, \"timestamp\", metrics_json) OVERRIDING SYSTEM VALUE VALUES (940001, '2020-01-01T00:00:00+00:00', '{\"synthetic\": 1}'), (940002, '2100-01-01T00:00:00+00:00', '{\"synthetic\": 2}')"
+      ],
+      "watches": [
+        {"table": "metric_snapshots", "key": ["id"], "columns": ["id"], "order": "as_recorded", "normalizers": {"id": "monotonic"}}
+      ],
+      "failure": "gobby.storage.metric_snapshots.MetricSnapshotStorage.delete_old_snapshots",
+      "next_delay_ms": 60000,
+      "failure_next_delay_ms": 60000
+    },
+    "resource-monitor": {
+      "leading_sleeps": 0,
+      "environment": "logs_dir",
+      "tables": [],
+      "seed": [],
+      "watches": [],
+      "failure": "gobby.runner_maintenance_resources._sample_log_sizes",
+      "next_delay_ms": 300000,
+      "failure_next_delay_ms": 300000
+    },
+    "approval-timeout-expiry": {
+      "leading_sleeps": 1,
+      "tables": ["step_executions", "pipeline_executions"],
+      "seed": [
+        "INSERT INTO pipeline_executions (id, pipeline_name, project_id, status) VALUES ('0f000000-0000-4000-8000-000000000001', 'synthetic-approval', %(project_id)s, 'waiting_approval'), ('0f000000-0000-4000-8000-000000000002', 'synthetic-approval', %(project_id)s, 'waiting_approval')",
+        "INSERT INTO step_executions (id, execution_id, step_id, status, started_at, approval_timeout_seconds) OVERRIDING SYSTEM VALUE VALUES (950001, '0f000000-0000-4000-8000-000000000001', 'aged-approval', 'waiting_approval', '2020-01-01T00:00:00+00:00', 60), (950002, '0f000000-0000-4000-8000-000000000002', 'fresh-approval', 'waiting_approval', '2100-01-01T00:00:00+00:00', 60)"
+      ],
+      "watches": [
+        {"table": "step_executions", "key": ["id"], "columns": ["id", "step_id", "status", "error"], "order": "set"},
+        {"table": "pipeline_executions", "key": ["id"], "columns": ["id", "status"], "order": "set"}
+      ],
+      "failure": "gobby.storage.pipelines.LocalPipelineExecutionManager.get_expired_approval_steps",
+      "failure_recorded_calls": 3,
+      "failure_recorded_calls_reason": "The loop sleeps first inside its pass, so the sleep that ends the second iteration is followed by a third query before the loop sees the shutdown request.",
+      "next_delay_ms": 60000,
+      "failure_next_delay_ms": 60000
+    }
+  }
+}

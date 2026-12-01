@@ -22,6 +22,7 @@ use gobby_daemon::front_door::health::{HealthFamily, SERVED_BY_HEADER};
 use gobby_daemon::front_door::routes::{FAMILIES, RouteFamily, unimplemented_families};
 use gobby_daemon::front_door::waivers::{WaiverManifest, is_native_extension, surface_matches};
 use gobby_daemon::serve::{PublicListener, serve};
+use gobby_projects::PROJECTS;
 use gobby_test_support::corpus_v2::{
     CORPUS_DIR, RESPONSE_HEADER_ALLOWLIST, apply_masks, is_json, load_all_cases, load_manifest,
     normalized_response, read_json, redact_secrets, request_target,
@@ -381,7 +382,19 @@ async fn replay_in_declared_backend_state(
     }
 }
 
+/// Whether a family serves requests itself. Router routes always count. Route claims count
+/// only when the family's compiled default backend is Native: under a Proxy default the
+/// front door never consults a claim, so the family serves nothing natively yet.
+fn has_native_surface(family: &dyn RouteFamily<FrontDoorState>) -> bool {
+    family.router().has_routes()
+        || (family.default_backend() == RouteBackend::Native && !family.route_claims().is_empty())
+}
+
 /// Every parity violation between the manifest and the families gdaemon registers.
+///
+/// Each registered family declares "native" or "proxy". A "native" family needs corpus
+/// cases. A "proxy" family forwards every request unchanged and needs none, so "proxy"
+/// is refused for a family with router routes or route claims.
 fn parity_violations(
     manifest_families: &Map<String, Value>,
     case_families: &BTreeSet<String>,
@@ -390,16 +403,22 @@ fn parity_violations(
     let mut violations = Vec::new();
     for family in families {
         let name = family.name();
-        if !case_families.contains(name) {
-            violations.push(format!("{name}: registered family has no corpus case"));
-        }
         let declared = manifest_families
             .get(name)
             .and_then(|entry| entry["parity"].as_str());
-        if declared != Some("native") {
-            violations.push(format!(
-                "{name}: registered family has parity {declared:?}, expected \"native\""
-            ));
+        match declared {
+            Some("native") => {
+                if !case_families.contains(name) {
+                    violations.push(format!("{name}: registered family has no corpus case"));
+                }
+            }
+            Some("proxy") if !has_native_surface(*family) => {}
+            Some("proxy") => violations.push(format!(
+                "{name}: registered family has parity Some(\"proxy\") but serves native routes"
+            )),
+            other => violations.push(format!(
+                "{name}: registered family has parity {other:?}, expected \"native\" or \"proxy\""
+            )),
         }
     }
     let routes: BTreeMap<String, RouteBackend> = manifest_families
@@ -646,7 +665,7 @@ fn precheck_rejects_missing_or_mismatched_parity() {
     );
     assert_eq!(
         proxied,
-        ["health: registered family has parity Some(\"proxy\"), expected \"native\""]
+        ["health: registered family has parity Some(\"proxy\") but serves native routes"]
     );
 
     let unregistered = parity_violations(
@@ -662,4 +681,67 @@ fn precheck_rejects_missing_or_mismatched_parity() {
         unregistered,
         ["tasks: native parity but gdaemon registers no such family"]
     );
+
+    let no_surface: &[&dyn RouteFamily<FrontDoorState>] = &[&PROJECTS];
+
+    let proxy_without_case = parity_violations(
+        &families(json!({"projects": {"parity": "proxy", "origin": "python"}})),
+        &cases(&[]),
+        no_surface,
+    );
+    assert_eq!(proxy_without_case, Vec::<String>::new());
+
+    let native_without_case = parity_violations(
+        &families(json!({"projects": {"parity": "native", "origin": "python"}})),
+        &cases(&[]),
+        no_surface,
+    );
+    assert_eq!(
+        native_without_case,
+        ["projects: registered family has no corpus case"]
+    );
+
+    let absent = parity_violations(&families(json!({})), &cases(&[]), no_surface);
+    assert_eq!(
+        absent,
+        ["projects: registered family has parity None, expected \"native\" or \"proxy\""]
+    );
+
+    // A family whose compiled default is Native and whose only surface is route claims
+    // still serves natively, so parity "proxy" is refused for it.
+    let native_claims: &[&dyn RouteFamily<FrontDoorState>] = &[&NativeClaimsFamily];
+    let proxied_claims = parity_violations(
+        &families(json!({"native_claims": {"parity": "proxy", "origin": "gdaemon"}})),
+        &cases(&[]),
+        native_claims,
+    );
+    assert_eq!(
+        proxied_claims,
+        ["native_claims: registered family has parity Some(\"proxy\") but serves native routes"]
+    );
+}
+
+/// A family with no router routes, the Projects claim rows and a compiled Native default.
+struct NativeClaimsFamily;
+
+impl RouteFamily<FrontDoorState> for NativeClaimsFamily {
+    fn name(&self) -> &'static str {
+        "native_claims"
+    }
+
+    fn prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn router(&self) -> axum::Router<FrontDoorState> {
+        axum::Router::new()
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
+    }
+
+    fn route_claims(&self) -> &'static [gobby_core::route_family::RouteClaim] {
+        <gobby_projects::ProjectsFamily as RouteFamily<FrontDoorState>>::route_claims(&PROJECTS)
+    }
 }

@@ -1,0 +1,38 @@
+{
+  "schema_version": 3,
+  "name": "memory_admission_get_api_memories_search_agent_token",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "ledger_key": "HTTP GET /api/memories/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/search",
+    "query": {
+      "q": "corpus admission probe"
+    },
+    "headers": {
+      "X-Gobby-Session-Id": "@session_id:other@"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "other"
+      }
+    }
+  ],
+  "mask": []
+}

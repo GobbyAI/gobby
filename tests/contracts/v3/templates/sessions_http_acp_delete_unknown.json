@@ -1,0 +1,22 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_acp_delete_unknown",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/sessions/{session_id}/acp/delete",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/193d123a-4fc9-50ba-8836-2d6f5abe0a42/acp/delete",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

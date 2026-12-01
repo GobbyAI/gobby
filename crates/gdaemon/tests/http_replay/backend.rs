@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +17,9 @@ use axum::http::{Request, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
+use gobby_daemon::front_door::admission::agent::AgentAuthority;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::compare::{CompareLog, Outcome, Record, log_path};
 use gobby_daemon::front_door::health::BackendState;
@@ -47,8 +49,9 @@ pub const NO_NATIVE_BACKEND: &str = "no-native-backend";
 /// Method and path of each request a stub backend received, in arrival order.
 pub type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-/// A test-only family under `/api/probe`. Its one native route answers `native-answer`; every
-/// other probe path has no native handler, so it falls through to the proxy.
+/// A test-only family under `/probe`. Its one native route answers `native-answer`; every
+/// other probe path has no native handler, so it falls through to the proxy. The prefix is
+/// outside the protected prefixes, so a case sent with no credential is served natively.
 pub struct Probe;
 
 impl RouteFamily<FrontDoorState> for Probe {
@@ -56,10 +59,10 @@ impl RouteFamily<FrontDoorState> for Probe {
         "probe"
     }
     fn prefixes(&self) -> &'static [&'static str] {
-        &["/api/probe"]
+        &["/probe"]
     }
     fn router(&self) -> Router<FrontDoorState> {
-        Router::new().route("/api/probe/native", get(|| async { NATIVE_ANSWER }))
+        Router::new().route("/probe/native", get(|| async { NATIVE_ANSWER }))
     }
 }
 
@@ -134,12 +137,96 @@ pub async fn start_listener_task(
     target: SocketAddr,
     home: &Path,
 ) -> (SocketAddr, JoinHandle<()>) {
+    start_door_task(&Door::of(families), backends, target, home).await
+}
+
+/// An agent bearer a door presents, with what its admission verifies it against: the Gobby
+/// home holding the capability signing key the bearer was signed with, and the hub state its
+/// capability's liveness and identity headers are read from.
+#[derive(Clone)]
+pub struct AgentBearer {
+    pub home: PathBuf,
+    pub authority: Arc<dyn AgentAuthority>,
+    /// The `authorization` header value.
+    pub bearer: String,
+}
+
+/// The bearer credential an HTTP case sent through a door carries. A door that proxies the
+/// request whole needs none; one that authenticates the request itself needs the credential
+/// the recorder presented, which the driver mints in its place.
+#[derive(Clone, Default)]
+pub enum Presents {
+    /// The case's own headers, unchanged.
+    #[default]
+    AsRecorded,
+    /// The replay key, which the door's authentication resolves, as the recorder's request
+    /// carried its bootstrap key.
+    ReplayKey,
+    /// An agent bearer, which the door's admission verifies.
+    Agent(AgentBearer),
+}
+
+/// The route families a driver listener is built from, the family context its state holds,
+/// and the credential an HTTP case sent through it presents: [`Door::compiled`] is the
+/// compiled route families over the default context presenting each case as recorded, the
+/// door every replay uses unless its caller names another.
+#[derive(Clone)]
+pub struct Door {
+    pub families: Vec<&'static dyn RouteFamily<FrontDoorState>>,
+    pub context: Option<Arc<FamilyContext>>,
+    pub presents: Presents,
+}
+
+impl Door {
+    /// The compiled route families over the default family context.
+    pub fn compiled() -> Self {
+        Self::of(FAMILIES)
+    }
+
+    /// `families` over the default family context, presenting each case as recorded.
+    pub fn of(families: &[&'static dyn RouteFamily<FrontDoorState>]) -> Self {
+        Self {
+            families: families.to_vec(),
+            context: None,
+            presents: Presents::AsRecorded,
+        }
+    }
+
+    /// The `authorization` header an HTTP case sent through this door carries in place of its
+    /// own, if any.
+    pub fn bearer(&self) -> Option<String> {
+        match &self.presents {
+            Presents::AsRecorded => None,
+            Presents::ReplayKey => Some(super::mcp_session::replay_bearer()),
+            Presents::Agent(agent) => Some(agent.bearer.clone()),
+        }
+    }
+}
+
+/// As [`start_listener_task`], for the families and family context of `door`, resolving the
+/// replay key or verifying the agent bearer the door presents.
+pub async fn start_door_task(
+    door: &Door,
+    backends: &Backends,
+    target: SocketAddr,
+    home: &Path,
+) -> (SocketAddr, JoinHandle<()>) {
+    let resolver =
+        matches!(door.presents, Presents::ReplayKey).then(super::mcp_session::replay_resolver);
     let auth = Arc::new(
-        AuthState::new("driver-secret".into(), None, driver_bootstrap(home)).expect("auth"),
+        AuthState::new("driver-secret".into(), resolver, driver_bootstrap(home)).expect("auth"),
     );
     let mut state = FrontDoorState::new(target, BackendState::Down, auth);
+    if let Presents::Agent(agent) = &door.presents {
+        state = state
+            .with_credential_home(agent.home.clone())
+            .with_agent_authority(Arc::clone(&agent.authority));
+    }
+    if let Some(context) = &door.context {
+        state.context = Arc::clone(context);
+    }
     state.compare_log = Some(Arc::new(CompareLog::open(home).expect("compare log")));
-    let table = RouteTable::new(families, backends.routes(), &state);
+    let table = RouteTable::new(&door.families, backends.routes(), &state);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind listener");
@@ -389,7 +476,7 @@ async fn backend_per_family_comes_from_the_constructor() {
         let addr = start_listener(&[&PROBE], &backends, target, home.path()).await;
         seen.lock().expect("seen").clear();
 
-        let (status, text) = get_text(addr, "/api/probe/native").await;
+        let (status, text) = get_text(addr, "/probe/native").await;
         assert_eq!((status, text.as_str()), (200, body), "{backends:?}");
         assert_eq!(
             seen.lock().expect("seen").len(),
@@ -407,10 +494,10 @@ async fn get_makes_two_stub_requests_and_records_match() {
     let addr = start_listener(&[&PROBE], &backends, target, home.path()).await;
 
     // The probe has no handler for this path, so the native leg falls through to the same stub.
-    let (status, text) = get_text(addr, "/api/probe/shared").await;
+    let (status, text) = get_text(addr, "/probe/shared").await;
     assert_eq!((status, text.as_str()), (200, STUB_ANSWER));
     let requests = seen.lock().expect("seen").clone();
-    let get = ("GET".to_owned(), "/api/probe/shared".to_owned());
+    let get = ("GET".to_owned(), "/probe/shared".to_owned());
     assert_eq!(requests, vec![get.clone(), get], "both legs reach the stub");
 
     let records = read_records(home.path());

@@ -481,7 +481,12 @@ def _build_mcp_manager(
         oauth_authorizer=automatic_oauth_authorization,
         stdio_errlog_path=str(resolved_log_path(config.logging, RUNTIME_LOG_FILENAME)),
     )
-    schedule_oauth_keepalive(manager, loop)
+    # A marked worker runs the keepalive as a periodic group instead. The stdlib-only gate
+    # is read at call time, as the storage phase reads it.
+    from gobby.worker.gate import in_worker
+
+    if not in_worker():
+        schedule_oauth_keepalive(manager, loop)
 
     def _dispose_mcp_manager() -> None:
         cancel_oauth_keepalive(manager, loop)
@@ -519,14 +524,22 @@ def _build_message_processor(
         if hook_manager is not None:
             processor.set_hook_manager(hook_manager)
         runner.message_processor = processor
-        future = asyncio.run_coroutine_threadsafe(processor.start(), loop)
-        try:
-            future.result(timeout=4.5)
-        except BaseException:
-            future.cancel()
-            if runner.message_processor is processor:
-                runner.message_processor = None
-            raise
+        # A marked worker starts its processor from the message_processor start op. Until
+        # that op admits it, the processor stays constructed and stopped. The flag is read
+        # after the processor is published, so the op starts any revision this one races.
+        deferred = (
+            getattr(runner, "worker_form", False) is True
+            and getattr(runner, "processor_start_admitted", False) is not True
+        )
+        if not deferred:
+            future = asyncio.run_coroutine_threadsafe(processor.start(), loop)
+            try:
+                future.result(timeout=4.5)
+            except BaseException:
+                future.cancel()
+                if runner.message_processor is processor:
+                    runner.message_processor = None
+                raise
         if hook_manager is not None:
             hook_manager._session_coordinator.reregister_active_sessions(
                 message_processor=processor

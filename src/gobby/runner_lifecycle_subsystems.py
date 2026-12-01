@@ -15,7 +15,6 @@ from gobby.hooks.terminal_handoff_delivery import (
     resume_dead_handoff_dispatches,
     resume_unconfirmed_compact_expiries,
 )
-from gobby.runner_background_services import start_background_services
 from gobby.runner_hook_replay import _run_agent_hook_replay_barrier
 from gobby.runner_lifecycle_agents import (
     _reap_orphaned_srt_runners_on_startup,
@@ -26,7 +25,12 @@ from gobby.runner_lifecycle_callbacks import reconcile_agent_lifecycle_state
 from gobby.runner_lifecycle_reconcile import _reconcile_agent_runs_after_restart
 from gobby.runner_lifecycle_startup import StartupTracker, timed_startup_phase
 from gobby.runner_maintenance.isolation import deleting_worktree_recovery
-from gobby.runner_startup_code_index import _repair_code_index_bm25, _start_code_index_tasks
+from gobby.runner_startup_code_index import (
+    _repair_code_index_bm25 as _repair_code_index_bm25,
+)
+from gobby.runner_startup_code_index import (
+    _start_code_index_tasks as _start_code_index_tasks,
+)
 from gobby.storage.sessions import SessionManager
 from gobby.utils.machine_id import require_machine_id
 
@@ -864,10 +868,7 @@ async def init_subsystems(
             tracker,
         ),
     )
-    # Both HTTP and WebSocket must serve while the CPU workers import.
-    # Recheck shutdown below: it can begin while this barrier is pending.
-    if services is None or not bool(getattr(services, "shutdown_in_progress", False)):
-        await start_background_services(tracker)
+    # Shutdown can begin while the UI development server starts.
     if services is not None and bool(getattr(services, "shutdown_in_progress", False)):
         logger.info("Subsystem initialization stopped because daemon shutdown is in progress")
         return

@@ -1,7 +1,7 @@
 """Allow-listed domain-invocation op table.
 
 Each served op has one ``DomainOp(...)`` entry in ``_REGISTRATIONS``, among them the
-recovery ops of ``gobby.worker.recovery``.
+recovery ops of ``gobby.worker.recovery`` and the periodic ops.
 
 Caller ownership. A worker op binds no caller and no daemon-owned
 execution. ``require_machine_owned`` returns at once because no caller scope is bound
@@ -23,7 +23,7 @@ import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gobby.worker.decode import Bool, Int, Optional, Spec, StrArray
+from gobby.worker.decode import Bool, Int, Optional, Spec, Str, StrArray
 
 
 class OpRegistrationError(Exception):
@@ -72,6 +72,98 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="recovery.restart_recovery_ready",
         func="gobby.worker.recovery:restart_recovery_ready",
         params={"failed_steps": StrArray()},
+    ),
+    # One start op per worker start-list entry, in start order.
+    DomainOp(
+        name="services.start.message_processor",
+        func="gobby.worker.services:start_message_processor",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.owner_loop_bindings",
+        func="gobby.worker.services:start_owner_loop_bindings",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.coordination_waits",
+        func="gobby.worker.services:start_coordination_waits",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.http_serve",
+        func="gobby.worker.services:start_http_serve",
+        params={"lifespan": StrArray()},
+    ),
+    DomainOp(
+        name="services.start.web_chat_runtime",
+        func="gobby.worker.services:start_web_chat_runtime",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.generation_endpoint_health",
+        func="gobby.worker.services:start_generation_endpoint_health",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.terminal_host",
+        func="gobby.worker.services:start_terminal_host",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.websocket_server",
+        func="gobby.worker.services:start_websocket_server",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.mcp_connections",
+        func="gobby.worker.services:start_mcp_connections",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.code_index_bm25",
+        func="gobby.worker.services:start_code_index_bm25",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.embedding_check",
+        func="gobby.worker.services:start_embedding_check",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.expansion_cleanup",
+        func="gobby.worker.services:start_expansion_cleanup",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.vector_store",
+        func="gobby.worker.services:start_vector_store",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.code_index_tasks",
+        func="gobby.worker.services:start_code_index_tasks",
+        params={"bm25_ready": Bool()},
+    ),
+    DomainOp(
+        name="services.start.ui_development_server",
+        func="gobby.worker.services:start_ui_development_server",
+        params={},
+    ),
+    DomainOp(
+        name="services.start.startup_ready",
+        func="gobby.worker.services:start_startup_ready",
+        params={},
+    ),
+    # The communications slot of the recovery order and its inbound open.
+    DomainOp(
+        name="services.communications_start",
+        func="gobby.worker.services:communications_start",
+        params={},
+    ),
+    DomainOp(
+        name="services.communications_inbound_open",
+        func="gobby.worker.services:communications_inbound_open",
+        params={},
     ),
     DomainOp(
         name="recovery.restart_session_reconciliation",
@@ -136,6 +228,26 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="recovery.pipeline_recovery",
         func="gobby.worker.recovery:pipeline_recovery",
         params={"barrier_complete": Bool(), "held_session_ids": StrArray()},
+    ),
+    DomainOp(
+        name="cron.startup_reconcile",
+        func="gobby.worker.periodic.cron:startup_reconcile",
+        params={},
+    ),
+    DomainOp(
+        name="periodic.schedule",
+        func="gobby.worker.periodic.runtime:periodic_schedule",
+        params={"generation": Int(), "bound_natives": StrArray()},
+    ),
+    DomainOp(
+        name="periodic.start",
+        func="gobby.worker.periodic.runtime:periodic_start",
+        params={"group": Str(), "attempt": Str(), "segment": Int(), "deadline_ms": Optional(Int())},
+    ),
+    DomainOp(
+        name="periodic.poll",
+        func="gobby.worker.periodic.runtime:periodic_poll",
+        params={"group": Str(), "attempt": Str(), "segment": Int()},
     ),
 )
 

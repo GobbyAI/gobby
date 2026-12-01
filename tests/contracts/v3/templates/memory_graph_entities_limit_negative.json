@@ -1,0 +1,19 @@
+{
+  "schema_version": 3,
+  "name": "memory_graph_entities_limit_negative",
+  "kind": "http",
+  "family": "memory",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/memories/graph/entities",
+  "request": {
+    "method": "GET",
+    "path": "/api/memories/graph/entities",
+    "query": {
+      "limit": "-1"
+    },
+    "headers": {},
+    "body": null
+  },
+  "mask": []
+}

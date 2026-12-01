@@ -19,6 +19,8 @@ from gobby.worker.phase_ids import InitPhase
 
 _ACTIVE: ContextVar[PhaseGate | None] = ContextVar("gobby_worker_phase_gate", default=None)
 _OWNER: ContextVar[object | None] = ContextVar("gobby_worker_owner", default=None)
+# The process flag behind in_worker(); a marked start's serve_worker sets it while it serves.
+_IN_WORKER = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +114,23 @@ def owner_scope(owner: object) -> Iterator[object]:
         yield owner
     finally:
         _OWNER.reset(token)
+
+
+def mark_in_worker() -> None:
+    """Record that this process serves a marked worker channel, before any phase runs."""
+    global _IN_WORKER
+    _IN_WORKER = True
+
+
+def clear_in_worker() -> None:
+    """Record that this process no longer serves a worker channel."""
+    global _IN_WORKER
+    _IN_WORKER = False
+
+
+def in_worker() -> bool:
+    """Whether this process serves a marked worker channel. An unmarked start never does."""
+    return _IN_WORKER
 
 
 def current_owner() -> Any:

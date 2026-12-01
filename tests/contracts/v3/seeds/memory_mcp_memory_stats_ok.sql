@@ -1,0 +1,2 @@
+-- One live memory of the case project, which the statistics count.
+INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type, tags, rationale, created_at, updated_at, deleted_at, dream_action) VALUES ('1c2abd8e-01a2-5251-8478-623553c918e8', '49d30535-8d20-54d1-a29f-fa377f570374', false, 'fact', 'Corpus memory for the memory_mcp_memory_stats_ok case.', 'user', '[]'::jsonb, 'Recorded by the memory corpus.', '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00', NULL, NULL);

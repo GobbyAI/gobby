@@ -1,0 +1,2 @@
+-- One message between two principals other than the caller.
+INSERT INTO inter_session_messages (id, from_session, to_session, content, priority, sent_at, message_type) VALUES ('5d90e464-cb9d-5495-813c-75c47d822f54', (SELECT id FROM sessions WHERE external_id = 'agents_mcp_get_message_outsider/sender'), (SELECT id FROM sessions WHERE external_id = 'agents_mcp_get_message_outsider/recipient'), 'Synthetic message.', 'normal', '2026-01-01T00:00:00+00:00', 'message');

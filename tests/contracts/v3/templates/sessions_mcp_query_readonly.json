@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_query_readonly",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "MCP gobby-sessions:query_readonly",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-sessions",
+    "tool": "query_readonly",
+    "arguments": {
+      "sql": "SELECT 1 AS one"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

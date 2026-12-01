@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "sessions_mcp_schema_send_keys",
+  "kind": "mcp",
+  "family": "sessions_mcp",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:c6fa785c82b2db4f423f5d0647c32e1149734a35"
+  ],
+  "ledger_key": "MCP HTTP gobby:get_tool_schema",
+  "invocation": {
+    "transport": "http",
+    "server": "gobby",
+    "tool": "get_tool_schema",
+    "arguments": {
+      "server_name": "gobby-sessions",
+      "tool_name": "send_keys",
+      "project_id": "49e7c13b-5668-5404-8d3b-92e736c8341b"
+    }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "content": [
+        {
+          "text": "{\n  \"success\": true,\n  \"tool\": {\n    \"name\": \"send_keys\",\n    \"description\": \"Send keystrokes to a session's terminal. This is for terminal control; use `gobby-agents:send_message` for direct cross-session agent communication. Autonomous agent-run sessions cannot use this tool. Targets must be the caller, in the same project, or in the same agent tree. Use literal=true (default) to paste text — one or more trailing \\\\n characters produce exactly one Enter after the literal paste settles. Use literal=false for native key names (for example ctrl_u); unsupported names fail on managed panes instead of becoming text. An optional idempotency_key is 1 to 128 characters from [A-Za-z0-9._:-]; retries preserve indeterminate outcomes without redispatch.\",\n    \"inputSchema\": {\n      \"type\": \"object\",\n      \"properties\": {\n        \"session_id\": {\n          \"type\": \"string\"\n        },\n        \"keys\": {\n          \"type\": \"string\"\n        },\n        \"literal\": {\n          \"type\": \"boolean\",\n          \"default\": true\n        },\n        \"idempotency_key\": {\n          \"type\": \"string\"\n        }\n      },\n      \"required\": [\n        \"session_id\",\n        \"keys\"\n      ]\n    }\n  }\n}",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "structuredContent": {
+        "success": true,
+        "tool": {
+          "name": "send_keys",
+          "description": "Send keystrokes to a session's terminal. This is for terminal control; use `gobby-agents:send_message` for direct cross-session agent communication. Autonomous agent-run sessions cannot use this tool. Targets must be the caller, in the same project, or in the same agent tree. Use literal=true (default) to paste text — one or more trailing \\n characters produce exactly one Enter after the literal paste settles. Use literal=false for native key names (for example ctrl_u); unsupported names fail on managed panes instead of becoming text. An optional idempotency_key is 1 to 128 characters from [A-Za-z0-9._:-]; retries preserve indeterminate outcomes without redispatch.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "string"
+              },
+              "keys": {
+                "type": "string"
+              },
+              "literal": {
+                "type": "boolean",
+                "default": true
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id",
+              "keys"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "mask": []
+}

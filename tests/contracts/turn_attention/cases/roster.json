@@ -1,0 +1,2512 @@
+{
+  "cases": [
+    {
+      "id": "roster_run_entries_fall_back_to_session_attention",
+      "kind": "roster",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_seat",
+          "name": "synthetic-child-a",
+          "parent": "session",
+          "status": "awaiting_input",
+          "status_line": "synthetic status line"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-child-b",
+          "parent": "session",
+          "status": "active",
+          "last_message": "synthetic first line\nsynthetic last line\n\n"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-a",
+          "child": "synthetic-child-a",
+          "agent_name": "synthetic-agent-name",
+          "model": "synthetic-model"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-b",
+          "child": "synthetic-child-b"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-c",
+          "status": "queued",
+          "provider": "claude"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-done",
+          "status": "completed"
+        },
+        {
+          "op": "set_variables",
+          "seat": "synthetic-child-b",
+          "variables": {
+            "_agent_type": "synthetic-definition"
+          }
+        },
+        {
+          "op": "open_prompt",
+          "entry": "session:synthetic-child-a",
+          "session": "synthetic-child-a",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "open_prompt",
+          "entry": "run:synthetic-run-b",
+          "run": "synthetic-run-b",
+          "session": "synthetic-child-b",
+          "text": "Pick another synthetic path?\n❯ 1. Synthetic left\n  2. Synthetic right\n"
+        },
+        {
+          "op": "seed_row",
+          "entry": "session:synthetic-child-b",
+          "session": "synthetic-child-b",
+          "state": null,
+          "payload": {
+            "turn_lifecycle": {
+              "generation": 2,
+              "turn_state": "terminal",
+              "provider_error": {
+                "error_type": "synthetic_error",
+                "message": "synthetic failure",
+                "attempts": 2,
+                "retryable": true,
+                "generation": 2
+              }
+            }
+          }
+        },
+        {
+          "op": "read_roster"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "set_variables"
+          },
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "seed_row"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 2,
+              "entries": [
+                {
+                  "entry_id": "run:@id-03@",
+                  "run_id": "@id-03@",
+                  "session_id": "@id-01@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "awaiting_input",
+                  "definition": "synthetic-agent-name",
+                  "attention": {
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  },
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": "synthetic status line",
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": "synthetic-model",
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "run:@id-04@",
+                  "run_id": "@id-04@",
+                  "session_id": "@id-02@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": "synthetic-definition",
+                  "attention": {
+                    "attention_id": "@uuid:2@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "4cf6f7268f8eb4047d81c419fa554f4b15c23225aa02f283c5e55256b7d69977",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick another synthetic path?\n❯ 1. Synthetic left\n  2. Synthetic right",
+                      "options": [
+                        {
+                          "label": "Synthetic left",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic right",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "4cf6f7268f8eb4047d81c419fa554f4b15c23225aa02f283c5e55256b7d69977"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  },
+                  "provider_error": {
+                    "error_type": "synthetic_error",
+                    "message": "synthetic failure",
+                    "attempts": 2,
+                    "retryable": true,
+                    "generation": 2
+                  },
+                  "task": null,
+                  "status_line": "synthetic last line",
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "run:@id-05@",
+                  "run_id": "@id-05@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "queued",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "claude",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "roster_session_entries_skip_run_children_and_unclaimed",
+      "kind": "roster",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-child",
+          "parent": "session"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-claimed",
+          "status": "idle"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-ended",
+          "status": "expired"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-exited",
+          "status": "paused"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-idle",
+          "status": "idle"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-pending",
+          "status": "waiting"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-terminal",
+          "status": "interrupted"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-child",
+          "session": "synthetic-seat-child"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-ended",
+          "session": "synthetic-seat-ended"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-exited",
+          "session": "synthetic-seat-exited",
+          "state": "exited"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-pending",
+          "session": "synthetic-seat-pending",
+          "state": "pending"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-live",
+          "session": "synthetic-seat-terminal"
+        },
+        {
+          "op": "seed_task",
+          "name": "synthetic-task-claimed",
+          "title": "synthetic claimed task",
+          "seq_num": 7,
+          "claimed_by": "synthetic-seat-claimed"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run",
+          "child": "synthetic-seat-child"
+        },
+        {
+          "op": "read_roster"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_task"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 0,
+              "entries": [
+                {
+                  "entry_id": "run:@id-01@",
+                  "run_id": "@id-01@",
+                  "session_id": "@id-02@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-03@",
+                  "run_id": null,
+                  "session_id": "@id-03@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "idle",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": {
+                    "id": "@id-09@",
+                    "ref": "#7",
+                    "title": "synthetic claimed task",
+                    "claim_holder": true
+                  },
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-07@",
+                  "run_id": null,
+                  "session_id": "@id-07@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "waiting",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-14@",
+                    "backend": "native",
+                    "state": "pending",
+                    "attach": null
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-08@",
+                  "run_id": null,
+                  "session_id": "@id-08@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "interrupted",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-13@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-live",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "roster_claimed_task_prefers_live_claim",
+      "kind": "roster",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-a"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-b"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-c"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-d"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-x"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-d",
+          "session": "synthetic-seat-d"
+        },
+        {
+          "op": "seed_task",
+          "name": "synthetic-task-spawn",
+          "title": "synthetic spawn task",
+          "seq_num": 11
+        },
+        {
+          "op": "seed_task",
+          "name": "synthetic-task-live",
+          "title": "synthetic live claim",
+          "seq_num": 12,
+          "claimed_by": "synthetic-seat-a"
+        },
+        {
+          "op": "seed_task",
+          "name": "synthetic-task-b1",
+          "title": "synthetic older claim",
+          "seq_num": 21,
+          "claimed_by": "synthetic-seat-b"
+        },
+        {
+          "op": "seed_task",
+          "name": "synthetic-task-b2",
+          "title": "synthetic newer claim",
+          "seq_num": 22,
+          "claimed_by": "synthetic-seat-b",
+          "updated_seconds": 10
+        },
+        {
+          "op": "seed_task",
+          "name": "synthetic-task-c1",
+          "title": "synthetic active claim",
+          "seq_num": 31,
+          "claimed_by": "synthetic-seat-c"
+        },
+        {
+          "op": "seed_task",
+          "name": "synthetic-task-c2",
+          "title": "synthetic newer inactive claim",
+          "claimed_by": "synthetic-seat-c",
+          "updated_seconds": 10
+        },
+        {
+          "op": "seed_task",
+          "name": "synthetic-task-d",
+          "title": "synthetic closed claim",
+          "seq_num": 41,
+          "claimed_by": "synthetic-seat-d",
+          "closed": true
+        },
+        {
+          "op": "set_variables",
+          "seat": "synthetic-seat-c",
+          "variables": {
+            "active_task_id": "=synthetic-task-c1"
+          }
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-a",
+          "child": "synthetic-seat-a",
+          "task": "synthetic-task-spawn"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-x",
+          "child": "synthetic-seat-x",
+          "task": "synthetic-task-spawn"
+        },
+        {
+          "op": "read_roster"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_task"
+          },
+          {
+            "op": "seed_task"
+          },
+          {
+            "op": "seed_task"
+          },
+          {
+            "op": "seed_task"
+          },
+          {
+            "op": "seed_task"
+          },
+          {
+            "op": "seed_task"
+          },
+          {
+            "op": "seed_task"
+          },
+          {
+            "op": "set_variables"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 0,
+              "entries": [
+                {
+                  "entry_id": "run:@id-01@",
+                  "run_id": "@id-01@",
+                  "session_id": "@id-03@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": {
+                    "id": "@id-13@",
+                    "ref": "#12",
+                    "title": "synthetic live claim",
+                    "claim_holder": true
+                  },
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "run:@id-02@",
+                  "run_id": "@id-02@",
+                  "session_id": "@id-07@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": {
+                    "id": "@id-14@",
+                    "ref": "#11",
+                    "title": "synthetic spawn task",
+                    "claim_holder": false
+                  },
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-04@",
+                  "run_id": null,
+                  "session_id": "@id-04@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": {
+                    "id": "@id-09@",
+                    "ref": "#22",
+                    "title": "synthetic newer claim",
+                    "claim_holder": true
+                  },
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-05@",
+                  "run_id": null,
+                  "session_id": "@id-05@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": {
+                    "id": "@id-10@",
+                    "ref": "#31",
+                    "title": "synthetic active claim",
+                    "claim_holder": true
+                  },
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-06@",
+                  "run_id": null,
+                  "session_id": "@id-06@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-15@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-d",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "roster_terminal_block_and_attach",
+      "kind": "roster",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-local"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-pending"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-remote"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-unbound",
+          "terminal_context": {
+            "terminal": "synthetic-term-unbound"
+          }
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-local",
+          "session": "synthetic-seat-local"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-pending",
+          "session": "synthetic-seat-pending",
+          "state": "pending"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-remote",
+          "session": "synthetic-seat-remote",
+          "machine": "remote"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-unbound"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-run",
+          "state": "orphaned"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run",
+          "terminal": "synthetic-term-run"
+        },
+        {
+          "op": "read_roster"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 0,
+              "entries": [
+                {
+                  "entry_id": "run:@id-01@",
+                  "run_id": "@id-01@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-09@",
+                    "backend": "native",
+                    "state": "orphaned",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-run",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-02@",
+                  "run_id": null,
+                  "session_id": "@id-02@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-06@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-local",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-03@",
+                  "run_id": null,
+                  "session_id": "@id-03@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-07@",
+                    "backend": "native",
+                    "state": "pending",
+                    "attach": null
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-04@",
+                  "run_id": null,
+                  "session_id": "@id-04@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-08@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": null
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-05@",
+                  "run_id": null,
+                  "session_id": "@id-05@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-10@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-unbound",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "roster_model_display_names",
+      "kind": "roster",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "catalog": {
+        "codex": {
+          "synthetic-model-known": "Synthetic Known Model"
+        },
+        "claude": {
+          "synthetic-model-other": "Synthetic Other Model"
+        }
+      },
+      "steps": [
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-known",
+          "model": "synthetic-model-known"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-unknown",
+          "model": "synthetic-model-unlisted"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-unnamed"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-known",
+          "session": "synthetic-seat-known"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-unknown",
+          "session": "synthetic-seat-unknown"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-unnamed",
+          "session": "synthetic-seat-unnamed"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-other",
+          "provider": "claude",
+          "model": "synthetic-model-other"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-unnamed",
+          "provider": "claude"
+        },
+        {
+          "op": "read_roster"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 0,
+              "entries": [
+                {
+                  "entry_id": "run:@id-01@",
+                  "run_id": "@id-01@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "claude",
+                  "model": "synthetic-model-other",
+                  "model_display_name": "Synthetic Other Model",
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "run:@id-02@",
+                  "run_id": "@id-02@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "claude",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-03@",
+                  "run_id": null,
+                  "session_id": "@id-03@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": "synthetic-model-known",
+                  "model_display_name": "Synthetic Known Model",
+                  "terminal": {
+                    "terminal_id": "@id-06@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-known",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-04@",
+                  "run_id": null,
+                  "session_id": "@id-04@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": "synthetic-model-unlisted",
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-07@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-unknown",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-05@",
+                  "run_id": null,
+                  "session_id": "@id-05@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-08@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-unnamed",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [
+              {
+                "collaborator": "capability_catalog",
+                "method": "find_models",
+                "args": [
+                  "claude",
+                  [
+                    "synthetic-model-other"
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              },
+              {
+                "collaborator": "capability_catalog",
+                "method": "find_models",
+                "args": [
+                  "codex",
+                  [
+                    "synthetic-model-known",
+                    "synthetic-model-unlisted"
+                  ]
+                ],
+                "kwargs": {},
+                "outcome": "ok"
+              }
+            ],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "roster_metadata_chips",
+      "kind": "roster",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term",
+          "session": "synthetic-seat"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run"
+        },
+        {
+          "op": "seed_metadata",
+          "entry": "session:synthetic-seat",
+          "text": "synthetic seat chip",
+          "ttl_ms": 5000
+        },
+        {
+          "op": "seed_metadata",
+          "entry": "run:synthetic-run",
+          "text": "synthetic run chip",
+          "ttl_ms": 2000
+        },
+        {
+          "op": "read_roster"
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 3
+        },
+        {
+          "op": "read_roster"
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 3
+        },
+        {
+          "op": "read_roster"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "seed_metadata"
+          },
+          {
+            "op": "seed_metadata"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 2,
+              "entries": [
+                {
+                  "entry_id": "run:@id-01@",
+                  "run_id": "@id-01@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00",
+                  "metadata": {
+                    "text": "synthetic run chip",
+                    "expires_at": "2026-11-23T12:00:02+00:00"
+                  }
+                },
+                {
+                  "entry_id": "session:@id-02@",
+                  "run_id": null,
+                  "session_id": "@id-02@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-03@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00",
+                  "metadata": {
+                    "text": "synthetic seat chip",
+                    "expires_at": "2026-11-23T12:00:05+00:00"
+                  }
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 2,
+              "entries": [
+                {
+                  "entry_id": "run:@id-01@",
+                  "run_id": "@id-01@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-02@",
+                  "run_id": null,
+                  "session_id": "@id-02@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-03@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00",
+                  "metadata": {
+                    "text": "synthetic seat chip",
+                    "expires_at": "2026-11-23T12:00:05+00:00"
+                  }
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 2,
+              "entries": [
+                {
+                  "entry_id": "run:@id-01@",
+                  "run_id": "@id-01@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-02@",
+                  "run_id": null,
+                  "session_id": "@id-02@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-03@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "roster_ordering_and_cursor",
+      "kind": "roster",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-a"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-b"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-c"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-a",
+          "session": "synthetic-seat-a"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-b",
+          "session": "synthetic-seat-b"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-c",
+          "session": "synthetic-seat-c"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-a"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-b"
+        },
+        {
+          "op": "seed_run",
+          "name": "synthetic-run-c"
+        },
+        {
+          "op": "read_roster"
+        },
+        {
+          "op": "open_prompt",
+          "entry": "session:synthetic-seat-b",
+          "session": "synthetic-seat-b",
+          "text": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no\n"
+        },
+        {
+          "op": "read_roster"
+        },
+        {
+          "op": "open_prompt",
+          "entry": "run:synthetic-run-c",
+          "run": "synthetic-run-c",
+          "session": "session",
+          "text": "Pick another synthetic path?\n❯ 1. Synthetic left\n  2. Synthetic right\n"
+        },
+        {
+          "op": "read_roster"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "seed_run"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 0,
+              "entries": [
+                {
+                  "entry_id": "run:@id-01@",
+                  "run_id": "@id-01@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "run:@id-02@",
+                  "run_id": "@id-02@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "run:@id-03@",
+                  "run_id": "@id-03@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-04@",
+                  "run_id": null,
+                  "session_id": "@id-04@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-07@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-a",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-05@",
+                  "run_id": null,
+                  "session_id": "@id-05@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-08@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-b",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-06@",
+                  "run_id": null,
+                  "session_id": "@id-06@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-09@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-c",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          },
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 1,
+              "entries": [
+                {
+                  "entry_id": "run:@id-01@",
+                  "run_id": "@id-01@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "run:@id-02@",
+                  "run_id": "@id-02@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "run:@id-03@",
+                  "run_id": "@id-03@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-04@",
+                  "run_id": null,
+                  "session_id": "@id-04@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-07@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-a",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-05@",
+                  "run_id": null,
+                  "session_id": "@id-05@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": {
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  },
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-08@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-b",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-06@",
+                  "run_id": null,
+                  "session_id": "@id-06@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-09@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-c",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          },
+          {
+            "op": "open_prompt"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 2,
+              "entries": [
+                {
+                  "entry_id": "run:@id-01@",
+                  "run_id": "@id-01@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "run:@id-02@",
+                  "run_id": "@id-02@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "run:@id-03@",
+                  "run_id": "@id-03@",
+                  "session_id": null,
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "running",
+                  "definition": null,
+                  "attention": {
+                    "attention_id": "@uuid:2@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "4cf6f7268f8eb4047d81c419fa554f4b15c23225aa02f283c5e55256b7d69977",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick another synthetic path?\n❯ 1. Synthetic left\n  2. Synthetic right",
+                      "options": [
+                        {
+                          "label": "Synthetic left",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic right",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "4cf6f7268f8eb4047d81c419fa554f4b15c23225aa02f283c5e55256b7d69977"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  },
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": "@id-00@",
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": null,
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-04@",
+                  "run_id": null,
+                  "session_id": "@id-04@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-07@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-a",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-05@",
+                  "run_id": null,
+                  "session_id": "@id-05@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": {
+                    "attention_id": "@uuid:1@",
+                    "state": "blocked",
+                    "reason": "question",
+                    "kind": "actionable",
+                    "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389",
+                    "payload": {
+                      "kind": "question",
+                      "excerpt": "Pick a synthetic path?\n❯ 1. Synthetic yes\n  2. Synthetic no",
+                      "options": [
+                        {
+                          "label": "Synthetic yes",
+                          "option": 1
+                        },
+                        {
+                          "label": "Synthetic no",
+                          "option": 2
+                        }
+                      ],
+                      "fingerprint": "ef61a99415bfbc159fc7c9eb336b68c3ccd1d87b8e3d5d3119b911ff1ac51389"
+                    },
+                    "since": "2026-11-23T12:00:00+00:00",
+                    "seen_at": null
+                  },
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-08@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-b",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-06@",
+                  "run_id": null,
+                  "session_id": "@id-06@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-09@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-c",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "roster_cache_serves_cursor_keyed_payload",
+      "kind": "roster",
+      "provenance": "synthetic",
+      "session": {
+        "external_id": "synthetic-session",
+        "source": "codex",
+        "status": "active"
+      },
+      "steps": [
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-a"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-a",
+          "session": "synthetic-seat-a"
+        },
+        {
+          "op": "read_roster"
+        },
+        {
+          "op": "seed_seat",
+          "name": "synthetic-seat-b"
+        },
+        {
+          "op": "seed_terminal",
+          "name": "synthetic-term-b",
+          "session": "synthetic-seat-b"
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 0.5
+        },
+        {
+          "op": "read_roster"
+        },
+        {
+          "op": "advance_clock",
+          "seconds": 0.6
+        },
+        {
+          "op": "read_roster"
+        }
+      ],
+      "expect": {
+        "steps": [
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 0,
+              "entries": [
+                {
+                  "entry_id": "session:@id-01@",
+                  "run_id": null,
+                  "session_id": "@id-01@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-03@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-a",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          },
+          {
+            "op": "seed_seat"
+          },
+          {
+            "op": "seed_terminal"
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 0,
+              "entries": [
+                {
+                  "entry_id": "session:@id-01@",
+                  "run_id": null,
+                  "session_id": "@id-01@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-03@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-a",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          },
+          {
+            "op": "advance_clock"
+          },
+          {
+            "op": "read_roster",
+            "result": {
+              "epoch": "synthetic-epoch",
+              "seq": 0,
+              "entries": [
+                {
+                  "entry_id": "session:@id-01@",
+                  "run_id": null,
+                  "session_id": "@id-01@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-03@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-a",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                },
+                {
+                  "entry_id": "session:@id-02@",
+                  "run_id": null,
+                  "session_id": "@id-02@",
+                  "machine_id": "@machine@",
+                  "project_id": "@project@",
+                  "lifecycle_status": "active",
+                  "definition": null,
+                  "attention": null,
+                  "provider_error": null,
+                  "task": null,
+                  "status_line": null,
+                  "parent_session_id": null,
+                  "provider": "codex",
+                  "model": null,
+                  "model_display_name": null,
+                  "terminal": {
+                    "terminal_id": "@id-04@",
+                    "backend": "native",
+                    "state": "live",
+                    "attach": {
+                      "backend": "native",
+                      "frame_host_epoch": "synthetic-host-epoch",
+                      "host_socket": "@home@/.gobby/gterm-frames.sock",
+                      "host_terminal_id": "synthetic-term-b",
+                      "socket_path": null,
+                      "pane_id": null,
+                      "server_pid": null,
+                      "server_start_time": null
+                    }
+                  },
+                  "last_activity_at": "2026-11-23T12:00:00+00:00"
+                }
+              ]
+            },
+            "calls": [],
+            "logs": []
+          }
+        ]
+      }
+    }
+  ]
+}

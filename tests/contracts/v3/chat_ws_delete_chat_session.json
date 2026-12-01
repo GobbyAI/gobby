@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "name": "chat_ws_delete_chat_session",
+  "kind": "ws",
+  "family": "chat_ws",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:fb1076401280d0d6256fb5f1fcb3d777eef98b78"
+  ],
+  "ledger_key": "WS message delete_chat",
+  "invocation": {
+    "frames": [
+      "{\"type\": \"delete_chat\", \"conversation_id\": \"chat-ws-deleted\", \"session_id\": \"@session_id:deleted@\"}"
+    ],
+    "until": {
+      "type": "chat_deleted"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "deleted",
+        "agent": "synthetic-deleted"
+      }
+    }
+  ],
+  "response": [
+    "{\"client_id\":\"@uuid:1@\",\"conversation_ids\":[],\"latency\":0.0,\"type\":\"connection_established\",\"user_id\":\"20000000-0000-4000-8000-000000000001\"}",
+    "{\"conversation_id\":\"chat-ws-deleted\",\"type\":\"chat_deleted\"}"
+  ],
+  "db_delta": [
+    {
+      "table": "sessions",
+      "key": [
+        "id"
+      ],
+      "columns": [
+        "id",
+        "status"
+      ],
+      "normalizers": {
+        "id": "uuid_ordinal"
+      },
+      "order": "set",
+      "recorded": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          {
+            "key": {
+              "id": "@uuid:1@"
+            },
+            "column": "status",
+            "before": "active",
+            "after": "expired"
+          }
+        ]
+      }
+    }
+  ],
+  "normalizers": {
+    "/response/0/client_id": "uuid_ordinal"
+  },
+  "mask": []
+}

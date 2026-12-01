@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_add_missing_name",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP POST /api/mcp/servers",
+  "request": {
+    "method": "POST",
+    "path": "/api/mcp/servers",
+    "query": {},
+    "headers": {},
+    "body": {"transport": "stdio", "command": "mux-stdio", "scope": "global"}
+  },
+  "mask": []
+}

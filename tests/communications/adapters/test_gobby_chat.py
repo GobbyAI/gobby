@@ -206,7 +206,8 @@ def test_parse_inbound_valid(adapter: GobbyChatAdapter) -> None:
     assert msg.content == "Hello world"
     assert msg.session_id == "conv-123"
     assert msg.identity_id == "user-456"
-    assert msg.id == "msg-789"
+    assert msg.id == ""
+    assert msg.platform_message_id == "msg-789"
     assert msg.channel_id == ""
     assert msg.metadata_json["platform_channel_id"] == "gobby_chat"
     assert msg.metadata_json["external_username"] == "user-456"
@@ -222,10 +223,11 @@ def test_parse_inbound_missing_content(adapter: GobbyChatAdapter) -> None:
     assert adapter.parse_inbound({"content": 123}) is None
 
 
-def test_parse_inbound_generates_id(adapter: GobbyChatAdapter) -> None:
+def test_parse_inbound_without_client_id(adapter: GobbyChatAdapter) -> None:
     msg = adapter.parse_inbound({"content": "test", "user_id": "user-456"})
     assert msg is not None
-    assert msg.id  # Should have a generated UUID
+    assert msg.id == ""
+    assert msg.platform_message_id is None
 
 
 # --- Registration ---

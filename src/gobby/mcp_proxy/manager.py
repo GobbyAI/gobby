@@ -27,6 +27,7 @@ from gobby.mcp_proxy.lazy import LazyServerConnector, RetryConfig
 from gobby.mcp_proxy.models import (
     ConnectionState,
     HealthState,
+    MCPConnectFailed,
     MCPConnectionHealth,
     MCPError,
     MCPServerConfig,
@@ -229,7 +230,7 @@ class MCPClientManager:
 
                 db = getattr(self.mcp_db_manager, "db", None)
                 if db is None:
-                    raise ValueError("MCP OAuth requires a database-backed secret store")
+                    raise MCPError("MCP OAuth requires a database-backed secret store")
                 return create_transport_connection(resolved_config, secret_store=SecretStore(db))
             return create_transport_connection(
                 resolved_config,
@@ -268,6 +269,7 @@ class MCPClientManager:
         arguments: dict[str, Any] | None = None,
         timeout: float | None = None,
         session_id: str | None = None,
+        connect_failure: MCPConnectFailed | None = None,
     ) -> Any:
         self._lazy_connector.start_request(server_id)
         try:
@@ -279,6 +281,7 @@ class MCPClientManager:
                 timeout,
                 session_id,
                 logger,
+                connect_failure=connect_failure,
             )
             # Every connection managed here is external; internal registries
             # dispatch separately. This also protects direct HTTP/WS fallbacks.

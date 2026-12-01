@@ -419,7 +419,7 @@ def _unobserved_rows(inventory: Mapping[str, Any], observed_keys: set[str]) -> l
 # Lifespan creation sites in _app_lifecycle.py that a boot may not reach (R22). Each is
 # emitted as an unobserved outside entry (observed false, key null) unless a boot sees it.
 STATIC_LIFESPAN_CITES: dict[str, dict[str, Any]] = {
-    "src/gobby/servers/_app_lifecycle.py:183": {
+    "src/gobby/servers/_app_lifecycle.py:194": {
         "creator": (
             "gobby.servers._app_lifecycle:"
             "create_lifespan.<locals>.lifespan.<locals>._broadcast_session_change"
@@ -431,11 +431,11 @@ STATIC_LIFESPAN_CITES: dict[str, dict[str, Any]] = {
             "default": None,
             "param": None,
             "seconds": None,
-            "source": "src/gobby/servers/_app_lifecycle.py:183",
+            "source": "src/gobby/servers/_app_lifecycle.py:194",
             "wake": "event",
         },
     },
-    "src/gobby/servers/_app_lifecycle.py:277": {
+    "src/gobby/servers/_app_lifecycle.py:289": {
         "creator": "gobby.servers._app_lifecycle:create_lifespan.<locals>.lifespan",
         "target": (
             "gobby.servers._app_lifecycle:"

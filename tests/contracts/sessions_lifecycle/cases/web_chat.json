@@ -1,0 +1,376 @@
+{
+  "cases": [
+    {
+      "id": "web_chat_registry_unavailable",
+      "kind": "web_chat",
+      "operation": "registry_unavailable",
+      "caller": "synthetic-chat",
+      "sessions": [
+        {
+          "name": "synthetic-chat",
+          "source": "claude",
+          "session_type": "web_chat"
+        }
+      ],
+      "expect": {
+        "tool_result": {
+          "compacted": false,
+          "reason": "web_chat session registry is not available",
+          "error_code": "web_chat_registry_unavailable"
+        },
+        "state": {
+          "synthetic-chat": {
+            "status": "active",
+            "variables": {},
+            "handoffs": {
+              "staged": 0,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "web_chat_idle_compact_delivered",
+      "kind": "web_chat",
+      "operation": "compact",
+      "caller": "synthetic-chat",
+      "sessions": [
+        {
+          "name": "synthetic-chat",
+          "source": "claude",
+          "session_type": "web_chat"
+        }
+      ],
+      "chat": {},
+      "expect": {
+        "tool_result": {
+          "compacted": true,
+          "command": "/compact",
+          "via": "web_chat",
+          "queued": false,
+          "handoff_delivered": true,
+          "attempt_id": "@hex:1@",
+          "handoff_staged": true
+        },
+        "chat_messages": [
+          "/compact",
+          "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. Consuming it is allowed and required during a restart or cutover hold; do not wait for DAEMON BACK. `wait_for_coordination` and `send_message` stay allowed during the hold; keep other held task work paused. The previous `set_handoff` succeeded and compacted this session even if the transcript shows that call as cancelled; do not call `set_handoff` again unless there is new context pressure."
+        ],
+        "state": {
+          "synthetic-chat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "handoff_pull_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": [
+                "compact"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "web_chat_active_turn_compact_queued",
+      "kind": "web_chat",
+      "operation": "compact",
+      "caller": "synthetic-chat",
+      "active_turn": true,
+      "sessions": [
+        {
+          "name": "synthetic-chat",
+          "source": "claude",
+          "session_type": "web_chat"
+        }
+      ],
+      "chat": {},
+      "expect": {
+        "tool_result": {
+          "compacted": true,
+          "command": "/compact",
+          "via": "web_chat",
+          "queued": true,
+          "handoff_delivered": false,
+          "attempt_id": "@hex:1@",
+          "handoff_staged": true
+        },
+        "queued_state": {
+          "synthetic-chat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        },
+        "chat_messages": [
+          "/compact",
+          "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. Consuming it is allowed and required during a restart or cutover hold; do not wait for DAEMON BACK. `wait_for_coordination` and `send_message` stay allowed during the hold; keep other held task work paused. The previous `set_handoff` succeeded and compacted this session even if the transcript shows that call as cancelled; do not call `set_handoff` again unless there is new context pressure."
+        ]
+      }
+    },
+    {
+      "id": "web_chat_failed_drain_restores_prior_status",
+      "kind": "web_chat",
+      "operation": "compact",
+      "caller": "synthetic-chat",
+      "sessions": [
+        {
+          "name": "synthetic-chat",
+          "source": "claude",
+          "session_type": "web_chat",
+          "status": "paused"
+        }
+      ],
+      "chat": {
+        "fail": [
+          "/compact"
+        ],
+        "precompact_status": "awaiting_handoff"
+      },
+      "expect": {
+        "tool_result": {
+          "compacted": false,
+          "reason": "web_chat compaction stream ended before DoneEvent"
+        },
+        "chat_messages": [
+          "/compact"
+        ],
+        "state": {
+          "synthetic-chat": {
+            "status": "paused",
+            "variables": {
+              "failed_handoff_attempt": {
+                "attempt_id": "@hex:1@",
+                "delivery_state": "failed_not_deliverable",
+                "found_work": [],
+                "handoff_record_id": "@uuid:1@"
+              }
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "web_chat_queued_compact_drained_after_turn",
+      "kind": "web_chat",
+      "operation": "queued_drain",
+      "caller": "synthetic-chat",
+      "active_turn": true,
+      "sessions": [
+        {
+          "name": "synthetic-chat",
+          "source": "claude",
+          "session_type": "web_chat"
+        }
+      ],
+      "chat": {},
+      "expect": {
+        "tool_result": {
+          "compacted": true,
+          "command": "/compact",
+          "via": "web_chat",
+          "queued": true,
+          "handoff_delivered": false,
+          "attempt_id": "@hex:1@",
+          "handoff_staged": true
+        },
+        "queued_state": {
+          "synthetic-chat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        },
+        "chat_messages": [
+          "/compact",
+          "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. Consuming it is allowed and required during a restart or cutover hold; do not wait for DAEMON BACK. `wait_for_coordination` and `send_message` stay allowed during the hold; keep other held task work paused. The previous `set_handoff` succeeded and compacted this session even if the transcript shows that call as cancelled; do not call `set_handoff` again unless there is new context pressure."
+        ],
+        "state": {
+          "synthetic-chat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "handoff_pull_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": [
+                "compact"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "web_chat_queued_compact_failure_restores",
+      "kind": "web_chat",
+      "operation": "queued_drain",
+      "caller": "synthetic-chat",
+      "active_turn": true,
+      "sessions": [
+        {
+          "name": "synthetic-chat",
+          "source": "claude",
+          "session_type": "web_chat"
+        }
+      ],
+      "chat": {
+        "fail": [
+          "/compact"
+        ],
+        "precompact_status": "awaiting_handoff"
+      },
+      "expect": {
+        "tool_result": {
+          "compacted": true,
+          "command": "/compact",
+          "via": "web_chat",
+          "queued": true,
+          "handoff_delivered": false,
+          "attempt_id": "@hex:1@",
+          "handoff_staged": true
+        },
+        "queued_state": {
+          "synthetic-chat": {
+            "status": "active",
+            "variables": {
+              "set_handoff_pending": {
+                "attempt_id": "@hex:1@",
+                "clear_session": false,
+                "created_at": "2026-11-23T12:00:00+00:00",
+                "handoff_record_id": "@uuid:1@",
+                "prior_handoff_markdown": null,
+                "prior_status": "active",
+                "restore_state": {
+                  "missing_markers": [
+                    "_handoff_turn_end_pending",
+                    "handoff_pull_pending",
+                    "set_handoff_found_work",
+                    "set_handoff_pending"
+                  ],
+                  "prior_markers": {}
+                }
+              },
+              "handoff_pull_pending": true,
+              "_handoff_turn_end_pending": true,
+              "set_handoff_found_work": []
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        },
+        "chat_messages": [
+          "/compact"
+        ],
+        "state": {
+          "synthetic-chat": {
+            "status": "active",
+            "variables": {
+              "failed_handoff_attempt": {
+                "attempt_id": "@hex:1@",
+                "delivery_state": "failed_not_deliverable",
+                "found_work": [],
+                "handoff_record_id": "@uuid:1@"
+              }
+            },
+            "handoffs": {
+              "staged": 1,
+              "delivered": []
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "schema_version": 3,
+  "name": "chat_history_get_page",
+  "kind": "http",
+  "family": "chat_history",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/chat/{conversation_id}/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/chat/corpus-chat-page/messages",
+    "query": {"after_seq": "1", "limit": "2"},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {"sql": "chat_history_get_page.sql"}
+  ],
+  "mask": []
+}

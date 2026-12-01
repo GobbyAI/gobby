@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "name": "memory_mcp_delete_memory_internal_error",
+  "kind": "mcp",
+  "family": "memory",
+  "backend": "up",
+  "credential": "session:caller",
+  "group": "redaction",
+  "tags": [
+    "debt:memory.mcp-delete-memory.internal-error-redaction"
+  ],
+  "ledger_key": "MCP gobby-memory:delete_memory",
+  "invocation": {
+    "transport": "rest",
+    "server": "gobby-memory",
+    "tool": "delete_memory",
+    "arguments": {
+      "memory_id": "a1bf5eb6-4b19-58ac-8c06-51f560b7fe00"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller",
+        "agent": "synthetic-memory-seat"
+      }
+    },
+    {
+      "sql": "memory_mcp_delete_memory_internal_error.sql"
+    }
+  ],
+  "mask": []
+}

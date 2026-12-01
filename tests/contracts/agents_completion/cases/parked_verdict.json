@@ -1,0 +1,528 @@
+{
+  "cases": [
+    {
+      "id": "parked-memory-only-subscriber-holds-the-idle-reprompt",
+      "kind": "parked_verdict",
+      "provenance": "synthetic",
+      "description": "A session waiting on a completion held only in the in-memory registry is parked: the idle check neither counts nor reprompts its quiet run.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "registered": [
+          "child"
+        ],
+        "watched": {},
+        "op": "idle"
+      },
+      "expect": {
+        "result": 0,
+        "calls": [],
+        "registry": {
+          "registered": [
+            "@completion@"
+          ],
+          "results": {},
+          "subscribers": {
+            "@completion@": [
+              "@session:child@"
+            ]
+          }
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "attention_states": []
+        }
+      }
+    },
+    {
+      "id": "parked-durable-only-subscriber-does-not-hold-the-idle-reprompt",
+      "kind": "parked_verdict",
+      "provenance": "synthetic",
+      "description": "A session waiting on a completion held only as a durable subscriber row is not parked for the idle check: its quiet run is reprompted.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "durable": [
+          "child"
+        ],
+        "watched": {},
+        "op": "idle"
+      },
+      "expect": {
+        "result": 1,
+        "calls": [
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "idle-reprompt-clear:@run@",
+              "steps": [
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ],
+                [
+                  "key",
+                  "ctrl_u"
+                ],
+                [
+                  "key",
+                  "ctrl_k"
+                ],
+                [
+                  "key",
+                  "backspace"
+                ],
+                [
+                  "key",
+                  "delete"
+                ]
+              ]
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "write_coordinator",
+            "method": "write_coordinator.run_sequence",
+            "args": [],
+            "kwargs": {
+              "action_key": "idle-reprompt:@run@",
+              "steps": [
+                [
+                  "text",
+                  "Continue working on your task. When your work is complete, call gobby-agents:end_agent_run with current_state and next_steps to end this agent run."
+                ],
+                [
+                  "key",
+                  "enter"
+                ]
+              ]
+            },
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [
+            {
+              "completion_id": "@completion@",
+              "session_id": "@session:child@"
+            }
+          ],
+          "inter_session_messages": [],
+          "attention_states": []
+        }
+      }
+    },
+    {
+      "id": "parked-memory-only-subscriber-skips-the-stuck-intervention",
+      "kind": "parked_verdict",
+      "provenance": "synthetic",
+      "description": "A session waiting on a completion held only in the in-memory registry is parked: the autonomous stuck check skips its stagnant run and the run keeps running.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "registered": [
+          "child"
+        ],
+        "watched": {},
+        "stuck": {
+          "layer": "progress_stagnation",
+          "suggested_action": "stop",
+          "reason": "synthetic stagnation"
+        },
+        "op": "stuck"
+      },
+      "expect": {
+        "result": 0,
+        "calls": [
+          {
+            "collaborator": "stuck_detector",
+            "method": "is_stuck",
+            "args": [
+              "@session:child@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [
+            "@completion@"
+          ],
+          "results": {},
+          "subscribers": {
+            "@completion@": [
+              "@session:child@"
+            ]
+          }
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "running",
+              "agent_name": "synthetic-agent",
+              "error": null,
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": null
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "active",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "live",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [],
+          "inter_session_messages": [],
+          "attention_states": []
+        }
+      }
+    },
+    {
+      "id": "parked-durable-only-subscriber-does-not-skip-the-stuck-intervention",
+      "kind": "parked_verdict",
+      "provenance": "synthetic",
+      "description": "A session waiting on a completion held only as a durable subscriber row is not parked for the autonomous stuck check: its stagnant run is handled and failed.",
+      "input": {
+        "seed": {
+          "sessions": {
+            "child": {
+              "status": "active"
+            }
+          }
+        },
+        "durable": [
+          "child"
+        ],
+        "watched": {},
+        "stuck": {
+          "layer": "progress_stagnation",
+          "suggested_action": "stop",
+          "reason": "synthetic stagnation"
+        },
+        "op": "stuck"
+      },
+      "expect": {
+        "result": 1,
+        "calls": [
+          {
+            "collaborator": "stuck_detector",
+            "method": "is_stuck",
+            "args": [
+              "@session:child@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.notify",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {
+              "result": {
+                "status": "error",
+                "error": "autonomous stuck: synthetic stagnation",
+                "run_id": "@run@"
+              },
+              "message": "Agent @run@ failed",
+              "durable_subscriber_count": 0
+            },
+            "outcome": "ok"
+          },
+          {
+            "collaborator": "completion_registry",
+            "method": "completion_registry.cleanup",
+            "args": [
+              "@run@"
+            ],
+            "kwargs": {},
+            "outcome": "ok"
+          }
+        ],
+        "registry": {
+          "registered": [],
+          "results": {},
+          "subscribers": {}
+        },
+        "rows": {
+          "agent_runs": [
+            {
+              "id": "@run@",
+              "parent_session_id": "@parent@",
+              "child_session_id": "@session:child@",
+              "provider": "claude",
+              "status": "error",
+              "agent_name": "synthetic-agent",
+              "error": "autonomous stuck: synthetic stagnation",
+              "result": null,
+              "terminal_reason": null,
+              "terminal_id": "@terminal@",
+              "resume_metadata_json": {
+                "loop_dismissal_count": 0,
+                "spawn_lease_run_id": null
+              }
+            }
+          ],
+          "sessions": [
+            {
+              "id": "@parent@",
+              "parent_session_id": null,
+              "status": "active",
+              "agent_run_id": null
+            },
+            {
+              "id": "@session:child@",
+              "parent_session_id": "@parent@",
+              "status": "expired",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "terminals": [
+            {
+              "id": "@terminal@",
+              "state": "exited",
+              "session_id": "@session:child@",
+              "agent_run_id": "@run@"
+            }
+          ],
+          "completion_subscribers": [
+            {
+              "completion_id": "@completion@",
+              "session_id": "@session:child@"
+            }
+          ],
+          "inter_session_messages": [],
+          "attention_states": []
+        }
+      }
+    }
+  ]
+}

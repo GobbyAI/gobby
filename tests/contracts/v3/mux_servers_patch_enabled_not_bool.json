@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "name": "mux_servers_patch_enabled_not_bool",
+  "kind": "http",
+  "family": "mux",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:67388e68bec3ee9fa938427ee7bca0ff9f5aa2f5"
+  ],
+  "ledger_key": "HTTP PATCH /api/mcp/servers/{name}",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/mcp/servers/mux-stdio",
+    "query": {},
+    "headers": {},
+    "body": {
+      "enabled": "no",
+      "scope": "global"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": {
+        "success": false,
+        "error": "Required field: enabled (boolean)"
+      }
+    }
+  },
+  "mask": []
+}

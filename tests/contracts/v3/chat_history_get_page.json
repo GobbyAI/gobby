@@ -1,0 +1,55 @@
+{
+  "schema_version": 3,
+  "name": "chat_history_get_page",
+  "kind": "http",
+  "family": "chat_history",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:cb19879fc1cf47a7819efacdba01b167d1a356eb"
+  ],
+  "ledger_key": "HTTP GET /api/chat/{conversation_id}/messages",
+  "request": {
+    "method": "GET",
+    "path": "/api/chat/corpus-chat-page/messages",
+    "query": {
+      "after_seq": "1",
+      "limit": "2"
+    },
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "sql": "chat_history_get_page.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "messages": [
+        {
+          "id": "c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a1102",
+          "conversation_id": "corpus-chat-page",
+          "role": "agent",
+          "content": "corpus line two",
+          "seq": 2,
+          "created_at": "2026-01-01T00:00:02Z"
+        },
+        {
+          "id": "c4a7e2d1-5b3f-4e8a-9c61-0c0a0c0a1103",
+          "conversation_id": "corpus-chat-page",
+          "role": "user",
+          "content": "corpus line three",
+          "seq": 3,
+          "created_at": "2026-01-01T00:00:03Z"
+        }
+      ],
+      "max_seq": 5
+    }
+  },
+  "mask": []
+}

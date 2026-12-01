@@ -1,0 +1,8 @@
+{
+  "completions": [],
+  "embeddings": [
+    {"axis": 2, "texts": ["How the corpus surfaces a pinned memory"]},
+    {"axis": 2, "toward": 3, "texts": ["The corpus surfaces a pinned memory with its reason.\n\nWhy: Its reason becomes the when clause."]},
+    {"axis": 2, "toward": 4, "texts": ["The corpus surfaces a pinned memory without a reason.\n\nWhy: This reason is cleared after create."]}
+  ]
+}

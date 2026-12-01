@@ -1,0 +1,23 @@
+{
+  "schema_version": 3,
+  "name": "agents_http_admission_get_agents_running_local_operator",
+  "kind": "http",
+  "family": "agents_http",
+  "group": "machine_wide",
+  "backend": "up",
+  "credential": "operator",
+  "ledger_key": "HTTP GET /api/agents/running",
+  "request": {
+    "method": "GET",
+    "path": "/api/agents/running",
+    "query": {},
+    "headers": {},
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    }
+  ],
+  "mask": []
+}

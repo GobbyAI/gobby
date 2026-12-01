@@ -1,0 +1,27 @@
+{
+  "schema_version": 3,
+  "name": "sessions_http_terminal_binding_not_codex",
+  "kind": "http",
+  "family": "sessions_http",
+  "backend": "up",
+  "credential": "break_glass",
+  "ledger_key": "HTTP POST /api/sessions/{session_ref}/native-terminal-binding",
+  "request": {
+    "method": "POST",
+    "path": "/api/sessions/1d4e061c-0474-5c57-b43c-0ee067af35c9/native-terminal-binding",
+    "query": {},
+    "headers": {},
+    "body": {
+      "terminal_id": "d250d6f1-7be9-5ca0-a13a-6d79852c701e"
+    }
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "sessions_http_terminal_binding_not_codex.sql"
+    }
+  ],
+  "mask": []
+}

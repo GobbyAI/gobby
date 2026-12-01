@@ -227,22 +227,22 @@ def _get_qdrant_url(server: "HTTPServer", vector_store: Any | None) -> str | Non
     return config_url if isinstance(config_url, str) and config_url else None
 
 
-def _is_mcp_server_connected(mcp_manager: Any, name: str) -> bool:
+def _is_mcp_server_connected(mcp_manager: Any, server_id: str) -> bool:
     """Resolve connection state across concrete managers and lightweight test doubles."""
     is_connected = getattr(mcp_manager, "is_connected", None)
     if callable(is_connected):
         try:
-            result = is_connected(name)
+            result = is_connected(server_id)
             if isinstance(result, bool):
                 return result
         except Exception:
-            logger.debug("MCP manager is_connected failed for %s", name, exc_info=True)
+            logger.debug("MCP manager is_connected failed for %s", server_id, exc_info=True)
 
     connections = getattr(mcp_manager, "connections", {})
     if isinstance(connections, dict):
-        return name in connections
+        return server_id in connections
     if isinstance(connections, (list, set, tuple)):
-        return name in connections
+        return server_id in connections
     return False
 
 
@@ -452,8 +452,9 @@ def register_health_routes(router: APIRouter, server: "HTTPServer") -> None:
             try:
                 # Iterate over all configured servers, not just connected ones
                 for config in server.mcp_manager.server_configs:
-                    health = server.mcp_manager.health.get(config.name)
-                    is_connected = _is_mcp_server_connected(server.mcp_manager, config.name)
+                    # The manager keys health and connections by server id; the report is by name.
+                    health = server.mcp_manager.health.get(config.id)
+                    is_connected = _is_mcp_server_connected(server.mcp_manager, config.id)
                     mcp_health[config.name] = {
                         "connected": is_connected,
                         "status": (
