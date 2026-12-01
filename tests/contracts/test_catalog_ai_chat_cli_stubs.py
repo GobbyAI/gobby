@@ -63,7 +63,9 @@ def _request(body: dict[str, Any], checkout: Path) -> ToolChatRequest:
     )
 
 
-def _outcome(result: ToolChatResult) -> tuple[str, str | None, int | None, str | None, str]:
+def _outcome(
+    result: ToolChatResult,
+) -> tuple[str | None, str | None, int | None, str | None, str | None]:
     return (result.text, result.model, result.turns, result.adapter_style, result.stop_reason)
 
 

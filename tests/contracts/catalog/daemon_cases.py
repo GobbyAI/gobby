@@ -55,6 +55,7 @@ from tests.contracts.catalog.fakes.stubs import (
     StubExecutable,
     StubReply,
     StubTrigger,
+    stdio_steps,
 )
 from tests.contracts.catalog.harness_startup import (
     HARNESS_STARTUP_KEYS,
@@ -169,6 +170,7 @@ def _stubs(
                     stdout=str(reply.get("stdout", "")),
                     stderr=str(reply.get("stderr", "")),
                     exit_code=int(reply.get("exit_code", 0)),
+                    stdio=stdio_steps(reply.get("stdio") or ()),
                 )
                 for reply in entry["replies"]
             ),
