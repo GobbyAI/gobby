@@ -47,7 +47,7 @@ from gobby.workflows.definitions import (
 from gobby.workflows.dry_run import evaluate_agent_definition, evaluate_pipeline_definition
 from gobby.workflows.rule_validation_yaml import validate_rule_yaml
 from gobby.workflows.sync_pipelines import iter_bundled_pipeline_files
-from tests.contracts.catalog.catalog_tpl.fixture_tree import PYDANTIC_LINK
+from tests.contracts.catalog.catalog_tpl.fixture_tree import PYDANTIC_LINK, write_tree
 from tests.contracts.catalog.corpus import jsonable
 
 DRYRUN_FAMILIES = ("rules", "agents", "pipelines", "variables", "mcp_templates", "prompts")
@@ -320,8 +320,5 @@ def generate_tree(files: Mapping[str, str]) -> dict[str, dict[str, Any]]:
     """``generate`` over a synthetic tree of install-relative paths and texts."""
     with tempfile.TemporaryDirectory(prefix="catalog-tpl-gen-") as scratch:
         root = Path(scratch)
-        for relative, text in files.items():
-            target = root / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text, encoding="utf-8")
+        write_tree(root, files)
         return generate(root)

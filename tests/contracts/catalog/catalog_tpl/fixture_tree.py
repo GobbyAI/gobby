@@ -14,7 +14,7 @@ import os
 import re
 import tempfile
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -35,16 +35,39 @@ ISO_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")
 PYDANTIC_LINK = re.compile(r"\n? *For further information visit https://errors\.pydantic\.dev/\S+")
 
 
+def confined(root: Path, relatives: Iterable[str]) -> list[Path]:
+    """``root / relative`` for each path, refused unless every one resolves strictly beneath it.
+
+    Every path is checked before the caller touches any, so a refusal writes, removes and
+    chmods nothing. Both sides resolve, so ``..``, an absolute path and a symlink inside the
+    root that leads outside it are all refused, and a symlinked temporary root is not.
+    """
+    base = Path(os.path.realpath(root))
+    targets: list[Path] = []
+    for relative in relatives:
+        target = root / relative
+        resolved = Path(os.path.realpath(target))
+        if resolved == base or not resolved.is_relative_to(base):
+            raise ValueError(f"fixture path {relative!r} lies outside the fixture root")
+        targets.append(target)
+    return targets
+
+
 def write_tree(root: Path, files: Mapping[str, str | None]) -> None:
     """Write each install-relative file under ``root``; a ``None`` text removes the file."""
-    for relative, text in files.items():
-        path = root / relative
+    for path, text in zip(confined(root, files), files.values(), strict=True):
         if text is None:
             if path.exists():
                 path.unlink()
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+
+
+def make_unreadable(root: Path, relatives: Iterable[str]) -> None:
+    """Clear the mode of each install-relative path under ``root``."""
+    for path in confined(root, relatives):
+        os.chmod(path, 0)
 
 
 @contextmanager

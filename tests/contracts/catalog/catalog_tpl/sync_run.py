@@ -346,8 +346,7 @@ def run_sync_case(
                 fixture_tree.write_tree(root, step["files"])
                 observed.append("files")
             elif "unreadable" in step:
-                for relative in step["unreadable"]:
-                    os.chmod(root / relative, 0)
+                fixture_tree.make_unreadable(root, step["unreadable"])
                 observed.append("unreadable")
             elif "run" in step:
                 observed.append(_run(step, root, db))
