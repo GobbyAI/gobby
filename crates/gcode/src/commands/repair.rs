@@ -133,7 +133,7 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
             .is_some()
             .then(|| SnapshotHold::acquire(ctx, None))
             .transpose()?;
-        let full_reindex = match index::run_index_locked_with_hold(
+        let result = index::run_index_locked_with_hold(
             ctx,
             IndexRequest {
                 project_root: ctx.project_root.clone(),
@@ -144,7 +144,26 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
                 sync_projections: true,
             },
             hold,
-        )? {
+        );
+        if let Err(error) = result.as_ref()
+            && error.is::<crate::graph::code_graph::SnapshotHoldFailure>()
+        {
+            let restored = db::connect_readwrite(&ctx.database_url).and_then(|mut conn| {
+                api::restore_project_indexer_version(
+                    &mut conn,
+                    &machine_id,
+                    &ctx.project_id,
+                    current_version,
+                    previous_version.as_deref(),
+                )
+            });
+            if let Err(restore_error) = restored {
+                log::error!(
+                    "failed to restore the prior indexer stamp after {error:#}: {restore_error:#}"
+                );
+            }
+        }
+        let full_reindex = match result? {
             RunIndexLockedOutput::Projections(payload) => payload,
             RunIndexLockedOutput::IndexOnly(_) => {
                 anyhow::bail!("full reindex returned no projection report")

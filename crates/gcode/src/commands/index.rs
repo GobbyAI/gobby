@@ -496,7 +496,7 @@ pub(crate) fn run_index_locked_with_hold(
         sync::DEFAULT_PROJECTION_SYNC_STALL_TIMEOUT,
         &mut projection_progress,
         hold,
-    );
+    )?;
     outcome
         .degraded
         .extend(vector_reconcile::repair_after_index(

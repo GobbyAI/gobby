@@ -244,19 +244,42 @@ impl SnapshotHold {
     }
 }
 
+/// A snapshot hold could no longer protect the next graph write.
+#[derive(Debug)]
+pub(crate) struct SnapshotHoldFailure(anyhow::Error);
+
+impl std::fmt::Display for SnapshotHoldFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for SnapshotHoldFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 impl BatchGate for SnapshotHold {
     fn ensure(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
         #[cfg(test)]
         if let Some(remaining) = &mut self.ensures_before_failure {
-            anyhow::ensure!(
-                *remaining > 0,
-                "snapshot suspension heartbeat failed: test connection lost"
-            );
+            if *remaining == 0 {
+                return Err(SnapshotHoldFailure(anyhow::anyhow!(
+                    "snapshot suspension heartbeat failed: test connection lost"
+                ))
+                .into());
+            }
             *remaining -= 1;
         }
-        match self.suspension.as_mut() {
-            Some(suspension) => suspension.ensure(deadline),
-            None => Ok(()),
+        let Some(suspension) = self.suspension.as_mut() else {
+            return Ok(());
+        };
+        match suspension.ensure(deadline) {
+            Err(error) if !SnapshotWaitDeferred::is_in(&error) => {
+                Err(SnapshotHoldFailure(error).into())
+            }
+            outcome => outcome,
         }
     }
 }

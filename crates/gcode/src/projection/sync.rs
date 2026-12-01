@@ -294,7 +294,7 @@ pub(crate) fn sync_after_index_bounded(
     stall_timeout: Duration,
     progress: &mut dyn ProjectionProgressSink,
     hold: Option<SnapshotHold>,
-) -> ProjectionSyncReports {
+) -> anyhow::Result<ProjectionSyncReports> {
     let worker_ctx = ctx.clone();
     let worker_graph = graph_file_paths.to_vec();
     let worker_vectors = vector_file_paths.to_vec();
@@ -310,7 +310,7 @@ fn run_projection_phase_bounded<F>(
     stall_timeout: Duration,
     progress: &mut dyn ProjectionProgressSink,
     run: F,
-) -> ProjectionSyncReports
+) -> anyhow::Result<ProjectionSyncReports>
 where
     F: FnOnce(&mut ChannelProgressSink) -> anyhow::Result<ProjectionSyncReports> + Send + 'static,
 {
@@ -326,10 +326,10 @@ where
     if let Err(error) = spawned {
         // Spawning failed (resource exhaustion). Do not run inline: that would
         // reintroduce the unbounded lock hold this function exists to prevent.
-        return degraded_projection_reports(
+        return Ok(degraded_projection_reports(
             "projection_sync_spawn_failed",
             format!("failed to spawn projection sync worker: {error}"),
-        );
+        ));
     }
 
     let mut active_target: Option<ProjectionTarget> = None;
@@ -338,9 +338,15 @@ where
             Ok(ProjectionPhaseMessage::Progress(event)) => {
                 active_target = apply_relayed_progress(progress, event);
             }
-            Ok(ProjectionPhaseMessage::Done(Ok(reports))) => return reports,
+            Ok(ProjectionPhaseMessage::Done(Ok(reports))) => return Ok(reports),
             Ok(ProjectionPhaseMessage::Done(Err(error))) => {
-                return degraded_projection_reports("projection_sync_failed", format!("{error:#}"));
+                if error.is::<code_graph::SnapshotHoldFailure>() {
+                    return Err(error);
+                }
+                return Ok(degraded_projection_reports(
+                    "projection_sync_failed",
+                    format!("{error:#}"),
+                ));
             }
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(target) = active_target.take() {
@@ -353,7 +359,10 @@ where
                     stall_timeout.as_secs(),
                 );
                 log::error!("{message}");
-                return degraded_projection_reports("projection_sync_timeout", message);
+                return Ok(degraded_projection_reports(
+                    "projection_sync_timeout",
+                    message,
+                ));
             }
             Err(RecvTimeoutError::Disconnected) => {
                 // Worker dropped its sender without a Done message (it panicked).
@@ -361,10 +370,10 @@ where
                     progress.finish(target);
                 }
                 log::error!("projection sync worker exited without a result");
-                return degraded_projection_reports(
+                return Ok(degraded_projection_reports(
                     "projection_sync_worker_lost",
                     "projection sync worker exited without a result".to_string(),
-                );
+                ));
             }
         }
     }
@@ -559,6 +568,9 @@ fn sync_graph_files(
             None => code_graph::cleanup_orphans(ctx),
         };
         if let Err(error) = cleanup {
+            if error.is::<code_graph::SnapshotHoldFailure>() {
+                return Err(error);
+            }
             return Ok(ProjectionSyncReport::degraded_from_error_with_counts(
                 &error,
                 report.synced_files,

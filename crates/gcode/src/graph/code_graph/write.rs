@@ -22,7 +22,9 @@ mod sync_plan;
 
 #[cfg(test)]
 pub(crate) use bulk::hold_observer;
-pub(crate) use bulk::{BatchGate, BatchOutcome, LazySnapshotHold, SnapshotHold, Unsuspended};
+pub(crate) use bulk::{
+    BatchGate, BatchOutcome, LazySnapshotHold, SnapshotHold, SnapshotHoldFailure, Unsuspended,
+};
 pub(crate) use deletion::{
     NODE_LABELS, count_file_projection_nodes_query, delete_content_version_queries,
     delete_empty_file_node_query, delete_file_graph_queries, delete_file_node_query,

@@ -35,6 +35,7 @@ pub(crate) fn with_required_core_graph<T>(
             message: "graph query returned no value".to_string(),
         }
         .into()),
+        Err(error) if error.is::<super::SnapshotHoldFailure>() => Err(error),
         Err(error) => Err(GraphReadError::QueryFailed {
             message: format!("{error:#}"),
         }

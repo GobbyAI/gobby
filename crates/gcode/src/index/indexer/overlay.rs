@@ -139,7 +139,7 @@ pub(super) fn index_overlay_files(
         let parent_outcome =
             primary::index_with_connection(conn, &parent_request, &parent_ctx, options)?;
         if request.sync_projections {
-            parent_degraded.extend(sync_parent_projections(&parent_ctx, &parent_outcome));
+            parent_degraded.extend(sync_parent_projections(&parent_ctx, &parent_outcome)?);
             parent_degraded.extend(hotspot_snapshot::refresh_after_index(&parent_ctx));
         }
         parent_degraded.extend(parent_outcome.degraded);
@@ -486,7 +486,7 @@ pub(super) fn index_overlay_files(
 fn sync_parent_projections(
     parent_ctx: &Context,
     parent_outcome: &IndexOutcome,
-) -> Vec<IndexDegradation> {
+) -> anyhow::Result<Vec<IndexDegradation>> {
     let reports = sync::sync_after_index_bounded(
         parent_ctx,
         &parent_outcome.graph_file_paths,
@@ -494,8 +494,8 @@ fn sync_parent_projections(
         sync::DEFAULT_PROJECTION_SYNC_STALL_TIMEOUT,
         &mut SilentProjectionProgress,
         None,
-    );
-    [
+    )?;
+    Ok([
         (ProjectionTarget::Graph, reports.graph),
         (ProjectionTarget::Vectors, reports.vector),
     ]
@@ -511,7 +511,7 @@ fn sync_parent_projections(
             ),
         },
     )
-    .collect()
+    .collect())
 }
 
 /// The overlay's divergence from the base commit its pins were taken at, or

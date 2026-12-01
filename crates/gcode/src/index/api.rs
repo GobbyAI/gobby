@@ -495,6 +495,28 @@ pub fn project_indexer_version(
         .flatten())
 }
 
+/// Restore the prior stamp when repair's graph write stopped after the index pass.
+pub(crate) fn restore_project_indexer_version(
+    conn: &mut impl GenericClient,
+    machine_id: &str,
+    project_id: &str,
+    interrupted_version: &str,
+    previous_version: Option<&str>,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "UPDATE code_indexed_project_states
+         SET indexer_version = $4
+         WHERE machine_id = $1 AND project_id = $2 AND indexer_version = $3",
+        &[
+            &id_param(machine_id)?,
+            &id_param(project_id)?,
+            &interrupted_version,
+            &previous_version,
+        ],
+    )?;
+    Ok(())
+}
+
 /// The SQL condition that the `code_indexed_files` row aliased `f` names a version the DEFINES
 /// writer gives an edge: a symbol row of that version with a non-empty name. The writer also drops
 /// a symbol with an empty id, which a stored row never has (its id is a non-null uuid).
