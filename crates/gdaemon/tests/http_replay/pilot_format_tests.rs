@@ -1000,6 +1000,30 @@ fn a_catalog_case_may_name_the_provider_loopback_channel() {
     }
 }
 
+#[test]
+fn a_catalog_case_validates_provider_loopback_order() {
+    for (order, accepted) in [
+        (json!("request"), true),
+        (json!("arrival"), false),
+        (Value::Null, false),
+    ] {
+        let candidate = case_with_side_effects(
+            "catalog_probe_loopback_order",
+            json!([{"channel": "provider_loopback", "match": {"fakes": ["synthetic_llm"], "order": order}}]),
+        );
+        let refusal = parse_case(&candidate).err().map(|error| error.to_string());
+        if accepted {
+            assert!(refusal.is_none(), "request order was refused: {refusal:?}");
+        } else {
+            assert!(
+                refusal.as_deref().is_some_and(|text| text
+                    .contains("a provider_loopback side effect's order is absent or \"request\"")),
+                "invalid order {order} must be refused: {refusal:?}"
+            );
+        }
+    }
+}
+
 /// `case` whose request is a multipart POST built from `request` fields over a null body.
 fn multipart_case(request: Value) -> Value {
     let mut object = case("catalog_probe_multipart", "none", &[])
@@ -1278,6 +1302,37 @@ fn a_catalog_case_may_name_the_git_delta_channel() {
                 .is_some_and(|text| text.contains("repos")),
             "{what} loads: {refusal:?}"
         );
+    }
+}
+
+#[test]
+fn a_catalog_case_validates_git_delta_paths() {
+    for (paths, accepted) in [
+        (json!([]), true),
+        (json!(["src/main.rs"]), true),
+        (json!(["/tmp/elsewhere"]), false),
+        (json!(["../elsewhere"]), false),
+        (json!([5]), false),
+        (json!("src/main.rs"), false),
+    ] {
+        let candidate = case_with_side_effects(
+            "catalog_probe_git_delta_paths",
+            json!([{"channel": "git_delta", "match": {"repos": ["checkout"], "paths": paths}}]),
+        );
+        let refusal = parse_case(&candidate).err().map(|error| error.to_string());
+        if accepted {
+            assert!(
+                refusal.is_none(),
+                "valid paths {paths} were refused: {refusal:?}"
+            );
+        } else {
+            assert!(
+                refusal.as_deref().is_some_and(|text| text.contains(
+                    "a git_delta side effect's paths are relative paths in the repository"
+                )),
+                "invalid paths {paths} must be refused: {refusal:?}"
+            );
+        }
     }
 }
 
