@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:5e2daac9adde78d2e3633fdfcbc9803079ea16ec"
+    "head:f0bbc871e5101fea3a314012e25f9de2b0d8324c"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -345,7 +345,7 @@
             "api_key": "@secret@",
             "collection_prefix": "code_symbols_",
             "port": 6333,
-            "url": null
+            "url": "@default_vectors_url@"
           }
         },
         "gobby-tasks": {
@@ -1496,7 +1496,7 @@
             "api_key": "@secret@",
             "collection_prefix": "code_symbols_",
             "port": 6333,
-            "url": null
+            "url": "@default_vectors_url@"
           }
         },
         "gobby-tasks": {
