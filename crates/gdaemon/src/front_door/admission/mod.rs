@@ -57,6 +57,26 @@ const PUBLIC_PATHS: [&str; 7] = [
 /// Python's `_PUBLIC_PREFIXES`, matched on a segment boundary.
 const PUBLIC_PREFIXES: [&str; 3] = ["/api/auth", "/api/comms/webhooks", "/assets"];
 
+/// Python's signed-request headers (`SIGNED_PAYLOAD_HEADER`, `SIGNED_NONCE_HEADER`,
+/// `SIGNED_MAC_HEADER`).
+pub const SIGNED_HEADERS: [&str; 3] = [
+    "x-gobby-signed-payload",
+    "x-gobby-signed-nonce",
+    "x-gobby-signed-mac",
+];
+
+/// Whether Python admits the request as a signed restart: `POST /api/admin/restart`
+/// presenting any one of [`SIGNED_HEADERS`] (signed_request.py `signed_route_operation`
+/// and `has_signed_headers`). Python's other signed route, protected-runs, has no native
+/// verifier, so it never reads as signed here. The class B cookie check is the caller's.
+pub fn is_signed_restart(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    *method == Method::POST
+        && path == crate::admin_lifecycle::RESTART_PATH
+        && SIGNED_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(*name))
+}
+
 /// Whether `path` is under one of Python's protected prefixes.
 pub(crate) fn is_protected(path: &str) -> bool {
     PROTECTED_PREFIXES
@@ -146,10 +166,10 @@ struct AdmissionRequest<'a> {
 
 async fn admission(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Admission {
     let AdmissionRequest {
+        method,
         path,
         headers,
         extensions,
-        ..
     } = *request;
     if let Some(decided) = decided_confinement(extensions) {
         return match decided {
@@ -159,6 +179,12 @@ async fn admission(state: &FrontDoorState, request: &AdmissionRequest<'_>) -> Ad
     }
     let candidate = class_b_candidate(headers, path);
     if !candidate && is_public(path) {
+        return Admission::Unauthenticated;
+    }
+    // Python admits a signed restart with `admit_signed_request` in place of `authenticate`
+    // (middleware/auth.py:106-115). The claim verifies it and refuses it when it does not
+    // verify, so admission defers it unread.
+    if !candidate && is_signed_restart(method, path, headers) {
         return Admission::Unauthenticated;
     }
     let Some(decision) = credential(state, request, candidate).await else {

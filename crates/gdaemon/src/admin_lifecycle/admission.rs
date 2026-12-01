@@ -13,15 +13,11 @@ use super::bodies::{LOGIN_GUIDANCE, MANAGED_ACTIVATION_REFUSED, refusal, respons
 use super::ports::{AdminLifecyclePorts, ManagedRequest, ManagedVerdict, SignedHeaders};
 use super::{LEASE_HANDOFF_PATH, RESTART_PATH, SHUTDOWN_PATH};
 use crate::front_door::FrontDoorState;
+use crate::front_door::admission::{SIGNED_HEADERS, is_signed_restart};
 use crate::front_door::auth::authenticated_headers;
 
 const SESSION_COOKIE: &str = "gobby_session";
 const BROWSER_COOKIE_PREFIX: &str = concat!("browser-", "testing.");
-const SIGNED_HEADERS: [&str; 3] = [
-    "x-gobby-signed-payload",
-    "x-gobby-signed-nonce",
-    "x-gobby-signed-mac",
-];
 const MANAGED_IDENTITY_HEADERS: [&str; 5] = [
     "x-gobby-caller-project-id",
     "x-gobby-project-id",
@@ -180,12 +176,10 @@ fn copy_headers(headers: &HeaderMap, names: impl IntoIterator<Item = &'static st
     selected
 }
 
+/// The predicate front-door admission defers by, so this claim verifies exactly the
+/// requests admission left unread.
 fn has_signed_restart_headers(parts: &Parts) -> bool {
-    parts.method == axum::http::Method::POST
-        && parts.uri.path() == RESTART_PATH
-        && SIGNED_HEADERS
-            .iter()
-            .any(|name| parts.headers.contains_key(*name))
+    is_signed_restart(&parts.method, parts.uri.path(), &parts.headers)
 }
 
 fn signed_headers(headers: &HeaderMap) -> Option<SignedHeaders> {
