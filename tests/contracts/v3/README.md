@@ -910,7 +910,9 @@ may give only these keys; both loaders and the send policy refuse any other:
 - `sandbox`: `live` (the default), `stub` (requires an `external_argv` side effect), `test_hub`
   (the only mode whose argv may name the run database) or `help` (requires `--help`).
 - `cwd`: a fixture from `tests/contracts/cli_cwd_fixtures.json`: `scratch`, `project`, `git`,
-  `archive`, `plan` or `checkout`. `archive` and `plan` take a variant key of the same name.
+  `archive`, `plan` or `checkout`.
+- `archive` and `plan`: a variant key that the fixture file lists, given only beside the cwd
+  fixture of the same name.
 - `transcript_archive` and `aged_build_cache`: fixture variants written under the sealed home.
 - `reset_service_start`: clears the sealed home's service start reservation before the case.
 - `uninstalled_home`: `true` only, and it names no path. The case runs in its family's sealed home
@@ -926,9 +928,12 @@ gdaemon build at `<home>/.gobby/bin/gdaemon`, never anything under the real home
 GOBBY_DAEMON_URL names the family daemon, the env is scrubbed of inherited `GOBBY_*` and `PG*`
 variables, and the child's outbound HTTPS goes through the run's provider edge.
 
-PATH starts with `tests/contracts/cli_stubs/`. Every tool that `tools.json` lists resolves to
-`argv_stub.py`, which writes its argv to a capture file that the case records as the
-`external_argv` side effect. A run is refused when a listed tool resolves anywhere else. File and
+PATH starts with the sandbox's own `stub-bin` directory, then the checkout's venv, then fixed
+system directories. For every tool that `tests/contracts/cli_stubs/tools.json` lists, the
+recorder writes a generated `#!/bin/sh` wrapper into `stub-bin` that execs
+`tests/contracts/cli_stubs/argv_stub.py` with the tool's name and the sandbox's capture file. The
+stub writes its argv to that file, and the case records it as the `external_argv` side effect. A
+run is refused when a listed tool resolves anywhere but `stub-bin`. File and
 directory changes under the sealed home and the cwd are recorded as `cli_files_write`.
 
 `tests/contracts/cli_send_policy.py`, with its data file `cli_send_policy.json`, checks every case
@@ -940,10 +945,15 @@ and admits the run database only in `test_hub` mode. The Rust replay reads the s
 ### Text aliases
 
 `tests/contracts/cli_text_aliases.py` and `crates/gdaemon/tests/http_replay/text_alias.rs` alias
-values inside stdout, stderr and recorded argv, in order of first appearance: ids, SHAs,
-timestamps, printed tokens, ports, byte sizes, elapsed times, the account uid, the run database
-name, and the run, cwd, checkout, venv and interpreter roots. Both read the shared vectors in
-`tests/contracts/cli_text_alias_vectors.json`. No CLI golden uses a constant mask.
+values inside stdout, stderr and recorded argv. UUIDs, SHAs and printed tokens get aliases
+numbered in order of first appearance, and timestamps get aliases ranked by instant, so equality
+and order survive. Declared ports, the run database and its hub user, and the run, cwd, checkout,
+venv and interpreter roots get aliases named for what they are. Three
+masks are constants and keep no identity: a printed response time becomes `@elapsed@`, the
+account uid in a captured stub call's launchctl domain becomes `@account:uid@`, and the pack dry
+run's bootstrap row size and estimated total become `@bytes:bootstrap@` and `@bytes:pack_total@`.
+Both read the shared vectors in `tests/contracts/cli_text_alias_vectors.json`, and the pack sizes
+also in `tests/contracts/cli_pack_size_vectors.json`.
 
 ### Waivers
 

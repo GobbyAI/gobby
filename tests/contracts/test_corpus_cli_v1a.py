@@ -5,7 +5,8 @@ case and a case that names an unknown subcommand. A leaf row runs (not only its 
 a refusal case, and with a success case unless the family policy file lists its success path as
 one the sandbox cannot record. ``rollback pin GENERATION --until T`` dispatches to the pin
 command of the group, so that form is recorded too. Every case passes the CLI send policy and
-names no bundled definition, and the family's pin module lists its case files.
+names no bundled definition, the family's pin module lists its case files, and every golden still
+matches the template, seeds and startup block it was recorded from.
 
 Each test first requires the family's recorded cases, so none passes on an absent corpus.
 """
@@ -21,6 +22,7 @@ from typing import Any
 import pytest
 
 from tests.contracts import pilot_family, pilot_policy
+from tests.contracts.cli_golden_drift import stale_goldens
 from tests.contracts.cli_send_policy import check_cli_send
 
 pytestmark = pytest.mark.unit
@@ -229,3 +231,8 @@ def test_cli_v1a_cases_pass_the_send_policy_and_name_no_bundled_definition(
         check_cli_send(case, home=home, cwd=cwd, database_url=RUN_DATABASE_URL)
     findings = pilot_family.bundled_name_findings(cases, [FAMILY])
     assert not findings, f"cli_v1a files name bundled definitions: {findings}"
+
+
+def test_cli_v1a_goldens_match_their_recorded_inputs() -> None:
+    assert pilot_family.family_cases(FAMILY), f"{FAMILY} has no recorded cases"
+    assert not (stale := stale_goldens(FAMILY)), f"{FAMILY} goldens need a re-record: {stale}"
