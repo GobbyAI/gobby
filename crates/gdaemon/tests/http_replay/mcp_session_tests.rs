@@ -823,3 +823,54 @@ async fn a_b64json_mcp_case_self_replays_through_the_session_stub() {
         "the case self-replays: {replay:?}"
     );
 }
+
+#[tokio::test]
+async fn a_b64json_mcp_differential_leg_sends_the_encoded_value_and_observes_its_clear_form() {
+    // A differential leg sends the invocation the case holds, so the session reads the encoded
+    // cursor only if the leg expands the placeholder, and the leg observes the clear form only if
+    // it contracts the declared answer as the self-replay does.
+    let sent_vector = b64json_vector("RT_PREFIX");
+    let answer_vector = b64json_vector("RT_CURSOR");
+    let note = json!("synthetic note");
+    let case = b64json_case(
+        &sent_vector["placeholder"],
+        &answer_vector["placeholder"],
+        &note,
+    );
+    let answered = b64json_reply(&answer_vector["encoded"], &note);
+    let (backend, log, task) = session_backend(answered.clone(), Framing::EventStream).await;
+    let home = tempfile::tempdir().expect("home");
+
+    let leg = run_leg(
+        &case,
+        FAMILIES,
+        RouteBackend::Proxy,
+        backend,
+        home.path(),
+        Extras::default(),
+    )
+    .await;
+    task.abort();
+    let received = log.lock().expect("session log").clone();
+    let call = received
+        .iter()
+        .find(|request| request.body["method"] == "tools/call")
+        .map(|request| request.body["params"]["arguments"]["cursor"].clone());
+
+    assert_eq!(
+        call,
+        Some(sent_vector["encoded"].clone()),
+        "the leg's tools/call message did not carry the encoded cursor"
+    );
+    let leg = leg.expect("the proxy leg");
+    let pointers = [B64_ANSWER_POINTER.to_owned()];
+    assert_eq!(
+        leg.response,
+        super::b64_json::contracted_response(answered, &pointers),
+        "the leg's MCP answer is not contracted as the self-replay contracts it"
+    );
+    assert_eq!(
+        leg.response["result"]["structuredContent"]["next"], answer_vector["placeholder"],
+        "the leg's observed answer is not its clear form"
+    );
+}
