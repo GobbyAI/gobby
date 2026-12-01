@@ -10,7 +10,7 @@ before the daemon starts. Every test here is pure: no daemon starts and no datab
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -203,6 +203,27 @@ def test_a_stored_removed_key_does_not_hide_the_effective_url(
 
     monkeypatch.setattr(recorder_daemon_v3, "ConfigRepository", StoredRemovedKey)
     assert recorder_daemon_v3.effective_vector_url(Mock()) == "http://127.0.0.1:47001"
+
+
+@pytest.mark.parametrize("port", [0, 1024, 9999, 65536])
+def test_a_default_vectors_port_without_five_digits_is_refused_before_the_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, port: int
+) -> None:
+    """A recorded size counts the URL's characters, so the port's digit count may not move."""
+    seen = _below_the_launch(monkeypatch, tmp_path, None)
+    fake = nullcontext(Mock(base_url=f"http://127.0.0.1:{port}", port=port))
+    monkeypatch.setattr(recorder_daemon_v3, "default_vectors_fake", lambda: fake)
+    with pytest.raises(RecorderError, match="five-digit port"):
+        with recorder_daemon_v3.isolated_daemon(
+            "run", "base", None, Mock(spec=FakeEdge), run_root=tmp_path / "run"
+        ):
+            pytest.fail("the refused daemon should never start")
+    assert seen["launches"] == 0
+
+
+@pytest.mark.parametrize("port", [10000, 65535])
+def test_a_five_digit_default_vectors_port_is_admitted(port: int) -> None:
+    assert recorder_daemon_v3.require_five_digit_port(port) == port
 
 
 def test_a_passed_loopback_url_is_admitted_at_the_spawn(
