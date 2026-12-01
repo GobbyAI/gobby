@@ -351,7 +351,7 @@ mod tests {
 
         assert!(query.contains("confidence_label AS confidence_label"));
         assert!(query.contains("WHEN 'AMBIGUOUS' IN provenances THEN 'AMBIGUOUS'"));
-        assert!(!query.contains("r.confidence AS confidence"));
+        assert!(!query.contains(LINK_METADATA_RETURN));
     }
 
     #[test]

@@ -60,12 +60,27 @@ pub(super) const NODE_TYPE_CASE: &str = "CASE \
      WHEN n:ExternalSymbol THEN 'external' \
      ELSE 'unresolved' \
      END";
-pub(super) const LINK_METADATA_RETURN: &str = "r.provenance AS provenance, \
-     r.confidence AS confidence, \
-     r.source_system AS source_system, \
-     r.source_file_path AS metadata_source_file_path, \
-     r.source_line AS source_line, \
-     r.source_symbol_id AS source_symbol_id, \
+/// The link metadata columns of relationship `r`. CALLS and DEFINES store none of it, so a
+/// missing value is derived: provenance, confidence and source system are gcode's extraction
+/// constants; CALLS takes its source path and line from `file` and `line` and its source symbol
+/// from the caller; DEFINES takes its source path from the file and its line and symbol from the
+/// defined symbol. A stored value always wins, and other relationship types derive nothing.
+pub(super) const LINK_METADATA_RETURN: &str = "\
+     coalesce(r.provenance, \
+              CASE WHEN type(r) IN ['CALLS', 'DEFINES'] THEN 'EXTRACTED' END) AS provenance, \
+     coalesce(r.confidence, \
+              CASE WHEN type(r) IN ['CALLS', 'DEFINES'] THEN 1.0 END) AS confidence, \
+     coalesce(r.source_system, \
+              CASE WHEN type(r) IN ['CALLS', 'DEFINES'] THEN 'gcode' END) AS source_system, \
+     coalesce(r.source_file_path, \
+              CASE type(r) WHEN 'CALLS' THEN r.file WHEN 'DEFINES' THEN startNode(r).path END) \
+         AS metadata_source_file_path, \
+     coalesce(r.source_line, \
+              CASE type(r) WHEN 'CALLS' THEN r.line WHEN 'DEFINES' THEN endNode(r).line_start END) \
+         AS source_line, \
+     coalesce(r.source_symbol_id, \
+              CASE type(r) WHEN 'CALLS' THEN startNode(r).id WHEN 'DEFINES' THEN endNode(r).id END) \
+         AS source_symbol_id, \
      r.matching_method AS matching_method";
 pub(crate) const MAX_GRAPH_LIMIT: usize = 100;
 pub(crate) fn row_to_graph_result(row: &Row) -> GraphResult {

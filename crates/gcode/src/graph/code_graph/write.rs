@@ -88,7 +88,7 @@ impl<'a> CodeGraph<'a> {
         inheritance: &[InheritanceRelation],
         cleanup_orphans: bool,
     ) -> anyhow::Result<usize> {
-        let sync_token = new_sync_token(file_path);
+        let sync_token = new_sync_token();
         let import_items = import_graph_items(file_path, imports);
         let symbols = definition_graph_symbols(definitions);
         let call_groups = partition_call_graph_items(self.project_id, file_path, calls);
@@ -183,7 +183,7 @@ impl<'a> CodeGraph<'a> {
     /// only if nothing anchors to it any more. Facts written under another
     /// content hash (other machines' views) survive.
     pub fn sync_no_fact_file(&mut self, file_path: &str, content_hash: &str) -> anyhow::Result<()> {
-        let sync_token = new_sync_token(file_path);
+        let sync_token = new_sync_token();
         self.delete_stale_file_graph(file_path, content_hash, &sync_token)?;
         self.delete_bare_file_node(file_path)
     }

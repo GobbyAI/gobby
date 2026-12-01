@@ -357,18 +357,20 @@ pub(super) fn retirement_scope_queries(
 }
 
 /// One arbitrary-edge scan per bounded batch keeps unknown relationship types
-/// visible without repeating a full graph scan for every missing file.
+/// visible without repeating a full graph scan for every missing file. A CALLS
+/// relationship stores its path only as `file`, so the path is read from either.
 pub(super) fn retirement_detached_query(
     project_id: &str,
     file_paths: &[String],
 ) -> anyhow::Result<TypedQuery> {
     typed_query(
-        "MATCH ()-[r]->() WHERE r.source_file_path IN $file_paths
-         WITH r, startNode(r) AS s, endNode(r) AS n
+        "MATCH ()-[r]->() WHERE coalesce(r.source_file_path, r.file) IN $file_paths
+         WITH r, coalesce(r.source_file_path, r.file) AS edge_path,
+              startNode(r) AS s, endNode(r) AS n
          WHERE (s.project=$project OR n.project=$project)
-           AND NOT ((s:CodeFile AND coalesce(s.path,'')=r.source_file_path)
-                 OR (s:CodeSymbol AND coalesce(s.file_path,'')=r.source_file_path))
-         RETURN r.source_file_path AS file_path,
+           AND NOT ((s:CodeFile AND coalesce(s.path,'')=edge_path)
+                 OR (s:CodeSymbol AND coalesce(s.file_path,'')=edge_path))
+         RETURN edge_path AS file_path,
                 collect(DISTINCT {detached_type:type(r),content_hash:r.content_hash,
                   source_project:s.project,target_project:n.project}) AS identities",
         [

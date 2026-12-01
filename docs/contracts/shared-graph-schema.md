@@ -36,8 +36,9 @@ Identity is `(project, id)`.
 
 Each relationship lists the exact property set the writer stores on it. The
 `content_hash` is the content hash of the file version that wrote the
-relationship. The `sync_token` is a short string of decimal digits that names one
-sync of that file; the per-file stale sweep deletes the version's relationships
+relationship. The `sync_token` is a short string, decimal nanoseconds and an
+in-process counter joined by a colon, that names one sync of that file; the
+per-file stale sweep deletes the version's relationships
 whose token differs from the current sync's.
 
 `IMPORTS`
