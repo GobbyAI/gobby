@@ -8,7 +8,8 @@ fault seam and are named in test_catalog_inproc_skills.py.
 Batch delivery, caller-project selection, and soft-deleted destination slots replay here.
 The caller-project override cases also have in-process evidence for the registry check.
 
-Hub stub search and scanner requests replay here. GitHub and ZIP import details, hub
+Hub stub search, scanner requests, and the ZIP and scanner-companion installs from a
+content_base64 archive seed replay here. GitHub imports, ZIP extraction-directory evidence, hub
 transports, scanner fault injection, and retention purge are named in the in-process suite.
 """
 
@@ -20,6 +21,7 @@ from typing import Any
 import pytest
 
 from tests.contracts import pilot_family, pilot_policy, pilot_replay
+from tests.contracts.catalog.catalog_skills import zip_seeds
 
 FAMILY = "catalog_skills"
 FAMILIES = (FAMILY,)
@@ -69,6 +71,8 @@ MCP_TOOLS = (
     "update_skill",
 )
 MCP_ROWS = {tool: f"MCP gobby-skills:{tool}" for tool in MCP_TOOLS}
+# The ZIP and scanner-companion installs whose archives a content_base64 file seed stages.
+ARCHIVE_SCENARIOS = (*zip_seeds.ZIP_SCENARIOS, zip_seeds.COMPANION_SCENARIO)
 
 HTTP_BEHAVIOUR = {
     "list": ("default", "filter_project", "filter_enabled", "include_deleted", "bad_limit"),
@@ -122,7 +126,7 @@ MCP_BEHAVIOUR = {
     "get_skill": ("brief", "full", "level_selected", "unknown", "invalid_level"),
     "get_skill_file": ("ok", "unknown_file"),
     "get_skill_files": ("manifest", "unknown_skill"),
-    "install_skill": ("local_source", "invalid_source"),
+    "install_skill": ("local_source", "invalid_source", *ARCHIVE_SCENARIOS),
     "list_hubs": ("default",),
     "list_skills": ("default", "invalid_filter"),
     "materialize_skill_scripts": (

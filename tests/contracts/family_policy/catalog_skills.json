@@ -50,50 +50,8 @@
       "owner": "Rust skills chunk"
     },
     {
-      "item": "skills zip valid daemon leg",
-      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
-      "evidence_twin": "catalog_skills_inproc_zip_valid",
-      "owner": "Rust skills chunk"
-    },
-    {
-      "item": "skills zip traversal daemon leg",
-      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
-      "evidence_twin": "catalog_skills_inproc_zip_traversal",
-      "owner": "Rust skills chunk"
-    },
-    {
-      "item": "skills zip absolute daemon leg",
-      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
-      "evidence_twin": "catalog_skills_inproc_zip_absolute",
-      "owner": "Rust skills chunk"
-    },
-    {
-      "item": "skills zip symlink daemon leg",
-      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
-      "evidence_twin": "catalog_skills_inproc_zip_symlink",
-      "owner": "Rust skills chunk"
-    },
-    {
-      "item": "skills zip malformed daemon leg",
-      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
-      "evidence_twin": "catalog_skills_inproc_zip_malformed",
-      "owner": "Rust skills chunk"
-    },
-    {
-      "item": "skills zip many members daemon leg",
-      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
-      "evidence_twin": "catalog_skills_inproc_zip_many_members",
-      "owner": "Rust skills chunk"
-    },
-    {
-      "item": "skills zip ratio daemon leg",
-      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
-      "evidence_twin": "catalog_skills_inproc_zip_ratio",
-      "owner": "Rust skills chunk"
-    },
-    {
-      "item": "skills zip failure cleanup daemon leg",
-      "reason": "The recorder file seed writes UTF-8 text and cannot stage binary ZIP fixtures or observe the extraction directory. The twin uses the MCP install handler with a bounded local archive.",
+      "item": "skills zip extraction directory daemon observation",
+      "reason": "The daemon extracts each archive under a fresh directory in the host TMPDIR, which the recorder shares with every other process and captures on no channel, so a daemon leg cannot show that a refused archive leaves no extraction residue or that no member was written outside it. The daemon legs record the install answer, skills and skill_files rows and skill events; the twin redirects the temporary directory and records both.",
       "evidence_twin": "catalog_skills_inproc_zip_failure_cleanup",
       "owner": "Rust skills chunk"
     },
@@ -173,12 +131,6 @@
       "item": "skills scanner error daemon leg",
       "reason": "The recorder daemon has no scanner fault-injection seam. The twin scripts the failed scanner collaborator through the scan route.",
       "evidence_twin": "catalog_skills_inproc_scanner_error",
-      "owner": "Rust skills chunk"
-    },
-    {
-      "item": "skills scanner companion daemon leg",
-      "reason": "The scan endpoint accepts one body. The companion install needs a binary ZIP seed, which the recorder's text-only file seed cannot stage.",
-      "evidence_twin": "catalog_skills_inproc_scanner_companion",
       "owner": "Rust skills chunk"
     },
     {

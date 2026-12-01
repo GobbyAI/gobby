@@ -151,6 +151,26 @@ PROOF_SHAPE_PINS = {
         "/request/multipart/0/content_base64",
     ): "620344115048be77d08e487064d481c51771bdfd94724cc597d756265f1e6e62",
 }
+# The content_base64 archive seed of each skills ZIP and scanner-companion install, in its
+# template and its recording (tests/contracts/catalog/catalog_skills/zip_seeds.py).
+ARCHIVE_SEED_PINS = {
+    "zip_valid": "8ca31b15821c660a01549a722f4e14c327a2a813713a3c7cb57059f1e055375b",
+    "zip_traversal": "f6153661f7a4a69bacc05b091aa0281c9c3177108d4ec0128a57c7f0881c428e",
+    "zip_absolute": "c6dc04365d6045b018a1744ec82831aaf3b6a5e2874ed6704c3a96ac91751bf3",
+    "zip_symlink": "38e482f7094df5cd120be24a20dc6c8e6096f1215337678d79ef86fcc721f21d",
+    "zip_many_members": "457911b1deeae58a49cf8879e0ab5bd948420d360723d9b5078b58fd17eae778",
+    "zip_ratio": "1fe6df516e99723e1c5b5e0a6c900fefe73d373021c559fb3c8c31a548aff52b",
+    "zip_failure_cleanup": "084e82e3d8acb3d3e8f14ad892b99405a48861cecc78758fe6651cc6302c8740",
+    "scanner_companion": "95a7a5dbcf6e1eb040e8c26c3d5bf804f7c780592a9429b8353d6a3a8588c9ed",
+}
+PROOF_SHAPE_PINS |= {
+    (
+        f"tests/contracts/v3/{folder}catalog_skills_mcp_install_skill_{scenario}.json",
+        "/seed/2/file/content_base64",
+    ): digest
+    for scenario, digest in ARCHIVE_SEED_PINS.items()
+    for folder in ("", "templates/")
+}
 ROUTE_COUNTS = {
     "tasks_http": 17,
     "gateway": 9,
