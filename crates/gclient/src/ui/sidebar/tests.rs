@@ -52,6 +52,7 @@ fn scripted_workspace() -> Workspace {
         "seq": 1,
         "entries": [{
             "entry_id": "run:term-alpha",
+            "session_id": "sess-alpha",
             "provider": "codex",
             "model": "gpt-6-sol",
             "terminal": {"terminal_id": "term-alpha", "backend": "native"},

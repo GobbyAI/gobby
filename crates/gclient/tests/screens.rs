@@ -192,6 +192,7 @@ fn projects_agents() -> (Workspace, Chrome) {
         "entries": [{
             "entry_id": "run:term-alpha",
             "run_id": "run-alpha",
+            "session_id": "sess-alpha",
             "terminal": {"terminal_id": "term-alpha", "backend": "native"},
             "attention": {"attention_id": "att-1", "kind": "actionable", "fingerprint": "fp-1"}
         }]
@@ -325,6 +326,7 @@ fn label_ladder() -> (Workspace, Chrome) {
         "seq": 1,
         "entries": [{
             "entry_id": "run:term-alpha",
+            "session_id": "sess-alpha",
             "terminal": {"terminal_id": "term-alpha", "backend": "native"},
             "provider": "codex"
         }]
