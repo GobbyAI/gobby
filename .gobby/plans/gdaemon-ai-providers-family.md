@@ -347,7 +347,7 @@ the global Python removal; this plan edits none of them.
 ## P0: Freeze the family contract
 `kind: framing`
 
-### 0.1 Executable 19-row characterization corpus [category: test] (depends: #24963)
+### 0.1 Executable 17-row characterization corpus [category: test] (depends: #24963)
 `kind: deliverable`
 
 Targets:
@@ -2238,7 +2238,7 @@ production cutover or task expansion have been performed during planning.
 `kind: manifest`
 
 ```yaml
-- title: Executable 19-row characterization corpus
+- title: Executable 17-row characterization corpus
   category: test
   task_type: feature
   depends_on: []
