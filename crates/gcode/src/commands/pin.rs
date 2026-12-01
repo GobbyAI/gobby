@@ -129,10 +129,11 @@ pub fn run(ctx: &Context, format: Format) -> anyhow::Result<()> {
 
 /// Deletes from the overlay's graph namespace the copies of the versions the pin stopped naming,
 /// once nothing else references them. Each path is retired under its own exclusive lock; a path
-/// whose lock is busy keeps its copy, which a later pinned sync of the path or the namespace's
-/// clear when the overlay dies removes. A failed retirement is logged and leaves its copies the
-/// same way: the pin rows are already committed, and a pin failure stops the agent spawn that
-/// asked for it, so the graph cleanup never fails the pin.
+/// whose lock is busy keeps its copy. A moved pin's old copy is deleted by the later pinned sync
+/// of its path; a removed pin's copy, which no later sync names, stays until the clear of the
+/// overlay's namespace removes it. A failed retirement is logged and leaves its copies the same
+/// way: the pin rows are already committed, and a pin failure stops the agent spawn that asked
+/// for it, so the graph cleanup never fails the pin.
 fn retire_unpinned_copies(ctx: &Context, unpinned: &[String]) {
     if let Err(error) = try_retire_unpinned_copies(ctx, unpinned) {
         log::warn!(

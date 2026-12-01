@@ -2,9 +2,10 @@
 //! paths against the PostgreSQL test hub and the isolated graph store. Each overlay event
 //! (a deleted file, a file that matches its parent again, an edit, a deselected path handed to a
 //! sync) deletes the versions it unreferences from the overlay's graph namespace. A registry
-//! project's edits and deletions delete nothing: content GC owns those versions. Two tests
-//! require repair under the overlay's claim to remove a pin copy that an event leaves behind (a
-//! busy path, a failed retirement); repair does not do that yet.
+//! project's edits and deletions delete nothing: content GC owns those versions. A removed pin's
+//! copy that an event leaves behind (a busy path, a failed retirement) is invisible to reads,
+//! which select by hash, and stays through repair under the overlay's claim, since a live overlay
+//! gets no periodic backstop: the clear of the overlay's namespace removes it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use super::{
     project_version, set, sync_flags, whole_tree_sync_request,
 };
 use crate::commands::index::{RunIndexLockedOutput, run_index_locked};
-use crate::commands::{pin, repair};
+use crate::commands::{graph, pin, repair};
 use crate::config::{Context, FalkorConfig, ProjectIndexScope};
 use crate::db;
 use crate::freshness::{self, FreshnessScope, FreshnessStatus};
@@ -914,8 +915,8 @@ fn strand_removed_pin_copy(
 /// overlay's checkout is registered as a worktree of the parent (whose `projects` row the
 /// checkout seed already wrote). The overlay's state row first gets this binary's indexer
 /// version, as an earlier repair's full run leaves it, so the run takes its incremental branch
-/// and reads the graph.
-fn repair_under_overlay_claim(tree: &Worktree) -> anyhow::Result<()> {
+/// and reads the graph. Returns the report the run prints.
+fn repair_under_overlay_claim(tree: &Worktree) -> anyhow::Result<serde_json::Value> {
     let mut conn = tree.conn()?;
     let stamped = conn.execute(
         "UPDATE code_indexed_project_states SET indexer_version = $3
@@ -953,22 +954,66 @@ fn repair_under_overlay_claim(tree: &Worktree) -> anyhow::Result<()> {
         database_url: claimed.database_url.clone(),
         ..tree.overlay.clone()
     };
-    repair::run(&ctx, Format::Json)
+    repair::run_json_report(&ctx)
+}
+
+/// Runs repair under the overlay's claim on a namespace holding the copy of `GONE` that a re-pin
+/// stranded, then clears the overlay's namespace with `gcode graph clear`. Repair must take its
+/// incremental branch, admit the claim (it runs the pin requeue) and retire no version, leaving
+/// the stranded copy and the copy of the pin that still names `STAY`; the clear then removes
+/// every node of `GONE`.
+fn assert_stranded_copy_stays_until_namespace_clear(
+    tree: &Worktree,
+    client: &mut GraphClient,
+    gone: &str,
+    stay: &str,
+) -> anyhow::Result<()> {
+    let overlay = &tree.overlay.project_id;
+    let report = repair_under_overlay_claim(tree)?;
+    let backstop = &report["graph_reconcile"]["backstop"];
+    assert_eq!(
+        report["mode"], "repair",
+        "repair takes its incremental branch: {report}"
+    );
+    assert!(
+        backstop["requeued_pins"].is_u64(),
+        "repair admits the overlay's claim and runs the pin requeue: {report}"
+    );
+    assert_eq!(
+        backstop["retired_versions"], 0,
+        "repair retires no version in a live overlay's namespace: {report}"
+    );
+    assert!(
+        graph_hashes(client, overlay, GONE)?.contains(gone),
+        "the stranded copy of {GONE} stays through repair under the overlay's claim"
+    );
+    assert_eq!(
+        graph_hashes(client, overlay, STAY)?,
+        set(&[stay]),
+        "the copy of a pin that still names its version stays"
+    );
+
+    graph::clear(&tree.overlay, Format::Json)?;
+    assert_eq!(
+        path_node_count(client, overlay, GONE)?,
+        0,
+        "the clear of the overlay's namespace removes the stranded copy and its file node"
+    );
+    Ok(())
 }
 
 /// A re-pin that removes a pin whose path's lock is held leaves that pin's copy in the overlay's
-/// namespace, and no later event names the path again. Repair under the overlay's claim removes
-/// the stranded copy and its file node, and keeps the copy of a pin that still names its version.
+/// namespace, and no later event names the path again. Repair under the overlay's claim retires
+/// nothing in the live overlay, so the copy stays until the clear of the overlay's namespace.
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
-fn backstop_removes_the_copy_a_busy_unpin_stranded() -> anyhow::Result<()> {
-    let Some((config, mut live)) = live_graph("gcode_backstop_busy_unpin")? else {
+fn busy_unpin_copy_stays_through_repair_until_namespace_clear() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_stranded_busy_unpin")? else {
         return Ok(());
     };
     let tree = Worktree::claimable(config)?;
-    let overlay = &tree.overlay.project_id;
-    let (_, stay) = strand_removed_pin_copy(&tree, &mut live.0, |tree| {
+    let (gone, stay) = strand_removed_pin_copy(&tree, &mut live.0, |tree| {
         let held = index_lock::lock_project_files(
             &tree.overlay,
             &[PathBuf::from(GONE)],
@@ -981,35 +1026,22 @@ fn backstop_removes_the_copy_a_busy_unpin_stranded() -> anyhow::Result<()> {
         pin::run(&tree.overlay, Format::Json)
     })?;
 
-    repair_under_overlay_claim(&tree)?;
-
-    assert_eq!(
-        path_node_count(&mut live.0, overlay, GONE)?,
-        0,
-        "repair under the overlay's claim removes the copy the busy re-pin stranded"
-    );
-    assert_eq!(
-        graph_hashes(&mut live.0, overlay, STAY)?,
-        set(&[&stay]),
-        "the copy of a pin that still names its version stays"
-    );
-    Ok(())
+    assert_stranded_copy_stays_until_namespace_clear(&tree, &mut live.0, &gone, &stay)
 }
 
 /// A re-pin whose graph cleanup fails after the pin rows are committed (here the graph store
 /// refuses the credentials) leaves the removed pin's copy in the overlay's namespace, and no later
-/// event names the path again. Repair under the overlay's claim removes the stranded copy and its
-/// file node, and keeps the copy of a pin that still names its version.
+/// event names the path again. Repair under the overlay's claim retires nothing in the live
+/// overlay, so the copy stays until the clear of the overlay's namespace.
 #[test]
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
-fn backstop_removes_the_copy_a_failed_unpin_retire_stranded() -> anyhow::Result<()> {
-    let Some((config, mut live)) = live_graph("gcode_backstop_failed_unpin")? else {
+fn failed_unpin_retire_copy_stays_through_repair_until_namespace_clear() -> anyhow::Result<()> {
+    let Some((config, mut live)) = live_graph("gcode_stranded_failed_unpin")? else {
         return Ok(());
     };
     let tree = Worktree::claimable(config.clone())?;
-    let overlay = &tree.overlay.project_id;
-    let (_, stay) = strand_removed_pin_copy(&tree, &mut live.0, |tree| {
+    let (gone, stay) = strand_removed_pin_copy(&tree, &mut live.0, |tree| {
         let refused = Context {
             falkordb: Some(FalkorConfig {
                 password: Some("not-the-store-password".to_string()),
@@ -1020,17 +1052,5 @@ fn backstop_removes_the_copy_a_failed_unpin_retire_stranded() -> anyhow::Result<
         pin::run(&refused, Format::Json)
     })?;
 
-    repair_under_overlay_claim(&tree)?;
-
-    assert_eq!(
-        path_node_count(&mut live.0, overlay, GONE)?,
-        0,
-        "repair under the overlay's claim removes the copy the failed retirement stranded"
-    );
-    assert_eq!(
-        graph_hashes(&mut live.0, overlay, STAY)?,
-        set(&[&stay]),
-        "the copy of a pin that still names its version stays"
-    );
-    Ok(())
+    assert_stranded_copy_stays_until_namespace_clear(&tree, &mut live.0, &gone, &stay)
 }

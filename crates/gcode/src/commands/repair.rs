@@ -102,6 +102,22 @@ pub fn run(ctx: &Context, format: Format) -> anyhow::Result<()> {
     }
 }
 
+/// Runs repair under the project lock as `run` does and returns the report `run` prints as JSON,
+/// so a test outside this module can read what the run reported.
+#[cfg(all(test, gcode_postgres_tests))]
+pub(crate) fn run_json_report(ctx: &Context) -> anyhow::Result<serde_json::Value> {
+    let result = index_lock::with_project_lock(ctx, IndexLockPolicy::wait(), || {
+        run_locked(ctx, Instant::now())
+    })?;
+    match result {
+        IndexLockResult::Acquired(output) => Ok(serde_json::to_value(output)?),
+        IndexLockResult::Busy(_) => anyhow::bail!(
+            "index lock is busy for project {}; wait policy did not acquire it",
+            ctx.project_id
+        ),
+    }
+}
+
 fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
     let current_version = env!("CARGO_PKG_VERSION");
     let machine_id = gobby_core::machine::read_local_machine_id()?;
