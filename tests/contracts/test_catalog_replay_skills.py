@@ -104,8 +104,8 @@ HTTP_BEHAVIOUR = {
 REFUSALS = ("none", "invalid_bearer_garbage")
 # The admission classes recorded on every route: an unknown session cookie, an ordinary and a
 # revoked session cookie (a GET or a mutation by the route's method), the managed browser
-# cookie, the local loopback token, an agent token, a credentialed foreign-origin request (CORS)
-# and the preflight. The API key class waits on a minted-key credential in the recorder.
+# cookie, the local loopback token, an agent token, a minted API key (sent through the front door,
+# which names the key's owner), a credentialed foreign-origin request (CORS) and the preflight.
 ADMISSION_CLASSES = (
     "invalid_cookie_unknown",
     "cookie",
@@ -113,6 +113,7 @@ ADMISSION_CLASSES = (
     "browser",
     "local_token",
     "agent_run",
+    "api_key",
     "cookie_foreign_origin",
     "preflight",
 )

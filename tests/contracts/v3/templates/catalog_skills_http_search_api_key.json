@@ -1,0 +1,30 @@
+{
+  "schema_version": 3,
+  "name": "catalog_skills_http_search_api_key",
+  "kind": "http",
+  "family": "catalog_skills",
+  "backend": "up",
+  "credential": "api_key:minted",
+  "ledger_key": "HTTP GET /api/skills/search",
+  "request": {
+    "method": "GET",
+    "path": "/api/skills/search",
+    "query": {
+      "q": "synwc24c9b201f",
+      "project_id": "b410b896-1d98-5c18-96c6-a5bd9f648ef0"
+    },
+    "headers": {
+      "X-Gobby-Project-Id": "b410b896-1d98-5c18-96c6-a5bd9f648ef0"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "sql": "catalog_skills_http_search_api_key.sql"
+    }
+  ],
+  "mask": []
+}
