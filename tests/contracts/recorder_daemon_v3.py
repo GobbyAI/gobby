@@ -395,8 +395,11 @@ def default_vectors_as_token(value: Any, url: str) -> Any:
 
 
 def effective_vector_url(database: PostgresHubDatabase) -> object:
-    """The vector store URL the daemon will resolve from the run database's config rows."""
-    snapshot = ConfigRepository(database).read(resolve_secrets=False)
+    """The vector store URL the daemon will resolve from the run database's config rows.
+
+    A stored key the registry no longer knows is skipped: the daemon's first boot drops it.
+    """
+    snapshot = ConfigRepository(database).read(resolve_secrets=False, unknown_keys="skip")
     return snapshot.values.get(QDRANT_URL_KEY)
 
 
