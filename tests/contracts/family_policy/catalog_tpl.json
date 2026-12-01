@@ -13,7 +13,7 @@
     },
     {
       "item": "invalid rule refusal, CLI rule import leg",
-      "reason": "gobby rules import runs the rule sync in the CLI process on its own hub connection (src/gobby/cli/rules.py:285, 305, 307), prints each error to stderr and exits 1 (src/gobby/cli/rules.py:308-315); no daemon request runs it, so no v3 case can carry its output or exit code. The in-process twin records the refusal text, and catalog_tpl_mcp_reload_cache_rule_refused records the daemon leg that shares the import function",
+      "reason": "gobby rules import runs the rule sync in the CLI process on its own hub connection (src/gobby/cli/rules.py:285, 305, 307), prints each error to stderr and exits 1 (src/gobby/cli/rules.py:308-315); no daemon request runs it, and a pilot case is http or mcp only (tests/contracts/pilot_scan.py:329 refuses kind cli), so a case of this family carries no CLI output or exit code. The in-process twin records the refusal text, and catalog_tpl_mcp_reload_cache_rule_refused records the daemon leg that shares the import function",
       "evidence_twin": "sync_rules_invalid_when_siblings_written",
       "owner": "REC-CLI #25947"
     },
